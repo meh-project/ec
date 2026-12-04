@@ -7,6 +7,8 @@ const OpLoadLocal:int64 = 4
 const OpStoreLocal:int64 = 5
 const OpLoadMem:int64 = 6
 const OpStoreMem:int64 = 7
+const OpAddrGlobal:int64 = 8
+const OpCopyMem:int64 = 9
 
 const OpAdd:int64 = 10
 const OpSub:int64 = 11
@@ -45,6 +47,23 @@ const OpBr:int64 = 42
 const OpCondBr:int64 = 43
 const OpRet:int64 = 44
 
+// Floating-point operations
+const OpFConst:int64 = 50
+const OpFAdd:int64 = 51
+const OpFSub:int64 = 52
+const OpFMul:int64 = 53
+const OpFDiv:int64 = 54
+const OpFNeg:int64 = 55
+const OpFCmpEq:int64 = 56
+const OpFCmpNe:int64 = 57
+const OpFCmpLt:int64 = 58
+const OpFCmpLe:int64 = 59
+const OpFCmpGt:int64 = 60
+const OpFCmpGe:int64 = 61
+const OpIntToFloat:int64 = 62
+const OpFloatToInt:int64 = 63
+const OpFloatToFloat:int64 = 64
+
 // StringConst holds an interned NUL-terminated C string literal.
 class StringConst
 {
@@ -58,6 +77,26 @@ class StringConst
 	}
 }
 
+// GlobalVar describes a file-scope variable emitted in DATA or BSS.
+class GlobalVar
+{
+	name:string
+	size:int64
+	align:int64
+	isStatic:bool
+	hasInit:bool
+	initData:[]byte
+
+	fn init(name:string, size:int64, align:int64, isStatic:bool)
+	{
+		self.name = name
+		self.size = size
+		self.align = align
+		self.isStatic = isStatic
+		self.initData = bytes(0)
+	}
+}
+
 // LocalSlot describes a function-scoped local variable or parameter slot.
 class LocalSlot
 {
@@ -65,13 +104,15 @@ class LocalSlot
 	name:string
 	size:int64
 	isUnsigned:bool
+	isFloat:bool
 
-	fn init(index:int64, name:string, size:int64, isUnsigned:bool)
+	fn init(index:int64, name:string, size:int64, isUnsigned:bool, isFloat:bool)
 	{
 		self.index = index
 		self.name = name
 		self.size = size
 		self.isUnsigned = isUnsigned
+		self.isFloat = isFloat
 	}
 }
 
@@ -86,12 +127,18 @@ class Inst
 	size:int64
 	fromSize:int64
 	isUnsigned:bool
+	isFloat:bool
 	localIndex:int64
 	strIndex:int64
+	globalName:string
 	labelId:int64
 	falseLabel:int64
 	callee:string
 	args:[]int64
+	argIsFloat:[]bool
+	argSizes:[]int64
+	fixedArgCount:int64
+	isVariadic:bool
 
 	fn init(op:int64)
 	{
@@ -106,6 +153,8 @@ class Inst
 		self.labelId = -1
 		self.falseLabel = -1
 		self.args = new([]int64)
+		self.argIsFloat = new([]bool)
+		self.argSizes = new([]int64)
 	}
 }
 
@@ -115,18 +164,24 @@ class Function
 	name:string
 	isStatic:bool
 	retSize:int64
+	retIsFloat:bool
 	paramCount:int64
+	paramIsFloat:[]bool
+	paramSizes:[]int64
 	locals:[]LocalSlot
 	vregCount:int64
 	labelCount:int64
 	insts:[]Inst
 
-	fn init(name:string, isStatic:bool, retSize:int64)
+	fn init(name:string, isStatic:bool, retSize:int64, retIsFloat:bool)
 	{
 		self.name = name
 		self.isStatic = isStatic
 		self.retSize = retSize
+		self.retIsFloat = retIsFloat
 		self.paramCount = 0
+		self.paramIsFloat = new([]bool)
+		self.paramSizes = new([]int64)
 		self.locals = new([]LocalSlot)
 		self.vregCount = 0
 		self.labelCount = 0
@@ -158,6 +213,7 @@ class Module
 {
 	file:string
 	strings:[]StringConst
+	globals:[]GlobalVar
 	functions:[]Function
 	externs:[]string
 
@@ -165,6 +221,7 @@ class Module
 	{
 		self.file = file
 		self.strings = new([]StringConst)
+		self.globals = new([]GlobalVar)
 		self.functions = new([]Function)
 		self.externs = new([]string)
 	}

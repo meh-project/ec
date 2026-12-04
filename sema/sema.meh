@@ -30,16 +30,26 @@ class checker
 {
 	diags:diag.List
 	functions:map[string]ast.FunctionDecl
+	globals:map[string]ast.GlobalDecl
+	enumConsts:map[string]int64
 	scopes:[]scope
 	currentFn:ast.FunctionDecl
-	loopDepth:int64
+	breakDepth:int64
+	continueDepth:int64
+	definedLabels:map[string]bool
+	gotoStmts:[]ast.Stmt
 
 	fn init(diags:diag.List)
 	{
 		self.diags = diags
 		self.functions = new(map[string]ast.FunctionDecl)
+		self.globals = new(map[string]ast.GlobalDecl)
+		self.enumConsts = new(map[string]int64)
 		self.scopes = new([]scope)
-		self.loopDepth = 0
+		self.breakDepth = 0
+		self.continueDepth = 0
+		self.definedLabels = new(map[string]bool)
+		self.gotoStmts = new([]ast.Stmt)
 	}
 
 	fn pushScope()
@@ -89,6 +99,31 @@ class checker
 
 	fn checkUnit(tu:ast.TranslationUnit)
 	{
+		self.enumConsts = tu.enumConsts
+		for g = tu.globals
+		{
+			self.globals[g.name] = g
+			if g.hasInit and g.initExpr != nil
+			{
+				it = self.checkExpr(g.initExpr)
+				if !isAssignable(g.type, it)
+				{
+					self.diags.addError(g.span, "incompatible initialiser for global '" + g.name + "'")
+				}
+				if g.initExpr.kind == ast.ExprFloatLit
+				{
+					g.initFloatBits = g.initExpr.intVal
+				}
+				else if g.initExpr.kind == ast.ExprUnary and g.initExpr.op == ast.UnaryNeg and g.initExpr.left != nil and g.initExpr.left.kind == ast.ExprFloatLit
+				{
+					g.initFloatBits = g.initExpr.left.intVal ^ (uint64(1) << uint64(63))
+				}
+				else
+				{
+					g.initIntVal = uint64(self.evalConstInt(g.initExpr))
+				}
+			}
+		}
 		for fnDecl = tu.functions
 		{
 			prev, exists = self.functions[fnDecl.name]
@@ -118,9 +153,32 @@ class checker
 		}
 	}
 
+	fn evalConstInt(e:ast.Expr) int64
+	{
+		if e == nil
+		{
+			ret 0
+		}
+		if e.kind == ast.ExprIntLit
+		{
+			ret int64(e.intVal)
+		}
+		if e.kind == ast.ExprIdent and e.isEnumConst
+		{
+			ret int64(e.intVal)
+		}
+		if e.kind == ast.ExprUnary and e.op == ast.UnaryNeg
+		{
+			ret -self.evalConstInt(e.left)
+		}
+		ret 0
+	}
+
 	fn checkFunction(fnDecl:ast.FunctionDecl)
 	{
 		self.currentFn = fnDecl
+		self.definedLabels = new(map[string]bool)
+		self.gotoStmts = new([]ast.Stmt)
 		self.pushScope()
 		for p = fnDecl.params
 		{
@@ -132,6 +190,14 @@ class checker
 			p.localIndex = self.declareLocal(name, p.type, p.span)
 		}
 		self.checkStmt(fnDecl.body)
+		for gs = self.gotoStmts
+		{
+			_, ok = self.definedLabels[gs.labelName]
+			if !ok
+			{
+				self.diags.addError(gs.span, "use of undeclared label '" + gs.labelName + "'")
+			}
+		}
 		self.popScope()
 		self.currentFn = nil
 	}
@@ -150,6 +216,25 @@ class checker
 				self.checkStmt(child)
 			}
 			self.popScope()
+			ret
+		}
+		if s.kind == ast.StmtLabel
+		{
+			_, dup = self.definedLabels[s.labelName]
+			if dup
+			{
+				self.diags.addError(s.span, "redefinition of label '" + s.labelName + "'")
+			}
+			self.definedLabels[s.labelName] = true
+			if s.body != nil
+			{
+				self.checkStmt(s.body)
+			}
+			ret
+		}
+		if s.kind == ast.StmtGoto
+		{
+			append(self.gotoStmts, s)
 			ret
 		}
 		if s.kind == ast.StmtVarDecl
@@ -208,16 +293,18 @@ class checker
 			}
 			ret
 		}
-		if s.kind == ast.StmtWhile
+		if s.kind == ast.StmtWhile or s.kind == ast.StmtDoWhile
 		{
 			ct = self.checkExpr(s.cond)
 			if !ct.isScalar()
 			{
-				self.diags.addError(s.cond.span, "while condition must have scalar type")
+				self.diags.addError(s.cond.span, "loop condition must have scalar type")
 			}
-			self.loopDepth += 1
+			self.breakDepth += 1
+			self.continueDepth += 1
 			self.checkStmt(s.body)
-			self.loopDepth -= 1
+			self.breakDepth -= 1
+			self.continueDepth -= 1
 			ret
 		}
 		if s.kind == ast.StmtFor
@@ -239,17 +326,47 @@ class checker
 			{
 				self.checkExpr(s.postExpr)
 			}
-			self.loopDepth += 1
+			self.breakDepth += 1
+			self.continueDepth += 1
 			self.checkStmt(s.body)
-			self.loopDepth -= 1
+			self.breakDepth -= 1
+			self.continueDepth -= 1
 			self.popScope()
 			ret
 		}
-		if s.kind == ast.StmtBreak or s.kind == ast.StmtContinue
+		if s.kind == ast.StmtSwitch
 		{
-			if self.loopDepth == 0
+			et = self.checkExpr(s.expr)
+			if !et.isInt()
 			{
-				self.diags.addError(s.span, "break/continue outside loop")
+				self.diags.addError(s.expr.span, "switch expression must have integer type")
+			}
+			self.breakDepth += 1
+			self.checkStmt(s.body)
+			self.breakDepth -= 1
+			ret
+		}
+		if s.kind == ast.StmtCase or s.kind == ast.StmtDefault
+		{
+			if s.body != nil
+			{
+				self.checkStmt(s.body)
+			}
+			ret
+		}
+		if s.kind == ast.StmtBreak
+		{
+			if self.breakDepth == 0
+			{
+				self.diags.addError(s.span, "break outside loop or switch")
+			}
+			ret
+		}
+		if s.kind == ast.StmtContinue
+		{
+			if self.continueDepth == 0
+			{
+				self.diags.addError(s.span, "continue outside loop")
 			}
 			ret
 		}
@@ -261,11 +378,15 @@ class checker
 		{
 			ret false
 		}
-		if e.kind == ast.ExprIdent and !e.isFuncRef
+		if e.kind == ast.ExprIdent and !e.isFuncRef and !e.isEnumConst
 		{
 			ret true
 		}
 		if e.kind == ast.ExprUnary and e.op == ast.UnaryDeref
+		{
+			ret true
+		}
+		if e.kind == ast.ExprMember
 		{
 			ret true
 		}
@@ -297,6 +418,18 @@ class checker
 			}
 			ret e.type
 		}
+		if e.kind == ast.ExprFloatLit
+		{
+			if e.isFloat32
+			{
+				e.type = ast.FloatType()
+			}
+			else
+			{
+				e.type = ast.DoubleType()
+			}
+			ret e.type
+		}
 		if e.kind == ast.ExprStringLit
 		{
 			e.type = ast.PtrType(ast.CharType(false))
@@ -311,6 +444,21 @@ class checker
 				e.type = sym.type
 				ret e.type
 			}
+			ev, isEnum = self.enumConsts[e.name]
+			if isEnum
+			{
+				e.isEnumConst = true
+				e.intVal = uint64(ev)
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			g, isGlob = self.globals[e.name]
+			if isGlob
+			{
+				e.isGlobalRef = true
+				e.type = g.type
+				ret e.type
+			}
 			fnDecl, isFn = self.functions[e.name]
 			if isFn
 			{
@@ -320,11 +468,45 @@ class checker
 				{
 					append(pTypes, p.type)
 				}
-				e.type = ast.FuncType(fnDecl.retType, pTypes)
+				e.type = ast.FuncType(fnDecl.retType, pTypes, fnDecl.isVariadic)
 				ret e.type
 			}
 			self.diags.addError(e.span, "undeclared identifier '" + e.name + "'")
 			e.type = ast.IntType(false)
+			ret e.type
+		}
+		if e.kind == ast.ExprMember
+		{
+			baseT = self.checkExpr(e.left)
+			st = baseT
+			if e.isArrow
+			{
+				if !baseT.isPtr() or !baseT.elem.isStruct()
+				{
+					self.diags.addError(e.span, "operator '->' requires pointer to struct or union")
+					e.type = ast.IntType(false)
+					ret e.type
+				}
+				st = baseT.elem
+			}
+			else
+			{
+				if !baseT.isStruct()
+				{
+					self.diags.addError(e.span, "operator '.' requires struct or union")
+					e.type = ast.IntType(false)
+					ret e.type
+				}
+			}
+			fld, found = st.findField(e.fieldName)
+			if !found
+			{
+				self.diags.addError(e.span, "no member named '" + e.fieldName + "' in " + st.format())
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			e.fieldOffset = fld.offset
+			e.type = fld.type
 			ret e.type
 		}
 		if e.kind == ast.ExprCast
@@ -337,6 +519,11 @@ class checker
 			t = self.checkExpr(e.left)
 			if e.op == ast.UnaryDeref
 			{
+				if t.isArray()
+				{
+					e.type = t.elem
+					ret e.type
+				}
 				if !t.isPtr() or t.elem.isVoid()
 				{
 					self.diags.addError(e.span, "cannot dereference type '" + t.format() + "'")
@@ -399,13 +586,13 @@ class checker
 			self.checkExpr(e.cond)
 			lt = self.checkExpr(e.left)
 			rt = self.checkExpr(e.right)
-			if lt.isInt() and rt.isInt()
+			if lt.isArithmetic() and rt.isArithmetic()
 			{
-				e.type = ast.CommonIntType(lt, rt)
+				e.type = ast.CommonArithType(lt, rt)
 			}
 			else
 			{
-				e.type = lt
+				e.type = decayArray(lt)
 			}
 			ret e.type
 		}
@@ -414,7 +601,7 @@ class checker
 			calleeT = self.checkExpr(e.left)
 			if e.left.kind != ast.ExprIdent or !e.left.isFuncRef
 			{
-				self.diags.addError(e.span, "direct function call expected in Milestone 1")
+				self.diags.addError(e.span, "direct function call expected")
 				e.type = ast.IntType(false)
 				ret e.type
 			}
@@ -422,18 +609,29 @@ class checker
 			{
 				self.checkExpr(arg)
 			}
-			if len(e.args) != len(calleeT.params)
+			e.fixedArgCount = len(calleeT.params)
+			e.isVariadicCall = calleeT.isVariadic
+			if calleeT.isVariadic
+			{
+				if len(e.args) < len(calleeT.params)
+				{
+					self.diags.addError(e.span, "too few arguments in call to '" + e.left.name + "'")
+				}
+			}
+			else if len(e.args) != len(calleeT.params)
 			{
 				self.diags.addError(e.span, "argument count mismatch in call to '" + e.left.name + "'")
 			}
-			else
+			checkCount = len(calleeT.params)
+			if len(e.args) < checkCount
 			{
-				for i, arg = e.args
+				checkCount = len(e.args)
+			}
+			for i = 0; i < checkCount; i += 1
+			{
+				if !isAssignable(calleeT.params[i], e.args[i].type)
 				{
-					if !isAssignable(calleeT.params[i], arg.type)
-					{
-						self.diags.addError(arg.span, "incompatible argument type in call to '" + e.left.name + "'")
-					}
+					self.diags.addError(e.args[i].span, "incompatible argument type in call to '" + e.left.name + "'")
 				}
 			}
 			e.type = calleeT.retType
@@ -441,8 +639,8 @@ class checker
 		}
 		if e.kind == ast.ExprBinary
 		{
-			lt = self.checkExpr(e.left)
-			rt = self.checkExpr(e.right)
+			lt = decayArray(self.checkExpr(e.left))
+			rt = decayArray(self.checkExpr(e.right))
 			if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
 			{
 				e.type = ast.IntType(false)
@@ -474,9 +672,9 @@ class checker
 					ret e.type
 				}
 			}
-			if lt.isInt() and rt.isInt()
+			if lt.isArithmetic() and rt.isArithmetic()
 			{
-				e.type = ast.CommonIntType(lt, rt)
+				e.type = ast.CommonArithType(lt, rt)
 				ret e.type
 			}
 			self.diags.addError(e.span, "invalid operand types for binary operator")
@@ -488,27 +686,41 @@ class checker
 	}
 }
 
+fn decayArray(t:ast.Type) ast.Type
+{
+	if t != nil and t.isArray()
+	{
+		ret ast.PtrType(t.elem)
+	}
+	ret t
+}
+
 fn isAssignable(dst:ast.Type, src:ast.Type) bool
 {
 	if dst == nil or src == nil
 	{
 		ret false
 	}
-	if dst.isInt() and src.isInt()
+	srcD = decayArray(src)
+	if dst.isArithmetic() and srcD.isArithmetic()
 	{
 		ret true
 	}
-	if dst.isPtr() and src.isPtr()
+	if dst.isPtr() and srcD.isPtr()
 	{
-		if dst.elem.isVoid() or src.elem.isVoid()
+		if dst.elem.isVoid() or srcD.elem.isVoid()
 		{
 			ret true
 		}
-		ret ast.SameType(dst, src)
+		ret ast.SameType(dst, srcD)
 	}
-	if dst.isPtr() and src.isInt()
+	if dst.isPtr() and srcD.isInt()
 	{
 		ret true
+	}
+	if dst.isStruct() and srcD.isStruct()
+	{
+		ret ast.SameType(dst, srcD)
 	}
 	ret false
 }

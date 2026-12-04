@@ -2,10 +2,28 @@
 
 const TypeVoid:int64 = 1
 const TypeInt:int64 = 2
-const TypePtr:int64 = 3
-const TypeFunc:int64 = 4
+const TypeFloat:int64 = 3
+const TypePtr:int64 = 4
+const TypeArray:int64 = 5
+const TypeStruct:int64 = 6
+const TypeFunc:int64 = 7
 
-// Type represents a C type in the Milestone 1 type system (LP64).
+// Field describes one member of a struct or union.
+class Field
+{
+	name:string
+	type:Type
+	offset:int64
+
+	fn init(name:string, type:Type)
+	{
+		self.name = name
+		self.type = type
+		self.offset = 0
+	}
+}
+
+// Type represents a C type in the LP64 type system.
 class Type
 {
 	kind:int64
@@ -13,9 +31,15 @@ class Type
 	align:int64
 	isUnsigned:bool
 	isConst:bool
+	isUnion:bool
+	isVariadic:bool
+	isComplete:bool
+	tagName:string
+	arrayLen:int64
 	elem:Type
 	retType:Type
 	params:[]Type
+	fields:[]Field
 
 	fn init(kind:int64, size:int64, align:int64, isUnsigned:bool)
 	{
@@ -23,7 +47,9 @@ class Type
 		self.size = size
 		self.align = align
 		self.isUnsigned = isUnsigned
+		self.isComplete = true
 		self.params = new([]Type)
+		self.fields = new([]Field)
 	}
 
 	fn isVoid() bool
@@ -36,14 +62,46 @@ class Type
 		ret self.kind == TypeInt
 	}
 
+	fn isFloat() bool
+	{
+		ret self.kind == TypeFloat
+	}
+
+	fn isArithmetic() bool
+	{
+		ret self.kind == TypeInt or self.kind == TypeFloat
+	}
+
 	fn isPtr() bool
 	{
 		ret self.kind == TypePtr
 	}
 
+	fn isArray() bool
+	{
+		ret self.kind == TypeArray
+	}
+
+	fn isStruct() bool
+	{
+		ret self.kind == TypeStruct
+	}
+
 	fn isScalar() bool
 	{
-		ret self.kind == TypeInt or self.kind == TypePtr
+		ret self.kind == TypeInt or self.kind == TypeFloat or self.kind == TypePtr or self.kind == TypeArray
+	}
+
+	fn findField(name:string) Field, bool
+	{
+		for f = self.fields
+		{
+			if f.name == name
+			{
+				ret f, true
+			}
+		}
+		ret nil, false
 	}
 
 	fn format() string
@@ -52,9 +110,29 @@ class Type
 		{
 			ret "void"
 		}
+		if self.kind == TypeFloat
+		{
+			if self.size == 4
+			{
+				ret "float"
+			}
+			ret "double"
+		}
 		if self.kind == TypePtr
 		{
 			ret self.elem.format() + "*"
+		}
+		if self.kind == TypeArray
+		{
+			ret self.elem.format() + "[" + self.arrayLen.str() + "]"
+		}
+		if self.kind == TypeStruct
+		{
+			if self.isUnion
+			{
+				ret "union " + self.tagName
+			}
+			ret "struct " + self.tagName
 		}
 		if self.kind == TypeInt
 		{
@@ -106,6 +184,16 @@ fn LongType(isUnsigned:bool) Type
 	ret new Type(TypeInt, 8, 8, isUnsigned)
 }
 
+fn FloatType() Type
+{
+	ret new Type(TypeFloat, 4, 4, false)
+}
+
+fn DoubleType() Type
+{
+	ret new Type(TypeFloat, 8, 8, false)
+}
+
 fn PtrType(elem:Type) Type
 {
 	t = new Type(TypePtr, 8, 8, true)
@@ -113,11 +201,73 @@ fn PtrType(elem:Type) Type
 	ret t
 }
 
-fn FuncType(retType:Type, params:[]Type) Type
+fn ArrayType(elem:Type, length:int64) Type
+{
+	t = new Type(TypeArray, elem.size * length, elem.align, false)
+	t.elem = elem
+	t.arrayLen = length
+	ret t
+}
+
+fn StructType(tagName:string, isUnion:bool) Type
+{
+	t = new Type(TypeStruct, 0, 1, false)
+	t.tagName = tagName
+	t.isUnion = isUnion
+	t.isComplete = false
+	ret t
+}
+
+// LayoutStruct computes C ABI field offsets, alignment, and total size for a struct or union.
+fn LayoutStruct(t:Type)
+{
+	maxAlign:int64 = 1
+	offset:int64 = 0
+	maxSize:int64 = 0
+	for f = t.fields
+	{
+		fa = f.type.align
+		if fa < 1
+		{
+			fa = 1
+		}
+		if fa > maxAlign
+		{
+			maxAlign = fa
+		}
+		if t.isUnion
+		{
+			f.offset = 0
+			if f.type.size > maxSize
+			{
+				maxSize = f.type.size
+			}
+		}
+		else
+		{
+			offset = ((offset + fa - 1) / fa) * fa
+			f.offset = offset
+			offset += f.type.size
+		}
+	}
+	t.align = maxAlign
+	if t.isUnion
+	{
+		t.size = ((maxSize + maxAlign - 1) / maxAlign) * maxAlign
+	}
+	else
+	{
+		t.size = ((offset + maxAlign - 1) / maxAlign) * maxAlign
+	}
+	t.isComplete = true
+}
+
+fn FuncType(retType:Type, params:[]Type, isVariadic:bool) Type
 {
 	t = new Type(TypeFunc, 0, 1, false)
 	t.retType = retType
 	t.params = params
+	t.isVariadic = isVariadic
 	ret t
 }
 
@@ -135,11 +285,37 @@ fn SameType(a:Type, b:Type) bool
 	{
 		ret a.size == b.size and a.isUnsigned == b.isUnsigned
 	}
+	if a.kind == TypeFloat
+	{
+		ret a.size == b.size
+	}
 	if a.kind == TypePtr
 	{
 		ret SameType(a.elem, b.elem)
 	}
+	if a.kind == TypeArray
+	{
+		ret a.arrayLen == b.arrayLen and SameType(a.elem, b.elem)
+	}
+	if a.kind == TypeStruct
+	{
+		ret a == b or (len(a.tagName) > 0 and a.tagName == b.tagName and a.isUnion == b.isUnion)
+	}
 	ret true
+}
+
+// CommonArithType computes usual arithmetic conversions for integers and floats.
+fn CommonArithType(a:Type, b:Type) Type
+{
+	if a.isFloat() or b.isFloat()
+	{
+		if (a.isFloat() and a.size == 8) or (b.isFloat() and b.size == 8)
+		{
+			ret DoubleType()
+		}
+		ret FloatType()
+	}
+	ret CommonIntType(a, b)
 }
 
 // CommonIntType computes the usual arithmetic conversion result for two integer types.

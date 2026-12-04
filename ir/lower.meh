@@ -13,16 +13,61 @@ class loopLabels
 	}
 }
 
+class switchCase
+{
+	val:int64
+	labelId:int64
+
+	fn init(val:int64, labelId:int64)
+	{
+		self.val = val
+		self.labelId = labelId
+	}
+}
+
+class switchCtx
+{
+	cases:[]switchCase
+	caseIndex:int64
+	defaultLabel:int64
+	hasDefault:bool
+
+	fn init()
+	{
+		self.cases = new([]switchCase)
+		self.caseIndex = 0
+		self.defaultLabel = -1
+		self.hasDefault = false
+	}
+}
+
 class lowerer
 {
 	mod:Module
 	fnCur:Function
+	fnRetType:ast.Type
 	loops:[]loopLabels
+	switches:[]switchCtx
+	gotoLabels:map[string]int64
 
 	fn init(mod:Module)
 	{
 		self.mod = mod
 		self.loops = new([]loopLabels)
+		self.switches = new([]switchCtx)
+		self.gotoLabels = new(map[string]int64)
+	}
+
+	fn getGotoLabel(name:string) int64
+	{
+		id, ok = self.gotoLabels[name]
+		if ok
+		{
+			ret id
+		}
+		id = self.fnCur.newLabel()
+		self.gotoLabels[name] = id
+		ret id
 	}
 
 	fn emitLabel(id:int64)
@@ -59,11 +104,73 @@ class lowerer
 		ret v
 	}
 
+	fn emitCondAsInt(e:ast.Expr) int64
+	{
+		v = self.lowerExpr(e)
+		if e.type != nil and e.type.isFloat()
+		{
+			zero = self.fnCur.newVreg()
+			zc = new Inst(OpFConst)
+			zc.dst = zero
+			zc.imm = 0
+			zc.size = e.type.size
+			self.fnCur.emit(zc)
+			cmp = self.fnCur.newVreg()
+			ci = new Inst(OpFCmpNe)
+			ci.dst = cmp
+			ci.src1 = v
+			ci.src2 = zero
+			ci.size = e.type.size
+			self.fnCur.emit(ci)
+			ret cmp
+		}
+		ret v
+	}
+
 	fn emitConvert(val:int64, fromT:ast.Type, toT:ast.Type) int64
 	{
-		if fromT == nil or toT == nil or toT.isVoid()
+		if fromT == nil or toT == nil or toT.isVoid() or toT.isStruct() or toT.isArray()
 		{
 			ret val
+		}
+		if fromT.isFloat() and toT.isFloat()
+		{
+			if fromT.size == toT.size
+			{
+				ret val
+			}
+			v = self.fnCur.newVreg()
+			inst = new Inst(OpFloatToFloat)
+			inst.dst = v
+			inst.src1 = val
+			inst.fromSize = fromT.size
+			inst.size = toT.size
+			self.fnCur.emit(inst)
+			ret v
+		}
+		if fromT.isInt() and toT.isFloat()
+		{
+			v = self.fnCur.newVreg()
+			inst = new Inst(OpIntToFloat)
+			inst.dst = v
+			inst.src1 = val
+			inst.fromSize = fromT.size
+			inst.size = toT.size
+			inst.isUnsigned = fromT.isUnsigned
+			self.fnCur.emit(inst)
+			ret v
+		}
+		if fromT.isFloat() and toT.isInt()
+		{
+			v = self.fnCur.newVreg()
+			inst = new Inst(OpFloatToInt)
+			inst.dst = v
+			inst.src1 = val
+			inst.fromSize = fromT.size
+			inst.size = toT.size
+			inst.isUnsigned = toT.isUnsigned
+			self.fnCur.emit(inst)
+			ret v
 		}
 		if fromT.size == toT.size and fromT.isUnsigned == toT.isUnsigned
 		{
@@ -102,28 +209,90 @@ class lowerer
 	fn lowerFunction(fnDecl:ast.FunctionDecl)
 	{
 		retSize:int64 = 0
+		retIsFloat = false
 		if !fnDecl.retType.isVoid()
 		{
 			retSize = fnDecl.retType.size
+			retIsFloat = fnDecl.retType.isFloat()
 		}
-		f = new Function(fnDecl.name, fnDecl.isStatic, retSize)
+		f = new Function(fnDecl.name, fnDecl.isStatic, retSize, retIsFloat)
 		f.paramCount = len(fnDecl.params)
+		for p = fnDecl.params
+		{
+			append(f.paramIsFloat, p.type.isFloat())
+			append(f.paramSizes, p.type.size)
+		}
 		for loc = fnDecl.locals
 		{
-			append(f.locals, new LocalSlot(loc.index, loc.name, loc.type.size, loc.type.isUnsigned))
+			append(f.locals, new LocalSlot(loc.index, loc.name, loc.type.size, loc.type.isUnsigned, loc.type.isFloat()))
 		}
 		self.fnCur = f
+		self.fnRetType = fnDecl.retType
+		self.gotoLabels = new(map[string]int64)
 		self.lowerStmt(fnDecl.body)
-		// Ensure every function terminates with a return.
 		retInst = new Inst(OpRet)
+		retInst.isFloat = retIsFloat
 		if retSize > 0
 		{
-			retInst.src1 = self.emitConst(0, retSize)
+			if retIsFloat
+			{
+				zv = self.fnCur.newVreg()
+				fc = new Inst(OpFConst)
+				fc.dst = zv
+				fc.imm = 0
+				fc.size = retSize
+				self.fnCur.emit(fc)
+				retInst.src1 = zv
+			}
+			else
+			{
+				retInst.src1 = self.emitConst(0, retSize)
+			}
 			retInst.size = retSize
 		}
 		f.emit(retInst)
 		append(self.mod.functions, f)
 		self.fnCur = nil
+	}
+
+	fn collectSwitchCases(s:ast.Stmt, ctx:switchCtx)
+	{
+		if s == nil or s.kind == ast.StmtSwitch
+		{
+			ret
+		}
+		if s.kind == ast.StmtCase
+		{
+			lbl = self.fnCur.newLabel()
+			append(ctx.cases, new switchCase(s.caseVal, lbl))
+			self.collectSwitchCases(s.body, ctx)
+			ret
+		}
+		if s.kind == ast.StmtDefault
+		{
+			ctx.defaultLabel = self.fnCur.newLabel()
+			ctx.hasDefault = true
+			self.collectSwitchCases(s.body, ctx)
+			ret
+		}
+		if s.kind == ast.StmtBlock
+		{
+			for child = s.stmts
+			{
+				self.collectSwitchCases(child, ctx)
+			}
+			ret
+		}
+		if s.kind == ast.StmtIf
+		{
+			self.collectSwitchCases(s.thenBranch, ctx)
+			self.collectSwitchCases(s.elseBranch, ctx)
+			ret
+		}
+		if s.kind == ast.StmtWhile or s.kind == ast.StmtDoWhile or s.kind == ast.StmtFor or s.kind == ast.StmtLabel
+		{
+			self.collectSwitchCases(s.body, ctx)
+		}
 	}
 
 	fn lowerStmt(s:ast.Stmt)
@@ -140,16 +309,47 @@ class lowerer
 			}
 			ret
 		}
+		if s.kind == ast.StmtLabel
+		{
+			self.emitLabel(self.getGotoLabel(s.labelName))
+			if s.body != nil
+			{
+				self.lowerStmt(s.body)
+			}
+			ret
+		}
+		if s.kind == ast.StmtGoto
+		{
+			self.emitBr(self.getGotoLabel(s.labelName))
+			ret
+		}
 		if s.kind == ast.StmtVarDecl
 		{
 			if s.initExpr != nil
 			{
+				if s.varType.isStruct()
+				{
+					dstAddr = self.fnCur.newVreg()
+					al = new Inst(OpAddrLocal)
+					al.dst = dstAddr
+					al.localIndex = s.localIndex
+					al.size = 8
+					self.fnCur.emit(al)
+					srcAddr = self.lowerAddr(s.initExpr)
+					cp = new Inst(OpCopyMem)
+					cp.src1 = dstAddr
+					cp.src2 = srcAddr
+					cp.size = s.varType.size
+					self.fnCur.emit(cp)
+					ret
+				}
 				v = self.lowerExpr(s.initExpr)
 				v = self.emitConvert(v, s.initExpr.type, s.varType)
 				inst = new Inst(OpStoreLocal)
 				inst.localIndex = s.localIndex
 				inst.src1 = v
 				inst.size = s.varType.size
+				inst.isFloat = s.varType.isFloat()
 				self.fnCur.emit(inst)
 			}
 			ret
@@ -165,9 +365,11 @@ class lowerer
 		if s.kind == ast.StmtReturn
 		{
 			inst = new Inst(OpRet)
+			inst.isFloat = self.fnCur.retIsFloat
 			if s.expr != nil
 			{
 				v = self.lowerExpr(s.expr)
+				v = self.emitConvert(v, s.expr.type, self.fnRetType)
 				inst.src1 = v
 				inst.size = self.fnCur.retSize
 			}
@@ -179,7 +381,7 @@ class lowerer
 			thenLbl = self.fnCur.newLabel()
 			elseLbl = self.fnCur.newLabel()
 			endLbl = self.fnCur.newLabel()
-			condV = self.lowerExpr(s.cond)
+			condV = self.emitCondAsInt(s.cond)
 			if s.elseBranch != nil
 			{
 				self.emitCondBr(condV, thenLbl, elseLbl)
@@ -208,11 +410,28 @@ class lowerer
 			append(self.loops, new loopLabels(endLbl, condLbl))
 			self.emitBr(condLbl)
 			self.emitLabel(condLbl)
-			condV = self.lowerExpr(s.cond)
+			condV = self.emitCondAsInt(s.cond)
 			self.emitCondBr(condV, bodyLbl, endLbl)
 			self.emitLabel(bodyLbl)
 			self.lowerStmt(s.body)
 			self.emitBr(condLbl)
+			self.emitLabel(endLbl)
+			self.loops = self.loops[:len(self.loops) - 1]
+			ret
+		}
+		if s.kind == ast.StmtDoWhile
+		{
+			bodyLbl = self.fnCur.newLabel()
+			condLbl = self.fnCur.newLabel()
+			endLbl = self.fnCur.newLabel()
+			append(self.loops, new loopLabels(endLbl, condLbl))
+			self.emitBr(bodyLbl)
+			self.emitLabel(bodyLbl)
+			self.lowerStmt(s.body)
+			self.emitBr(condLbl)
+			self.emitLabel(condLbl)
+			condV = self.emitCondAsInt(s.cond)
+			self.emitCondBr(condV, bodyLbl, endLbl)
 			self.emitLabel(endLbl)
 			self.loops = self.loops[:len(self.loops) - 1]
 			ret
@@ -232,7 +451,7 @@ class lowerer
 			self.emitLabel(condLbl)
 			if s.cond != nil
 			{
-				condV = self.lowerExpr(s.cond)
+				condV = self.emitCondAsInt(s.cond)
 				self.emitCondBr(condV, bodyLbl, endLbl)
 			}
 			else
@@ -252,6 +471,86 @@ class lowerer
 			self.loops = self.loops[:len(self.loops) - 1]
 			ret
 		}
+		if s.kind == ast.StmtSwitch
+		{
+			endLbl = self.fnCur.newLabel()
+			ctx = new switchCtx
+			self.collectSwitchCases(s.body, ctx)
+			swVal = self.lowerExpr(s.expr)
+			swSize = s.expr.type.size
+			if swSize < 4
+			{
+				swSize = 4
+			}
+			for c = ctx.cases
+			{
+				cv = self.emitConst(uint64(c.val), swSize)
+				eq = self.fnCur.newVreg()
+				ci = new Inst(OpCmpEq)
+				ci.dst = eq
+				ci.src1 = swVal
+				ci.src2 = cv
+				ci.size = swSize
+				self.fnCur.emit(ci)
+				nextLbl = self.fnCur.newLabel()
+				self.emitCondBr(eq, c.labelId, nextLbl)
+				self.emitLabel(nextLbl)
+			}
+			if ctx.hasDefault
+			{
+				self.emitBr(ctx.defaultLabel)
+			}
+			else
+			{
+				self.emitBr(endLbl)
+			}
+			// Preserve enclosing loop's continueLabel if any
+			contLbl:int64 = -1
+			if len(self.loops) > 0
+			{
+				contLbl = self.loops[len(self.loops) - 1].continueLabel
+			}
+			append(self.loops, new loopLabels(endLbl, contLbl))
+			append(self.switches, ctx)
+			self.lowerStmt(s.body)
+			self.emitLabel(endLbl)
+			self.switches = self.switches[:len(self.switches) - 1]
+			self.loops = self.loops[:len(self.loops) - 1]
+			ret
+		}
+		if s.kind == ast.StmtCase
+		{
+			if len(self.switches) > 0
+			{
+				ctx = self.switches[len(self.switches) - 1]
+				if ctx.caseIndex < len(ctx.cases)
+				{
+					self.emitLabel(ctx.cases[ctx.caseIndex].labelId)
+					ctx.caseIndex += 1
+				}
+			}
+			if s.body != nil
+			{
+				self.lowerStmt(s.body)
+			}
+			ret
+		}
+		if s.kind == ast.StmtDefault
+		{
+			if len(self.switches) > 0
+			{
+				ctx = self.switches[len(self.switches) - 1]
+				if ctx.hasDefault
+				{
+					self.emitLabel(ctx.defaultLabel)
+				}
+			}
+			if s.body != nil
+			{
+				self.lowerStmt(s.body)
+			}
+			ret
+		}
 		if s.kind == ast.StmtBreak
 		{
 			if len(self.loops) > 0
@@ -262,7 +561,7 @@ class lowerer
 		}
 		if s.kind == ast.StmtContinue
 		{
-			if len(self.loops) > 0
+			if len(self.loops) > 0 and self.loops[len(self.loops) - 1].continueLabel >= 0
 			{
 				self.emitBr(self.loops[len(self.loops) - 1].continueLabel)
 			}
@@ -274,6 +573,16 @@ class lowerer
 	{
 		if e.kind == ast.ExprIdent
 		{
+			if e.isGlobalRef
+			{
+				v = self.fnCur.newVreg()
+				inst = new Inst(OpAddrGlobal)
+				inst.dst = v
+				inst.globalName = e.name
+				inst.size = 8
+				self.fnCur.emit(inst)
+				ret v
+			}
 			v = self.fnCur.newVreg()
 			inst = new Inst(OpAddrLocal)
 			inst.dst = v
@@ -286,17 +595,43 @@ class lowerer
 		{
 			ret self.lowerExpr(e.left)
 		}
+		if e.kind == ast.ExprMember
+		{
+			base:int64 = 0
+			if e.isArrow
+			{
+				base = self.lowerExpr(e.left)
+			}
+			else
+			{
+				base = self.lowerAddr(e.left)
+			}
+			if e.fieldOffset == 0
+			{
+				ret base
+			}
+			offV = self.emitConst(uint64(e.fieldOffset), 8)
+			dst = self.fnCur.newVreg()
+			add = new Inst(OpAdd)
+			add.dst = dst
+			add.src1 = base
+			add.src2 = offV
+			add.size = 8
+			self.fnCur.emit(add)
+			ret dst
+		}
 		ret self.emitConst(0, 8)
 	}
 
 	fn emitStore(target:ast.Expr, val:int64)
 	{
-		if target.kind == ast.ExprIdent
+		if target.kind == ast.ExprIdent and !target.isGlobalRef
 		{
 			inst = new Inst(OpStoreLocal)
 			inst.localIndex = target.localIndex
 			inst.src1 = val
 			inst.size = target.type.size
+			inst.isFloat = target.type.isFloat()
 			self.fnCur.emit(inst)
 			ret
 		}
@@ -305,6 +640,7 @@ class lowerer
 		inst.src1 = addr
 		inst.src2 = val
 		inst.size = target.type.size
+		inst.isFloat = target.type.isFloat()
 		self.fnCur.emit(inst)
 	}
 
@@ -317,6 +653,16 @@ class lowerer
 		if e.kind == ast.ExprIntLit
 		{
 			ret self.emitConst(e.intVal, e.type.size)
+		}
+		if e.kind == ast.ExprFloatLit
+		{
+			v = self.fnCur.newVreg()
+			inst = new Inst(OpFConst)
+			inst.dst = v
+			inst.imm = e.intVal
+			inst.size = e.type.size
+			self.fnCur.emit(inst)
+			ret v
 		}
 		if e.kind == ast.ExprStringLit
 		{
@@ -331,12 +677,55 @@ class lowerer
 		}
 		if e.kind == ast.ExprIdent
 		{
+			if e.isEnumConst
+			{
+				ret self.emitConst(e.intVal, 4)
+			}
+			if e.type.isArray()
+			{
+				ret self.lowerAddr(e)
+			}
+			if e.isGlobalRef
+			{
+				addr = self.lowerAddr(e)
+				if e.type.isStruct()
+				{
+					ret addr
+				}
+				v = self.fnCur.newVreg()
+				inst = new Inst(OpLoadMem)
+				inst.dst = v
+				inst.src1 = addr
+				inst.size = e.type.size
+				inst.isUnsigned = e.type.isUnsigned
+				inst.isFloat = e.type.isFloat()
+				self.fnCur.emit(inst)
+				ret v
+			}
 			v = self.fnCur.newVreg()
 			inst = new Inst(OpLoadLocal)
 			inst.dst = v
 			inst.localIndex = e.localIndex
 			inst.size = e.type.size
 			inst.isUnsigned = e.type.isUnsigned
+			inst.isFloat = e.type.isFloat()
+			self.fnCur.emit(inst)
+			ret v
+		}
+		if e.kind == ast.ExprMember
+		{
+			addr = self.lowerAddr(e)
+			if e.type.isArray() or e.type.isStruct()
+			{
+				ret addr
+			}
+			v = self.fnCur.newVreg()
+			inst = new Inst(OpLoadMem)
+			inst.dst = v
+			inst.src1 = addr
+			inst.size = e.type.size
+			inst.isUnsigned = e.type.isUnsigned
+			inst.isFloat = e.type.isFloat()
 			self.fnCur.emit(inst)
 			ret v
 		}
@@ -354,12 +743,17 @@ class lowerer
 			if e.op == ast.UnaryDeref
 			{
 				addr = self.lowerExpr(e.left)
+				if e.type.isArray() or e.type.isStruct()
+				{
+					ret addr
+				}
 				v = self.fnCur.newVreg()
 				inst = new Inst(OpLoadMem)
 				inst.dst = v
 				inst.src1 = addr
 				inst.size = e.type.size
 				inst.isUnsigned = e.type.isUnsigned
+				inst.isFloat = e.type.isFloat()
 				self.fnCur.emit(inst)
 				ret v
 			}
@@ -369,6 +763,28 @@ class lowerer
 			}
 			if e.op == ast.UnaryNeg or e.op == ast.UnaryBitNot or e.op == ast.UnaryNot
 			{
+				if e.op == ast.UnaryNeg and e.type.isFloat()
+				{
+					src = self.lowerExpr(e.left)
+					v = self.fnCur.newVreg()
+					inst = new Inst(OpFNeg)
+					inst.dst = v
+					inst.src1 = src
+					inst.size = e.type.size
+					self.fnCur.emit(inst)
+					ret v
+				}
+				if e.op == ast.UnaryNot and e.left.type.isFloat()
+				{
+					src = self.emitCondAsInt(e.left)
+					v = self.fnCur.newVreg()
+					inst = new Inst(OpLogNot)
+					inst.dst = v
+					inst.src1 = src
+					inst.size = 4
+					self.fnCur.emit(inst)
+					ret v
+				}
 				src = self.lowerExpr(e.left)
 				v = self.fnCur.newVreg()
 				op = OpNeg
@@ -418,6 +834,17 @@ class lowerer
 		}
 		if e.kind == ast.ExprAssign
 		{
+			if e.left.type.isStruct()
+			{
+				dstAddr = self.lowerAddr(e.left)
+				srcAddr = self.lowerAddr(e.right)
+				cp = new Inst(OpCopyMem)
+				cp.src1 = dstAddr
+				cp.src2 = srcAddr
+				cp.size = e.left.type.size
+				self.fnCur.emit(cp)
+				ret dstAddr
+			}
 			rhs = self.lowerExpr(e.right)
 			if e.op != 0
 			{
@@ -434,11 +861,11 @@ class lowerer
 		if e.kind == ast.ExprTernary
 		{
 			slot = len(self.fnCur.locals)
-			append(self.fnCur.locals, new LocalSlot(slot, "__tern_" + slot.str(), e.type.size, e.type.isUnsigned))
+			append(self.fnCur.locals, new LocalSlot(slot, "__tern_" + slot.str(), e.type.size, e.type.isUnsigned, e.type.isFloat()))
 			tLbl = self.fnCur.newLabel()
 			fLbl = self.fnCur.newLabel()
 			endLbl = self.fnCur.newLabel()
-			condV = self.lowerExpr(e.cond)
+			condV = self.emitCondAsInt(e.cond)
 			self.emitCondBr(condV, tLbl, fLbl)
 			self.emitLabel(tLbl)
 			tv = self.emitConvert(self.lowerExpr(e.left), e.left.type, e.type)
@@ -446,6 +873,7 @@ class lowerer
 			st1.localIndex = slot
 			st1.src1 = tv
 			st1.size = e.type.size
+			st1.isFloat = e.type.isFloat()
 			self.fnCur.emit(st1)
 			self.emitBr(endLbl)
 			self.emitLabel(fLbl)
@@ -454,6 +882,7 @@ class lowerer
 			st2.localIndex = slot
 			st2.src1 = fv
 			st2.size = e.type.size
+			st2.isFloat = e.type.isFloat()
 			self.fnCur.emit(st2)
 			self.emitBr(endLbl)
 			self.emitLabel(endLbl)
@@ -463,23 +892,42 @@ class lowerer
 			ld.localIndex = slot
 			ld.size = e.type.size
 			ld.isUnsigned = e.type.isUnsigned
+			ld.isFloat = e.type.isFloat()
 			self.fnCur.emit(ld)
 			ret res
 		}
 		if e.kind == ast.ExprCall
 		{
-			argVregs = new([]int64)
-			for arg = e.args
-			{
-				append(argVregs, self.lowerExpr(arg))
-			}
+			calleeT = e.left.type
 			inst = new Inst(OpCall)
 			inst.callee = e.left.name
-			inst.args = argVregs
+			inst.fixedArgCount = e.fixedArgCount
+			inst.isVariadic = e.isVariadicCall
+			for idx, arg = e.args
+			{
+				v = self.lowerExpr(arg)
+				argT = arg.type
+				if idx < len(calleeT.params)
+				{
+					targetT = calleeT.params[idx]
+					v = self.emitConvert(v, argT, targetT)
+					argT = targetT
+				}
+				else if e.isVariadicCall and argT.isFloat() and argT.size == 4
+				{
+					// C default argument promotion: float -> double in variadic args
+					v = self.emitConvert(v, argT, ast.DoubleType())
+					argT = ast.DoubleType()
+				}
+				append(inst.args, v)
+				append(inst.argIsFloat, argT.isFloat())
+				append(inst.argSizes, argT.size)
+			}
 			if !e.type.isVoid()
 			{
 				inst.dst = self.fnCur.newVreg()
 				inst.size = e.type.size
+				inst.isFloat = e.type.isFloat()
 			}
 			self.fnCur.emit(inst)
 			ret inst.dst
@@ -500,11 +948,11 @@ class lowerer
 	fn lowerShortCircuit(e:ast.Expr) int64
 	{
 		slot = len(self.fnCur.locals)
-		append(self.fnCur.locals, new LocalSlot(slot, "__sc_" + slot.str(), 4, false))
+		append(self.fnCur.locals, new LocalSlot(slot, "__sc_" + slot.str(), 4, false, false))
 		rhsLbl = self.fnCur.newLabel()
 		shortLbl = self.fnCur.newLabel()
 		endLbl = self.fnCur.newLabel()
-		lv = self.lowerExpr(e.left)
+		lv = self.emitCondAsInt(e.left)
 		if e.op == ast.BinLogAnd
 		{
 			self.emitCondBr(lv, rhsLbl, shortLbl)
@@ -527,14 +975,14 @@ class lowerer
 		self.emitBr(endLbl)
 
 		self.emitLabel(rhsLbl)
-		rv = self.lowerExpr(e.right)
-		zero = self.emitConst(0, e.right.type.size)
+		rv = self.emitCondAsInt(e.right)
+		zero = self.emitConst(0, 4)
 		cmp = self.fnCur.newVreg()
 		cInst = new Inst(OpCmpNe)
 		cInst.dst = cmp
 		cInst.src1 = rv
 		cInst.src2 = zero
-		cInst.size = e.right.type.size
+		cInst.size = 4
 		self.fnCur.emit(cInst)
 		stRhs = new Inst(OpStoreLocal)
 		stRhs.localIndex = slot
@@ -555,6 +1003,31 @@ class lowerer
 
 	fn lowerBinaryOp(op:int64, lhs:int64, rhs:int64, lt:ast.Type, rt:ast.Type, resT:ast.Type) int64
 	{
+		if lt.isArray()
+		{
+			lt = ast.PtrType(lt.elem)
+		}
+		if rt.isArray()
+		{
+			rt = ast.PtrType(rt.elem)
+		}
+		// Floating-point arithmetic and comparisons
+		if lt.isFloat() or rt.isFloat()
+		{
+			ft = ast.CommonArithType(lt, rt)
+			lhs = self.emitConvert(lhs, lt, ft)
+			rhs = self.emitConvert(rhs, rt, ft)
+			dst = self.fnCur.newVreg()
+			inst = new Inst(mapFloatBinaryOp(op))
+			inst.dst = dst
+			inst.src1 = lhs
+			inst.src2 = rhs
+			inst.size = ft.size
+			inst.isFloat = true
+			self.fnCur.emit(inst)
+			ret dst
+		}
+
 		// Pointer arithmetic scaling
 		if op == ast.BinAdd and lt.isPtr() and rt.isInt()
 		{
@@ -635,7 +1108,7 @@ class lowerer
 			ret diff
 		}
 
-		// Determine common operand width & signedness
+		// Integer arithmetic and comparisons
 		opSize = resT.size
 		isUnsigned = resT.isUnsigned
 		if op >= ast.BinEq and op <= ast.BinGe
@@ -670,6 +1143,47 @@ class lowerer
 		self.fnCur.emit(inst)
 		ret dst
 	}
+}
+
+fn mapFloatBinaryOp(op:int64) int64
+{
+	if op == ast.BinAdd
+	{
+		ret OpFAdd
+	}
+	if op == ast.BinSub
+	{
+		ret OpFSub
+	}
+	if op == ast.BinMul
+	{
+		ret OpFMul
+	}
+	if op == ast.BinDiv
+	{
+		ret OpFDiv
+	}
+	if op == ast.BinEq
+	{
+		ret OpFCmpEq
+	}
+	if op == ast.BinNe
+	{
+		ret OpFCmpNe
+	}
+	if op == ast.BinLt
+	{
+		ret OpFCmpLt
+	}
+	if op == ast.BinLe
+	{
+		ret OpFCmpLe
+	}
+	if op == ast.BinGt
+	{
+		ret OpFCmpGt
+	}
+	ret OpFCmpGe
 }
 
 fn mapBinaryOp(op:int64, isUnsigned:bool) int64
@@ -765,6 +1279,76 @@ fn mapBinaryOp(op:int64, isUnsigned:bool) int64
 	ret OpCmpSGe
 }
 
+fn f64BitsToF32Bits(bits:uint64) uint64
+{
+	sign = (bits >> uint64(63)) << uint64(31)
+	exp = int64((bits >> uint64(52)) & uint64(0x7ff))
+	frac = bits & uint64(0xfffffffffffff)
+	if exp == 0x7ff
+	{
+		if frac != uint64(0)
+		{
+			ret sign | uint64(0x7fc00000) | (frac >> uint64(29))
+		}
+		ret sign | uint64(0x7f800000)
+	}
+	if exp == 0
+	{
+		ret sign
+	}
+	unbiased = exp - 1023
+	if unbiased > 127
+	{
+		ret sign | uint64(0x7f800000)
+	}
+	if unbiased < -149
+	{
+		ret sign
+	}
+	if unbiased < -126
+	{
+		mant = (uint64(1) << uint64(52)) | frac
+		shift = uint64(-126 - unbiased + 29)
+		remMask = (uint64(1) << shift) - uint64(1)
+		half = uint64(1) << (shift - uint64(1))
+		q = mant >> shift
+		rem = mant & remMask
+		if rem > half or (rem == half and (q & uint64(1)) != uint64(0))
+		{
+			q += uint64(1)
+		}
+		ret sign | q
+	}
+	e32 = uint64(unbiased + 127)
+	m32 = frac >> uint64(29)
+	rem = frac & uint64(0x1fffffff)
+	half = uint64(0x10000000)
+	if rem > half or (rem == half and (m32 & uint64(1)) != uint64(0))
+	{
+		m32 += uint64(1)
+		if m32 == uint64(0x800000)
+		{
+			m32 = uint64(0)
+			e32 += uint64(1)
+			if e32 >= uint64(0xff)
+			{
+				ret sign | uint64(0x7f800000)
+			}
+		}
+	}
+	ret sign | (e32 << uint64(23)) | m32
+}
+
+fn encodeLE(val:uint64, size:int64) []byte
+{
+	buf = bytes(size)
+	for i = 0; i < size; i += 1
+	{
+		buf[i] = byte((val >> uint64(i * 8)) & uint64(255))
+	}
+	ret buf
+}
+
 // Lower converts a semantically checked AST TranslationUnit into an IR Module.
 fn Lower(tu:ast.TranslationUnit) Module
 {
@@ -785,6 +1369,39 @@ fn Lower(tu:ast.TranslationUnit) Module
 			seenExtern[fnDecl.name] = true
 			append(mod.externs, fnDecl.name)
 		}
+	}
+	for g = tu.globals
+	{
+		if g.isExtern and !g.hasInit
+		{
+			if !seenExtern[g.name]
+			{
+				seenExtern[g.name] = true
+				append(mod.externs, g.name)
+			}
+			continue
+		}
+		gv = new GlobalVar(g.name, g.type.size, g.type.align, g.isStatic)
+		if g.hasInit
+		{
+			gv.hasInit = true
+			if g.type.isFloat()
+			{
+				if g.type.size == 4
+				{
+					gv.initData = encodeLE(f64BitsToF32Bits(g.initFloatBits), 4)
+				}
+				else
+				{
+					gv.initData = encodeLE(g.initFloatBits, 8)
+				}
+			}
+			else
+			{
+				gv.initData = encodeLE(g.initIntVal, g.type.size)
+			}
+		}
+		append(mod.globals, gv)
 	}
 	l = new lowerer(mod)
 	for fnDecl = tu.functions

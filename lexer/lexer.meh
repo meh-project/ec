@@ -1,5 +1,6 @@
 @mod lexer
 @inc diag
+@inc floatbits
 @inc strings
 
 class scanner
@@ -264,11 +265,9 @@ class scanner
 	fn readNumber(sp:diag.Span) Token
 	{
 		start = self.pos
-		base:uint64 = 10
-		val:uint64 = 0
 		if self.peek() == 48 and (self.peekAt(1) == 120 or self.peekAt(1) == 88)
 		{
-			base = 16
+			val:uint64 = 0
 			self.advance()
 			self.advance()
 			digits:int64 = 0
@@ -287,32 +286,107 @@ class scanner
 			{
 				self.diags.addError(sp, "invalid hexadecimal literal")
 			}
+			ret self.finishIntToken(start, val, sp)
 		}
-		else if self.peek() == 48 and (self.peekAt(1) == 98 or self.peekAt(1) == 66)
+		if self.peek() == 48 and (self.peekAt(1) == 98 or self.peekAt(1) == 66)
 		{
-			base = 2
+			val:uint64 = 0
 			self.advance()
 			self.advance()
 			for !self.eof() and (self.peek() == 48 or self.peek() == 49)
 			{
 				val = (val << 1) | uint64(self.advance() - 48)
 			}
+			ret self.finishIntToken(start, val, sp)
 		}
-		else if self.peek() == 48 and isDigit(self.peekAt(1))
+
+		// Scan decimal/octal digits; detect floating-point if '.' or 'e'/'E' follows
+		isFloat = false
+		if self.peek() == 46
 		{
-			base = 8
-			for !self.eof() and self.peek() >= 48 and self.peek() <= 55
+			isFloat = true
+			self.advance()
+			for !self.eof() and isDigit(self.peek())
 			{
-				val = val * 8 + uint64(self.advance() - 48)
+				self.advance()
 			}
 		}
 		else
 		{
 			for !self.eof() and isDigit(self.peek())
 			{
-				val = val * base + uint64(self.advance() - 48)
+				self.advance()
+			}
+			if self.peek() == 46
+			{
+				isFloat = true
+				self.advance()
+				for !self.eof() and isDigit(self.peek())
+				{
+					self.advance()
+				}
 			}
 		}
+		if self.peek() == 101 or self.peek() == 69
+		{
+			isFloat = true
+			self.advance()
+			if self.peek() == 43 or self.peek() == 45
+			{
+				self.advance()
+			}
+			for !self.eof() and isDigit(self.peek())
+			{
+				self.advance()
+			}
+		}
+		if isFloat
+		{
+			numText = strings.Substring(self.src, start, self.pos - start)
+			isF32 = false
+			if self.peek() == 102 or self.peek() == 70
+			{
+				isF32 = true
+				self.advance()
+			}
+			else if self.peek() == 108 or self.peek() == 76
+			{
+				self.advance()
+			}
+			bits, err = floatbits.Decimal64(numText)
+			if err != nil
+			{
+				self.diags.addError(sp, "invalid floating-point literal '" + numText + "'")
+				bits = 0
+			}
+			tok = new Token(TokFloatLit, numText, sp)
+			tok.intVal = bits
+			tok.isFloat32 = isF32
+			ret tok
+		}
+
+		// Integer value (octal if leading 0 and length > 1, else decimal)
+		numStr = strings.Substring(self.src, start, self.pos - start)
+		val:uint64 = 0
+		if len(numStr) > 1 and numStr[0] == 48
+		{
+			for k = 0; k < len(numStr); k += 1
+			{
+				val = val * 8 + uint64(numStr[k] - 48)
+			}
+		}
+		else
+		{
+			for k = 0; k < len(numStr); k += 1
+			{
+				val = val * 10 + uint64(numStr[k] - 48)
+			}
+		}
+		ret self.finishIntToken(start, val, sp)
+	}
+
+	fn finishIntToken(start:int64, val:uint64, sp:diag.Span) Token
+	{
 		isUnsigned = false
 		isLong = false
 		for !self.eof()
@@ -360,7 +434,7 @@ class scanner
 			text = strings.Substring(self.src, start, self.pos - start)
 			ret new Token(keywordKind(text), text, sp)
 		}
-		if isDigit(ch)
+		if isDigit(ch) or (ch == 46 and isDigit(self.peekAt(1)))
 		{
 			ret self.readNumber(sp)
 		}
@@ -437,8 +511,23 @@ class scanner
 			}
 			ret new Token(TokPlus, "+", sp)
 		}
+		if ch == 46
+		{
+			if next == 46 and self.peekAt(1) == 46
+			{
+				self.advance()
+				self.advance()
+				ret new Token(TokEllipsis, "...", sp)
+			}
+			ret new Token(TokDot, ".", sp)
+		}
 		if ch == 45
 		{
+			if next == 62
+			{
+				self.advance()
+				ret new Token(TokArrow, "->", sp)
+			}
 			if next == 45
 			{
 				self.advance()

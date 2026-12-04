@@ -1,12 +1,5 @@
 # EC (Ennui C) Roadmap
 
-## Milestone 3 — C89/C99 Types & Aggregates
-- `struct`, `union`, `enum`, `typedef`, arrays, `sizeof` on expressions/types
-- `switch`/`case`/`default`, `goto`, labels
-- `static`/`extern`/`const` globals, `DATA`/`BSS` sections, global and static initialisers
-- Variadic functions (`va_list`, Darwin AAPCS64 stack varargs)
-- Scalar floating-point (`float`/`double`) via `arm64` SIMD S/D instructions
-
 ## Milestone 4 — POOKA & Ennui (Cortex-A76) Target
 - Lower ARM64 backend to `object/pooka` (`CODE`/`DATA`/`BSS `, `pooka.Relocation`, IFF `META` chunks)
 - `--emit-pooka` for POOKA object inspection/roundtripping with `mob`

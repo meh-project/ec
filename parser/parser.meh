@@ -8,12 +8,20 @@ class parser
 	tokens:[]lexer.Token
 	pos:int64
 	diags:diag.List
+	typedefs:map[string]ast.Type
+	tags:map[string]ast.Type
+	enumConsts:map[string]int64
+	anonCount:int64
 
 	fn init(tokens:[]lexer.Token, diags:diag.List)
 	{
 		self.tokens = tokens
 		self.pos = 0
 		self.diags = diags
+		self.typedefs = new(map[string]ast.Type)
+		self.tags = new(map[string]ast.Type)
+		self.enumConsts = new(map[string]int64)
+		self.anonCount = 0
 	}
 
 	fn peek() lexer.Token
@@ -66,15 +74,211 @@ class parser
 		ret tok
 	}
 
-	fn isTypeStart(kind:int64) bool
+	fn isTypeStart(tok:lexer.Token) bool
 	{
-		ret kind == lexer.TokVoid or kind == lexer.TokChar or kind == lexer.TokShort or kind == lexer.TokIntKw or kind == lexer.TokLong or kind == lexer.TokSigned or kind == lexer.TokUnsigned or kind == lexer.TokConst or kind == lexer.TokExtern or kind == lexer.TokStatic
+		k = tok.kind
+		if k == lexer.TokVoid or k == lexer.TokChar or k == lexer.TokShort or k == lexer.TokIntKw or k == lexer.TokLong or k == lexer.TokSigned or k == lexer.TokUnsigned or k == lexer.TokFloat or k == lexer.TokDouble or k == lexer.TokConst or k == lexer.TokExtern or k == lexer.TokStatic or k == lexer.TokStruct or k == lexer.TokUnion or k == lexer.TokEnum or k == lexer.TokTypedef
+		{
+			ret true
+		}
+		if k == lexer.TokIdent
+		{
+			_, isTd = self.typedefs[tok.text]
+			ret isTd
+		}
+		ret false
 	}
 
-	fn parseDeclSpecs() ast.Type, bool, bool
+	fn evalConstIntExpr(e:ast.Expr) int64
+	{
+		if e == nil
+		{
+			ret 0
+		}
+		if e.kind == ast.ExprIntLit
+		{
+			ret int64(e.intVal)
+		}
+		if e.kind == ast.ExprIdent
+		{
+			v, ok = self.enumConsts[e.name]
+			if ok
+			{
+				ret v
+			}
+			self.diags.addError(e.span, "expected integer constant expression")
+			ret 0
+		}
+		if e.kind == ast.ExprUnary
+		{
+			v = self.evalConstIntExpr(e.left)
+			if e.op == ast.UnaryNeg
+			{
+				ret -v
+			}
+			if e.op == ast.UnaryBitNot
+			{
+				ret ~v
+			}
+			if e.op == ast.UnaryNot
+			{
+				if v == 0
+				{
+					ret 1
+				}
+				ret 0
+			}
+			ret v
+		}
+		if e.kind == ast.ExprBinary
+		{
+			l = self.evalConstIntExpr(e.left)
+			r = self.evalConstIntExpr(e.right)
+			if e.op == ast.BinAdd
+			{
+				ret l + r
+			}
+			if e.op == ast.BinSub
+			{
+				ret l - r
+			}
+			if e.op == ast.BinMul
+			{
+				ret l * r
+			}
+			if e.op == ast.BinDiv and r != 0
+			{
+				ret l / r
+			}
+			if e.op == ast.BinMod and r != 0
+			{
+				ret l % r
+			}
+			if e.op == ast.BinShl
+			{
+				ret l << r
+			}
+			if e.op == ast.BinShr
+			{
+				ret l >> r
+			}
+			if e.op == ast.BinBitOr
+			{
+				ret l | r
+			}
+			if e.op == ast.BinBitAnd
+			{
+				ret l & r
+			}
+			if e.op == ast.BinBitXor
+			{
+				ret l ^ r
+			}
+		}
+		self.diags.addError(e.span, "expected integer constant expression")
+		ret 0
+	}
+
+	fn parseStructOrUnion(isUnion:bool) ast.Type
+	{
+		self.advance()
+		tag = ""
+		if self.peek().kind == lexer.TokIdent
+		{
+			tag = self.advance().text
+		}
+		varName = tag
+		if len(varName) == 0
+		{
+			self.anonCount += 1
+			varName = "__anon_" + self.anonCount.str()
+		}
+		prefix = "struct:"
+		if isUnion
+		{
+			prefix = "union:"
+		}
+		key = prefix + varName
+		t, exists = self.tags[key]
+		if !exists
+		{
+			t = ast.StructType(varName, isUnion)
+			if len(tag) > 0
+			{
+				self.tags[key] = t
+			}
+		}
+		if !self.eat(lexer.TokLBrace)
+		{
+			ret t
+		}
+		t.fields = new([]ast.Field)
+		for self.peek().kind != lexer.TokRBrace and self.peek().kind != lexer.TokEOF
+		{
+			if self.eat(lexer.TokSemi)
+			{
+				continue
+			}
+			fBase, _, _, _ = self.parseDeclSpecs()
+			for
+			{
+				fType = self.parsePointerPrefix(fBase)
+				fName = ""
+				if self.peek().kind == lexer.TokIdent
+				{
+					fName = self.advance().text
+				}
+				fType = self.parseArraySuffix(fType)
+				append(t.fields, new ast.Field(fName, fType))
+				if !self.eat(lexer.TokComma)
+				{
+					break
+				}
+			}
+			self.expect(lexer.TokSemi, "';'")
+		}
+		self.expect(lexer.TokRBrace, "'}'")
+		ast.LayoutStruct(t)
+		ret t
+	}
+
+	fn parseEnum() ast.Type
+	{
+		self.advance()
+		if self.peek().kind == lexer.TokIdent
+		{
+			self.advance()
+		}
+		if self.eat(lexer.TokLBrace)
+		{
+			nextVal:int64 = 0
+			for self.peek().kind != lexer.TokRBrace and self.peek().kind != lexer.TokEOF
+			{
+				nameTok = self.expect(lexer.TokIdent, "enumerator name")
+				if self.eat(lexer.TokAssign)
+				{
+					nextVal = self.evalConstIntExpr(self.parseTernary())
+				}
+				if nameTok.kind == lexer.TokIdent
+				{
+					self.enumConsts[nameTok.text] = nextVal
+				}
+				nextVal += 1
+				if !self.eat(lexer.TokComma)
+				{
+					break
+				}
+			}
+			self.expect(lexer.TokRBrace, "'}'")
+		}
+		ret ast.IntType(false)
+	}
+
+	fn parseDeclSpecs() ast.Type, bool, bool, bool
 	{
 		isExtern = false
 		isStatic = false
+		isTypedef = false
 		isConst = false
 		hasSigned = false
 		hasUnsigned = false
@@ -82,12 +286,16 @@ class parser
 		hasChar = false
 		hasShort = false
 		hasInt = false
+		hasFloat = false
+		hasDouble = false
 		longCount:int64 = 0
 		anySpec = false
+		explicitType:ast.Type = nil
 
 		for
 		{
-			k = self.peek().kind
+			tok = self.peek()
+			k = tok.kind
 			if k == lexer.TokExtern
 			{
 				isExtern = true
@@ -97,6 +305,12 @@ class parser
 			else if k == lexer.TokStatic
 			{
 				isStatic = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokTypedef
+			{
+				isTypedef = true
 				anySpec = true
 				self.advance()
 			}
@@ -148,6 +362,42 @@ class parser
 				anySpec = true
 				self.advance()
 			}
+			else if k == lexer.TokFloat
+			{
+				hasFloat = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokDouble
+			{
+				hasDouble = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokStruct or k == lexer.TokUnion
+			{
+				explicitType = self.parseStructOrUnion(k == lexer.TokUnion)
+				anySpec = true
+			}
+			else if k == lexer.TokEnum
+			{
+				explicitType = self.parseEnum()
+				anySpec = true
+			}
+			else if k == lexer.TokIdent and explicitType == nil and !hasVoid and !hasChar and !hasShort and !hasInt and !hasFloat and !hasDouble and longCount == 0 and !hasSigned and !hasUnsigned
+			{
+				td, isTd = self.typedefs[tok.text]
+				if isTd
+				{
+					explicitType = td
+					anySpec = true
+					self.advance()
+				}
+				else
+				{
+					break
+				}
+			}
 			else
 			{
 				break
@@ -157,39 +407,50 @@ class parser
 		if !anySpec
 		{
 			self.diags.addError(self.peek().span, "expected type specifier")
-			ret ast.IntType(false), false, false
+			ret ast.IntType(false), false, false, false
 		}
 		if hasSigned and hasUnsigned
 		{
 			self.diags.addError(self.peek().span, "cannot combine signed and unsigned")
 		}
-		t:ast.Type = nil
-		if hasVoid
+		t:ast.Type = explicitType
+		if t == nil
 		{
-			t = ast.VoidType()
-		}
-		else if hasChar
-		{
-			t = ast.CharType(hasUnsigned)
-		}
-		else if hasShort
-		{
-			t = ast.ShortType(hasUnsigned)
-		}
-		else if longCount > 0
-		{
-			t = ast.LongType(hasUnsigned)
-		}
-		else if hasInt or hasSigned or hasUnsigned
-		{
-			t = ast.IntType(hasUnsigned)
-		}
-		else
-		{
-			t = ast.IntType(false)
+			if hasVoid
+			{
+				t = ast.VoidType()
+			}
+			else if hasFloat
+			{
+				t = ast.FloatType()
+			}
+			else if hasDouble
+			{
+				t = ast.DoubleType()
+			}
+			else if hasChar
+			{
+				t = ast.CharType(hasUnsigned)
+			}
+			else if hasShort
+			{
+				t = ast.ShortType(hasUnsigned)
+			}
+			else if longCount > 0
+			{
+				t = ast.LongType(hasUnsigned)
+			}
+			else if hasInt or hasSigned or hasUnsigned
+			{
+				t = ast.IntType(hasUnsigned)
+			}
+			else
+			{
+				t = ast.IntType(false)
+			}
 		}
 		t.isConst = isConst
-		ret t, isExtern, isStatic
+		ret t, isExtern, isStatic, isTypedef
 	}
 
 	fn parsePointerPrefix(base:ast.Type) ast.Type
@@ -206,10 +467,32 @@ class parser
 		ret t
 	}
 
+	fn parseArraySuffix(base:ast.Type) ast.Type
+	{
+		dims = new([]int64)
+		for self.eat(lexer.TokLBracket)
+		{
+			dim:int64 = 0
+			if self.peek().kind != lexer.TokRBracket
+			{
+				dim = self.evalConstIntExpr(self.parseExpr())
+			}
+			self.expect(lexer.TokRBracket, "']'")
+			append(dims, dim)
+		}
+		t = base
+		for i = len(dims) - 1; i >= 0; i -= 1
+		{
+			t = ast.ArrayType(t, dims[i])
+		}
+		ret t
+	}
+
 	fn parseTypeName() ast.Type
 	{
-		base, _, _ = self.parseDeclSpecs()
-		ret self.parsePointerPrefix(base)
+		base, _, _, _ = self.parseDeclSpecs()
+		t = self.parsePointerPrefix(base)
+		ret self.parseArraySuffix(t)
 	}
 
 	fn parseTranslationUnit(file:string) ast.TranslationUnit
@@ -221,17 +504,56 @@ class parser
 			{
 				continue
 			}
-			fnDecl = self.parseFunctionDecl()
-			if fnDecl != nil
-			{
-				append(tu.functions, fnDecl)
-			}
-			else
-			{
-				self.syncTopLevel()
-			}
+			self.parseTopLevel(tu)
+		}
+		for k, v = self.enumConsts
+		{
+			tu.enumConsts[k] = v
 		}
 		ret tu
+	}
+
+	fn parseTopLevel(tu:ast.TranslationUnit)
+	{
+		sp = self.peek().span
+		baseType, isExtern, isStatic, isTypedef = self.parseDeclSpecs()
+		if self.eat(lexer.TokSemi)
+		{
+			// Standalone struct/union/enum definition
+			ret
+		}
+		declType = self.parsePointerPrefix(baseType)
+		nameTok = self.expect(lexer.TokIdent, "declaration name")
+		if nameTok.kind != lexer.TokIdent
+		{
+			self.syncTopLevel()
+			ret
+		}
+		if isTypedef
+		{
+			declType = self.parseArraySuffix(declType)
+			self.typedefs[nameTok.text] = declType
+			self.expect(lexer.TokSemi, "';'")
+			ret
+		}
+		if self.peek().kind == lexer.TokLParen
+		{
+			fnDecl = self.finishFunctionDecl(nameTok.text, declType, isExtern, isStatic, sp)
+			append(tu.functions, fnDecl)
+			ret
+		}
+		// Global variable declaration
+		declType = self.parseArraySuffix(declType)
+		g = new ast.GlobalDecl(nameTok.text, declType, sp)
+		g.isExtern = isExtern
+		g.isStatic = isStatic
+		if self.eat(lexer.TokAssign)
+		{
+			g.hasInit = true
+			g.initExpr = self.parseExpr()
+		}
+		self.expect(lexer.TokSemi, "';'")
+		append(tu.globals, g)
 	}
 
 	fn syncTopLevel()
@@ -248,17 +570,9 @@ class parser
 		}
 	}
 
-	fn parseFunctionDecl() ast.FunctionDecl
+	fn finishFunctionDecl(name:string, retType:ast.Type, isExtern:bool, isStatic:bool, sp:diag.Span) ast.FunctionDecl
 	{
-		sp = self.peek().span
-		baseType, isExtern, isStatic = self.parseDeclSpecs()
-		retType = self.parsePointerPrefix(baseType)
-		nameTok = self.expect(lexer.TokIdent, "function name")
-		if nameTok.kind != lexer.TokIdent
-		{
-			ret nil
-		}
-		fnDecl = new ast.FunctionDecl(nameTok.text, retType, sp)
+		fnDecl = new ast.FunctionDecl(name, retType, sp)
 		fnDecl.isExtern = isExtern
 		fnDecl.isStatic = isStatic
 		self.expect(lexer.TokLParen, "'('")
@@ -273,13 +587,23 @@ class parser
 			{
 				for
 				{
+					if self.eat(lexer.TokEllipsis)
+					{
+						fnDecl.isVariadic = true
+						break
+					}
 					pSpan = self.peek().span
-					pBase, _, _ = self.parseDeclSpecs()
+					pBase, _, _, _ = self.parseDeclSpecs()
 					pType = self.parsePointerPrefix(pBase)
 					pName = ""
 					if self.peek().kind == lexer.TokIdent
 					{
 						pName = self.advance().text
+					}
+					pType = self.parseArraySuffix(pType)
+					if pType.isArray()
+					{
+						pType = ast.PtrType(pType.elem)
 					}
 					append(fnDecl.params, new ast.Param(pName, pType, pSpan))
 					if !self.eat(lexer.TokComma)
@@ -324,6 +648,18 @@ class parser
 		{
 			ret self.parseBlock()
 		}
+		if tok.kind == lexer.TokIdent and self.peekAt(1).kind == lexer.TokColon
+		{
+			self.advance()
+			self.advance()
+			s = new ast.Stmt(ast.StmtLabel, tok.span)
+			s.labelName = tok.text
+			if self.peek().kind != lexer.TokRBrace and self.peek().kind != lexer.TokEOF
+			{
+				s.body = self.parseStmt()
+			}
+			ret s
+		}
 		if tok.kind == lexer.TokReturn
 		{
 			self.advance()
@@ -359,6 +695,18 @@ class parser
 			s.body = self.parseStmt()
 			ret s
 		}
+		if tok.kind == lexer.TokDo
+		{
+			self.advance()
+			s = new ast.Stmt(ast.StmtDoWhile, tok.span)
+			s.body = self.parseStmt()
+			self.expect(lexer.TokWhile, "'while'")
+			self.expect(lexer.TokLParen, "'('")
+			s.cond = self.parseExpr()
+			self.expect(lexer.TokRParen, "')'")
+			self.expect(lexer.TokSemi, "';'")
+			ret s
+		}
 		if tok.kind == lexer.TokFor
 		{
 			self.advance()
@@ -366,7 +714,7 @@ class parser
 			self.expect(lexer.TokLParen, "'('")
 			if self.peek().kind != lexer.TokSemi
 			{
-				if self.isTypeStart(self.peek().kind)
+				if self.isTypeStart(self.peek())
 				{
 					s.initStmt = self.parseVarDecl()
 				}
@@ -395,6 +743,49 @@ class parser
 			s.body = self.parseStmt()
 			ret s
 		}
+		if tok.kind == lexer.TokSwitch
+		{
+			self.advance()
+			s = new ast.Stmt(ast.StmtSwitch, tok.span)
+			self.expect(lexer.TokLParen, "'('")
+			s.expr = self.parseExpr()
+			self.expect(lexer.TokRParen, "')'")
+			s.body = self.parseStmt()
+			ret s
+		}
+		if tok.kind == lexer.TokCase
+		{
+			self.advance()
+			s = new ast.Stmt(ast.StmtCase, tok.span)
+			s.caseExpr = self.parseTernary()
+			s.caseVal = self.evalConstIntExpr(s.caseExpr)
+			self.expect(lexer.TokColon, "':'")
+			if self.peek().kind != lexer.TokRBrace and self.peek().kind != lexer.TokCase and self.peek().kind != lexer.TokDefault
+			{
+				s.body = self.parseStmt()
+			}
+			ret s
+		}
+		if tok.kind == lexer.TokDefault
+		{
+			self.advance()
+			self.expect(lexer.TokColon, "':'")
+			s = new ast.Stmt(ast.StmtDefault, tok.span)
+			if self.peek().kind != lexer.TokRBrace and self.peek().kind != lexer.TokCase and self.peek().kind != lexer.TokDefault
+			{
+				s.body = self.parseStmt()
+			}
+			ret s
+		}
+		if tok.kind == lexer.TokGoto
+		{
+			self.advance()
+			lbl = self.expect(lexer.TokIdent, "label name")
+			self.expect(lexer.TokSemi, "';'")
+			s = new ast.Stmt(ast.StmtGoto, tok.span)
+			s.labelName = lbl.text
+			ret s
+		}
 		if tok.kind == lexer.TokBreak
 		{
 			self.advance()
@@ -412,7 +803,7 @@ class parser
 			self.advance()
 			ret new ast.Stmt(ast.StmtExpr, tok.span)
 		}
-		if self.isTypeStart(tok.kind)
+		if self.isTypeStart(tok)
 		{
 			ret self.parseVarDecl()
 		}
@@ -425,9 +816,20 @@ class parser
 	fn parseVarDecl() ast.Stmt
 	{
 		sp = self.peek().span
-		baseType, _, _ = self.parseDeclSpecs()
+		baseType, _, _, isTypedef = self.parseDeclSpecs()
+		if self.eat(lexer.TokSemi)
+		{
+			ret new ast.Stmt(ast.StmtExpr, sp)
+		}
 		vType = self.parsePointerPrefix(baseType)
 		nameTok = self.expect(lexer.TokIdent, "variable name")
+		vType = self.parseArraySuffix(vType)
+		if isTypedef
+		{
+			self.typedefs[nameTok.text] = vType
+			self.expect(lexer.TokSemi, "';'")
+			ret new ast.Stmt(ast.StmtExpr, sp)
+		}
 		s = new ast.Stmt(ast.StmtVarDecl, sp)
 		s.varName = nameTok.text
 		s.varType = vType
@@ -721,7 +1123,7 @@ class parser
 		if tok.kind == lexer.TokSizeof
 		{
 			self.advance()
-			if self.peek().kind == lexer.TokLParen and self.isTypeStart(self.peekAt(1).kind)
+			if self.peek().kind == lexer.TokLParen and self.isTypeStart(self.peekAt(1))
 			{
 				self.advance()
 				t = self.parseTypeName()
@@ -741,7 +1143,7 @@ class parser
 			e.op = -1
 			ret e
 		}
-		if tok.kind == lexer.TokLParen and self.isTypeStart(self.peekAt(1).kind)
+		if tok.kind == lexer.TokLParen and self.isTypeStart(self.peekAt(1))
 		{
 			self.advance()
 			t = self.parseTypeName()
@@ -787,6 +1189,17 @@ class parser
 				sum = makeBinary(ast.BinAdd, expr, idx, tok.span)
 				expr = makeUnary(ast.UnaryDeref, sum, tok.span)
 			}
+			else if tok.kind == lexer.TokDot or tok.kind == lexer.TokArrow
+			{
+				isArrow = tok.kind == lexer.TokArrow
+				self.advance()
+				fTok = self.expect(lexer.TokIdent, "member name")
+				mem = new ast.Expr(ast.ExprMember, tok.span)
+				mem.left = expr
+				mem.isArrow = isArrow
+				mem.fieldName = fTok.text
+				expr = mem
+			}
 			else if tok.kind == lexer.TokPlusPlus
 			{
 				self.advance()
@@ -815,6 +1228,14 @@ class parser
 			e.intVal = tok.intVal
 			e.isUnsigned = tok.isUnsigned
 			e.isLong = tok.isLong
+			ret e
+		}
+		if tok.kind == lexer.TokFloatLit
+		{
+			self.advance()
+			e = new ast.Expr(ast.ExprFloatLit, tok.span)
+			e.intVal = tok.intVal
+			e.isFloat32 = tok.isFloat32
 			ret e
 		}
 		if tok.kind == lexer.TokCharLit
