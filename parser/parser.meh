@@ -28,6 +28,10 @@ class parser
 		self.typedefs["__int128_t"] = new ast.Type(ast.TypeInt, 16, 16, false)
 		self.typedefs["__uint128_t"] = new ast.Type(ast.TypeInt, 16, 16, true)
 		self.typedefs["__builtin_va_list"] = ast.PtrType(ast.CharType(false))
+		self.typedefs["_Float16"] = ast.FloatType()
+		self.typedefs["_Float32"] = ast.FloatType()
+		self.typedefs["_Float64"] = ast.DoubleType()
+		self.typedefs["_Float128"] = ast.DoubleType()
 		self.tags = new(map[string]ast.Type)
 		self.enumConsts = new(map[string]int64)
 		self.anonCount = 0
@@ -837,6 +841,10 @@ class parser
 				params, isVar = self.parseParamTypes()
 				res = ast.FuncType(t, params, isVar)
 			}
+			else if self.peek().kind == lexer.TokLBracket
+			{
+				res = self.parseArraySuffix(t)
+			}
 			for i = 0; i < ptrCount; i += 1
 			{
 				res = ast.PtrType(res)
@@ -849,7 +857,22 @@ class parser
 			{
 				res = ast.FuncType(res, innerParams, innerVar)
 			}
+			self.skipAttributes()
 			ret res, name
+		}
+		// Parenthesised declarator name, e.g. extern int (foo)(void);
+		if self.peek().kind == lexer.TokLParen and self.peekAt(1).kind == lexer.TokIdent and self.peekAt(2).kind == lexer.TokRParen
+		{
+			_, isTd = self.typedefs[self.peekAt(1).text]
+			if !isTd
+			{
+				self.advance()
+				name = self.advance().text
+				self.advance()
+				t = self.parseArraySuffix(t)
+				self.skipAttributes()
+				ret t, name
+			}
 		}
 		name = ""
 		if self.peek().kind == lexer.TokIdent
@@ -857,6 +880,7 @@ class parser
 			name = self.advance().text
 		}
 		t = self.parseArraySuffix(t)
+		self.skipAttributes()
 		ret t, name
 	}
 
@@ -942,7 +966,7 @@ class parser
 			append(tu.functions, fnDecl)
 			ret
 		}
-		if self.peek().kind == lexer.TokLParen and !(declType.isPtr() and declType.elem != nil and declType.elem.kind == ast.TypeFunc)
+		if self.peek().kind == lexer.TokLParen
 		{
 			fnDecl = self.finishFunctionDecl(declName, declType, isExtern, isStatic, sp)
 			fnDecl.isInline = isInline

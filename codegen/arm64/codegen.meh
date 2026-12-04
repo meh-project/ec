@@ -33,6 +33,7 @@ class emitter
 	bssSec:arm64obj.OutputSection
 	prog:arm64obj.Program
 	declaredSyms:map[string]bool
+	externSet:map[string]bool
 
 	// Per-function frame state
 	frameSize:int64
@@ -57,6 +58,7 @@ class emitter
 		self.bssSec.flags = flagZerofill
 		self.bssSec.alignment = 3
 		self.declaredSyms = new(map[string]bool)
+		self.externSet = new(map[string]bool)
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
 	}
@@ -442,7 +444,7 @@ class emitter
 						{
 							targetSym = self.strLabel(rel.strIndex)
 						}
-						append(self.dataSec.items, arm64obj.Address(8, new arm64obj.Expression(targetSym, 0)))
+						append(self.dataSec.items, arm64obj.Address(8, new arm64obj.Expression(targetSym, rel.addend)))
 						pos = rel.offset + 8
 					}
 					if pos < len(g.initData)
@@ -655,7 +657,14 @@ class emitter
 		}
 		if op == ir.OpAddrGlobal
 		{
-			self.emitAddrSymbol(self.tgt.mangle(inst.globalName), inst.dst)
+			if self.tgt.os == target.OSDarwin and self.externSet[inst.globalName]
+			{
+				self.emitGOTAddrSymbol(self.tgt.mangle(inst.globalName), inst.dst)
+			}
+			else
+			{
+				self.emitAddrSymbol(self.tgt.mangle(inst.globalName), inst.dst)
+			}
 			ret
 		}
 		if op == ir.OpAddrLocal
@@ -996,6 +1005,25 @@ class emitter
 		self.emitStoreSlot64(9, self.vregOffsets[dstVreg])
 	}
 
+	fn emitGOTAddrSymbol(sym:string, dstVreg:int64)
+	{
+		e = new arm64obj.Expression(sym, 0)
+		e.flavour = arm64obj.GOT
+
+		adrp = new arm64.Instruction
+		adrp.opcode = arm64.ADRP
+		adrp.rd = arm64.GPR(9, 64)
+		append(self.text.items, arm64obj.Instruction(adrp, e))
+
+		ldr = new arm64.Instruction
+		ldr.opcode = arm64.LDR
+		ldr.rd = arm64.GPR(9, 64)
+		ldr.memory = new arm64.MemoryOperand(arm64.GPR(9, 64), arm64.UnsignedOffset, 0)
+		append(self.text.items, arm64obj.Instruction(ldr, e))
+
+		self.emitStoreSlot64(9, self.vregOffsets[dstVreg])
+	}
+
 	fn emitCall(inst:ir.Inst)
 	{
 		fixedLimit = len(inst.args)
@@ -1300,6 +1328,7 @@ fn Emit(mod:ir.Module, tgt:target.Target) arm64obj.Program
 	em.emitGlobals(mod)
 	for ext = mod.externs
 	{
+		em.externSet[ext] = true
 		em.declareExternSym(tgt.mangle(ext))
 	}
 	for i, f = mod.functions
@@ -1330,6 +1359,7 @@ fn EmitELF(mod:ir.Module, tgt:target.Target) arm64obj.ELFProgram
 	em.emitGlobals(mod)
 	for ext = mod.externs
 	{
+		em.externSet[ext] = true
 		em.declareExternSym(tgt.mangle(ext))
 	}
 	for i, f = mod.functions

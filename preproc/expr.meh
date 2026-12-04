@@ -32,11 +32,13 @@ class exTok
 {
 	kind:int64
 	val:int64
+	isUnsigned:bool
 
 	fn init(kind:int64, val:int64)
 	{
 		self.kind = kind
 		self.val = val
+		self.isUnsigned = false
 	}
 }
 
@@ -130,11 +132,18 @@ fn lexExpr(src:string) []exTok
 					i += 1
 				}
 			}
+			isU = false
 			for i < n and (src[i] == 117 or src[i] == 85 or src[i] == 108 or src[i] == 76)
 			{
+				if src[i] == 117 or src[i] == 85
+				{
+					isU = true
+				}
 				i += 1
 			}
-			append(out, new exTok(exNum, val))
+			nt = new exTok(exNum, val)
+			nt.isUnsigned = isU
+			append(out, nt)
 			continue
 		}
 		if ch == 39
@@ -320,6 +329,7 @@ class exprEval
 	span:diag.Span
 	diags:diag.List
 	suppressErrors:int64
+	lastUnsigned:bool
 
 	fn init(toks:[]exTok, span:diag.Span, diags:diag.List)
 	{
@@ -328,6 +338,7 @@ class exprEval
 		self.span = span
 		self.diags = diags
 		self.suppressErrors = 0
+		self.lastUnsigned = false
 	}
 
 	fn peek() exTok
@@ -519,118 +530,150 @@ class exprEval
 	fn parseRelational() int64
 	{
 		v = self.parseShift()
+		lu = self.lastUnsigned
 		for
 		{
 			if self.eat(exLt)
 			{
 				r = self.parseShift()
-				if v < r
+				ru = self.lastUnsigned
+				if lu or ru
 				{
-					v = 1
+					if uint64(v) < uint64(r) { v = 1 } else { v = 0 }
 				}
 				else
 				{
-					v = 0
+					if v < r { v = 1 } else { v = 0 }
 				}
+				lu = false
+				self.lastUnsigned = false
 			}
 			else if self.eat(exLe)
 			{
 				r = self.parseShift()
-				if v <= r
+				ru = self.lastUnsigned
+				if lu or ru
 				{
-					v = 1
+					if uint64(v) <= uint64(r) { v = 1 } else { v = 0 }
 				}
 				else
 				{
-					v = 0
+					if v <= r { v = 1 } else { v = 0 }
 				}
+				lu = false
+				self.lastUnsigned = false
 			}
 			else if self.eat(exGt)
 			{
 				r = self.parseShift()
-				if v > r
+				ru = self.lastUnsigned
+				if lu or ru
 				{
-					v = 1
+					if uint64(v) > uint64(r) { v = 1 } else { v = 0 }
 				}
 				else
 				{
-					v = 0
+					if v > r { v = 1 } else { v = 0 }
 				}
+				lu = false
+				self.lastUnsigned = false
 			}
 			else if self.eat(exGe)
 			{
 				r = self.parseShift()
-				if v >= r
+				ru = self.lastUnsigned
+				if lu or ru
 				{
-					v = 1
+					if uint64(v) >= uint64(r) { v = 1 } else { v = 0 }
 				}
 				else
 				{
-					v = 0
+					if v >= r { v = 1 } else { v = 0 }
 				}
+				lu = false
+				self.lastUnsigned = false
 			}
 			else
 			{
 				break
 			}
 		}
+		self.lastUnsigned = lu
 		ret v
 	}
 
 	fn parseShift() int64
 	{
 		v = self.parseAdditive()
+		lu = self.lastUnsigned
 		for
 		{
 			if self.eat(exShl)
 			{
-				v = v << self.parseAdditive()
+				r = self.parseAdditive()
+				v = v << r
 			}
 			else if self.eat(exShr)
 			{
-				v = v >> self.parseAdditive()
+				r = self.parseAdditive()
+				if lu
+				{
+					v = int64(uint64(v) >> uint64(r))
+				}
+				else
+				{
+					v = v >> r
+				}
 			}
 			else
 			{
 				break
 			}
 		}
+		self.lastUnsigned = lu
 		ret v
 	}
 
 	fn parseAdditive() int64
 	{
 		v = self.parseMultiplicative()
+		lu = self.lastUnsigned
 		for
 		{
 			if self.eat(exPlus)
 			{
 				v = v + self.parseMultiplicative()
+				lu = lu or self.lastUnsigned
 			}
 			else if self.eat(exMinus)
 			{
 				v = v - self.parseMultiplicative()
+				lu = lu or self.lastUnsigned
 			}
 			else
 			{
 				break
 			}
 		}
+		self.lastUnsigned = lu
 		ret v
 	}
 
 	fn parseMultiplicative() int64
 	{
 		v = self.parseUnary()
+		lu = self.lastUnsigned
 		for
 		{
 			if self.eat(exStar)
 			{
 				v = v * self.parseUnary()
+				lu = lu or self.lastUnsigned
 			}
 			else if self.eat(exSlash)
 			{
 				r = self.parseUnary()
+				lu = lu or self.lastUnsigned
 				if r == 0
 				{
 					if self.suppressErrors == 0
@@ -638,6 +681,10 @@ class exprEval
 						self.diags.addError(self.span, "division by zero in #if expression")
 					}
 					v = 0
+				}
+				else if lu
+				{
+					v = int64(uint64(v) / uint64(r))
 				}
 				else if v == (-9223372036854775807 - 1) and r == -1
 				{
@@ -651,6 +698,7 @@ class exprEval
 			else if self.eat(exPercent)
 			{
 				r = self.parseUnary()
+				lu = lu or self.lastUnsigned
 				if r == 0
 				{
 					if self.suppressErrors == 0
@@ -658,6 +706,10 @@ class exprEval
 						self.diags.addError(self.span, "modulo by zero in #if expression")
 					}
 					v = 0
+				}
+				else if lu
+				{
+					v = int64(uint64(v) % uint64(r))
 				}
 				else if v == (-9223372036854775807 - 1) and r == -1
 				{
@@ -673,6 +725,7 @@ class exprEval
 				break
 			}
 		}
+		self.lastUnsigned = lu
 		ret v
 	}
 
@@ -692,11 +745,13 @@ class exprEval
 		}
 		if self.eat(exBang)
 		{
+			res:int64 = 0
 			if self.parseUnary() == 0
 			{
-				ret 1
+				res = 1
 			}
-			ret 0
+			self.lastUnsigned = false
+			ret res
 		}
 		ret self.parsePrimary()
 	}
@@ -707,6 +762,7 @@ class exprEval
 		if t.kind == exNum
 		{
 			self.advance()
+			self.lastUnsigned = t.isUnsigned
 			ret t.val
 		}
 		if self.eat(exLParen)
@@ -718,6 +774,7 @@ class exprEval
 			}
 			ret v
 		}
+		self.lastUnsigned = false
 		self.diags.addError(self.span, "invalid token in #if expression")
 		ret 0
 	}

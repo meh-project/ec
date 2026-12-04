@@ -347,6 +347,144 @@ class lowerer
 		}
 	}
 
+	fn emitZeroMem(baseAddr:int64, size:int64)
+	{
+		if size <= 0
+		{
+			ret
+		}
+		zero8 = self.emitConst(0, 8)
+		off:int64 = 0
+		for off + 8 <= size
+		{
+			addr = baseAddr
+			if off > 0
+			{
+				offV = self.emitConst(uint64(off), 8)
+				addr = self.fnCur.newVreg()
+				add = new Inst(OpAdd)
+				add.dst = addr
+				add.src1 = baseAddr
+				add.src2 = offV
+				add.size = 8
+				self.fnCur.emit(add)
+			}
+			st = new Inst(OpStoreMem)
+			st.src1 = addr
+			st.src2 = zero8
+			st.size = 8
+			self.fnCur.emit(st)
+			off += 8
+		}
+		for off < size
+		{
+			addr = baseAddr
+			if off > 0
+			{
+				offV = self.emitConst(uint64(off), 8)
+				addr = self.fnCur.newVreg()
+				add = new Inst(OpAdd)
+				add.dst = addr
+				add.src1 = baseAddr
+				add.src2 = offV
+				add.size = 8
+				self.fnCur.emit(add)
+			}
+			st = new Inst(OpStoreMem)
+			st.src1 = addr
+			st.src2 = zero8
+			st.size = 1
+			self.fnCur.emit(st)
+			off += 1
+		}
+	}
+
+	fn emitLocalInit(baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
+	{
+		if initExpr == nil or t == nil
+		{
+			ret
+		}
+		if t.isArray()
+		{
+			if initExpr.kind == ast.ExprStringLit
+			{
+				srcAddr = self.lowerExpr(initExpr)
+				copyLen = len(initExpr.strVal) + 1
+				if copyLen > t.size
+				{
+					copyLen = t.size
+				}
+				cp = new Inst(OpCopyMem)
+				cp.src1 = baseAddr
+				cp.src2 = srcAddr
+				cp.size = copyLen
+				self.fnCur.emit(cp)
+				ret
+			}
+			if initExpr.kind == ast.ExprInitList
+			{
+				elemSize = t.elem.size
+				for i = 0; i < len(initExpr.args) and i < t.arrayLen; i += 1
+				{
+					dstAddr = baseAddr
+					if i > 0
+					{
+						offV = self.emitConst(uint64(i * elemSize), 8)
+						dstAddr = self.fnCur.newVreg()
+						add = new Inst(OpAdd)
+						add.dst = dstAddr
+						add.src1 = baseAddr
+						add.src2 = offV
+						add.size = 8
+						self.fnCur.emit(add)
+					}
+					self.emitLocalInit(dstAddr, t.elem, initExpr.args[i])
+				}
+			}
+			ret
+		}
+		if t.isStruct()
+		{
+			if initExpr.kind == ast.ExprInitList
+			{
+				for i = 0; i < len(initExpr.args) and i < len(t.fields); i += 1
+				{
+					fld = t.fields[i]
+					dstAddr = baseAddr
+					if fld.offset > 0
+					{
+						offV = self.emitConst(uint64(fld.offset), 8)
+						dstAddr = self.fnCur.newVreg()
+						add = new Inst(OpAdd)
+						add.dst = dstAddr
+						add.src1 = baseAddr
+						add.src2 = offV
+						add.size = 8
+						self.fnCur.emit(add)
+					}
+					self.emitLocalInit(dstAddr, fld.type, initExpr.args[i])
+				}
+				ret
+			}
+			srcAddr = self.lowerAddr(initExpr)
+			cp = new Inst(OpCopyMem)
+			cp.src1 = baseAddr
+			cp.src2 = srcAddr
+			cp.size = t.size
+			self.fnCur.emit(cp)
+			ret
+		}
+		raw = self.lowerExpr(initExpr)
+		ev = self.emitConvert(raw, initExpr.type, t)
+		st = new Inst(OpStoreMem)
+		st.src1 = baseAddr
+		st.src2 = ev
+		st.size = t.size
+		st.isFloat = t.isFloat()
+		self.fnCur.emit(st)
+	}
+
 	fn lowerStmt(s:ast.Stmt)
 	{
 		if s == nil
@@ -412,7 +550,7 @@ class lowerer
 					self.fnCur.emit(cp)
 					ret
 				}
-				if s.initExpr.kind == ast.ExprInitList and s.varType.isArray()
+				if s.initExpr.kind == ast.ExprInitList and (s.varType.isArray() or s.varType.isStruct())
 				{
 					baseAddr = self.fnCur.newVreg()
 					al = new Inst(OpAddrLocal)
@@ -420,39 +558,8 @@ class lowerer
 					al.localIndex = s.localIndex
 					al.size = 8
 					self.fnCur.emit(al)
-					elemSize = s.varType.elem.size
-					total = s.varType.arrayLen
-					for i = 0; i < total; i += 1
-					{
-						ev:int64 = 0
-						if i < len(s.initExpr.args)
-						{
-							raw = self.lowerExpr(s.initExpr.args[i])
-							ev = self.emitConvert(raw, s.initExpr.args[i].type, s.varType.elem)
-						}
-						else
-						{
-							ev = self.emitConst(0, elemSize)
-						}
-						dstAddr = baseAddr
-						if i > 0
-						{
-							offV = self.emitConst(uint64(i * elemSize), 8)
-							dstAddr = self.fnCur.newVreg()
-							add = new Inst(OpAdd)
-							add.dst = dstAddr
-							add.src1 = baseAddr
-							add.src2 = offV
-							add.size = 8
-							self.fnCur.emit(add)
-						}
-						st = new Inst(OpStoreMem)
-						st.src1 = dstAddr
-						st.src2 = ev
-						st.size = elemSize
-						st.isFloat = s.varType.elem.isFloat()
-						self.fnCur.emit(st)
-					}
+					self.emitZeroMem(baseAddr, s.varType.size)
+					self.emitLocalInit(baseAddr, s.varType, s.initExpr)
 					ret
 				}
 				if s.varType.isStruct()
@@ -497,7 +604,20 @@ class lowerer
 			if s.expr != nil
 			{
 				v = self.lowerExpr(s.expr)
-				v = self.emitConvert(v, s.expr.type, self.fnRetType)
+				if self.fnRetType != nil and self.fnRetType.isStruct() and self.fnRetType.size > 0 and self.fnRetType.size <= 8
+				{
+					ld = new Inst(OpLoadMem)
+					ld.dst = self.fnCur.newVreg()
+					ld.src1 = v
+					ld.size = self.fnRetType.size
+					ld.isUnsigned = true
+					self.fnCur.emit(ld)
+					v = ld.dst
+				}
+				else
+				{
+					v = self.emitConvert(v, s.expr.type, self.fnRetType)
+				}
 				inst.src1 = v
 				inst.size = self.fnCur.retSize
 			}
@@ -753,6 +873,10 @@ class lowerer
 			ret self.lowerExpr(e)
 		}
 		if e.kind == ast.ExprTernary and e.type != nil and e.type.isStruct()
+		{
+			ret self.lowerExpr(e)
+		}
+		if e.kind == ast.ExprCall and e.type != nil and e.type.isStruct()
 		{
 			ret self.lowerExpr(e)
 		}
@@ -1132,6 +1256,22 @@ class lowerer
 		}
 		if e.kind == ast.ExprTernary
 		{
+			if e.type == nil or e.type.isVoid()
+			{
+				tLbl = self.fnCur.newLabel()
+				fLbl = self.fnCur.newLabel()
+				endLbl = self.fnCur.newLabel()
+				condV = self.emitCondAsInt(e.cond)
+				self.emitCondBr(condV, tLbl, fLbl)
+				self.emitLabel(tLbl)
+				self.lowerExpr(e.left)
+				self.emitBr(endLbl)
+				self.emitLabel(fLbl)
+				self.lowerExpr(e.right)
+				self.emitBr(endLbl)
+				self.emitLabel(endLbl)
+				ret -1
+			}
 			slot = len(self.fnCur.locals)
 			append(self.fnCur.locals, new LocalSlot(slot, "__tern_" + slot.str(), e.type.size, e.type.isUnsigned, e.type.isFloat()))
 			tLbl = self.fnCur.newLabel()
@@ -1237,7 +1377,17 @@ class lowerer
 			{
 				v = self.lowerExpr(arg)
 				argT = arg.type
-				if fnT != nil and idx < len(fnT.params)
+				if argT != nil and argT.isStruct() and argT.size > 0 and argT.size <= 8
+				{
+					ld = new Inst(OpLoadMem)
+					ld.dst = self.fnCur.newVreg()
+					ld.src1 = v
+					ld.size = argT.size
+					ld.isUnsigned = true
+					self.fnCur.emit(ld)
+					v = ld.dst
+				}
+				else if fnT != nil and idx < len(fnT.params)
 				{
 					targetT = fnT.params[idx]
 					v = self.emitConvert(v, argT, targetT)
@@ -1270,6 +1420,23 @@ class lowerer
 				inst.isUnsigned = e.type.isUnsigned
 			}
 			self.fnCur.emit(inst)
+			if e.type != nil and e.type.isStruct() and e.type.size > 0 and e.type.size <= 8
+			{
+				slot = len(self.fnCur.locals)
+				append(self.fnCur.locals, new LocalSlot(slot, "__callret_" + slot.str(), e.type.size, true, false))
+				st = new Inst(OpStoreLocal)
+				st.localIndex = slot
+				st.src1 = inst.dst
+				st.size = e.type.size
+				self.fnCur.emit(st)
+				addr = self.fnCur.newVreg()
+				al = new Inst(OpAddrLocal)
+				al.dst = addr
+				al.localIndex = slot
+				al.size = 8
+				self.fnCur.emit(al)
+				ret addr
+			}
 			ret inst.dst
 		}
 		if e.kind == ast.ExprBinary
@@ -1731,11 +1898,15 @@ fn Lower(tu:ast.TranslationUnit) Module
 					if r.isStr
 					{
 						sidx = mod.addString(r.strVal)
-						append(gv.relocs, new GlobalReloc(r.offset, true, sidx, ""))
+						gr = new GlobalReloc(r.offset, true, sidx, "")
+						gr.addend = r.addend
+						append(gv.relocs, gr)
 					}
 					else
 					{
-						append(gv.relocs, new GlobalReloc(r.offset, false, -1, r.symName))
+						gr = new GlobalReloc(r.offset, false, -1, r.symName)
+						gr.addend = r.addend
+						append(gv.relocs, gr)
 					}
 				}
 			}
@@ -1810,6 +1981,22 @@ fn Lower(tu:ast.TranslationUnit) Module
 					if ok
 					{
 						emittedInline[refName] = true
+						l.lowerFunction(inl)
+						added = true
+					}
+				}
+			}
+		}
+		for gv = mod.globals
+		{
+			for r = gv.relocs
+			{
+				if !r.isStr and len(r.symName) > 0 and !emittedInline[r.symName]
+				{
+					inl, ok = inlineDefs[r.symName]
+					if ok
+					{
+						emittedInline[r.symName] = true
 						l.lowerFunction(inl)
 						added = true
 					}

@@ -201,9 +201,16 @@ class checker
 		if t.isPtr()
 		{
 			inner = e
-			for inner != nil and inner.kind == ast.ExprCast
+			for inner != nil and (inner.kind == ast.ExprCast or (inner.kind == ast.ExprUnary and inner.op == ast.UnaryAddr and inner.left != nil and inner.left.kind == ast.ExprUnary and inner.left.op == ast.UnaryDeref))
 			{
-				inner = inner.left
+				if inner.kind == ast.ExprCast
+				{
+					inner = inner.left
+				}
+				else
+				{
+					inner = inner.left.left
+				}
 			}
 			if inner != nil and inner.kind == ast.ExprStringLit
 			{
@@ -229,6 +236,23 @@ class checker
 				append(g.initRelocs, rel)
 				ret
 			}
+			if inner != nil and inner.kind == ast.ExprBinary and (inner.op == ast.BinAdd or inner.op == ast.BinSub) and inner.left != nil and inner.left.kind == ast.ExprIdent and inner.left.isGlobalRef and inner.left.type != nil and inner.left.type.isArray()
+			{
+				idxV, idxOk = self.evalConstInt(inner.right)
+				if idxOk
+				{
+					if inner.op == ast.BinSub
+					{
+						idxV = -idxV
+					}
+					rel = new ast.GlobalInitReloc(offset)
+					rel.isStr = false
+					rel.symName = inner.left.name
+					rel.addend = idxV * inner.left.type.elem.size
+					append(g.initRelocs, rel)
+					ret
+				}
+			}
 			iv, ok = self.evalConstInt(e)
 			if ok
 			{
@@ -240,6 +264,26 @@ class checker
 				ret
 			}
 			self.diags.addError(e.span, "non-constant pointer initialiser for global '" + g.name + "'")
+			ret
+		}
+		if t.isFloat()
+		{
+			fv, fok = self.evalConstFloat(e)
+			if fok
+			{
+				uv = float64ToF64Bits(fv)
+				if t.size == 4
+				{
+					// Truncate to f32 if needed (store low 4 bytes via helper)
+					uv = f64BitsToF32BitsSema(uv)
+				}
+				for b = 0; b < t.size and offset + b < len(buf); b += 1
+				{
+					buf[offset + b] = byte((uv >> uint64(b * 8)) & uint64(255))
+				}
+				ret
+			}
+			self.diags.addError(e.span, "non-constant floating-point element in global initialiser for '" + g.name + "'")
 			ret
 		}
 		iv, ok = self.evalConstInt(e)
@@ -341,25 +385,14 @@ class checker
 				}
 				if g.type.isFloat()
 				{
-					if g.initExpr.kind == ast.ExprFloatLit
+					fv, fok = self.evalConstFloat(g.initExpr)
+					if fok
 					{
-						g.initFloatBits = g.initExpr.intVal
-					}
-					else if g.initExpr.kind == ast.ExprUnary and g.initExpr.op == ast.UnaryNeg and g.initExpr.left != nil and g.initExpr.left.kind == ast.ExprFloatLit
-					{
-						g.initFloatBits = g.initExpr.left.intVal ^ (uint64(1) << uint64(63))
+						g.initFloatBits = float64ToF64Bits(fv)
 					}
 					else
 					{
-						iv, ok = self.evalConstInt(g.initExpr)
-						if ok
-						{
-							g.initFloatBits = int64ToF64Bits(iv)
-						}
-						else
-						{
-							self.diags.addError(g.span, "non-constant floating-point initialiser for global '" + g.name + "'")
-						}
+						self.diags.addError(g.span, "non-constant floating-point initialiser for global '" + g.name + "'")
 					}
 				}
 				else
@@ -395,6 +428,75 @@ class checker
 			}
 			self.checkFunction(fnDecl)
 		}
+	}
+
+	fn evalConstFloat(e:ast.Expr) float64, bool
+	{
+		if e == nil
+		{
+			ret 0.0, false
+		}
+		if e.kind == ast.ExprFloatLit
+		{
+			ret f64BitsToFloat64(e.intVal), true
+		}
+		if e.kind == ast.ExprIntLit
+		{
+			ret float64(int64(e.intVal)), true
+		}
+		if e.kind == ast.ExprCast
+		{
+			ret self.evalConstFloat(e.left)
+		}
+		if e.kind == ast.ExprUnary
+		{
+			v, ok = self.evalConstFloat(e.left)
+			if !ok
+			{
+				ret 0.0, false
+			}
+			if e.op == ast.UnaryPos
+			{
+				ret v, true
+			}
+			if e.op == ast.UnaryNeg
+			{
+				ret -v, true
+			}
+			ret 0.0, false
+		}
+		if e.kind == ast.ExprBinary
+		{
+			l, lok = self.evalConstFloat(e.left)
+			r, rok = self.evalConstFloat(e.right)
+			if !lok or !rok
+			{
+				ret 0.0, false
+			}
+			if e.op == ast.BinAdd
+			{
+				ret l + r, true
+			}
+			if e.op == ast.BinSub
+			{
+				ret l - r, true
+			}
+			if e.op == ast.BinMul
+			{
+				ret l * r, true
+			}
+			if e.op == ast.BinDiv and r != 0.0
+			{
+				ret l / r, true
+			}
+			ret 0.0, false
+		}
+		iv, iok = self.evalConstInt(e)
+		if iok
+		{
+			ret float64(iv), true
+		}
+		ret 0.0, false
 	}
 
 	fn evalConstInt(e:ast.Expr) int64, bool
@@ -1011,7 +1113,7 @@ class checker
 			}
 			if e.op == ast.UnaryAddr
 			{
-				if !self.isLValue(e.left) and !(e.left.kind == ast.ExprIdent and e.left.isFuncRef)
+				if !self.isLValue(e.left) and !t.isArray() and !(e.left.kind == ast.ExprIdent and e.left.isFuncRef)
 				{
 					self.diags.addError(e.span, "cannot take address of non-lvalue")
 				}
@@ -1299,6 +1401,67 @@ fn int64ToF64Bits(v:int64) uint64
 		ret 0
 	}
 	ret bits
+}
+
+fn f64BitsToFloat64(bits:uint64) float64
+{
+	sign = (bits >> uint64(63)) != uint64(0)
+	exp = int64((bits >> uint64(52)) & uint64(0x7ff))
+	frac = bits & uint64(0xfffffffffffff)
+	if exp == 0 and frac == uint64(0)
+	{
+		ret 0.0
+	}
+	val:float64 = 1.0 + float64(frac) / 4503599627370496.0
+	e = exp - 1023
+	for e > 0
+	{
+		val = val * 2.0
+		e -= 1
+	}
+	for e < 0
+	{
+		val = val * 0.5
+		e += 1
+	}
+	if sign
+	{
+		val = -val
+	}
+	ret val
+}
+
+fn float64ToF64Bits(v:float64) uint64
+{
+	bits, err = floatbits.Decimal64(v.str())
+	if err != nil
+	{
+		ret 0
+	}
+	ret bits
+}
+
+fn f64BitsToF32BitsSema(bits:uint64) uint64
+{
+	sign = (bits >> uint64(63)) << uint64(31)
+	exp = int64((bits >> uint64(52)) & uint64(0x7ff))
+	frac = bits & uint64(0xfffffffffffff)
+	if exp == 0
+	{
+		ret sign
+	}
+	unbiased = exp - 1023
+	if unbiased > 127
+	{
+		ret sign | uint64(0x7f800000)
+	}
+	if unbiased < -126
+	{
+		ret sign
+	}
+	e32 = uint64(unbiased + 127)
+	m32 = frac >> uint64(29)
+	ret sign | (e32 << uint64(23)) | m32
 }
 
 // Check runs semantic analysis and type checking over a TranslationUnit.
