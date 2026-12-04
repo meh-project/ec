@@ -1,0 +1,403 @@
+@mod parser
+@inc ast
+@inc lexer
+
+fn evalConstIntExprImpl(p:parser, e:ast.Expr) int64
+{
+	if e == nil
+	{
+		ret 0
+	}
+	if e.kind == ast.ExprIntLit
+	{
+		ret int64(e.intVal)
+	}
+	if e.kind == ast.ExprIdent
+	{
+		v, ok = p.enumConsts[e.name]
+		if ok
+		{
+			ret v
+		}
+		p.diags.addError(e.span, "expected integer constant expression")
+		ret 0
+	}
+	if e.kind == ast.ExprTernary
+	{
+		cv = p.evalConstIntExpr(e.cond)
+		if cv != 0
+		{
+			ret p.evalConstIntExpr(e.left)
+		}
+		ret p.evalConstIntExpr(e.right)
+	}
+	if e.kind == ast.ExprCast
+	{
+		ret p.evalConstIntExpr(e.left)
+	}
+	if e.kind == ast.ExprUnary
+	{
+		v = p.evalConstIntExpr(e.left)
+		if e.op == ast.UnaryNeg
+		{
+			ret -v
+		}
+		if e.op == ast.UnaryBitNot
+		{
+			ret ~v
+		}
+		if e.op == ast.UnaryNot
+		{
+			if v == 0
+			{
+				ret 1
+			}
+			ret 0
+		}
+		ret v
+	}
+	if e.kind == ast.ExprBinary
+	{
+		l = p.evalConstIntExpr(e.left)
+		r = p.evalConstIntExpr(e.right)
+		if e.op == ast.BinAdd
+		{
+			ret l + r
+		}
+		if e.op == ast.BinSub
+		{
+			ret l - r
+		}
+		if e.op == ast.BinMul
+		{
+			ret l * r
+		}
+		if e.op == ast.BinDiv and r != 0
+		{
+			if l == (-9223372036854775807 - 1) and r == -1
+			{
+				ret 0
+			}
+			ret l / r
+		}
+		if e.op == ast.BinMod and r != 0
+		{
+			if l == (-9223372036854775807 - 1) and r == -1
+			{
+				ret 0
+			}
+			ret l % r
+		}
+		if e.op == ast.BinShl
+		{
+			ret l << r
+		}
+		if e.op == ast.BinShr
+		{
+			ret l >> r
+		}
+		if e.op == ast.BinBitOr
+		{
+			ret l | r
+		}
+		if e.op == ast.BinBitAnd
+		{
+			ret l & r
+		}
+		if e.op == ast.BinBitXor
+		{
+			ret l ^ r
+		}
+		if e.op == ast.BinEq { if l == r { ret 1 } ret 0 }
+		if e.op == ast.BinNe { if l != r { ret 1 } ret 0 }
+		if e.op == ast.BinLt { if l < r { ret 1 } ret 0 }
+		if e.op == ast.BinLe { if l <= r { ret 1 } ret 0 }
+		if e.op == ast.BinGt { if l > r { ret 1 } ret 0 }
+		if e.op == ast.BinGe { if l >= r { ret 1 } ret 0 }
+		if e.op == ast.BinLogAnd { if l != 0 and r != 0 { ret 1 } ret 0 }
+		if e.op == ast.BinLogOr { if l != 0 or r != 0 { ret 1 } ret 0 }
+	}
+	p.diags.addError(e.span, "expected integer constant expression")
+	ret 0
+}
+
+
+fn parseBlockImpl(p:parser) ast.Stmt
+{
+	sp = p.peek().span
+	p.expect(lexer.TokLBrace, "'{'")
+	p.pushTagScope()
+	blk = new ast.Stmt(ast.StmtBlock, sp)
+	for p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
+	{
+		s = p.parseStmt()
+		if s != nil
+		{
+			append(blk.stmts, s)
+		}
+	}
+	p.popTagScope()
+	p.expect(lexer.TokRBrace, "'}'")
+	ret blk
+}
+
+fn parseStmtImpl(p:parser) ast.Stmt
+{
+	p.skipAttributes()
+	tok = p.peek()
+	if tok.kind == lexer.TokStaticAssert
+	{
+		ret p.parseStaticAssert()
+	}
+	if tok.kind == lexer.TokLBrace
+	{
+		ret p.parseBlock()
+	}
+	if tok.kind == lexer.TokIdent and p.peekAt(1).kind == lexer.TokColon
+	{
+		p.advance()
+		p.advance()
+		s = new ast.Stmt(ast.StmtLabel, tok.span)
+		s.labelName = tok.text
+		if p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
+		{
+			s.body = p.parseStmt()
+		}
+		ret s
+	}
+	if tok.kind == lexer.TokReturn
+	{
+		p.advance()
+		s = new ast.Stmt(ast.StmtReturn, tok.span)
+		if p.peek().kind != lexer.TokSemi
+		{
+			s.expr = p.parseExpr()
+		}
+		p.expect(lexer.TokSemi, "';'")
+		ret s
+	}
+	if tok.kind == lexer.TokIf
+	{
+		p.advance()
+		s = new ast.Stmt(ast.StmtIf, tok.span)
+		p.expect(lexer.TokLParen, "'('")
+		s.cond = p.parseExpr()
+		p.expect(lexer.TokRParen, "')'")
+		s.thenBranch = p.parseStmt()
+		if p.eat(lexer.TokElse)
+		{
+			s.elseBranch = p.parseStmt()
+		}
+		ret s
+	}
+	if tok.kind == lexer.TokWhile
+	{
+		p.advance()
+		s = new ast.Stmt(ast.StmtWhile, tok.span)
+		p.expect(lexer.TokLParen, "'('")
+		s.cond = p.parseExpr()
+		p.expect(lexer.TokRParen, "')'")
+		s.body = p.parseStmt()
+		ret s
+	}
+	if tok.kind == lexer.TokDo
+	{
+		p.advance()
+		s = new ast.Stmt(ast.StmtDoWhile, tok.span)
+		s.body = p.parseStmt()
+		p.expect(lexer.TokWhile, "'while'")
+		p.expect(lexer.TokLParen, "'('")
+		s.cond = p.parseExpr()
+		p.expect(lexer.TokRParen, "')'")
+		p.expect(lexer.TokSemi, "';'")
+		ret s
+	}
+	if tok.kind == lexer.TokFor
+	{
+		p.advance()
+		s = new ast.Stmt(ast.StmtFor, tok.span)
+		p.expect(lexer.TokLParen, "'('")
+		if p.peek().kind != lexer.TokSemi
+		{
+			if p.isTypeStart(p.peek())
+			{
+				s.initStmt = p.parseVarDecl()
+			}
+			else
+			{
+				initS = new ast.Stmt(ast.StmtExpr, p.peek().span)
+				initS.expr = p.parseExpr()
+				p.expect(lexer.TokSemi, "';'")
+				s.initStmt = initS
+			}
+		}
+		else
+		{
+			p.advance()
+		}
+		if p.peek().kind != lexer.TokSemi
+		{
+			s.cond = p.parseExpr()
+		}
+		p.expect(lexer.TokSemi, "';'")
+		if p.peek().kind != lexer.TokRParen
+		{
+			s.postExpr = p.parseExpr()
+		}
+		p.expect(lexer.TokRParen, "')'")
+		s.body = p.parseStmt()
+		ret s
+	}
+	if tok.kind == lexer.TokSwitch
+	{
+		p.advance()
+		s = new ast.Stmt(ast.StmtSwitch, tok.span)
+		p.expect(lexer.TokLParen, "'('")
+		s.expr = p.parseExpr()
+		p.expect(lexer.TokRParen, "')'")
+		s.body = p.parseStmt()
+		ret s
+	}
+	if tok.kind == lexer.TokCase
+	{
+		p.advance()
+		s = new ast.Stmt(ast.StmtCase, tok.span)
+		s.caseExpr = p.parseTernary()
+		s.caseVal = p.evalConstIntExpr(s.caseExpr)
+		p.expect(lexer.TokColon, "':'")
+		if p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokCase and p.peek().kind != lexer.TokDefault and p.peek().kind != lexer.TokEOF
+		{
+			s.body = p.parseStmt()
+		}
+		ret s
+	}
+	if tok.kind == lexer.TokDefault
+	{
+		p.advance()
+		p.expect(lexer.TokColon, "':'")
+		s = new ast.Stmt(ast.StmtDefault, tok.span)
+		if p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokCase and p.peek().kind != lexer.TokDefault and p.peek().kind != lexer.TokEOF
+		{
+			s.body = p.parseStmt()
+		}
+		ret s
+	}
+	if tok.kind == lexer.TokGoto
+	{
+		p.advance()
+		lbl = p.expect(lexer.TokIdent, "label name")
+		p.expect(lexer.TokSemi, "';'")
+		s = new ast.Stmt(ast.StmtGoto, tok.span)
+		s.labelName = lbl.text
+		ret s
+	}
+	if tok.kind == lexer.TokBreak
+	{
+		p.advance()
+		p.expect(lexer.TokSemi, "';'")
+		ret new ast.Stmt(ast.StmtBreak, tok.span)
+	}
+	if tok.kind == lexer.TokContinue
+	{
+		p.advance()
+		p.expect(lexer.TokSemi, "';'")
+		ret new ast.Stmt(ast.StmtContinue, tok.span)
+	}
+	if tok.kind == lexer.TokSemi
+	{
+		p.advance()
+		ret new ast.Stmt(ast.StmtExpr, tok.span)
+	}
+	if p.isTypeStart(tok)
+	{
+		ret p.parseVarDecl()
+	}
+	s = new ast.Stmt(ast.StmtExpr, tok.span)
+	s.expr = p.parseExpr()
+	p.expect(lexer.TokSemi, "';'")
+	ret s
+}
+
+fn parseVarDeclImpl(p:parser) ast.Stmt
+{
+	sp = p.peek().span
+	baseType, _, isStatic, isTypedef = p.parseDeclSpecs()
+	isAuto = p.lastIsAuto
+	isConstexpr = p.lastIsConstexpr
+	explicitAlign = p.lastExplicitAlign
+	if p.eat(lexer.TokSemi)
+	{
+		ret new ast.Stmt(ast.StmtExpr, sp)
+	}
+	vType, vName = p.parseDeclarator(baseType)
+	if isTypedef
+	{
+		if len(vName) > 0
+		{
+			p.typedefs[vName] = vType
+		}
+		for p.eat(lexer.TokComma)
+		{
+			nt, nn = p.parseDeclarator(baseType)
+			if len(nn) > 0
+			{
+				p.typedefs[nn] = nt
+			}
+		}
+		p.expect(lexer.TokSemi, "';'")
+		ret new ast.Stmt(ast.StmtExpr, sp)
+	}
+	decls = new([]ast.Stmt)
+	for
+	{
+		s = new ast.Stmt(ast.StmtVarDecl, sp)
+		s.varName = vName
+		s.varType = vType
+		s.isAuto = isAuto
+		s.isConstexpr = isConstexpr
+		s.isStatic = isStatic
+		s.explicitAlign = explicitAlign
+		if p.eat(lexer.TokAssign)
+		{
+			s.initExpr = p.parseInitExpr()
+		}
+		append(decls, s)
+		if !p.eat(lexer.TokComma)
+		{
+			break
+		}
+		vType, vName = p.parseDeclarator(baseType)
+	}
+	p.expect(lexer.TokSemi, "';'")
+	if len(decls) == 1
+	{
+		ret decls[0]
+	}
+	multi = new ast.Stmt(ast.StmtVarDecl, sp)
+	multi.stmts = decls
+	ret multi
+}
+
+fn parseInitExprImpl(p:parser) ast.Expr
+{
+	if p.peek().kind == lexer.TokLBrace
+	{
+		sp = p.advance().span
+		e = new ast.Expr(ast.ExprInitList, sp)
+		if !p.eat(lexer.TokRBrace)
+		{
+			for p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
+			{
+				append(e.args, p.parseInitExpr())
+				if !p.eat(lexer.TokComma)
+				{
+					break
+				}
+			}
+			p.expect(lexer.TokRBrace, "'}'")
+		}
+		ret e
+	}
+	ret p.parseAssign()
+}
+

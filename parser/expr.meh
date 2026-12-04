@@ -1,0 +1,593 @@
+@mod parser
+@inc ast
+@inc diag
+@inc lexer
+
+fn parseExprImpl(p:parser) ast.Expr
+{
+	left = p.parseAssign()
+	for p.peek().kind == lexer.TokComma
+	{
+		tok = p.advance()
+		right = p.parseAssign()
+		left = makeBinary(ast.BinComma, left, right, tok.span)
+	}
+	ret left
+}
+
+fn parseAssignImpl(p:parser) ast.Expr
+{
+	left = p.parseTernary()
+	tok = p.peek()
+	op = assignCompoundOp(tok.kind)
+	if tok.kind == lexer.TokAssign or op != 0
+	{
+		p.advance()
+		right = p.parseAssign()
+		e = new ast.Expr(ast.ExprAssign, tok.span)
+		e.op = op
+		e.left = left
+		e.right = right
+		ret e
+	}
+	ret left
+}
+
+fn parseTernaryImpl(p:parser) ast.Expr
+{
+	cond = p.parseLogOr()
+	if p.eat(lexer.TokQuestion)
+	{
+		sp = cond.span
+		thenExpr = p.parseExpr()
+		p.expect(lexer.TokColon, "':'")
+		elseExpr = p.parseTernary()
+		e = new ast.Expr(ast.ExprTernary, sp)
+		e.cond = cond
+		e.left = thenExpr
+		e.right = elseExpr
+		ret e
+	}
+	ret cond
+}
+
+fn parseLogOrImpl(p:parser) ast.Expr
+{
+	left = p.parseLogAnd()
+	for p.peek().kind == lexer.TokOrOr
+	{
+		tok = p.advance()
+		right = p.parseLogAnd()
+		left = makeBinary(ast.BinLogOr, left, right, tok.span)
+	}
+	ret left
+}
+
+fn parseLogAndImpl(p:parser) ast.Expr
+{
+	left = p.parseBitOr()
+	for p.peek().kind == lexer.TokAndAnd
+	{
+		tok = p.advance()
+		right = p.parseBitOr()
+		left = makeBinary(ast.BinLogAnd, left, right, tok.span)
+	}
+	ret left
+}
+
+fn parseBitOrImpl(p:parser) ast.Expr
+{
+	left = p.parseBitXor()
+	for p.peek().kind == lexer.TokPipe
+	{
+		tok = p.advance()
+		right = p.parseBitXor()
+		left = makeBinary(ast.BinBitOr, left, right, tok.span)
+	}
+	ret left
+}
+
+fn parseBitXorImpl(p:parser) ast.Expr
+{
+	left = p.parseBitAnd()
+	for p.peek().kind == lexer.TokCaret
+	{
+		tok = p.advance()
+		right = p.parseBitAnd()
+		left = makeBinary(ast.BinBitXor, left, right, tok.span)
+	}
+	ret left
+}
+
+fn parseBitAndImpl(p:parser) ast.Expr
+{
+	left = p.parseEquality()
+	for p.peek().kind == lexer.TokAmp
+	{
+		tok = p.advance()
+		right = p.parseEquality()
+		left = makeBinary(ast.BinBitAnd, left, right, tok.span)
+	}
+	ret left
+}
+
+fn parseEqualityImpl(p:parser) ast.Expr
+{
+	left = p.parseRelational()
+	for
+	{
+		k = p.peek().kind
+		if k == lexer.TokEq
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinEq, left, p.parseRelational(), tok.span)
+		}
+		else if k == lexer.TokNe
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinNe, left, p.parseRelational(), tok.span)
+		}
+		else
+		{
+			break
+		}
+	}
+	ret left
+}
+
+fn parseRelationalImpl(p:parser) ast.Expr
+{
+	left = p.parseShift()
+	for
+	{
+		k = p.peek().kind
+		if k == lexer.TokLt
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinLt, left, p.parseShift(), tok.span)
+		}
+		else if k == lexer.TokLe
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinLe, left, p.parseShift(), tok.span)
+		}
+		else if k == lexer.TokGt
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinGt, left, p.parseShift(), tok.span)
+		}
+		else if k == lexer.TokGe
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinGe, left, p.parseShift(), tok.span)
+		}
+		else
+		{
+			break
+		}
+	}
+	ret left
+}
+
+fn parseShiftImpl(p:parser) ast.Expr
+{
+	left = p.parseAdditive()
+	for
+	{
+		k = p.peek().kind
+		if k == lexer.TokShl
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinShl, left, p.parseAdditive(), tok.span)
+		}
+		else if k == lexer.TokShr
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinShr, left, p.parseAdditive(), tok.span)
+		}
+		else
+		{
+			break
+		}
+	}
+	ret left
+}
+
+fn parseAdditiveImpl(p:parser) ast.Expr
+{
+	left = p.parseMultiplicative()
+	for
+	{
+		k = p.peek().kind
+		if k == lexer.TokPlus
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinAdd, left, p.parseMultiplicative(), tok.span)
+		}
+		else if k == lexer.TokMinus
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinSub, left, p.parseMultiplicative(), tok.span)
+		}
+		else
+		{
+			break
+		}
+	}
+	ret left
+}
+
+fn parseMultiplicativeImpl(p:parser) ast.Expr
+{
+	left = p.parseUnary()
+	for
+	{
+		k = p.peek().kind
+		if k == lexer.TokStar
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinMul, left, p.parseUnary(), tok.span)
+		}
+		else if k == lexer.TokSlash
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinDiv, left, p.parseUnary(), tok.span)
+		}
+		else if k == lexer.TokPercent
+		{
+			tok = p.advance()
+			left = makeBinary(ast.BinMod, left, p.parseUnary(), tok.span)
+		}
+		else
+		{
+			break
+		}
+	}
+	ret left
+}
+
+fn parseUnaryImpl(p:parser) ast.Expr
+{
+	tok = p.peek()
+	if tok.kind == lexer.TokMinus
+	{
+		p.advance()
+		ret makeUnary(ast.UnaryNeg, p.parseUnary(), tok.span)
+	}
+	if tok.kind == lexer.TokPlus
+	{
+		p.advance()
+		ret makeUnary(ast.UnaryPos, p.parseUnary(), tok.span)
+	}
+	if tok.kind == lexer.TokBang
+	{
+		p.advance()
+		ret makeUnary(ast.UnaryNot, p.parseUnary(), tok.span)
+	}
+	if tok.kind == lexer.TokTilde
+	{
+		p.advance()
+		ret makeUnary(ast.UnaryBitNot, p.parseUnary(), tok.span)
+	}
+	if tok.kind == lexer.TokStar
+	{
+		p.advance()
+		ret makeUnary(ast.UnaryDeref, p.parseUnary(), tok.span)
+	}
+	if tok.kind == lexer.TokAmp
+	{
+		p.advance()
+		ret makeUnary(ast.UnaryAddr, p.parseUnary(), tok.span)
+	}
+	if tok.kind == lexer.TokPlusPlus
+	{
+		p.advance()
+		ret makeUnary(ast.UnaryPreInc, p.parseUnary(), tok.span)
+	}
+	if tok.kind == lexer.TokMinusMinus
+	{
+		p.advance()
+		ret makeUnary(ast.UnaryPreDec, p.parseUnary(), tok.span)
+	}
+	if tok.kind == lexer.TokSizeof
+	{
+		p.advance()
+		if p.peek().kind == lexer.TokLParen and p.isTypeStart(p.peekAt(1))
+		{
+			p.advance()
+			t = p.parseTypeName()
+			p.expect(lexer.TokRParen, "')'")
+			e = new ast.Expr(ast.ExprIntLit, tok.span)
+			e.isUnsigned = true
+			e.isLong = true
+			if t.isTypeof()
+			{
+				e.left = t.typeofExpr
+				e.op = -1
+			}
+			else
+			{
+				e.intVal = uint64(t.size)
+			}
+			ret e
+		}
+		sub = p.parseUnary()
+		e = new ast.Expr(ast.ExprIntLit, tok.span)
+		e.intVal = 8
+		e.left = sub
+		e.isUnsigned = true
+		e.isLong = true
+		e.op = -1
+		ret e
+	}
+	if tok.kind == lexer.TokAlignof
+	{
+		p.advance()
+		if p.peek().kind == lexer.TokLParen and p.isTypeStart(p.peekAt(1))
+		{
+			p.advance()
+			t = p.parseTypeName()
+			p.expect(lexer.TokRParen, "')'")
+			e = new ast.Expr(ast.ExprIntLit, tok.span)
+			e.isUnsigned = true
+			e.isLong = true
+			if t.isTypeof()
+			{
+				e.left = t.typeofExpr
+				e.op = -2
+			}
+			else
+			{
+				e.intVal = uint64(t.align)
+			}
+			ret e
+		}
+		sub = p.parseUnary()
+		e = new ast.Expr(ast.ExprIntLit, tok.span)
+		e.intVal = 8
+		e.left = sub
+		e.isUnsigned = true
+		e.isLong = true
+		e.op = -2
+		ret e
+	}
+	if tok.kind == lexer.TokLParen and p.isTypeStart(p.peekAt(1))
+	{
+		p.advance()
+		t = p.parseTypeName()
+		p.expect(lexer.TokRParen, "')'")
+		e = new ast.Expr(ast.ExprCast, tok.span)
+		e.type = t
+		e.left = p.parseUnary()
+		ret e
+	}
+	ret p.parsePostfix()
+}
+
+fn parsePostfixImpl(p:parser) ast.Expr
+{
+	expr = p.parsePrimary()
+	for
+	{
+		tok = p.peek()
+		if tok.kind == lexer.TokLParen
+		{
+			p.advance()
+			call = new ast.Expr(ast.ExprCall, tok.span)
+			call.left = expr
+			if !p.eat(lexer.TokRParen)
+			{
+				for
+				{
+					append(call.args, p.parseAssign())
+					if !p.eat(lexer.TokComma)
+					{
+						break
+					}
+				}
+				p.expect(lexer.TokRParen, "')'")
+			}
+			expr = call
+		}
+		else if tok.kind == lexer.TokLBracket
+		{
+			p.advance()
+			idx = p.parseExpr()
+			p.expect(lexer.TokRBracket, "']'")
+			sum = makeBinary(ast.BinAdd, expr, idx, tok.span)
+			expr = makeUnary(ast.UnaryDeref, sum, tok.span)
+		}
+		else if tok.kind == lexer.TokDot or tok.kind == lexer.TokArrow
+		{
+			isArrow = tok.kind == lexer.TokArrow
+			p.advance()
+			fTok = p.expect(lexer.TokIdent, "member name")
+			mem = new ast.Expr(ast.ExprMember, tok.span)
+			mem.left = expr
+			mem.isArrow = isArrow
+			mem.fieldName = fTok.text
+			expr = mem
+		}
+		else if tok.kind == lexer.TokPlusPlus
+		{
+			p.advance()
+			expr = makeUnary(ast.UnaryPostInc, expr, tok.span)
+		}
+		else if tok.kind == lexer.TokMinusMinus
+		{
+			p.advance()
+			expr = makeUnary(ast.UnaryPostDec, expr, tok.span)
+		}
+		else
+		{
+			break
+		}
+	}
+	ret expr
+}
+
+fn parsePrimaryImpl(p:parser) ast.Expr
+{
+	tok = p.peek()
+	if tok.kind == lexer.TokInt
+	{
+		p.advance()
+		e = new ast.Expr(ast.ExprIntLit, tok.span)
+		e.intVal = tok.intVal
+		e.isUnsigned = tok.isUnsigned
+		e.isLong = tok.isLong
+		ret e
+	}
+	if tok.kind == lexer.TokFloatLit
+	{
+		p.advance()
+		e = new ast.Expr(ast.ExprFloatLit, tok.span)
+		e.intVal = tok.intVal
+		e.isFloat32 = tok.isFloat32
+		ret e
+	}
+	if tok.kind == lexer.TokCharLit
+	{
+		p.advance()
+		e = new ast.Expr(ast.ExprIntLit, tok.span)
+		e.intVal = tok.intVal
+		ret e
+	}
+	if tok.kind == lexer.TokString
+	{
+		p.advance()
+		e = new ast.Expr(ast.ExprStringLit, tok.span)
+		e.strVal = tok.strVal
+		ret e
+	}
+	if tok.kind == lexer.TokTrue
+	{
+		p.advance()
+		e = new ast.Expr(ast.ExprIntLit, tok.span)
+		e.intVal = 1
+		e.isBoolLit = true
+		ret e
+	}
+	if tok.kind == lexer.TokFalse
+	{
+		p.advance()
+		e = new ast.Expr(ast.ExprIntLit, tok.span)
+		e.intVal = 0
+		e.isBoolLit = true
+		ret e
+	}
+	if tok.kind == lexer.TokNullptr
+	{
+		p.advance()
+		e = new ast.Expr(ast.ExprIntLit, tok.span)
+		e.intVal = 0
+		e.isNullptrLit = true
+		ret e
+	}
+	if tok.kind == lexer.TokGeneric
+	{
+		p.advance()
+		p.expect(lexer.TokLParen, "'('")
+		e = new ast.Expr(ast.ExprGeneric, tok.span)
+		e.cond = p.parseAssign()
+		for p.eat(lexer.TokComma)
+		{
+			if p.eat(lexer.TokDefault)
+			{
+				p.expect(lexer.TokColon, "':'")
+				e.genericDefault = p.parseAssign()
+			}
+			else
+			{
+				gt = p.parseTypeName()
+				p.expect(lexer.TokColon, "':'")
+				ge = p.parseAssign()
+				append(e.genericTypes, gt)
+				append(e.genericExprs, ge)
+			}
+		}
+		p.expect(lexer.TokRParen, "')'")
+		ret e
+	}
+	if tok.kind == lexer.TokIdent
+	{
+		p.advance()
+		e = new ast.Expr(ast.ExprIdent, tok.span)
+		e.name = tok.text
+		ret e
+	}
+	if tok.kind == lexer.TokLParen
+	{
+		p.advance()
+		inner = p.parseExpr()
+		p.expect(lexer.TokRParen, "')'")
+		ret inner
+	}
+	p.diags.addError(tok.span, "expected expression")
+	p.advance()
+	ret new ast.Expr(ast.ExprIntLit, tok.span)
+}
+
+fn makeUnary(op:int64, operand:ast.Expr, span:diag.Span) ast.Expr
+{
+	e = new ast.Expr(ast.ExprUnary, span)
+	e.op = op
+	e.left = operand
+	ret e
+}
+
+fn makeBinary(op:int64, left:ast.Expr, right:ast.Expr, span:diag.Span) ast.Expr
+{
+	e = new ast.Expr(ast.ExprBinary, span)
+	e.op = op
+	e.left = left
+	e.right = right
+	ret e
+}
+
+fn assignCompoundOp(kind:int64) int64
+{
+	if kind == lexer.TokPlusAssign
+	{
+		ret ast.BinAdd
+	}
+	if kind == lexer.TokMinusAssign
+	{
+		ret ast.BinSub
+	}
+	if kind == lexer.TokStarAssign
+	{
+		ret ast.BinMul
+	}
+	if kind == lexer.TokSlashAssign
+	{
+		ret ast.BinDiv
+	}
+	if kind == lexer.TokPercentAssign
+	{
+		ret ast.BinMod
+	}
+	if kind == lexer.TokAmpAssign
+	{
+		ret ast.BinBitAnd
+	}
+	if kind == lexer.TokPipeAssign
+	{
+		ret ast.BinBitOr
+	}
+	if kind == lexer.TokCaretAssign
+	{
+		ret ast.BinBitXor
+	}
+	if kind == lexer.TokShlAssign
+	{
+		ret ast.BinShl
+	}
+	if kind == lexer.TokShrAssign
+	{
+		ret ast.BinShr
+	}
+	ret 0
+}
+
+// Parse builds an AST TranslationUnit from a token stream.

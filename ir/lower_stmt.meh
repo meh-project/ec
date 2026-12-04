@@ -1,0 +1,520 @@
+@mod ir
+@inc ast
+
+fn collectSwitchCasesImpl(l:lowerer, s:ast.Stmt, ctx:switchCtx)
+{
+	if s == nil or s.kind == ast.StmtSwitch
+	{
+		ret
+	}
+	if s.kind == ast.StmtCase
+	{
+		lbl = l.fnCur.newLabel()
+		append(ctx.cases, new switchCase(s.caseVal, lbl))
+		l.collectSwitchCases(s.body, ctx)
+		ret
+	}
+	if s.kind == ast.StmtDefault
+	{
+		ctx.defaultLabel = l.fnCur.newLabel()
+		ctx.hasDefault = true
+		l.collectSwitchCases(s.body, ctx)
+		ret
+	}
+	if s.kind == ast.StmtBlock
+	{
+		for child = s.stmts
+		{
+			l.collectSwitchCases(child, ctx)
+		}
+		ret
+	}
+	if s.kind == ast.StmtIf
+	{
+		l.collectSwitchCases(s.thenBranch, ctx)
+		l.collectSwitchCases(s.elseBranch, ctx)
+		ret
+	}
+	if s.kind == ast.StmtWhile or s.kind == ast.StmtDoWhile or s.kind == ast.StmtFor or s.kind == ast.StmtLabel
+	{
+		l.collectSwitchCases(s.body, ctx)
+	}
+}
+
+fn emitZeroMemImpl(l:lowerer, baseAddr:int64, size:int64)
+{
+	if size <= 0
+	{
+		ret
+	}
+	zero8 = l.emitConst(0, 8)
+	off:int64 = 0
+	for off + 8 <= size
+	{
+		addr = baseAddr
+		if off > 0
+		{
+			offV = l.emitConst(uint64(off), 8)
+			addr = l.fnCur.newVreg()
+			add = new Inst(OpAdd)
+			add.dst = addr
+			add.src1 = baseAddr
+			add.src2 = offV
+			add.size = 8
+			l.fnCur.emit(add)
+		}
+		st = new Inst(OpStoreMem)
+		st.src1 = addr
+		st.src2 = zero8
+		st.size = 8
+		l.fnCur.emit(st)
+		off += 8
+	}
+	for off < size
+	{
+		addr = baseAddr
+		if off > 0
+		{
+			offV = l.emitConst(uint64(off), 8)
+			addr = l.fnCur.newVreg()
+			add = new Inst(OpAdd)
+			add.dst = addr
+			add.src1 = baseAddr
+			add.src2 = offV
+			add.size = 8
+			l.fnCur.emit(add)
+		}
+		st = new Inst(OpStoreMem)
+		st.src1 = addr
+		st.src2 = zero8
+		st.size = 1
+		l.fnCur.emit(st)
+		off += 1
+	}
+}
+
+fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
+{
+	if initExpr == nil or t == nil
+	{
+		ret
+	}
+	if t.isArray()
+	{
+		if initExpr.kind == ast.ExprStringLit
+		{
+			srcAddr = l.lowerExpr(initExpr)
+			copyLen = len(initExpr.strVal) + 1
+			if copyLen > t.size
+			{
+				copyLen = t.size
+			}
+			cp = new Inst(OpCopyMem)
+			cp.src1 = baseAddr
+			cp.src2 = srcAddr
+			cp.size = copyLen
+			l.fnCur.emit(cp)
+			ret
+		}
+		if initExpr.kind == ast.ExprInitList
+		{
+			elemSize = t.elem.size
+			for i = 0; i < len(initExpr.args) and i < t.arrayLen; i += 1
+			{
+				dstAddr = baseAddr
+				if i > 0
+				{
+					offV = l.emitConst(uint64(i * elemSize), 8)
+					dstAddr = l.fnCur.newVreg()
+					add = new Inst(OpAdd)
+					add.dst = dstAddr
+					add.src1 = baseAddr
+					add.src2 = offV
+					add.size = 8
+					l.fnCur.emit(add)
+				}
+				l.emitLocalInit(dstAddr, t.elem, initExpr.args[i])
+			}
+		}
+		ret
+	}
+	if t.isStruct()
+	{
+		if initExpr.kind == ast.ExprInitList
+		{
+			for i = 0; i < len(initExpr.args) and i < len(t.fields); i += 1
+			{
+				fld = t.fields[i]
+				dstAddr = baseAddr
+				if fld.offset > 0
+				{
+					offV = l.emitConst(uint64(fld.offset), 8)
+					dstAddr = l.fnCur.newVreg()
+					add = new Inst(OpAdd)
+					add.dst = dstAddr
+					add.src1 = baseAddr
+					add.src2 = offV
+					add.size = 8
+					l.fnCur.emit(add)
+				}
+				l.emitLocalInit(dstAddr, fld.type, initExpr.args[i])
+			}
+			ret
+		}
+		srcAddr = l.lowerAddr(initExpr)
+		cp = new Inst(OpCopyMem)
+		cp.src1 = baseAddr
+		cp.src2 = srcAddr
+		cp.size = t.size
+		l.fnCur.emit(cp)
+		ret
+	}
+	raw = l.lowerExpr(initExpr)
+	ev = l.emitConvert(raw, initExpr.type, t)
+	st = new Inst(OpStoreMem)
+	st.src1 = baseAddr
+	st.src2 = ev
+	st.size = t.size
+	st.isFloat = t.isFloat()
+	l.fnCur.emit(st)
+}
+
+fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
+{
+	if s == nil
+	{
+		ret
+	}
+	if s.kind == ast.StmtBlock
+	{
+		for child = s.stmts
+		{
+			l.lowerStmt(child)
+		}
+		ret
+	}
+	if s.kind == ast.StmtLabel
+	{
+		l.emitLabel(l.getGotoLabel(s.labelName))
+		if s.body != nil
+		{
+			l.lowerStmt(s.body)
+		}
+		ret
+	}
+	if s.kind == ast.StmtGoto
+	{
+		l.emitBr(l.getGotoLabel(s.labelName))
+		ret
+	}
+	if s.kind == ast.StmtStaticAssert
+	{
+		ret
+	}
+	if s.kind == ast.StmtVarDecl
+	{
+		if len(s.stmts) > 0
+		{
+			for child = s.stmts
+			{
+				l.lowerStmt(child)
+			}
+			ret
+		}
+		if s.isStatic
+		{
+			ret
+		}
+		if s.initExpr != nil
+		{
+			if s.initExpr.kind == ast.ExprStringLit and s.varType.isArray()
+			{
+				dstAddr = l.fnCur.newVreg()
+				al = new Inst(OpAddrLocal)
+				al.dst = dstAddr
+				al.localIndex = s.localIndex
+				al.size = 8
+				l.fnCur.emit(al)
+				srcAddr = l.lowerExpr(s.initExpr)
+				copyLen = len(s.initExpr.strVal) + 1
+				if copyLen > s.varType.size
+				{
+					copyLen = s.varType.size
+				}
+				if s.varType.size > copyLen
+				{
+					l.emitZeroMem(dstAddr, s.varType.size)
+				}
+				cp = new Inst(OpCopyMem)
+				cp.src1 = dstAddr
+				cp.src2 = srcAddr
+				cp.size = copyLen
+				l.fnCur.emit(cp)
+				ret
+			}
+			if s.initExpr.kind == ast.ExprInitList and (s.varType.isArray() or s.varType.isStruct())
+			{
+				baseAddr = l.fnCur.newVreg()
+				al = new Inst(OpAddrLocal)
+				al.dst = baseAddr
+				al.localIndex = s.localIndex
+				al.size = 8
+				l.fnCur.emit(al)
+				l.emitZeroMem(baseAddr, s.varType.size)
+				l.emitLocalInit(baseAddr, s.varType, s.initExpr)
+				ret
+			}
+			if s.varType.isStruct()
+			{
+				dstAddr = l.fnCur.newVreg()
+				al = new Inst(OpAddrLocal)
+				al.dst = dstAddr
+				al.localIndex = s.localIndex
+				al.size = 8
+				l.fnCur.emit(al)
+				srcAddr = l.lowerAddr(s.initExpr)
+				cp = new Inst(OpCopyMem)
+				cp.src1 = dstAddr
+				cp.src2 = srcAddr
+				cp.size = s.varType.size
+				l.fnCur.emit(cp)
+				ret
+			}
+			v = l.lowerExpr(s.initExpr)
+			v = l.emitConvert(v, s.initExpr.type, s.varType)
+			inst = new Inst(OpStoreLocal)
+			inst.localIndex = s.localIndex
+			inst.src1 = v
+			inst.size = s.varType.size
+			inst.isFloat = s.varType.isFloat()
+			l.fnCur.emit(inst)
+		}
+		ret
+	}
+	if s.kind == ast.StmtExpr
+	{
+		if s.expr != nil
+		{
+			l.lowerExpr(s.expr)
+		}
+		ret
+	}
+	if s.kind == ast.StmtReturn
+	{
+		inst = new Inst(OpRet)
+		inst.isFloat = l.fnCur.retIsFloat
+		if s.expr != nil
+		{
+			v = l.lowerExpr(s.expr)
+			if l.fnRetType != nil and l.fnRetType.isStruct() and l.fnRetType.size > 0 and l.fnRetType.size <= 8
+			{
+				ld = new Inst(OpLoadMem)
+				ld.dst = l.fnCur.newVreg()
+				ld.src1 = v
+				ld.size = l.fnRetType.size
+				ld.isUnsigned = true
+				l.fnCur.emit(ld)
+				v = ld.dst
+			}
+			else
+			{
+				v = l.emitConvert(v, s.expr.type, l.fnRetType)
+			}
+			inst.src1 = v
+			inst.size = l.fnCur.retSize
+		}
+		l.fnCur.emit(inst)
+		ret
+	}
+	if s.kind == ast.StmtIf
+	{
+		thenLbl = l.fnCur.newLabel()
+		elseLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+		condV = l.emitCondAsInt(s.cond)
+		if s.elseBranch != nil
+		{
+			l.emitCondBr(condV, thenLbl, elseLbl)
+		}
+		else
+		{
+			l.emitCondBr(condV, thenLbl, endLbl)
+		}
+		l.emitLabel(thenLbl)
+		l.lowerStmt(s.thenBranch)
+		l.emitBr(endLbl)
+		if s.elseBranch != nil
+		{
+			l.emitLabel(elseLbl)
+			l.lowerStmt(s.elseBranch)
+			l.emitBr(endLbl)
+		}
+		l.emitLabel(endLbl)
+		ret
+	}
+	if s.kind == ast.StmtWhile
+	{
+		condLbl = l.fnCur.newLabel()
+		bodyLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+		append(l.loops, new loopLabels(endLbl, condLbl))
+		l.emitBr(condLbl)
+		l.emitLabel(condLbl)
+		condV = l.emitCondAsInt(s.cond)
+		l.emitCondBr(condV, bodyLbl, endLbl)
+		l.emitLabel(bodyLbl)
+		l.lowerStmt(s.body)
+		l.emitBr(condLbl)
+		l.emitLabel(endLbl)
+		l.loops = l.loops[:len(l.loops) - 1]
+		ret
+	}
+	if s.kind == ast.StmtDoWhile
+	{
+		bodyLbl = l.fnCur.newLabel()
+		condLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+		append(l.loops, new loopLabels(endLbl, condLbl))
+		l.emitBr(bodyLbl)
+		l.emitLabel(bodyLbl)
+		l.lowerStmt(s.body)
+		l.emitBr(condLbl)
+		l.emitLabel(condLbl)
+		condV = l.emitCondAsInt(s.cond)
+		l.emitCondBr(condV, bodyLbl, endLbl)
+		l.emitLabel(endLbl)
+		l.loops = l.loops[:len(l.loops) - 1]
+		ret
+	}
+	if s.kind == ast.StmtFor
+	{
+		if s.initStmt != nil
+		{
+			l.lowerStmt(s.initStmt)
+		}
+		condLbl = l.fnCur.newLabel()
+		bodyLbl = l.fnCur.newLabel()
+		postLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+		append(l.loops, new loopLabels(endLbl, postLbl))
+		l.emitBr(condLbl)
+		l.emitLabel(condLbl)
+		if s.cond != nil
+		{
+			condV = l.emitCondAsInt(s.cond)
+			l.emitCondBr(condV, bodyLbl, endLbl)
+		}
+		else
+		{
+			l.emitBr(bodyLbl)
+		}
+		l.emitLabel(bodyLbl)
+		l.lowerStmt(s.body)
+		l.emitBr(postLbl)
+		l.emitLabel(postLbl)
+		if s.postExpr != nil
+		{
+			l.lowerExpr(s.postExpr)
+		}
+		l.emitBr(condLbl)
+		l.emitLabel(endLbl)
+		l.loops = l.loops[:len(l.loops) - 1]
+		ret
+	}
+	if s.kind == ast.StmtSwitch
+	{
+		endLbl = l.fnCur.newLabel()
+		ctx = new switchCtx
+		l.collectSwitchCases(s.body, ctx)
+		swVal = l.lowerExpr(s.expr)
+		swSize = s.expr.type.size
+		if swSize < 4
+		{
+			swSize = 4
+		}
+		for c = ctx.cases
+		{
+			cv = l.emitConst(uint64(c.val), swSize)
+			eq = l.fnCur.newVreg()
+			ci = new Inst(OpCmpEq)
+			ci.dst = eq
+			ci.src1 = swVal
+			ci.src2 = cv
+			ci.size = swSize
+			l.fnCur.emit(ci)
+			nextLbl = l.fnCur.newLabel()
+			l.emitCondBr(eq, c.labelId, nextLbl)
+			l.emitLabel(nextLbl)
+		}
+		if ctx.hasDefault
+		{
+			l.emitBr(ctx.defaultLabel)
+		}
+		else
+		{
+			l.emitBr(endLbl)
+		}
+		// Preserve enclosing loop's continueLabel if any
+		contLbl:int64 = -1
+		if len(l.loops) > 0
+		{
+			contLbl = l.loops[len(l.loops) - 1].continueLabel
+		}
+		append(l.loops, new loopLabels(endLbl, contLbl))
+		append(l.switches, ctx)
+		l.lowerStmt(s.body)
+		l.emitLabel(endLbl)
+		l.switches = l.switches[:len(l.switches) - 1]
+		l.loops = l.loops[:len(l.loops) - 1]
+		ret
+	}
+	if s.kind == ast.StmtCase
+	{
+		if len(l.switches) > 0
+		{
+			ctx = l.switches[len(l.switches) - 1]
+			if ctx.caseIndex < len(ctx.cases)
+			{
+				l.emitLabel(ctx.cases[ctx.caseIndex].labelId)
+				ctx.caseIndex += 1
+			}
+		}
+		if s.body != nil
+		{
+			l.lowerStmt(s.body)
+		}
+		ret
+	}
+	if s.kind == ast.StmtDefault
+	{
+		if len(l.switches) > 0
+		{
+			ctx = l.switches[len(l.switches) - 1]
+			if ctx.hasDefault
+			{
+				l.emitLabel(ctx.defaultLabel)
+			}
+		}
+		if s.body != nil
+		{
+			l.lowerStmt(s.body)
+		}
+		ret
+	}
+	if s.kind == ast.StmtBreak
+	{
+		if len(l.loops) > 0
+		{
+			l.emitBr(l.loops[len(l.loops) - 1].breakLabel)
+		}
+		ret
+	}
+	if s.kind == ast.StmtContinue
+	{
+		if len(l.loops) > 0 and l.loops[len(l.loops) - 1].continueLabel >= 0
+		{
+			l.emitBr(l.loops[len(l.loops) - 1].continueLabel)
+		}
+		ret
+	}
+}

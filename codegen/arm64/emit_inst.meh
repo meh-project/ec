@@ -1,0 +1,697 @@
+@mod arm64cg
+@inc arm64
+@inc arm64obj
+@inc ir
+@inc target
+
+fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
+{
+	op = inst.op
+	if op == ir.OpConst
+	{
+		em.emitMovImm64(9, inst.imm)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpFConst
+	{
+		em.emitMovImm64(9, inst.imm)
+		if inst.size == 4
+		{
+			mv = new arm64.Instruction
+			mv.opcode = arm64.FMOVReg
+			mv.rd = arm64.SIMD(0, 64)
+			mv.rn = arm64.GPR(9, 64)
+			em.emitInst(mv)
+			cvt = new arm64.Instruction
+			cvt.opcode = arm64.FCVT
+			cvt.rd = arm64.SIMD(0, 32)
+			cvt.rn = arm64.SIMD(0, 64)
+			em.emitInst(cvt)
+			em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], 32)
+		}
+		else
+		{
+			em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		}
+		ret
+	}
+	if op == ir.OpAddrString
+	{
+		lbl = em.strLabel(inst.strIndex)
+		emitAddrSymbol(em, lbl, inst.dst)
+		ret
+	}
+	if op == ir.OpAddrGlobal
+	{
+		if em.tgt.os == target.OSDarwin and em.externSet[inst.globalName]
+		{
+			emitGOTAddrSymbol(em, em.tgt.mangle(inst.globalName), inst.dst)
+		}
+		else
+		{
+			emitAddrSymbol(em, em.tgt.mangle(inst.globalName), inst.dst)
+		}
+		ret
+	}
+	if op == ir.OpAddrLocal
+	{
+		em.emitAddImmSP(arm64.GPR(9, 64), arm64.SP(64), em.localOffsets[inst.localIndex])
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpLoadLocal
+	{
+		em.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), em.localOffsets[inst.localIndex])
+		if inst.isFloat
+		{
+			em.emitLoadMem(0, 10, inst.size, false, true)
+			em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], inst.size * 8)
+		}
+		else
+		{
+			em.emitLoadMem(9, 10, inst.size, inst.isUnsigned, false)
+			em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		}
+		ret
+	}
+	if op == ir.OpStoreLocal
+	{
+		em.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), em.localOffsets[inst.localIndex])
+		if inst.isFloat
+		{
+			em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], inst.size * 8)
+			em.emitStoreMem(0, 10, inst.size, true)
+		}
+		else
+		{
+			em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+			em.emitStoreMem(9, 10, inst.size, false)
+		}
+		ret
+	}
+	if op == ir.OpLoadMem
+	{
+		em.emitLoadSlot64(10, em.vregOffsets[inst.src1])
+		if inst.isFloat
+		{
+			em.emitLoadMem(0, 10, inst.size, false, true)
+			em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], inst.size * 8)
+		}
+		else
+		{
+			em.emitLoadMem(9, 10, inst.size, inst.isUnsigned, false)
+			em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		}
+		ret
+	}
+	if op == ir.OpStoreMem
+	{
+		em.emitLoadSlot64(10, em.vregOffsets[inst.src1])
+		if inst.isFloat
+		{
+			em.emitLoadFloatSlot(0, em.vregOffsets[inst.src2], inst.size * 8)
+			em.emitStoreMem(0, 10, inst.size, true)
+		}
+		else
+		{
+			em.emitLoadSlot64(9, em.vregOffsets[inst.src2])
+			em.emitStoreMem(9, 10, inst.size, false)
+		}
+		ret
+	}
+	if op == ir.OpCopyMem
+	{
+		em.emitLoadSlot64(10, em.vregOffsets[inst.src1])
+		em.emitLoadSlot64(11, em.vregOffsets[inst.src2])
+		off:int64 = 0
+		for off < inst.size
+		{
+			rem = inst.size - off
+			chunk:int64 = 1
+			if rem >= 8
+			{
+				chunk = 8
+			}
+			else if rem >= 4
+			{
+				chunk = 4
+			}
+			else if rem >= 2
+			{
+				chunk = 2
+			}
+			em.emitLoadMem(9, 11, chunk, true, false)
+			em.emitStoreMem(9, 10, chunk, false)
+			em.emitAddImmSP(arm64.GPR(10, 64), arm64.GPR(10, 64), chunk)
+			em.emitAddImmSP(arm64.GPR(11, 64), arm64.GPR(11, 64), chunk)
+			off += chunk
+		}
+		ret
+	}
+	if op == ir.OpSignExt or op == ir.OpZeroExt
+	{
+		em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+		em.emitExtend(9, inst.fromSize, op == ir.OpZeroExt)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpIntToFloat
+	{
+		em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+		if inst.fromSize < 8
+		{
+			em.emitExtend(9, inst.fromSize, inst.isUnsigned)
+		}
+		ins = new arm64.Instruction
+		if inst.isUnsigned
+		{
+			ins.opcode = arm64.UCVTF
+		}
+		else
+		{
+			ins.opcode = arm64.SCVTF
+		}
+		ins.rd = arm64.SIMD(0, inst.size * 8)
+		ins.rn = arm64.GPR(9, 64)
+		em.emitInst(ins)
+		em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], inst.size * 8)
+		ret
+	}
+	if op == ir.OpFloatToInt
+	{
+		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], inst.fromSize * 8)
+		ins = new arm64.Instruction
+		if inst.isUnsigned
+		{
+			ins.opcode = arm64.FCVTZU
+		}
+		else
+		{
+			ins.opcode = arm64.FCVTZS
+		}
+		ins.rd = arm64.GPR(9, 64)
+		ins.rn = arm64.SIMD(0, inst.fromSize * 8)
+		em.emitInst(ins)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpFloatToFloat
+	{
+		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], inst.fromSize * 8)
+		cvt = new arm64.Instruction
+		cvt.opcode = arm64.FCVT
+		cvt.rd = arm64.SIMD(0, inst.size * 8)
+		cvt.rn = arm64.SIMD(0, inst.fromSize * 8)
+		em.emitInst(cvt)
+		em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], inst.size * 8)
+		ret
+	}
+	if op == ir.OpFNeg
+	{
+		bits = inst.size * 8
+		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], bits)
+		ins = new arm64.Instruction
+		ins.opcode = arm64.FNEG
+		ins.rd = arm64.SIMD(0, bits)
+		ins.rn = arm64.SIMD(0, bits)
+		em.emitInst(ins)
+		em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], bits)
+		ret
+	}
+	if op >= ir.OpFAdd and op <= ir.OpFDiv
+	{
+		bits = inst.size * 8
+		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], bits)
+		em.emitLoadFloatSlot(1, em.vregOffsets[inst.src2], bits)
+		ins = new arm64.Instruction
+		ins.rd = arm64.SIMD(0, bits)
+		ins.rn = arm64.SIMD(0, bits)
+		ins.rm = arm64.SIMD(1, bits)
+		if op == ir.OpFAdd
+		{
+			ins.opcode = arm64.FADD
+		}
+		else if op == ir.OpFSub
+		{
+			ins.opcode = arm64.FSUB
+		}
+		else if op == ir.OpFMul
+		{
+			ins.opcode = arm64.FMUL
+		}
+		else
+		{
+			ins.opcode = arm64.FDIV
+		}
+		em.emitInst(ins)
+		em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], bits)
+		ret
+	}
+	if op >= ir.OpFCmpEq and op <= ir.OpFCmpGe
+	{
+		bits = inst.size * 8
+		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], bits)
+		em.emitLoadFloatSlot(1, em.vregOffsets[inst.src2], bits)
+		cmp = new arm64.Instruction
+		cmp.opcode = arm64.FCMP
+		cmp.rn = arm64.SIMD(0, bits)
+		cmp.rm = arm64.SIMD(1, bits)
+		em.emitInst(cmp)
+		cond = mapFloatCond(op)
+		cset = new arm64.Instruction
+		cset.opcode = arm64.CSINC
+		cset.rd = arm64.GPR(9, 32)
+		cset.rn = arm64.ZR(32)
+		cset.rm = arm64.ZR(32)
+		cset.condition = cond ^ 1
+		em.emitInst(cset)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpNeg
+	{
+		w = widthBits(inst.size)
+		em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+		ins = new arm64.Instruction
+		ins.opcode = arm64.SUBReg
+		ins.rd = arm64.GPR(9, w)
+		ins.rn = arm64.ZR(w)
+		ins.rm = arm64.GPR(9, w)
+		em.emitInst(ins)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpBitNot
+	{
+		w = widthBits(inst.size)
+		em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+		ins = new arm64.Instruction
+		ins.opcode = arm64.ORNReg
+		ins.rd = arm64.GPR(9, w)
+		ins.rn = arm64.ZR(w)
+		ins.rm = arm64.GPR(9, w)
+		em.emitInst(ins)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpLogNot
+	{
+		em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+		cmp = new arm64.Instruction
+		cmp.opcode = arm64.SUBSImm
+		cmp.rd = arm64.ZR(64)
+		cmp.rn = arm64.GPR(9, 64)
+		cmp.immediate = 0
+		em.emitInst(cmp)
+
+		cset = new arm64.Instruction
+		cset.opcode = arm64.CSINC
+		cset.rd = arm64.GPR(9, 32)
+		cset.rn = arm64.ZR(32)
+		cset.rm = arm64.ZR(32)
+		cset.condition = condNE
+		em.emitInst(cset)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op >= ir.OpAdd and op <= ir.OpLShr
+	{
+		emitBinary(em, inst)
+		ret
+	}
+	if op >= ir.OpCmpEq and op <= ir.OpCmpUGe
+	{
+		emitCompare(em, inst)
+		ret
+	}
+	if op == ir.OpCall or op == ir.OpCallIndirect
+	{
+		emitCall(em, inst)
+		ret
+	}
+	if op == ir.OpLabel
+	{
+		em.emitLabel(em.blkLabel(fnIdx, inst.labelId))
+		ret
+	}
+	if op == ir.OpBr
+	{
+		b = new arm64.Instruction
+		b.opcode = arm64.B
+		em.emitInstRef(b, em.blkLabel(fnIdx, inst.labelId))
+		ret
+	}
+	if op == ir.OpCondBr
+	{
+		em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+		cbnz = new arm64.Instruction
+		cbnz.opcode = arm64.CBNZ
+		cbnz.rd = arm64.GPR(9, 64)
+		em.emitInstRef(cbnz, em.blkLabel(fnIdx, inst.labelId))
+
+		b = new arm64.Instruction
+		b.opcode = arm64.B
+		em.emitInstRef(b, em.blkLabel(fnIdx, inst.falseLabel))
+		ret
+	}
+	if op == ir.OpRet
+	{
+		if inst.src1 >= 0
+		{
+			if inst.isFloat
+			{
+				em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], inst.size * 8)
+			}
+			else
+			{
+				em.emitLoadSlot64(0, em.vregOffsets[inst.src1])
+			}
+		}
+		b = new arm64.Instruction
+		b.opcode = arm64.B
+		em.emitInstRef(b, em.epilogueLabel)
+		ret
+	}
+}
+
+fn emitAddrSymbol(em:emitter, sym:string, dstVreg:int64)
+{
+	adrp = new arm64.Instruction
+	adrp.opcode = arm64.ADRP
+	adrp.rd = arm64.GPR(9, 64)
+	em.emitInstRef(adrp, sym)
+
+	add = new arm64.Instruction
+	add.opcode = arm64.ADDImm
+	add.rd = arm64.GPR(9, 64)
+	add.rn = arm64.GPR(9, 64)
+	add.immediate = 0
+	em.emitInstRef(add, sym)
+
+	em.emitStoreSlot64(9, em.vregOffsets[dstVreg])
+}
+
+fn emitGOTAddrSymbol(em:emitter, sym:string, dstVreg:int64)
+{
+	e = new arm64obj.Expression(sym, 0)
+	e.flavour = arm64obj.GOT
+
+	adrp = new arm64.Instruction
+	adrp.opcode = arm64.ADRP
+	adrp.rd = arm64.GPR(9, 64)
+	append(em.text.items, arm64obj.Instruction(adrp, e))
+
+	ldr = new arm64.Instruction
+	ldr.opcode = arm64.LDR
+	ldr.rd = arm64.GPR(9, 64)
+	ldr.memory = new arm64.MemoryOperand(arm64.GPR(9, 64), arm64.UnsignedOffset, 0)
+	append(em.text.items, arm64obj.Instruction(ldr, e))
+
+	em.emitStoreSlot64(9, em.vregOffsets[dstVreg])
+}
+
+fn emitCall(em:emitter, inst:ir.Inst)
+{
+	fixedLimit = len(inst.args)
+	if em.tgt.os == target.OSDarwin and inst.isVariadic and inst.fixedArgCount < fixedLimit
+	{
+		fixedLimit = inst.fixedArgCount
+	}
+	stackIdx:int64 = 0
+	// First place overflow fixed args and all Darwin variadic args on the stack
+	intCount:int64 = 0
+	fpCount:int64 = 0
+	for i = 0; i < fixedLimit; i += 1
+	{
+		if inst.argIsFloat[i]
+		{
+			if fpCount >= 8
+			{
+				em.emitLoadSlot64(9, em.vregOffsets[inst.args[i]])
+				em.emitStoreSlot64(9, stackIdx * 8)
+				stackIdx += 1
+			}
+			fpCount += 1
+		}
+		else
+		{
+			if intCount >= 8
+			{
+				em.emitLoadSlot64(9, em.vregOffsets[inst.args[i]])
+				em.emitStoreSlot64(9, stackIdx * 8)
+				stackIdx += 1
+			}
+			intCount += 1
+		}
+	}
+	// Darwin AAPCS64: every variadic argument goes on the stack in 8-byte slots
+	for i = fixedLimit; i < len(inst.args); i += 1
+	{
+		em.emitLoadSlot64(9, em.vregOffsets[inst.args[i]])
+		em.emitStoreSlot64(9, stackIdx * 8)
+		stackIdx += 1
+	}
+
+	// Load register arguments (x0..x7 and s0..s7/d0..d7)
+	intReg:int64 = 0
+	fpReg:int64 = 0
+	for i = 0; i < fixedLimit; i += 1
+	{
+		if inst.argIsFloat[i]
+		{
+			if fpReg < 8
+			{
+				em.emitLoadFloatSlot(fpReg, em.vregOffsets[inst.args[i]], inst.argSizes[i] * 8)
+				fpReg += 1
+			}
+		}
+		else
+		{
+			if intReg < 8
+			{
+				em.emitLoadSlot64(intReg, em.vregOffsets[inst.args[i]])
+				intReg += 1
+			}
+		}
+	}
+
+	if inst.op == ir.OpCallIndirect
+	{
+		em.emitLoadSlot64(16, em.vregOffsets[inst.src1])
+		blr = new arm64.Instruction
+		blr.opcode = arm64.BLR
+		blr.rn = arm64.GPR(16, 64)
+		em.emitInst(blr)
+	}
+	else
+	{
+		bl = new arm64.Instruction
+		bl.opcode = arm64.BL
+		em.emitInstRef(bl, em.tgt.mangle(inst.callee))
+	}
+	if inst.dst >= 0
+	{
+		if inst.isFloat
+		{
+			em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], inst.size * 8)
+		}
+		else
+		{
+			if inst.size > 0 and inst.size < 8
+			{
+				em.emitExtend(0, inst.size, inst.isUnsigned)
+			}
+			em.emitStoreSlot64(0, em.vregOffsets[inst.dst])
+		}
+	}
+}
+
+fn emitBinary(em:emitter, inst:ir.Inst)
+{
+	w = widthBits(inst.size)
+	em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+	em.emitLoadSlot64(10, em.vregOffsets[inst.src2])
+	r9 = arm64.GPR(9, w)
+	r10 = arm64.GPR(10, w)
+	op = inst.op
+
+	if op == ir.OpSRem or op == ir.OpURem
+	{
+		div = new arm64.Instruction
+		if op == ir.OpURem
+		{
+			div.opcode = arm64.UDIV
+		}
+		else
+		{
+			div.opcode = arm64.SDIV
+		}
+		div.rd = arm64.GPR(11, w)
+		div.rn = r9
+		div.rm = r10
+		em.emitInst(div)
+
+		msub = new arm64.Instruction
+		msub.opcode = arm64.MSUB
+		msub.rd = r9
+		msub.rn = arm64.GPR(11, w)
+		msub.rm = r10
+		msub.ra = r9
+		em.emitInst(msub)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+
+	ins = new arm64.Instruction
+	ins.rd = r9
+	ins.rn = r9
+	ins.rm = r10
+	if op == ir.OpAdd
+	{
+		ins.opcode = arm64.ADDReg
+	}
+	else if op == ir.OpSub
+	{
+		ins.opcode = arm64.SUBReg
+	}
+	else if op == ir.OpMul
+	{
+		ins.opcode = arm64.MADD
+		ins.ra = arm64.ZR(w)
+	}
+	else if op == ir.OpSDiv
+	{
+		ins.opcode = arm64.SDIV
+	}
+	else if op == ir.OpUDiv
+	{
+		ins.opcode = arm64.UDIV
+	}
+	else if op == ir.OpAnd
+	{
+		ins.opcode = arm64.ANDReg
+	}
+	else if op == ir.OpOr
+	{
+		ins.opcode = arm64.ORRReg
+	}
+	else if op == ir.OpXor
+	{
+		ins.opcode = arm64.EORReg
+	}
+	else if op == ir.OpShl
+	{
+		ins.opcode = arm64.LSLV
+	}
+	else if op == ir.OpAShr
+	{
+		ins.opcode = arm64.ASRV
+	}
+	else
+	{
+		ins.opcode = arm64.LSRV
+	}
+	em.emitInst(ins)
+	em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+}
+
+fn emitCompare(em:emitter, inst:ir.Inst)
+{
+	w = widthBits(inst.size)
+	em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+	em.emitLoadSlot64(10, em.vregOffsets[inst.src2])
+	cmp = new arm64.Instruction
+	cmp.opcode = arm64.SUBSReg
+	cmp.rd = arm64.ZR(w)
+	cmp.rn = arm64.GPR(9, w)
+	cmp.rm = arm64.GPR(10, w)
+	em.emitInst(cmp)
+
+	cond = mapCond(inst.op)
+	cset = new arm64.Instruction
+	cset.opcode = arm64.CSINC
+	cset.rd = arm64.GPR(9, 32)
+	cset.rn = arm64.ZR(32)
+	cset.rm = arm64.ZR(32)
+	cset.condition = cond ^ 1
+	em.emitInst(cset)
+	em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+}
+
+fn widthBits(size:int64) int64
+{
+	if size <= 4
+	{
+		ret 32
+	}
+	ret 64
+}
+
+fn mapCond(op:int64) int64
+{
+	if op == ir.OpCmpEq
+	{
+		ret condEQ
+	}
+	if op == ir.OpCmpNe
+	{
+		ret condNE
+	}
+	if op == ir.OpCmpSLt
+	{
+		ret condLT
+	}
+	if op == ir.OpCmpSLe
+	{
+		ret condLE
+	}
+	if op == ir.OpCmpSGt
+	{
+		ret condGT
+	}
+	if op == ir.OpCmpSGe
+	{
+		ret condGE
+	}
+	if op == ir.OpCmpULt
+	{
+		ret condCC
+	}
+	if op == ir.OpCmpULe
+	{
+		ret condLS
+	}
+	if op == ir.OpCmpUGt
+	{
+		ret condHI
+	}
+	ret condCS
+}
+
+fn mapFloatCond(op:int64) int64
+{
+	if op == ir.OpFCmpEq
+	{
+		ret condEQ
+	}
+	if op == ir.OpFCmpNe
+	{
+		ret condNE
+	}
+	if op == ir.OpFCmpLt
+	{
+		ret condMI
+	}
+	if op == ir.OpFCmpLe
+	{
+		ret condLS
+	}
+	if op == ir.OpFCmpGt
+	{
+		ret condGT
+	}
+	ret condGE
+}
+
+// Emit lowers an IR Module into a structured arm64obj.Program.

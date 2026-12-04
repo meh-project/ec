@@ -1,0 +1,604 @@
+@mod preproc
+@inc strings
+
+fn expandIfCondition(pp:engine, expr:string) string
+{
+	// First resolve defined(NAME) and defined NAME before normal macro expansion.
+	out = ""
+	i:int64 = 0
+	n = len(expr)
+	for i < n
+	{
+		ch = int64(expr[i])
+		if isIdentStartChar(ch)
+		{
+			start = i
+			for i < n and isIdentChar(int64(expr[i]))
+			{
+				i += 1
+			}
+			word = strings.Substring(expr, start, i - start)
+			if word == "defined"
+			{
+				for i < n and (expr[i] == 32 or expr[i] == 9)
+				{
+					i += 1
+				}
+				hasParen = false
+				if i < n and expr[i] == 40
+				{
+					hasParen = true
+					i += 1
+					for i < n and (expr[i] == 32 or expr[i] == 9)
+					{
+						i += 1
+					}
+				}
+				mStart = i
+				for i < n and isIdentChar(int64(expr[i]))
+				{
+					i += 1
+				}
+				mName = strings.Substring(expr, mStart, i - mStart)
+				if hasParen
+				{
+					for i < n and (expr[i] == 32 or expr[i] == 9)
+					{
+						i += 1
+					}
+					if i < n and expr[i] == 41
+					{
+						i += 1
+					}
+				}
+				_, exists = pp.macros[mName]
+				if exists or mName == "__LINE__" or mName == "__FILE__"
+				{
+					out += "1"
+				}
+				else
+				{
+					out += "0"
+				}
+				continue
+			}
+			out += word
+			continue
+		}
+		out += strings.Substring(expr, i, 1)
+		i += 1
+	}
+	ret expandLine(pp, out, new(map[string]bool))
+}
+
+fn expandLine(pp:engine, text:string, hide:map[string]bool) string
+{
+	out = ""
+	i:int64 = 0
+	n = len(text)
+	for i < n
+	{
+		ch = int64(text[i])
+		// Preserve string and character literals verbatim
+		if ch == 34 or ch == 39
+		{
+			quote = ch
+			start = i
+			i += 1
+			for i < n
+			{
+				if text[i] == 92 and i + 1 < n
+				{
+					i += 2
+					continue
+				}
+				if int64(text[i]) == quote
+				{
+					i += 1
+					break
+				}
+				i += 1
+			}
+			out += strings.Substring(text, start, i - start)
+			continue
+		}
+		if isIdentStartChar(ch)
+		{
+			start = i
+			for i < n and isIdentChar(int64(text[i]))
+			{
+				i += 1
+			}
+			word = strings.Substring(text, start, i - start)
+			if word == "__FILE__"
+			{
+				out += "\"" + escapeString(pp.curFile) + "\""
+				continue
+			}
+			if word == "__LINE__"
+			{
+				out += pp.curLine.str()
+				continue
+			}
+			m, found = pp.macros[word]
+			if !found or hide[word]
+			{
+				out += word
+				continue
+			}
+			if !m.isFunc
+			{
+				nextHide = copyHide(hide, word)
+				exp = expandLine(pp, m.body, nextHide)
+				// If an object-like macro expands to a function-like macro name and '(' follows in the outer stream, invoke it.
+				trimmed = strings.Trim(exp)
+				m2, ok2 = pp.macros[trimmed]
+				if ok2 and m2.isFunc and !nextHide[trimmed]
+				{
+					j = i
+					for j < n and (text[j] == 32 or text[j] == 9)
+					{
+						j += 1
+					}
+					if j < n and text[j] == 40
+					{
+						args, afterParen, okArgs = parseMacroArgs(text, j + 1)
+						if okArgs
+						{
+							i = afterParen
+							substituted = substituteFuncMacro(pp, m2, args, nextHide)
+							nextHide2 = copyHide(nextHide, trimmed)
+							out += expandLine(pp, substituted, nextHide2)
+							continue
+						}
+					}
+				}
+				out += exp
+				continue
+			}
+			// Function-like macro requires '(' (after optional whitespace)
+			j = i
+			for j < n and (text[j] == 32 or text[j] == 9)
+			{
+				j += 1
+			}
+			if j >= n or text[j] != 40
+			{
+				out += word
+				continue
+			}
+			args, afterParen, ok = parseMacroArgs(text, j + 1)
+			if !ok
+			{
+				out += word
+				continue
+			}
+			i = afterParen
+			substituted = substituteFuncMacro(pp, m, args, hide)
+			nextHide = copyHide(hide, word)
+			out += expandLine(pp, substituted, nextHide)
+			continue
+		}
+		out += strings.Substring(text, i, 1)
+		i += 1
+	}
+	ret out
+}
+
+fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]bool) string
+{
+	// Map parameter names to raw and expanded argument values
+	rawMap = new(map[string]string)
+	expMap = new(map[string]string)
+	for idx, pName = m.params
+	{
+		val = ""
+		if idx < len(rawArgs)
+		{
+			val = strings.Trim(rawArgs[idx])
+		}
+		rawMap[pName] = val
+		expMap[pName] = expandLine(pp, val, hide)
+	}
+	if m.isVariadic
+	{
+		vaParts = new([]string)
+		for k = len(m.params); k < len(rawArgs); k += 1
+		{
+			append(vaParts, strings.Trim(rawArgs[k]))
+		}
+		vaRaw = strings.Join(vaParts, ", ")
+		vaKey = "__VA_ARGS__"
+		if len(m.variadicName) > 0
+		{
+			vaKey = m.variadicName
+		}
+		rawMap[vaKey] = vaRaw
+		expMap[vaKey] = expandLine(pp, vaRaw, hide)
+	}
+
+	// Single pass over macro body handling #param and ## pasting
+	body = m.body
+	out = ""
+	i:int64 = 0
+	n = len(body)
+	for i < n
+	{
+		ch = int64(body[i])
+		if ch == 34 or ch == 39
+		{
+			quote = ch
+			start = i
+			i += 1
+			for i < n
+			{
+				if body[i] == 92 and i + 1 < n
+				{
+					i += 2
+					continue
+				}
+				if int64(body[i]) == quote
+				{
+					i += 1
+					break
+				}
+				i += 1
+			}
+			out += strings.Substring(body, start, i - start)
+			continue
+		}
+		if ch == 35 and i + 1 < n and body[i + 1] == 35
+		{
+			// Token paste ##: trim trailing spaces from out and leading spaces after ##
+			out = trimRightSpaces(out)
+			i += 2
+			for i < n and (body[i] == 32 or body[i] == 9)
+			{
+				i += 1
+			}
+			if i < n and isIdentStartChar(int64(body[i]))
+			{
+				start = i
+				for i < n and isIdentChar(int64(body[i]))
+				{
+					i += 1
+				}
+				w = strings.Substring(body, start, i - start)
+				rv, isParam = rawMap[w]
+				if isParam
+				{
+					out += rv
+				}
+				else
+				{
+					out += w
+				}
+			}
+			continue
+		}
+		if ch == 35
+		{
+			// Stringification #param
+			i += 1
+			for i < n and (body[i] == 32 or body[i] == 9)
+			{
+				i += 1
+			}
+			start = i
+			for i < n and isIdentChar(int64(body[i]))
+			{
+				i += 1
+			}
+			w = strings.Substring(body, start, i - start)
+			rv, isParam = rawMap[w]
+			if isParam
+			{
+				out += "\"" + escapeString(rv) + "\""
+			}
+			else
+			{
+				out += "#" + w
+			}
+			continue
+		}
+		if isIdentStartChar(ch)
+		{
+			start = i
+			for i < n and isIdentChar(int64(body[i]))
+			{
+				i += 1
+			}
+			w = strings.Substring(body, start, i - start)
+			// Check if followed by ## (use raw arg without expansion)
+			j = i
+			for j < n and (body[j] == 32 or body[j] == 9)
+			{
+				j += 1
+			}
+			nextPaste = j + 1 < n and body[j] == 35 and body[j + 1] == 35
+			if nextPaste
+			{
+				rv, isParam = rawMap[w]
+				if isParam
+				{
+					out += rv
+				}
+				else
+				{
+					out += w
+				}
+			}
+			else
+			{
+				ev, isParam = expMap[w]
+				if isParam
+				{
+					out += ev
+				}
+				else
+				{
+					out += w
+				}
+			}
+			continue
+		}
+		out += strings.Substring(body, i, 1)
+		i += 1
+	}
+	ret out
+}
+
+fn copyHide(src:map[string]bool, extra:string) map[string]bool
+{
+	dst = new(map[string]bool)
+	for k, v = src
+	{
+		dst[k] = v
+	}
+	dst[extra] = true
+	ret dst
+}
+
+fn parseMacroArgs(text:string, start:int64) []string, int64, bool
+{
+	args = new([]string)
+	depth:int64 = 1
+	i = start
+	n = len(text)
+	argStart = start
+	for i < n
+	{
+		ch = int64(text[i])
+		if ch == 34 or ch == 39
+		{
+			quote = ch
+			i += 1
+			for i < n
+			{
+				if text[i] == 92 and i + 1 < n
+				{
+					i += 2
+					continue
+				}
+				if int64(text[i]) == quote
+				{
+					i += 1
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if ch == 40
+		{
+			depth += 1
+			i += 1
+			continue
+		}
+		if ch == 41
+		{
+			depth -= 1
+			if depth == 0
+			{
+				seg = strings.Substring(text, argStart, i - argStart)
+				if len(args) > 0 or len(strings.Trim(seg)) > 0
+				{
+					append(args, seg)
+				}
+				ret args, i + 1, true
+			}
+			i += 1
+			continue
+		}
+		if ch == 44 and depth == 1
+		{
+			append(args, strings.Substring(text, argStart, i - argStart))
+			argStart = i + 1
+			i += 1
+			continue
+		}
+		i += 1
+	}
+	ret args, start, false
+}
+
+fn stripCommentsAndSplice(src:string) string
+{
+	// Phase 1: splice backslash-newline sequences
+	spliced = new([]byte)
+	i:int64 = 0
+	n = len(src)
+	for i < n
+	{
+		if src[i] == 92
+		{
+			if i + 1 < n and src[i + 1] == 10
+			{
+				i += 2
+				continue
+			}
+			if i + 2 < n and src[i + 1] == 13 and src[i + 2] == 10
+			{
+				i += 3
+				continue
+			}
+		}
+		append(spliced, src[i])
+		i += 1
+	}
+	s = str(spliced)
+
+	// Phase 2: strip // and /* */ comments while preserving newlines and string/char literals
+	out = new([]byte)
+	i = 0
+	n = len(s)
+	for i < n
+	{
+		ch = int64(s[i])
+		if ch == 34 or ch == 39
+		{
+			quote = ch
+			append(out, s[i])
+			i += 1
+			for i < n
+			{
+				append(out, s[i])
+				if s[i] == 92 and i + 1 < n
+				{
+					i += 1
+					append(out, s[i])
+					i += 1
+					continue
+				}
+				if int64(s[i]) == quote
+				{
+					i += 1
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if ch == 47 and i + 1 < n and s[i + 1] == 47
+		{
+			for i < n and s[i] != 10
+			{
+				i += 1
+			}
+			continue
+		}
+		if ch == 47 and i + 1 < n and s[i + 1] == 42
+		{
+			i += 2
+			append(out, byte(32))
+			for i < n
+			{
+				if s[i] == 10
+				{
+					append(out, byte(10))
+					i += 1
+					continue
+				}
+				if s[i] == 42 and i + 1 < n and s[i + 1] == 47
+				{
+					i += 2
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		append(out, s[i])
+		i += 1
+	}
+	ret str(out)
+}
+
+fn splitLines(s:string) []string
+{
+	lines = new([]string)
+	start:int64 = 0
+	for i = 0; i < len(s); i += 1
+	{
+		if s[i] == 10
+		{
+			end = i
+			if end > start and s[end - 1] == 13
+			{
+				end -= 1
+			}
+			append(lines, strings.Substring(s, start, end - start))
+			start = i + 1
+		}
+	}
+	if start < len(s)
+	{
+		append(lines, strings.Substring(s, start, len(s) - start))
+	}
+	ret lines
+}
+
+fn trimLeftSpaces(s:string) string
+{
+	i:int64 = 0
+	for i < len(s) and (s[i] == 32 or s[i] == 9)
+	{
+		i += 1
+	}
+	ret strings.Substring(s, i, len(s) - i)
+}
+
+fn trimRightSpaces(s:string) string
+{
+	end = len(s)
+	for end > 0 and (s[end - 1] == 32 or s[end - 1] == 9)
+	{
+		end -= 1
+	}
+	ret strings.Substring(s, 0, end)
+}
+
+fn splitIdentWord(s:string) string, string
+{
+	s = trimLeftSpaces(s)
+	i:int64 = 0
+	for i < len(s) and isIdentChar(int64(s[i]))
+	{
+		i += 1
+	}
+	ret strings.Substring(s, 0, i), strings.Substring(s, i, len(s) - i)
+}
+
+fn isIdentStartChar(ch:int64) bool
+{
+	ret (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+}
+
+fn isIdentChar(ch:int64) bool
+{
+	ret isIdentStartChar(ch) or (ch >= 48 and ch <= 57)
+}
+
+fn escapeString(s:string) string
+{
+	out = ""
+	for i = 0; i < len(s); i += 1
+	{
+		ch = int64(s[i])
+		if ch == 92
+		{
+			out += "\\\\"
+		}
+		else if ch == 34
+		{
+			out += "\\\""
+		}
+		else
+		{
+			out += strings.Substring(s, i, 1)
+		}
+	}
+	ret out
+}
+
+// Run preprocesses a C source string and returns the expanded translation unit text.

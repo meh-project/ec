@@ -1,0 +1,567 @@
+@mod sema
+@inc ast
+@inc floatbits
+
+fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf:[]byte, offset:int64)
+{
+	if e == nil or t == nil
+	{
+		ret
+	}
+	if t.isArray()
+	{
+		if e.kind == ast.ExprStringLit and t.elem.isInt() and t.elem.size == 1
+		{
+			for i = 0; i < len(e.strVal) and i < t.arrayLen; i += 1
+			{
+				if offset + i < len(buf)
+				{
+					buf[offset + i] = e.strVal[i]
+				}
+			}
+			ret
+		}
+		if e.kind == ast.ExprInitList
+		{
+			for i = 0; i < len(e.args) and i < t.arrayLen; i += 1
+			{
+				c.encodeGlobalInit(g, t.elem, e.args[i], buf, offset + i * t.elem.size)
+			}
+			ret
+		}
+		c.diags.addError(e.span, "invalid array initialiser for global '" + g.name + "'")
+		ret
+	}
+	if t.isStruct()
+	{
+		if e.kind == ast.ExprInitList
+		{
+			for i = 0; i < len(e.args) and i < len(t.fields); i += 1
+			{
+				c.encodeGlobalInit(g, t.fields[i].type, e.args[i], buf, offset + t.fields[i].offset)
+			}
+			ret
+		}
+		c.diags.addError(e.span, "invalid struct initialiser for global '" + g.name + "'")
+		ret
+	}
+	c.checkExpr(e)
+	if t.isPtr()
+	{
+		inner = e
+		for inner != nil and (inner.kind == ast.ExprCast or (inner.kind == ast.ExprUnary and inner.op == ast.UnaryAddr and inner.left != nil and inner.left.kind == ast.ExprUnary and inner.left.op == ast.UnaryDeref))
+		{
+			if inner.kind == ast.ExprCast
+			{
+				inner = inner.left
+			}
+			else
+			{
+				inner = inner.left.left
+			}
+		}
+		if inner != nil and inner.kind == ast.ExprStringLit
+		{
+			rel = new ast.GlobalInitReloc(offset)
+			rel.isStr = true
+			rel.strVal = inner.strVal
+			append(g.initRelocs, rel)
+			ret
+		}
+		if inner != nil and inner.kind == ast.ExprIdent and (inner.isFuncRef or (inner.isGlobalRef and inner.type != nil and inner.type.isArray()))
+		{
+			rel = new ast.GlobalInitReloc(offset)
+			rel.isStr = false
+			rel.symName = inner.name
+			append(g.initRelocs, rel)
+			ret
+		}
+		if inner != nil and inner.kind == ast.ExprUnary and inner.op == ast.UnaryAddr and inner.left != nil and inner.left.kind == ast.ExprIdent and (inner.left.isGlobalRef or inner.left.isFuncRef)
+		{
+			rel = new ast.GlobalInitReloc(offset)
+			rel.isStr = false
+			rel.symName = inner.left.name
+			append(g.initRelocs, rel)
+			ret
+		}
+		if inner != nil and inner.kind == ast.ExprBinary and (inner.op == ast.BinAdd or inner.op == ast.BinSub) and inner.left != nil and inner.left.kind == ast.ExprIdent and inner.left.isGlobalRef and inner.left.type != nil and inner.left.type.isArray()
+		{
+			idxV, idxOk = c.evalConstInt(inner.right)
+			if idxOk
+			{
+				if inner.op == ast.BinSub
+				{
+					idxV = -idxV
+				}
+				rel = new ast.GlobalInitReloc(offset)
+				rel.isStr = false
+				rel.symName = inner.left.name
+				rel.addend = idxV * inner.left.type.elem.size
+				append(g.initRelocs, rel)
+				ret
+			}
+		}
+		iv, ok = c.evalConstInt(e)
+		if ok
+		{
+			uv = uint64(iv)
+			for b = 0; b < 8 and offset + b < len(buf); b += 1
+			{
+				buf[offset + b] = byte((uv >> uint64(b * 8)) & uint64(255))
+			}
+			ret
+		}
+		c.diags.addError(e.span, "non-constant pointer initialiser for global '" + g.name + "'")
+		ret
+	}
+	if t.isFloat()
+	{
+		fv, fok = c.evalConstFloat(e)
+		if fok
+		{
+			uv = float64ToF64Bits(fv)
+			if t.size == 4
+			{
+				// Truncate to f32 if needed (store low 4 bytes via helper)
+				uv = f64BitsToF32BitsSema(uv)
+			}
+			for b = 0; b < t.size and offset + b < len(buf); b += 1
+			{
+				buf[offset + b] = byte((uv >> uint64(b * 8)) & uint64(255))
+			}
+			ret
+		}
+		c.diags.addError(e.span, "non-constant floating-point element in global initialiser for '" + g.name + "'")
+		ret
+	}
+	iv, ok = c.evalConstInt(e)
+	if ok
+	{
+		uv = uint64(iv)
+		if t.isBool() and iv != 0
+		{
+			uv = 1
+		}
+		for b = 0; b < t.size and offset + b < len(buf); b += 1
+		{
+			buf[offset + b] = byte((uv >> uint64(b * 8)) & uint64(255))
+		}
+		ret
+	}
+	c.diags.addError(e.span, "non-constant element in global initialiser for '" + g.name + "'")
+}
+
+fn evalConstFloatImpl(c:checker, e:ast.Expr) float64, bool
+{
+	if e == nil
+	{
+		ret 0.0, false
+	}
+	if e.kind == ast.ExprFloatLit
+	{
+		ret f64BitsToFloat64(e.intVal), true
+	}
+	if e.kind == ast.ExprIntLit
+	{
+		if e.isUnsigned
+		{
+			ret float64(e.intVal), true
+		}
+		ret float64(int64(e.intVal)), true
+	}
+	if e.kind == ast.ExprTernary
+	{
+		cv, cok = c.evalConstInt(e.cond)
+		if !cok
+		{
+			ret 0.0, false
+		}
+		if cv != 0
+		{
+			ret c.evalConstFloat(e.left)
+		}
+		ret c.evalConstFloat(e.right)
+	}
+	if e.kind == ast.ExprCast
+	{
+		ret c.evalConstFloat(e.left)
+	}
+	if e.kind == ast.ExprUnary
+	{
+		v, ok = c.evalConstFloat(e.left)
+		if !ok
+		{
+			ret 0.0, false
+		}
+		if e.op == ast.UnaryPos
+		{
+			ret v, true
+		}
+		if e.op == ast.UnaryNeg
+		{
+			ret -v, true
+		}
+		ret 0.0, false
+	}
+	if e.kind == ast.ExprBinary
+	{
+		l, lok = c.evalConstFloat(e.left)
+		r, rok = c.evalConstFloat(e.right)
+		if !lok or !rok
+		{
+			ret 0.0, false
+		}
+		if e.op == ast.BinAdd
+		{
+			ret l + r, true
+		}
+		if e.op == ast.BinSub
+		{
+			ret l - r, true
+		}
+		if e.op == ast.BinMul
+		{
+			ret l * r, true
+		}
+		if e.op == ast.BinDiv and r != 0.0
+		{
+			ret l / r, true
+		}
+		ret 0.0, false
+	}
+	iv, iok = c.evalConstInt(e)
+	if iok
+	{
+		ret float64(iv), true
+	}
+	ret 0.0, false
+}
+
+fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
+{
+	if e == nil
+	{
+		ret 0, false
+	}
+	if e.kind == ast.ExprIntLit
+	{
+		ret int64(e.intVal), true
+	}
+	if e.kind == ast.ExprIdent
+	{
+		if e.isEnumConst
+		{
+			ret int64(e.intVal), true
+		}
+		sym, found = c.lookupVar(e.name)
+		if found and sym.hasConstVal
+		{
+			ret sym.constVal, true
+		}
+		g, isGlob = c.globals[e.name]
+		if isGlob and g.isConstexpr and g.hasInit
+		{
+			ret int64(g.initIntVal), true
+		}
+		ret 0, false
+	}
+	if e.kind == ast.ExprGeneric
+	{
+		ret c.evalConstInt(e.left)
+	}
+	if e.kind == ast.ExprTernary
+	{
+		cv, cok = c.evalConstInt(e.cond)
+		if !cok
+		{
+			ret 0, false
+		}
+		if cv != 0
+		{
+			ret c.evalConstInt(e.left)
+		}
+		ret c.evalConstInt(e.right)
+	}
+	if e.kind == ast.ExprCast
+	{
+		ret c.evalConstInt(e.left)
+	}
+	if e.kind == ast.ExprUnary
+	{
+		v, ok = c.evalConstInt(e.left)
+		if !ok
+		{
+			ret 0, false
+		}
+		if e.op == ast.UnaryPos
+		{
+			ret v, true
+		}
+		if e.op == ast.UnaryNeg
+		{
+			ret -v, true
+		}
+		if e.op == ast.UnaryBitNot
+		{
+			ret -1 ^ v, true
+		}
+		if e.op == ast.UnaryNot
+		{
+			if v == 0
+			{
+				ret 1, true
+			}
+			ret 0, true
+		}
+	}
+	if e.kind == ast.ExprBinary
+	{
+		if e.op == ast.BinLogAnd
+		{
+			l, lok = c.evalConstInt(e.left)
+			if !lok { ret 0, false }
+			if l == 0 { ret 0, true }
+			r, rok = c.evalConstInt(e.right)
+			if !rok { ret 0, false }
+			if r != 0 { ret 1, true }
+			ret 0, true
+		}
+		if e.op == ast.BinLogOr
+		{
+			l, lok = c.evalConstInt(e.left)
+			if !lok { ret 0, false }
+			if l != 0 { ret 1, true }
+			r, rok = c.evalConstInt(e.right)
+			if !rok { ret 0, false }
+			if r != 0 { ret 1, true }
+			ret 0, true
+		}
+		l, lok = c.evalConstInt(e.left)
+		r, rok = c.evalConstInt(e.right)
+		if !lok or !rok
+		{
+			ret 0, false
+		}
+		if e.op == ast.BinAdd { ret l + r, true }
+		if e.op == ast.BinSub { ret l - r, true }
+		if e.op == ast.BinMul { ret l * r, true }
+		if e.op == ast.BinDiv and r != 0
+		{
+			if l == -9223372036854775807 - 1 and r == -1 { ret l, true }
+			ret l / r, true
+		}
+		if e.op == ast.BinMod and r != 0
+		{
+			if l == -9223372036854775807 - 1 and r == -1 { ret 0, true }
+			ret l % r, true
+		}
+		if e.op == ast.BinShl { ret l << r, true }
+		if e.op == ast.BinShr { ret l >> r, true }
+		if e.op == ast.BinBitOr { ret l | r, true }
+		if e.op == ast.BinBitAnd { ret l & r, true }
+		if e.op == ast.BinBitXor { ret l ^ r, true }
+		if e.op == ast.BinEq { if l == r { ret 1, true } ret 0, true }
+		if e.op == ast.BinNe { if l != r { ret 1, true } ret 0, true }
+		if e.op == ast.BinLt { if l < r { ret 1, true } ret 0, true }
+		if e.op == ast.BinLe { if l <= r { ret 1, true } ret 0, true }
+		if e.op == ast.BinGt { if l > r { ret 1, true } ret 0, true }
+		if e.op == ast.BinGe { if l >= r { ret 1, true } ret 0, true }
+	}
+	ret 0, false
+}
+
+fn decayArray(t:ast.Type) ast.Type
+{
+	if t != nil and t.isArray()
+	{
+		ret ast.PtrType(t.elem)
+	}
+	ret t
+}
+
+fn isAssignable(dst:ast.Type, src:ast.Type) bool
+{
+	if dst == nil or src == nil
+	{
+		ret false
+	}
+	srcD = decayArray(src)
+	if dst.isBool() and srcD.isScalar()
+	{
+		ret true
+	}
+	if dst.isArithmetic() and srcD.isArithmetic()
+	{
+		ret true
+	}
+	if dst.isNullptr() and srcD.isNullptr()
+	{
+		ret true
+	}
+	if dst.isPtr() and srcD.isNullptr()
+	{
+		ret true
+	}
+	if dst.isPtr() and srcD.kind == ast.TypeFunc
+	{
+		ret dst.elem.kind == ast.TypeFunc or dst.elem.isVoid()
+	}
+	if dst.isPtr() and srcD.isPtr()
+	{
+		if dst.elem.isVoid() or srcD.elem.isVoid()
+		{
+			ret true
+		}
+		if dst.elem.kind == ast.TypeFunc and srcD.elem.kind == ast.TypeFunc
+		{
+			ret true
+		}
+		ret ast.SameType(dst, srcD)
+	}
+	if dst.isPtr() and srcD.isInt()
+	{
+		ret true
+	}
+	if dst.isStruct() and srcD.isStruct()
+	{
+		ret ast.SameType(dst, srcD)
+	}
+	ret false
+}
+
+fn isIntOnlyBinOp(op:int64) bool
+{
+	ret op == ast.BinMod or op == ast.BinShl or op == ast.BinShr or op == ast.BinBitAnd or op == ast.BinBitOr or op == ast.BinBitXor
+}
+
+fn f64BitsToFloat64(bits:uint64) float64
+{
+	sign = (bits >> uint64(63)) != uint64(0)
+	exp = int64((bits >> uint64(52)) & uint64(0x7ff))
+	frac = bits & uint64(0xfffffffffffff)
+	if exp == 0 and frac == uint64(0)
+	{
+		if sign
+		{
+			ret -0.0
+		}
+		ret 0.0
+	}
+	if exp == 0x7ff
+	{
+		if frac != uint64(0)
+		{
+			z:float64 = 0.0
+			ret z / z
+		}
+		inf:float64 = 1.0 / 0.0
+		if sign
+		{
+			ret -inf
+		}
+		ret inf
+	}
+	val:float64 = 0.0
+	e:int64 = 0
+	if exp == 0
+	{
+		// IEEE-754 subnormal double: value = (frac / 2^52) * 2^-1022
+		val = float64(frac) / 4503599627370496.0
+		e = -1022
+	}
+	else
+	{
+		val = 1.0 + float64(frac) / 4503599627370496.0
+		e = exp - 1023
+	}
+	for e > 0
+	{
+		val = val * 2.0
+		e -= 1
+	}
+	for e < 0
+	{
+		val = val * 0.5
+		e += 1
+	}
+	if sign
+	{
+		val = -val
+	}
+	ret val
+}
+
+fn float64ToF64Bits(v:float64) uint64
+{
+	bits, err = floatbits.Decimal64(v.str())
+	if err != nil
+	{
+		ret 0
+	}
+	ret bits
+}
+
+fn f64BitsToF32BitsSema(bits:uint64) uint64
+{
+	sign = (bits >> uint64(63)) << uint64(31)
+	exp = int64((bits >> uint64(52)) & uint64(0x7ff))
+	frac = bits & uint64(0xfffffffffffff)
+	if exp == 0x7ff
+	{
+		if frac != uint64(0)
+		{
+			ret sign | uint64(0x7fc00000) | (frac >> uint64(29))
+		}
+		ret sign | uint64(0x7f800000)
+	}
+	if exp == 0
+	{
+		ret sign
+	}
+	unbiased = exp - 1023
+	if unbiased > 127
+	{
+		ret sign | uint64(0x7f800000)
+	}
+	if unbiased < -149
+	{
+		ret sign
+	}
+	if unbiased < -126
+	{
+		// Subnormal float32
+		sig = uint64(0x10000000000000) | frac
+		shift = uint64(-126 - unbiased + 29)
+		if shift >= uint64(54)
+		{
+			ret sign
+		}
+		m32 = sig >> shift
+		rem = sig & ((uint64(1) << shift) - uint64(1))
+		half = uint64(1) << (shift - uint64(1))
+		if rem > half or (rem == half and (m32 & uint64(1)) != uint64(0))
+		{
+			m32 += uint64(1)
+		}
+		ret sign | m32
+	}
+	e32 = uint64(unbiased + 127)
+	m32 = frac >> uint64(29)
+	rem = frac & uint64(0x1fffffff)
+	half = uint64(0x10000000)
+	if rem > half or (rem == half and (m32 & uint64(1)) != uint64(0))
+	{
+		m32 += uint64(1)
+		if m32 >= uint64(0x800000)
+		{
+			m32 = uint64(0)
+			e32 += uint64(1)
+			if e32 >= uint64(0xff)
+			{
+				ret sign | uint64(0x7f800000)
+			}
+		}
+	}
+	ret sign | (e32 << uint64(23)) | m32
+}
+

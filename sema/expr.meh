@@ -1,0 +1,428 @@
+@mod sema
+@inc ast
+
+fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
+{
+	if e == nil
+	{
+		ret ast.IntType(false)
+	}
+	if e.kind == ast.ExprIntLit
+	{
+		if e.op == -1 and e.left != nil
+		{
+			if e.left.kind == ast.ExprStringLit
+			{
+				e.intVal = uint64(len(e.left.strVal) + 1)
+			}
+			else
+			{
+				subT = c.checkExpr(e.left)
+				e.intVal = uint64(subT.size)
+			}
+			e.op = 0
+			e.left = nil
+		}
+		else if e.op == -2 and e.left != nil
+		{
+			subT = c.checkExpr(e.left)
+			e.intVal = uint64(subT.align)
+			e.op = 0
+			e.left = nil
+		}
+		if e.isBoolLit
+		{
+			e.type = ast.BoolType()
+			ret e.type
+		}
+		if e.isNullptrLit
+		{
+			e.type = ast.NullptrType()
+			ret e.type
+		}
+		if e.isLong or (!e.isUnsigned and e.intVal > 2147483647) or (e.isUnsigned and e.intVal > uint64(4294967295))
+		{
+			e.type = ast.LongType(e.isUnsigned)
+		}
+		else
+		{
+			e.type = ast.IntType(e.isUnsigned)
+		}
+		ret e.type
+	}
+	if e.kind == ast.ExprGeneric
+	{
+		ctrlT = decayArray(c.checkExpr(e.cond))
+		selected:ast.Expr = nil
+		for i = 0; i < len(e.genericTypes); i += 1
+		{
+			gt = c.resolveType(e.genericTypes[i])
+			if ast.SameType(ctrlT, gt)
+			{
+				selected = e.genericExprs[i]
+				break
+			}
+		}
+		if selected == nil
+		{
+			selected = e.genericDefault
+		}
+		if selected == nil
+		{
+			c.diags.addError(e.span, "no matching association in _Generic for type '" + ctrlT.format() + "'")
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		e.left = selected
+		e.type = c.checkExpr(selected)
+		ret e.type
+	}
+	if e.kind == ast.ExprInitList
+	{
+		for elem = e.args
+		{
+			c.checkExpr(elem)
+		}
+		e.type = ast.IntType(false)
+		ret e.type
+	}
+	if e.kind == ast.ExprFloatLit
+	{
+		if e.isFloat32
+		{
+			e.type = ast.FloatType()
+		}
+		else
+		{
+			e.type = ast.DoubleType()
+		}
+		ret e.type
+	}
+	if e.kind == ast.ExprStringLit
+	{
+		e.type = ast.PtrType(ast.CharType(false))
+		ret e.type
+	}
+	if e.kind == ast.ExprIdent
+	{
+		sym, found = c.lookupVar(e.name)
+		if found
+		{
+			if len(sym.staticGlobalName) > 0
+			{
+				e.isGlobalRef = true
+				e.name = sym.staticGlobalName
+				e.localIndex = -1
+				e.type = sym.type
+				ret e.type
+			}
+			e.localIndex = sym.localIndex
+			e.type = sym.type
+			ret e.type
+		}
+		ev, isEnum = c.enumConsts[e.name]
+		if isEnum
+		{
+			e.isEnumConst = true
+			e.intVal = uint64(ev)
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		g, isGlob = c.globals[e.name]
+		if isGlob
+		{
+			e.isGlobalRef = true
+			e.type = g.type
+			ret e.type
+		}
+		fnDecl, isFn = c.functions[e.name]
+		if isFn
+		{
+			e.isFuncRef = true
+			pTypes = new([]ast.Type)
+			for p = fnDecl.params
+			{
+				append(pTypes, p.type)
+			}
+			e.type = ast.FuncType(fnDecl.retType, pTypes, fnDecl.isVariadic)
+			ret e.type
+		}
+		c.diags.addError(e.span, "undeclared identifier '" + e.name + "'")
+		e.type = ast.IntType(false)
+		ret e.type
+	}
+	if e.kind == ast.ExprMember
+	{
+		baseT = c.checkExpr(e.left)
+		st = baseT
+		if e.isArrow
+		{
+			if !baseT.isPtr() or !baseT.elem.isStruct()
+			{
+				c.diags.addError(e.span, "operator '->' requires pointer to struct or union")
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			st = baseT.elem
+		}
+		else
+		{
+			if !baseT.isStruct()
+			{
+				c.diags.addError(e.span, "operator '.' requires struct or union")
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+		}
+		fld, found = st.findField(e.fieldName)
+		if !found
+		{
+			c.diags.addError(e.span, "no member named '" + e.fieldName + "' in " + st.format())
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		e.fieldOffset = fld.offset
+		e.type = fld.type
+		ret e.type
+	}
+	if e.kind == ast.ExprCast
+	{
+		e.type = c.resolveType(e.type)
+		c.checkExpr(e.left)
+		ret e.type
+	}
+	if e.kind == ast.ExprUnary
+	{
+		t = c.checkExpr(e.left)
+		if e.op == ast.UnaryDeref
+		{
+			if t.isArray()
+			{
+				e.type = t.elem
+				ret e.type
+			}
+			if !t.isPtr() or t.elem.isVoid()
+			{
+				c.diags.addError(e.span, "cannot dereference type '" + t.format() + "'")
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			e.type = t.elem
+			ret e.type
+		}
+		if e.op == ast.UnaryAddr
+		{
+			if !c.isLValue(e.left) and !t.isArray() and !(e.left.kind == ast.ExprIdent and e.left.isFuncRef)
+			{
+				c.diags.addError(e.span, "cannot take address of non-lvalue")
+			}
+			e.type = ast.PtrType(t)
+			ret e.type
+		}
+		if e.op == ast.UnaryNot
+		{
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		if e.op == ast.UnaryPreInc or e.op == ast.UnaryPreDec or e.op == ast.UnaryPostInc or e.op == ast.UnaryPostDec
+		{
+			if !c.isLValue(e.left)
+			{
+				c.diags.addError(e.span, "increment/decrement requires an lvalue")
+			}
+			e.type = t
+			ret e.type
+		}
+		if t.isInt() and t.size < 4
+		{
+			e.type = ast.IntType(false)
+		}
+		else
+		{
+			e.type = t
+		}
+		ret e.type
+	}
+	if e.kind == ast.ExprAssign
+	{
+		lt = c.checkExpr(e.left)
+		rt = c.checkExpr(e.right)
+		if !c.isLValue(e.left)
+		{
+			c.diags.addError(e.span, "left side of assignment must be an lvalue")
+		}
+		if e.op != 0
+		{
+			if isIntOnlyBinOp(e.op)
+			{
+				if !lt.isInt() or !rt.isInt()
+				{
+					c.diags.addError(e.span, "invalid operand types for compound assignment")
+				}
+			}
+			else if lt.isStruct() or rt.isStruct()
+			{
+				c.diags.addError(e.span, "invalid operand types for compound assignment")
+			}
+		}
+		else if !isAssignable(lt, rt)
+		{
+			c.diags.addError(e.span, "incompatible types in assignment")
+		}
+		e.type = lt
+		ret lt
+	}
+	if e.kind == ast.ExprTernary
+	{
+		ct = c.checkExpr(e.cond)
+		if !ct.isScalar()
+		{
+			c.diags.addError(e.cond.span, "ternary condition must have scalar type")
+		}
+		lt = c.checkExpr(e.left)
+		rt = c.checkExpr(e.right)
+		if lt.isArithmetic() and rt.isArithmetic()
+		{
+			e.type = ast.CommonArithType(lt, rt)
+		}
+		else if lt.isInt() and rt.isPtr()
+		{
+			e.type = rt
+		}
+		else
+		{
+			e.type = decayArray(lt)
+		}
+		ret e.type
+	}
+	if e.kind == ast.ExprCall
+	{
+		calleeT = c.checkExpr(e.left)
+		fnT:ast.Type = nil
+		if calleeT.kind == ast.TypeFunc
+		{
+			fnT = calleeT
+		}
+		else if calleeT.isPtr() and calleeT.elem != nil and calleeT.elem.kind == ast.TypeFunc
+		{
+			fnT = calleeT.elem
+		}
+		if fnT == nil
+		{
+			c.diags.addError(e.span, "called object is not a function or function pointer")
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		for arg = e.args
+		{
+			c.checkExpr(arg)
+		}
+		e.fixedArgCount = len(fnT.params)
+		e.isVariadicCall = fnT.isVariadic
+		if fnT.isVariadic
+		{
+			if len(e.args) < len(fnT.params)
+			{
+				c.diags.addError(e.span, "too few arguments in function call")
+			}
+		}
+		else if len(e.args) != len(fnT.params)
+		{
+			c.diags.addError(e.span, "argument count mismatch in function call")
+		}
+		checkCount = len(fnT.params)
+		if len(e.args) < checkCount
+		{
+			checkCount = len(e.args)
+		}
+		for i = 0; i < checkCount; i += 1
+		{
+			if !isAssignable(fnT.params[i], e.args[i].type)
+			{
+				c.diags.addError(e.args[i].span, "incompatible argument type in function call")
+			}
+		}
+		e.type = fnT.retType
+		ret e.type
+	}
+	if e.kind == ast.ExprBinary
+	{
+		if e.op == ast.BinComma
+		{
+			c.checkExpr(e.left)
+			rt = c.checkExpr(e.right)
+			e.type = rt
+			ret rt
+		}
+		lt = decayArray(c.checkExpr(e.left))
+		rt = decayArray(c.checkExpr(e.right))
+		if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
+		{
+			if !lt.isScalar() or !rt.isScalar()
+			{
+				c.diags.addError(e.span, "invalid operand types for comparison or logical operator")
+			}
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		if e.op == ast.BinAdd
+		{
+			if lt.isPtr() and rt.isInt()
+			{
+				e.type = lt
+				ret lt
+			}
+			if lt.isInt() and rt.isPtr()
+			{
+				e.type = rt
+				ret rt
+			}
+		}
+		if e.op == ast.BinSub
+		{
+			if lt.isPtr() and rt.isInt()
+			{
+				e.type = lt
+				ret lt
+			}
+			if lt.isPtr() and rt.isPtr()
+			{
+				e.type = ast.LongType(false)
+				ret e.type
+			}
+		}
+		if isIntOnlyBinOp(e.op)
+		{
+			if !lt.isInt() or !rt.isInt()
+			{
+				c.diags.addError(e.span, "integer operands required for binary operator")
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			if e.op == ast.BinShl or e.op == ast.BinShr
+			{
+				if lt.size < 4
+				{
+					e.type = ast.IntType(false)
+				}
+				else
+				{
+					e.type = lt
+				}
+				ret e.type
+			}
+			e.type = ast.CommonArithType(lt, rt)
+			ret e.type
+		}
+		if lt.isArithmetic() and rt.isArithmetic()
+		{
+			e.type = ast.CommonArithType(lt, rt)
+			ret e.type
+		}
+		c.diags.addError(e.span, "invalid operand types for binary operator")
+		e.type = ast.IntType(false)
+		ret e.type
+	}
+	e.type = ast.IntType(false)
+	ret e.type
+}

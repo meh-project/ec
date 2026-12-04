@@ -1,0 +1,424 @@
+@mod parser
+@inc ast
+@inc lexer
+
+fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
+{
+	p.advance()
+	tag = ""
+	if p.peek().kind == lexer.TokIdent
+	{
+		tag = p.advance().text
+	}
+	varName = tag
+	if len(varName) == 0
+	{
+		p.anonCount += 1
+		varName = "__anon_" + p.anonCount.str()
+	}
+	prefix = "struct:"
+	if isUnion
+	{
+		prefix = "union:"
+	}
+	key = prefix + varName
+	isDef = p.peek().kind == lexer.TokLBrace
+	t:ast.Type = nil
+	exists = false
+	if isDef
+	{
+		t, exists = p.lookupTagCurrent(key)
+	}
+	else
+	{
+		t, exists = p.lookupTag(key)
+	}
+	if !exists
+	{
+		t = ast.StructType(varName, isUnion)
+		if len(tag) > 0
+		{
+			p.defineTag(key, t)
+		}
+	}
+	if !p.eat(lexer.TokLBrace)
+	{
+		ret t
+	}
+	t.fields = new([]ast.Field)
+	for p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
+	{
+		if p.eat(lexer.TokSemi)
+		{
+			continue
+		}
+		startPos = p.pos
+		fBase, _, _, _ = p.parseDeclSpecs()
+		for
+		{
+			fType, fName = p.parseDeclarator(fBase)
+			if p.eat(lexer.TokColon)
+			{
+				p.evalConstIntExpr(p.parseTernary())
+			}
+			append(t.fields, new ast.Field(fName, fType))
+			if !p.eat(lexer.TokComma)
+			{
+				break
+			}
+		}
+		p.expect(lexer.TokSemi, "';'")
+		if p.pos == startPos
+		{
+			p.diags.addError(p.peek().span, "unexpected token '" + p.peek().text + "' in struct/union declaration")
+			p.advance()
+		}
+	}
+	p.expect(lexer.TokRBrace, "'}'")
+	ast.LayoutStruct(t)
+	ret t
+}
+
+fn parseEnumImpl(p:parser) ast.Type
+{
+	p.advance()
+	if p.peek().kind == lexer.TokIdent
+	{
+		p.advance()
+	}
+	if p.eat(lexer.TokLBrace)
+	{
+		nextVal:int64 = 0
+		for p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
+		{
+			nameTok = p.expect(lexer.TokIdent, "enumerator name")
+			if p.eat(lexer.TokAssign)
+			{
+				nextVal = p.evalConstIntExpr(p.parseTernary())
+			}
+			if nameTok.kind == lexer.TokIdent
+			{
+				p.enumConsts[nameTok.text] = nextVal
+			}
+			nextVal += 1
+			if !p.eat(lexer.TokComma)
+			{
+				break
+			}
+		}
+		p.expect(lexer.TokRBrace, "'}'")
+	}
+	ret ast.IntType(false)
+}
+
+fn parseDeclSpecsImpl(p:parser) ast.Type, bool, bool, bool
+{
+	isExtern = false
+	isStatic = false
+	isTypedef = false
+	isConst = false
+	isAtomic = false
+	hasSigned = false
+	hasUnsigned = false
+	hasVoid = false
+	hasBool = false
+	hasChar = false
+	hasShort = false
+	hasInt = false
+	hasFloat = false
+	hasDouble = false
+	hasBitInt = false
+	bitIntWidth:int64 = 0
+	longCount:int64 = 0
+	anySpec = false
+	explicitType:ast.Type = nil
+	p.lastIsAuto = false
+	p.lastIsConstexpr = false
+	p.lastIsThreadLocal = false
+	p.lastIsInline = false
+	p.lastExplicitAlign = 0
+
+	for
+	{
+		p.skipAttributes()
+		tok = p.peek()
+		k = tok.kind
+		if k == lexer.TokExtern
+		{
+			isExtern = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokStatic
+		{
+			isStatic = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokTypedef
+		{
+			isTypedef = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokConst
+		{
+			isConst = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokVolatile
+		{
+			if tok.text == "inline"
+			{
+				p.lastIsInline = true
+				isStatic = true
+			}
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokAuto
+		{
+			p.lastIsAuto = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokConstexpr
+		{
+			p.lastIsConstexpr = true
+			isConst = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokThreadLocal
+		{
+			p.lastIsThreadLocal = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokAtomic
+		{
+			isAtomic = true
+			anySpec = true
+			p.advance()
+			if p.peek().kind == lexer.TokLParen
+			{
+				p.advance()
+				explicitType = p.parseTypeName()
+				p.expect(lexer.TokRParen, "')'")
+			}
+		}
+		else if k == lexer.TokAlignas
+		{
+			anySpec = true
+			p.advance()
+			p.expect(lexer.TokLParen, "'('")
+			if p.isTypeStart(p.peek())
+			{
+				at = p.parseTypeName()
+				p.lastExplicitAlign = at.align
+			}
+			else
+			{
+				ae = p.parseExpr()
+				p.lastExplicitAlign = p.evalConstIntExpr(ae)
+			}
+			p.expect(lexer.TokRParen, "')'")
+		}
+		else if k == lexer.TokTypeof
+		{
+			unqual = tok.text == "typeof_unqual"
+			anySpec = true
+			p.advance()
+			p.expect(lexer.TokLParen, "'('")
+			if p.isTypeStart(p.peek())
+			{
+				explicitType = p.parseTypeName()
+			}
+			else
+			{
+				te = p.parseExpr()
+				explicitType = ast.TypeofExprType(te, unqual)
+			}
+			p.expect(lexer.TokRParen, "')'")
+		}
+		else if k == lexer.TokBitInt
+		{
+			anySpec = true
+			p.advance()
+			p.expect(lexer.TokLParen, "'('")
+			bwExpr = p.parseExpr()
+			bitIntWidth = p.evalConstIntExpr(bwExpr)
+			p.expect(lexer.TokRParen, "')'")
+			hasBitInt = true
+		}
+		else if k == lexer.TokBool
+		{
+			hasBool = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokSigned
+		{
+			hasSigned = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokUnsigned
+		{
+			hasUnsigned = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokVoid
+		{
+			hasVoid = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokChar
+		{
+			hasChar = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokShort
+		{
+			hasShort = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokIntKw
+		{
+			hasInt = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokLong
+		{
+			longCount += 1
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokFloat
+		{
+			hasFloat = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokDouble
+		{
+			hasDouble = true
+			anySpec = true
+			p.advance()
+		}
+		else if k == lexer.TokStruct or k == lexer.TokUnion
+		{
+			explicitType = p.parseStructOrUnion(k == lexer.TokUnion)
+			anySpec = true
+		}
+		else if k == lexer.TokEnum
+		{
+			explicitType = p.parseEnum()
+			anySpec = true
+		}
+		else if k == lexer.TokIdent and explicitType == nil and !hasVoid and !hasBool and !hasChar and !hasShort and !hasInt and !hasFloat and !hasDouble and !hasBitInt and longCount == 0 and !hasSigned and !hasUnsigned
+		{
+			td, isTd = p.typedefs[tok.text]
+			if isTd
+			{
+				explicitType = td
+				anySpec = true
+				p.advance()
+			}
+			else
+			{
+				break
+			}
+		}
+		else
+		{
+			break
+		}
+	}
+
+	if !anySpec
+	{
+		p.diags.addError(p.peek().span, "expected type specifier")
+		ret ast.IntType(false), false, false, false
+	}
+	if hasSigned and hasUnsigned
+	{
+		p.diags.addError(p.peek().span, "cannot combine signed and unsigned")
+	}
+	t:ast.Type = explicitType
+	if t == nil
+	{
+		if hasVoid
+		{
+			t = ast.VoidType()
+		}
+		else if hasBool
+		{
+			t = ast.BoolType()
+		}
+		else if hasBitInt
+		{
+			t = ast.BitIntType(bitIntWidth, hasUnsigned)
+		}
+		else if hasFloat
+		{
+			t = ast.FloatType()
+		}
+		else if hasDouble
+		{
+			t = ast.DoubleType()
+		}
+		else if hasChar
+		{
+			t = ast.CharType(hasUnsigned)
+		}
+		else if hasShort
+		{
+			t = ast.ShortType(hasUnsigned)
+		}
+		else if longCount > 0
+		{
+			t = ast.LongType(hasUnsigned)
+		}
+		else if hasInt or hasSigned or hasUnsigned
+		{
+			t = ast.IntType(hasUnsigned)
+		}
+		else
+		{
+			t = ast.IntType(false)
+		}
+		if isConst
+		{
+			t.isConst = true
+		}
+		if isAtomic
+		{
+			t.isAtomic = true
+		}
+	}
+	else if (isConst or isAtomic) and (!t.isStruct() or len(t.fields) > 0)
+	{
+		t = t.clone()
+		if isConst
+		{
+			t.isConst = true
+		}
+		if isAtomic
+		{
+			t.isAtomic = true
+		}
+	}
+	if p.lastIsInline and !isExtern
+	{
+		isStatic = true
+	}
+	ret t, isExtern, isStatic, isTypedef
+}
+
