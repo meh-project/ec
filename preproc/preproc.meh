@@ -32,6 +32,7 @@ class macro
 	name:string
 	isFunc:bool
 	isVariadic:bool
+	variadicName:string
 	params:[]string
 	body:string
 
@@ -478,6 +479,44 @@ class engine
 			}
 			ret
 		}
+		if name == "elifdef" or name == "elifndef"
+		{
+			if stack.empty()
+			{
+				self.diags.addError(sp, "#" + name + " without matching #if")
+				ret
+			}
+			top = stack.top()
+			if top.seenElse
+			{
+				self.diags.addError(sp, "#" + name + " after #else")
+				ret
+			}
+			if top.parentActive and !top.branchTaken
+			{
+				ident, _ = splitIdentWord(tail)
+				_, exists = self.macros[ident]
+				cond = exists
+				if name == "elifndef"
+				{
+					cond = !exists
+				}
+				if cond
+				{
+					top.active = true
+					top.branchTaken = true
+				}
+				else
+				{
+					top.active = false
+				}
+			}
+			else
+			{
+				top.active = false
+			}
+			ret
+		}
 		if name == "else"
 		{
 			if stack.empty()
@@ -572,7 +611,7 @@ class engine
 	fn handleEmbed(currentFile:string, sp:diag.Span, tail:string)
 	{
 		expanded = strings.Trim(self.expandLine(tail, new(map[string]bool)))
-		if len(expanded) < 3
+		if len(expanded) < 3 or (expanded[0] != 60 and expanded[0] != 34)
 		{
 			self.diags.addError(sp, "expected \"file\" or <file> after #embed")
 			ret
@@ -660,7 +699,7 @@ class engine
 					else if strings.HasSuffix(pt, "...")
 					{
 						m.isVariadic = true
-						append(m.params, strings.Trim(strings.Substring(pt, 0, len(pt) - 3)))
+						m.variadicName = strings.Trim(strings.Substring(pt, 0, len(pt) - 3))
 					}
 					else if len(pt) > 0
 					{
@@ -973,8 +1012,13 @@ class engine
 				append(vaParts, strings.Trim(rawArgs[k]))
 			}
 			vaRaw = strings.Join(vaParts, ", ")
-			rawMap["__VA_ARGS__"] = vaRaw
-			expMap["__VA_ARGS__"] = self.expandLine(vaRaw, hide)
+			vaKey = "__VA_ARGS__"
+			if len(m.variadicName) > 0
+			{
+				vaKey = m.variadicName
+			}
+			rawMap[vaKey] = vaRaw
+			expMap[vaKey] = self.expandLine(vaRaw, hide)
 		}
 
 		// Single pass over macro body handling #param and ## pasting

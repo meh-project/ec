@@ -10,6 +10,7 @@ class varSymbol
 	localIndex:int64
 	hasConstVal:bool
 	constVal:int64
+	staticGlobalName:string
 
 	fn init(name:string, type:ast.Type, localIndex:int64)
 	{
@@ -32,11 +33,13 @@ class scope
 class checker
 {
 	diags:diag.List
+	unit:ast.TranslationUnit
 	functions:map[string]ast.FunctionDecl
 	globals:map[string]ast.GlobalDecl
 	enumConsts:map[string]int64
 	scopes:[]scope
 	currentFn:ast.FunctionDecl
+	staticLocalCount:int64
 	breakDepth:int64
 	continueDepth:int64
 	switchDepth:int64
@@ -115,6 +118,12 @@ class checker
 			{
 				ret ast.IntType(false)
 			}
+			if t.typeofUnqual and (rt.isConst or rt.isAtomic)
+			{
+				rt = rt.clone()
+				rt.isConst = false
+				rt.isAtomic = false
+			}
 			ret rt
 		}
 		if t.isPtr()
@@ -125,6 +134,18 @@ class checker
 		if t.isArray()
 		{
 			t.elem = self.resolveType(t.elem)
+			if t.dimExpr != nil
+			{
+				self.checkExpr(t.dimExpr)
+				dv, ok = self.evalConstInt(t.dimExpr)
+				if !ok or dv < 0
+				{
+					self.diags.addError(t.dimExpr.span, "invalid array dimension")
+					dv = 0
+				}
+				t.arrayLen = dv
+				t.dimExpr = nil
+			}
 			t.size = t.elem.size * t.arrayLen
 			t.align = t.elem.align
 			ret t
@@ -303,8 +324,97 @@ class checker
 		self.diags.addError(e.span, "non-constant element in global initialiser for '" + g.name + "'")
 	}
 
+	fn checkGlobalDecl(g:ast.GlobalDecl)
+	{
+		g.type = self.resolveType(g.type)
+		if g.isAuto
+		{
+			if !g.hasInit or g.initExpr == nil
+			{
+				self.diags.addError(g.span, "auto global '" + g.name + "' requires an initialiser")
+			}
+			else
+			{
+				g.type = decayArray(self.checkExpr(g.initExpr))
+			}
+		}
+		if g.explicitAlign > 0 and g.explicitAlign > g.type.align
+		{
+			g.type = g.type.clone()
+			g.type.align = g.explicitAlign
+		}
+		if g.hasInit and g.initExpr != nil
+		{
+			if g.initExpr.kind == ast.ExprInitList or (g.type.isArray() and g.initExpr.kind == ast.ExprStringLit) or g.type.isStruct()
+			{
+				if g.type.isArray() and g.type.arrayLen == 0
+				{
+					if g.initExpr.kind == ast.ExprStringLit
+					{
+						g.type.arrayLen = len(g.initExpr.strVal) + 1
+					}
+					else
+					{
+						g.type.arrayLen = len(g.initExpr.args)
+					}
+					g.type.size = g.type.elem.size * g.type.arrayLen
+				}
+				buf = bytes(g.type.size)
+				self.encodeGlobalInit(g, g.type, g.initExpr, buf, 0)
+				g.initBytes = buf
+				g.hasInitBytes = true
+				ret
+			}
+			if g.type.isPtr()
+			{
+				buf = bytes(8)
+				self.encodeGlobalInit(g, g.type, g.initExpr, buf, 0)
+				g.initBytes = buf
+				g.hasInitBytes = true
+				ret
+			}
+			it = self.checkExpr(g.initExpr)
+			if !isAssignable(g.type, it)
+			{
+				self.diags.addError(g.span, "incompatible initialiser for global '" + g.name + "'")
+			}
+			if g.type.isFloat()
+			{
+				fv, fok = self.evalConstFloat(g.initExpr)
+				if fok
+				{
+					g.initFloatBits = float64ToF64Bits(fv)
+				}
+				else
+				{
+					self.diags.addError(g.span, "non-constant floating-point initialiser for global '" + g.name + "'")
+				}
+			}
+			else
+			{
+				iv, ok = self.evalConstInt(g.initExpr)
+				if ok
+				{
+					if g.type.isBool() and iv != 0
+					{
+						g.initIntVal = 1
+					}
+					else
+					{
+						g.initIntVal = uint64(iv)
+					}
+				}
+				else
+				{
+					self.diags.addError(g.span, "non-constant initialiser for global '" + g.name + "'")
+				}
+			}
+		}
+	}
+
 	fn checkUnit(tu:ast.TranslationUnit)
 	{
+		self.unit = tu
 		self.enumConsts = tu.enumConsts
 		for g = tu.globals
 		{
@@ -331,90 +441,7 @@ class checker
 		}
 		for g = tu.globals
 		{
-			g.type = self.resolveType(g.type)
-			if g.isAuto
-			{
-				if !g.hasInit or g.initExpr == nil
-				{
-					self.diags.addError(g.span, "auto global '" + g.name + "' requires an initialiser")
-				}
-				else
-				{
-					g.type = decayArray(self.checkExpr(g.initExpr))
-				}
-			}
-			if g.explicitAlign > 0 and g.explicitAlign > g.type.align
-			{
-				g.type.align = g.explicitAlign
-			}
-			if g.hasInit and g.initExpr != nil
-			{
-				if g.initExpr.kind == ast.ExprInitList or (g.type.isArray() and g.initExpr.kind == ast.ExprStringLit) or g.type.isStruct()
-				{
-					if g.type.isArray() and g.type.arrayLen == 0
-					{
-						if g.initExpr.kind == ast.ExprStringLit
-						{
-							g.type.arrayLen = len(g.initExpr.strVal) + 1
-						}
-						else
-						{
-							g.type.arrayLen = len(g.initExpr.args)
-						}
-						g.type.size = g.type.elem.size * g.type.arrayLen
-					}
-					buf = bytes(g.type.size)
-					self.encodeGlobalInit(g, g.type, g.initExpr, buf, 0)
-					g.initBytes = buf
-					g.hasInitBytes = true
-					continue
-				}
-				if g.type.isPtr()
-				{
-					self.checkExpr(g.initExpr)
-					buf = bytes(8)
-					self.encodeGlobalInit(g, g.type, g.initExpr, buf, 0)
-					g.initBytes = buf
-					g.hasInitBytes = true
-					continue
-				}
-				it = self.checkExpr(g.initExpr)
-				if !isAssignable(g.type, it)
-				{
-					self.diags.addError(g.span, "incompatible initialiser for global '" + g.name + "'")
-				}
-				if g.type.isFloat()
-				{
-					fv, fok = self.evalConstFloat(g.initExpr)
-					if fok
-					{
-						g.initFloatBits = float64ToF64Bits(fv)
-					}
-					else
-					{
-						self.diags.addError(g.span, "non-constant floating-point initialiser for global '" + g.name + "'")
-					}
-				}
-				else
-				{
-					iv, ok = self.evalConstInt(g.initExpr)
-					if ok
-					{
-						if g.type.isBool() and iv != 0
-						{
-							g.initIntVal = 1
-						}
-						else
-						{
-							g.initIntVal = uint64(iv)
-						}
-					}
-					else
-					{
-						self.diags.addError(g.span, "non-constant initialiser for global '" + g.name + "'")
-					}
-				}
-			}
+			self.checkGlobalDecl(g)
 		}
 		for sa = tu.staticAsserts
 		{
@@ -442,7 +469,24 @@ class checker
 		}
 		if e.kind == ast.ExprIntLit
 		{
+			if e.isUnsigned
+			{
+				ret float64(e.intVal), true
+			}
 			ret float64(int64(e.intVal)), true
+		}
+		if e.kind == ast.ExprTernary
+		{
+			cv, cok = self.evalConstInt(e.cond)
+			if !cok
+			{
+				ret 0.0, false
+			}
+			if cv != 0
+			{
+				ret self.evalConstFloat(e.left)
+			}
+			ret self.evalConstFloat(e.right)
 		}
 		if e.kind == ast.ExprCast
 		{
@@ -722,8 +766,32 @@ class checker
 					s.varType = decayArray(self.checkExpr(s.initExpr))
 				}
 			}
+			if s.isStatic
+			{
+				self.staticLocalCount += 1
+				gName = self.currentFn.name + "__static_" + s.varName + "_" + self.staticLocalCount.str()
+				g = new ast.GlobalDecl(gName, s.varType, s.span)
+				g.isStatic = true
+				g.isAuto = s.isAuto
+				g.isConstexpr = s.isConstexpr
+				g.explicitAlign = s.explicitAlign
+				g.hasInit = s.initExpr != nil
+				g.initExpr = s.initExpr
+				self.checkGlobalDecl(g)
+				self.globals[gName] = g
+				if self.unit != nil
+				{
+					append(self.unit.globals, g)
+				}
+				sym = new varSymbol(s.varName, g.type, -1)
+				sym.staticGlobalName = gName
+				cur = self.scopes[len(self.scopes) - 1]
+				cur.vars[s.varName] = sym
+				ret
+			}
 			if s.explicitAlign > 0 and s.explicitAlign > s.varType.align
 			{
+				s.varType = s.varType.clone()
 				s.varType.align = s.explicitAlign
 			}
 			if s.initExpr != nil and s.initExpr.kind == ast.ExprStringLit and s.varType.isArray() and s.varType.elem.isInt() and s.varType.elem.size == 1
@@ -1043,6 +1111,14 @@ class checker
 			sym, found = self.lookupVar(e.name)
 			if found
 			{
+				if len(sym.staticGlobalName) > 0
+				{
+					e.isGlobalRef = true
+					e.name = sym.staticGlobalName
+					e.localIndex = -1
+					e.type = sym.type
+					ret e.type
+				}
 				e.localIndex = sym.localIndex
 				e.type = sym.type
 				ret e.type
@@ -1426,10 +1502,39 @@ fn f64BitsToFloat64(bits:uint64) float64
 	frac = bits & uint64(0xfffffffffffff)
 	if exp == 0 and frac == uint64(0)
 	{
+		if sign
+		{
+			ret -0.0
+		}
 		ret 0.0
 	}
-	val:float64 = 1.0 + float64(frac) / 4503599627370496.0
-	e = exp - 1023
+	if exp == 0x7ff
+	{
+		if frac != uint64(0)
+		{
+			z:float64 = 0.0
+			ret z / z
+		}
+		inf:float64 = 1.0 / 0.0
+		if sign
+		{
+			ret -inf
+		}
+		ret inf
+	}
+	val:float64 = 0.0
+	e:int64 = 0
+	if exp == 0
+	{
+		// IEEE-754 subnormal double: value = (frac / 2^52) * 2^-1022
+		val = float64(frac) / 4503599627370496.0
+		e = -1022
+	}
+	else
+	{
+		val = 1.0 + float64(frac) / 4503599627370496.0
+		e = exp - 1023
+	}
 	for e > 0
 	{
 		val = val * 2.0
@@ -1462,6 +1567,14 @@ fn f64BitsToF32BitsSema(bits:uint64) uint64
 	sign = (bits >> uint64(63)) << uint64(31)
 	exp = int64((bits >> uint64(52)) & uint64(0x7ff))
 	frac = bits & uint64(0xfffffffffffff)
+	if exp == 0x7ff
+	{
+		if frac != uint64(0)
+		{
+			ret sign | uint64(0x7fc00000) | (frac >> uint64(29))
+		}
+		ret sign | uint64(0x7f800000)
+	}
 	if exp == 0
 	{
 		ret sign
@@ -1471,12 +1584,45 @@ fn f64BitsToF32BitsSema(bits:uint64) uint64
 	{
 		ret sign | uint64(0x7f800000)
 	}
-	if unbiased < -126
+	if unbiased < -149
 	{
 		ret sign
 	}
+	if unbiased < -126
+	{
+		// Subnormal float32
+		sig = uint64(0x10000000000000) | frac
+		shift = uint64(-126 - unbiased + 29)
+		if shift >= uint64(54)
+		{
+			ret sign
+		}
+		m32 = sig >> shift
+		rem = sig & ((uint64(1) << shift) - uint64(1))
+		half = uint64(1) << (shift - uint64(1))
+		if rem > half or (rem == half and (m32 & uint64(1)) != uint64(0))
+		{
+			m32 += uint64(1)
+		}
+		ret sign | m32
+	}
 	e32 = uint64(unbiased + 127)
 	m32 = frac >> uint64(29)
+	rem = frac & uint64(0x1fffffff)
+	half = uint64(0x10000000)
+	if rem > half or (rem == half and (m32 & uint64(1)) != uint64(0))
+	{
+		m32 += uint64(1)
+		if m32 >= uint64(0x800000)
+		{
+			m32 = uint64(0)
+			e32 += uint64(1)
+			if e32 >= uint64(0xff)
+			{
+				ret sign | uint64(0x7f800000)
+			}
+		}
+	}
 	ret sign | (e32 << uint64(23)) | m32
 }
 
