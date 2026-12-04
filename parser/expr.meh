@@ -511,6 +511,85 @@ fn parsePrimaryImpl(p:parser) ast.Expr
 	}
 	if tok.kind == lexer.TokIdent
 	{
+		if tok.text == "__builtin_offsetof" and p.peekAt(1).kind == lexer.TokLParen
+		{
+			p.advance()
+			p.advance()
+			baseT = p.parseTypeName()
+			p.expect(lexer.TokComma, "','")
+			off:int64 = 0
+			dynExpr:ast.Expr = nil
+			curT = baseT
+			first = p.expect(lexer.TokIdent, "field name")
+			if curT != nil and curT.isStruct()
+			{
+				f, ok = curT.findField(first.text)
+				if ok
+				{
+					off += f.offset
+					curT = f.type
+				}
+			}
+			for
+			{
+				if p.eat(lexer.TokDot)
+				{
+					sub = p.expect(lexer.TokIdent, "field name")
+					if curT != nil and curT.isStruct()
+					{
+						f, ok = curT.findField(sub.text)
+						if ok
+						{
+							off += f.offset
+							curT = f.type
+						}
+					}
+					continue
+				}
+				if p.eat(lexer.TokLBracket)
+				{
+					idxExpr = p.parseExpr()
+					p.expect(lexer.TokRBracket, "']'")
+					if curT != nil and (curT.isArray() or curT.isPtr()) and curT.elem != nil
+					{
+						if isConstOffsetIndex(p, idxExpr)
+						{
+							idxVal = p.evalConstIntExpr(idxExpr)
+							off += idxVal * curT.elem.size
+						}
+						else
+						{
+							szLit = new ast.Expr(ast.ExprIntLit, tok.span)
+							szLit.intVal = uint64(curT.elem.size)
+							szLit.isUnsigned = true
+							szLit.isLong = true
+							term = makeBinary(ast.BinMul, idxExpr, szLit, tok.span)
+							if dynExpr == nil
+							{
+								dynExpr = term
+							}
+							else
+							{
+								dynExpr = makeBinary(ast.BinAdd, dynExpr, term, tok.span)
+							}
+						}
+						curT = curT.elem
+					}
+					continue
+				}
+				break
+			}
+			p.expect(lexer.TokRParen, "')'")
+			lit = new ast.Expr(ast.ExprIntLit, tok.span)
+			lit.intVal = uint64(off)
+			lit.isUnsigned = true
+			lit.isLong = true
+			if dynExpr != nil
+			{
+				ret makeBinary(ast.BinAdd, lit, dynExpr, tok.span)
+			}
+			ret lit
+		}
 		p.advance()
 		e = new ast.Expr(ast.ExprIdent, tok.span)
 		e.name = tok.text
@@ -526,6 +605,36 @@ fn parsePrimaryImpl(p:parser) ast.Expr
 	p.diags.addError(tok.span, "expected expression")
 	p.advance()
 	ret new ast.Expr(ast.ExprIntLit, tok.span)
+}
+
+fn isConstOffsetIndex(p:parser, e:ast.Expr) bool
+{
+	if e == nil
+	{
+		ret false
+	}
+	if e.kind == ast.ExprIntLit
+	{
+		ret true
+	}
+	if e.kind == ast.ExprIdent
+	{
+		_, ok = p.enumConsts[e.name]
+		ret ok
+	}
+	if e.kind == ast.ExprCast or e.kind == ast.ExprUnary
+	{
+		ret isConstOffsetIndex(p, e.left)
+	}
+	if e.kind == ast.ExprBinary
+	{
+		ret isConstOffsetIndex(p, e.left) and isConstOffsetIndex(p, e.right)
+	}
+	if e.kind == ast.ExprTernary
+	{
+		ret isConstOffsetIndex(p, e.cond) and isConstOffsetIndex(p, e.left) and isConstOffsetIndex(p, e.right)
+	}
+	ret false
 }
 
 fn makeUnary(op:int64, operand:ast.Expr, span:diag.Span) ast.Expr

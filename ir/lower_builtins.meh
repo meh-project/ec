@@ -1,0 +1,180 @@
+@mod ir
+@inc ast
+
+fn emitBinOp(l:lowerer, op:int64, a:int64, b:int64, size:int64, isUnsigned:bool) int64
+{
+	dst = l.fnCur.newVreg()
+	inst = new Inst(op)
+	inst.dst = dst
+	inst.src1 = a
+	inst.src2 = b
+	inst.size = size
+	inst.isUnsigned = isUnsigned
+	l.fnCur.emit(inst)
+	ret dst
+}
+
+fn lowerBitCount(l:lowerer, arg:ast.Expr, bits:int64, isClz:bool) int64
+{
+	sz:int64 = 4
+	targetT = ast.IntType(true)
+	if bits == 64
+	{
+		sz = 8
+		targetT = ast.LongType(true)
+	}
+	v = l.emitConvert(l.lowerExpr(arg), arg.type, targetT)
+
+	valLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(valLoc, "__bc_v", 8, true, false))
+	cntLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(cntLoc, "__bc_c", 4, false, false))
+
+	stV = new Inst(OpStoreLocal)
+	stV.localIndex = valLoc
+	stV.src1 = v
+	stV.size = sz
+	l.fnCur.emit(stV)
+
+	c0 = l.emitConst(0, 4)
+	stC = new Inst(OpStoreLocal)
+	stC.localIndex = cntLoc
+	stC.src1 = c0
+	stC.size = 4
+	l.fnCur.emit(stC)
+
+	lblLoop = l.fnCur.newLabel()
+	lblCheck = l.fnCur.newLabel()
+	lblStep = l.fnCur.newLabel()
+	lblDone = l.fnCur.newLabel()
+	l.emitLabel(lblLoop)
+
+	ldC = new Inst(OpLoadLocal)
+	ldC.dst = l.fnCur.newVreg()
+	ldC.localIndex = cntLoc
+	ldC.size = 4
+	l.fnCur.emit(ldC)
+
+	cBits = l.emitConst(uint64(bits), 4)
+	atEnd = emitBinOp(l, OpCmpSGe, ldC.dst, cBits, 4, false)
+	l.emitCondBr(atEnd, lblDone, lblCheck)
+	l.emitLabel(lblCheck)
+
+	ldV = new Inst(OpLoadLocal)
+	ldV.dst = l.fnCur.newVreg()
+	ldV.localIndex = valLoc
+	ldV.size = sz
+	ldV.isUnsigned = true
+	l.fnCur.emit(ldV)
+
+	maskVal:uint64 = 1
+	if isClz
+	{
+		maskVal = uint64(1) << uint64(bits - 1)
+	}
+	cMask = l.emitConst(maskVal, sz)
+	hit = emitBinOp(l, OpAnd, ldV.dst, cMask, sz, true)
+	l.emitCondBr(hit, lblDone, lblStep)
+	l.emitLabel(lblStep)
+
+	c1 = l.emitConst(1, sz)
+	nextV:int64 = 0
+	if isClz
+	{
+		nextV = emitBinOp(l, OpShl, ldV.dst, c1, sz, true)
+	}
+	else
+	{
+		nextV = emitBinOp(l, OpLShr, ldV.dst, c1, sz, true)
+	}
+	stV2 = new Inst(OpStoreLocal)
+	stV2.localIndex = valLoc
+	stV2.src1 = nextV
+	stV2.size = sz
+	l.fnCur.emit(stV2)
+
+	c1i = l.emitConst(1, 4)
+	nextC = emitBinOp(l, OpAdd, ldC.dst, c1i, 4, false)
+	stC2 = new Inst(OpStoreLocal)
+	stC2.localIndex = cntLoc
+	stC2.src1 = nextC
+	stC2.size = 4
+	l.fnCur.emit(stC2)
+
+	l.emitBr(lblLoop)
+	l.emitLabel(lblDone)
+
+	res = new Inst(OpLoadLocal)
+	res.dst = l.fnCur.newVreg()
+	res.localIndex = cntLoc
+	res.size = 4
+	l.fnCur.emit(res)
+	ret res.dst
+}
+
+fn lowerBswap(l:lowerer, arg:ast.Expr, is64:bool) int64
+{
+	if !is64
+	{
+		v = l.emitConvert(l.lowerExpr(arg), arg.type, ast.IntType(true))
+		b0 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0xff, 4), 4, true), l.emitConst(24, 4), 4, true)
+		b1 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0xff00, 4), 4, true), l.emitConst(8, 4), 4, true)
+		b2 = emitBinOp(l, OpAnd, emitBinOp(l, OpLShr, v, l.emitConst(8, 4), 4, true), l.emitConst(0xff00, 4), 4, true)
+		b3 = emitBinOp(l, OpAnd, emitBinOp(l, OpLShr, v, l.emitConst(24, 4), 4, true), l.emitConst(0xff, 4), 4, true)
+		ret emitBinOp(l, OpOr, emitBinOp(l, OpOr, b0, b1, 4, true), emitBinOp(l, OpOr, b2, b3, 4, true), 4, true)
+	}
+	v = l.emitConvert(l.lowerExpr(arg), arg.type, ast.LongType(true))
+	acc = l.emitConst(0, 8)
+	for i = 0; i < 8; i += 1
+	{
+		shifted = emitBinOp(l, OpLShr, v, l.emitConst(uint64(i * 8), 8), 8, true)
+		masked = emitBinOp(l, OpAnd, shifted, l.emitConst(0xff, 8), 8, true)
+		placed = emitBinOp(l, OpShl, masked, l.emitConst(uint64((7 - i) * 8), 8), 8, true)
+		acc = emitBinOp(l, OpOr, acc, placed, 8, true)
+	}
+	ret acc
+}
+
+fn lowerBuiltinFabs(l:lowerer, arg:ast.Expr, isFloat32:bool) int64
+{
+	targetT = ast.DoubleType()
+	callee = "fabs"
+	sz:int64 = 8
+	if isFloat32
+	{
+		targetT = ast.FloatType()
+		callee = "fabsf"
+		sz = 4
+	}
+	v = l.emitConvert(l.lowerExpr(arg), arg.type, targetT)
+	ci = new Inst(OpCall)
+	ci.callee = callee
+	ci.fixedArgCount = 1
+	append(ci.args, v)
+	append(ci.argIsFloat, true)
+	append(ci.argSizes, sz)
+	ci.dst = l.fnCur.newVreg()
+	ci.size = sz
+	ci.isFloat = true
+	l.fnCur.emit(ci)
+	ret ci.dst
+}
+
+fn lowerClearCache(l:lowerer, startExpr:ast.Expr, endExpr:ast.Expr) int64
+{
+	sV = l.lowerExpr(startExpr)
+	eV = l.lowerExpr(endExpr)
+	lenV = emitBinOp(l, OpSub, eV, sV, 8, true)
+	ci = new Inst(OpCall)
+	ci.callee = "sys_icache_invalidate"
+	ci.fixedArgCount = 2
+	append(ci.args, sV)
+	append(ci.argIsFloat, false)
+	append(ci.argSizes, 8)
+	append(ci.args, lenV)
+	append(ci.argIsFloat, false)
+	append(ci.argSizes, 8)
+	ci.dst = -1
+	l.fnCur.emit(ci)
+	ret l.emitConst(0, 8)
+}
