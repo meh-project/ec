@@ -154,6 +154,111 @@ class checker
 		}
 	}
 
+	fn encodeGlobalInit(g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf:[]byte, offset:int64)
+	{
+		if e == nil or t == nil
+		{
+			ret
+		}
+		if t.isArray()
+		{
+			if e.kind == ast.ExprStringLit and t.elem.isInt() and t.elem.size == 1
+			{
+				for i = 0; i < len(e.strVal) and i < t.arrayLen; i += 1
+				{
+					if offset + i < len(buf)
+					{
+						buf[offset + i] = e.strVal[i]
+					}
+				}
+				ret
+			}
+			if e.kind == ast.ExprInitList
+			{
+				for i = 0; i < len(e.args) and i < t.arrayLen; i += 1
+				{
+					self.encodeGlobalInit(g, t.elem, e.args[i], buf, offset + i * t.elem.size)
+				}
+				ret
+			}
+			self.diags.addError(e.span, "invalid array initialiser for global '" + g.name + "'")
+			ret
+		}
+		if t.isStruct()
+		{
+			if e.kind == ast.ExprInitList
+			{
+				for i = 0; i < len(e.args) and i < len(t.fields); i += 1
+				{
+					self.encodeGlobalInit(g, t.fields[i].type, e.args[i], buf, offset + t.fields[i].offset)
+				}
+				ret
+			}
+			self.diags.addError(e.span, "invalid struct initialiser for global '" + g.name + "'")
+			ret
+		}
+		self.checkExpr(e)
+		if t.isPtr()
+		{
+			inner = e
+			for inner != nil and inner.kind == ast.ExprCast
+			{
+				inner = inner.left
+			}
+			if inner != nil and inner.kind == ast.ExprStringLit
+			{
+				rel = new ast.GlobalInitReloc(offset)
+				rel.isStr = true
+				rel.strVal = inner.strVal
+				append(g.initRelocs, rel)
+				ret
+			}
+			if inner != nil and inner.kind == ast.ExprIdent and (inner.isFuncRef or (inner.isGlobalRef and inner.type != nil and inner.type.isArray()))
+			{
+				rel = new ast.GlobalInitReloc(offset)
+				rel.isStr = false
+				rel.symName = inner.name
+				append(g.initRelocs, rel)
+				ret
+			}
+			if inner != nil and inner.kind == ast.ExprUnary and inner.op == ast.UnaryAddr and inner.left != nil and inner.left.kind == ast.ExprIdent and (inner.left.isGlobalRef or inner.left.isFuncRef)
+			{
+				rel = new ast.GlobalInitReloc(offset)
+				rel.isStr = false
+				rel.symName = inner.left.name
+				append(g.initRelocs, rel)
+				ret
+			}
+			iv, ok = self.evalConstInt(e)
+			if ok
+			{
+				uv = uint64(iv)
+				for b = 0; b < 8 and offset + b < len(buf); b += 1
+				{
+					buf[offset + b] = byte((uv >> uint64(b * 8)) & uint64(255))
+				}
+				ret
+			}
+			self.diags.addError(e.span, "non-constant pointer initialiser for global '" + g.name + "'")
+			ret
+		}
+		iv, ok = self.evalConstInt(e)
+		if ok
+		{
+			uv = uint64(iv)
+			if t.isBool() and iv != 0
+			{
+				uv = 1
+			}
+			for b = 0; b < t.size and offset + b < len(buf); b += 1
+			{
+				buf[offset + b] = byte((uv >> uint64(b * 8)) & uint64(255))
+			}
+			ret
+		}
+		self.diags.addError(e.span, "non-constant element in global initialiser for '" + g.name + "'")
+	}
+
 	fn checkUnit(tu:ast.TranslationUnit)
 	{
 		self.enumConsts = tu.enumConsts
@@ -200,27 +305,33 @@ class checker
 			}
 			if g.hasInit and g.initExpr != nil
 			{
-				if g.initExpr.kind == ast.ExprInitList
+				if g.initExpr.kind == ast.ExprInitList or (g.type.isArray() and g.initExpr.kind == ast.ExprStringLit) or g.type.isStruct()
 				{
-					for elem = g.initExpr.args
+					if g.type.isArray() and g.type.arrayLen == 0
 					{
-						self.checkExpr(elem)
-						iv, ok = self.evalConstInt(elem)
-						if ok
+						if g.initExpr.kind == ast.ExprStringLit
 						{
-							append(g.initListVals, uint64(iv))
+							g.type.arrayLen = len(g.initExpr.strVal) + 1
 						}
 						else
 						{
-							self.diags.addError(elem.span, "non-constant element in global initialiser list for '" + g.name + "'")
-							append(g.initListVals, 0)
+							g.type.arrayLen = len(g.initExpr.args)
 						}
-					}
-					if g.type.isArray() and g.type.arrayLen == 0
-					{
-						g.type.arrayLen = len(g.initExpr.args)
 						g.type.size = g.type.elem.size * g.type.arrayLen
 					}
+					buf = bytes(g.type.size)
+					self.encodeGlobalInit(g, g.type, g.initExpr, buf, 0)
+					g.initBytes = buf
+					g.hasInitBytes = true
+					continue
+				}
+				if g.type.isPtr()
+				{
+					self.checkExpr(g.initExpr)
+					buf = bytes(8)
+					self.encodeGlobalInit(g, g.type, g.initExpr, buf, 0)
+					g.initBytes = buf
+					g.hasInitBytes = true
 					continue
 				}
 				it = self.checkExpr(g.initExpr)
@@ -463,6 +574,14 @@ class checker
 		}
 		if s.kind == ast.StmtVarDecl
 		{
+			if len(s.stmts) > 0
+			{
+				for child = s.stmts
+				{
+					self.checkStmt(child)
+				}
+				ret
+			}
 			s.varType = self.resolveType(s.varType)
 			if s.isAuto
 			{
@@ -478,6 +597,17 @@ class checker
 			if s.explicitAlign > 0 and s.explicitAlign > s.varType.align
 			{
 				s.varType.align = s.explicitAlign
+			}
+			if s.initExpr != nil and s.initExpr.kind == ast.ExprStringLit and s.varType.isArray() and s.varType.elem.isInt() and s.varType.elem.size == 1
+			{
+				if s.varType.arrayLen == 0
+				{
+					s.varType.arrayLen = len(s.initExpr.strVal) + 1
+					s.varType.size = s.varType.arrayLen
+				}
+				self.checkExpr(s.initExpr)
+				s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
+				ret
 			}
 			if s.initExpr != nil and s.initExpr.kind == ast.ExprInitList
 			{
@@ -967,9 +1097,18 @@ class checker
 		if e.kind == ast.ExprCall
 		{
 			calleeT = self.checkExpr(e.left)
-			if e.left.kind != ast.ExprIdent or !e.left.isFuncRef
+			fnT:ast.Type = nil
+			if calleeT.kind == ast.TypeFunc
 			{
-				self.diags.addError(e.span, "direct function call expected")
+				fnT = calleeT
+			}
+			else if calleeT.isPtr() and calleeT.elem != nil and calleeT.elem.kind == ast.TypeFunc
+			{
+				fnT = calleeT.elem
+			}
+			if fnT == nil
+			{
+				self.diags.addError(e.span, "called object is not a function or function pointer")
 				e.type = ast.IntType(false)
 				ret e.type
 			}
@@ -977,36 +1116,43 @@ class checker
 			{
 				self.checkExpr(arg)
 			}
-			e.fixedArgCount = len(calleeT.params)
-			e.isVariadicCall = calleeT.isVariadic
-			if calleeT.isVariadic
+			e.fixedArgCount = len(fnT.params)
+			e.isVariadicCall = fnT.isVariadic
+			if fnT.isVariadic
 			{
-				if len(e.args) < len(calleeT.params)
+				if len(e.args) < len(fnT.params)
 				{
-					self.diags.addError(e.span, "too few arguments in call to '" + e.left.name + "'")
+					self.diags.addError(e.span, "too few arguments in function call")
 				}
 			}
-			else if len(e.args) != len(calleeT.params)
+			else if len(e.args) != len(fnT.params)
 			{
-				self.diags.addError(e.span, "argument count mismatch in call to '" + e.left.name + "'")
+				self.diags.addError(e.span, "argument count mismatch in function call")
 			}
-			checkCount = len(calleeT.params)
+			checkCount = len(fnT.params)
 			if len(e.args) < checkCount
 			{
 				checkCount = len(e.args)
 			}
 			for i = 0; i < checkCount; i += 1
 			{
-				if !isAssignable(calleeT.params[i], e.args[i].type)
+				if !isAssignable(fnT.params[i], e.args[i].type)
 				{
-					self.diags.addError(e.args[i].span, "incompatible argument type in call to '" + e.left.name + "'")
+					self.diags.addError(e.args[i].span, "incompatible argument type in function call")
 				}
 			}
-			e.type = calleeT.retType
+			e.type = fnT.retType
 			ret e.type
 		}
 		if e.kind == ast.ExprBinary
 		{
+			if e.op == ast.BinComma
+			{
+				self.checkExpr(e.left)
+				rt = self.checkExpr(e.right)
+				e.type = rt
+				ret rt
+			}
 			lt = decayArray(self.checkExpr(e.left))
 			rt = decayArray(self.checkExpr(e.right))
 			if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
@@ -1113,9 +1259,17 @@ fn isAssignable(dst:ast.Type, src:ast.Type) bool
 	{
 		ret true
 	}
+	if dst.isPtr() and srcD.kind == ast.TypeFunc
+	{
+		ret dst.elem.kind == ast.TypeFunc or dst.elem.isVoid()
+	}
 	if dst.isPtr() and srcD.isPtr()
 	{
 		if dst.elem.isVoid() or srcD.elem.isVoid()
+		{
+			ret true
+		}
+		if dst.elem.kind == ast.TypeFunc and srcD.elem.kind == ast.TypeFunc
 		{
 			ret true
 		}

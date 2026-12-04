@@ -424,7 +424,32 @@ class emitter
 				}
 				append(self.dataSec.items, arm64obj.Align(alignExp))
 				append(self.dataSec.items, arm64obj.Label(mangled))
-				append(self.dataSec.items, arm64obj.Data(g.initData))
+				if len(g.relocs) == 0
+				{
+					append(self.dataSec.items, arm64obj.Data(g.initData))
+				}
+				else
+				{
+					pos:int64 = 0
+					for rel = g.relocs
+					{
+						if rel.offset > pos
+						{
+							append(self.dataSec.items, arm64obj.Data(g.initData[pos:rel.offset]))
+						}
+						targetSym = self.tgt.mangle(rel.symName)
+						if rel.isStr
+						{
+							targetSym = self.strLabel(rel.strIndex)
+						}
+						append(self.dataSec.items, arm64obj.Address(8, new arm64obj.Expression(targetSym, 0)))
+						pos = rel.offset + 8
+					}
+					if pos < len(g.initData)
+					{
+						append(self.dataSec.items, arm64obj.Data(g.initData[pos:len(g.initData)]))
+					}
+				}
 			}
 			else
 			{
@@ -454,7 +479,7 @@ class emitter
 		maxStackArgs:int64 = 0
 		for inst = f.insts
 		{
-			if inst.op == ir.OpCall
+			if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect
 			{
 				stackNeeded:int64 = 0
 				if inst.isVariadic
@@ -904,7 +929,7 @@ class emitter
 			self.emitCompare(inst)
 			ret
 		}
-		if op == ir.OpCall
+		if op == ir.OpCall or op == ir.OpCallIndirect
 		{
 			self.emitCall(inst)
 			ret
@@ -1036,9 +1061,20 @@ class emitter
 			}
 		}
 
-		bl = new arm64.Instruction
-		bl.opcode = arm64.BL
-		self.emitInstRef(bl, self.tgt.mangle(inst.callee))
+		if inst.op == ir.OpCallIndirect
+		{
+			self.emitLoadSlot64(16, self.vregOffsets[inst.src1])
+			blr = new arm64.Instruction
+			blr.opcode = arm64.BLR
+			blr.rn = arm64.GPR(16, 64)
+			self.emitInst(blr)
+		}
+		else
+		{
+			bl = new arm64.Instruction
+			bl.opcode = arm64.BL
+			self.emitInstRef(bl, self.tgt.mangle(inst.callee))
+		}
 		if inst.dst >= 0
 		{
 			if inst.isFloat

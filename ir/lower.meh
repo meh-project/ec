@@ -133,6 +133,23 @@ class lowerer
 		{
 			ret val
 		}
+		if fromT.kind == ast.TypeFunc or fromT.isArray()
+		{
+			if toT.isBool()
+			{
+				zero = self.emitConst(0, 8)
+				cmp = self.fnCur.newVreg()
+				ci = new Inst(OpCmpNe)
+				ci.dst = cmp
+				ci.src1 = val
+				ci.src2 = zero
+				ci.size = 8
+				ci.isUnsigned = true
+				self.fnCur.emit(ci)
+				ret cmp
+			}
+			ret val
+		}
 		if toT.isBool() and !fromT.isBool()
 		{
 			if fromT.isFloat()
@@ -364,8 +381,37 @@ class lowerer
 		}
 		if s.kind == ast.StmtVarDecl
 		{
+			if len(s.stmts) > 0
+			{
+				for child = s.stmts
+				{
+					self.lowerStmt(child)
+				}
+				ret
+			}
 			if s.initExpr != nil
 			{
+				if s.initExpr.kind == ast.ExprStringLit and s.varType.isArray()
+				{
+					dstAddr = self.fnCur.newVreg()
+					al = new Inst(OpAddrLocal)
+					al.dst = dstAddr
+					al.localIndex = s.localIndex
+					al.size = 8
+					self.fnCur.emit(al)
+					srcAddr = self.lowerExpr(s.initExpr)
+					copyLen = len(s.initExpr.strVal) + 1
+					if copyLen > s.varType.size
+					{
+						copyLen = s.varType.size
+					}
+					cp = new Inst(OpCopyMem)
+					cp.src1 = dstAddr
+					cp.src2 = srcAddr
+					cp.size = copyLen
+					self.fnCur.emit(cp)
+					ret
+				}
 				if s.initExpr.kind == ast.ExprInitList and s.varType.isArray()
 				{
 					baseAddr = self.fnCur.newVreg()
@@ -775,6 +821,16 @@ class lowerer
 			{
 				ret self.emitConst(e.intVal, 4)
 			}
+			if e.isFuncRef
+			{
+				v = self.fnCur.newVreg()
+				inst = new Inst(OpAddrGlobal)
+				inst.dst = v
+				inst.globalName = e.name
+				inst.size = 8
+				self.fnCur.emit(inst)
+				ret v
+			}
 			if e.type.isArray() or e.type.isStruct()
 			{
 				ret self.lowerAddr(e)
@@ -833,7 +889,7 @@ class lowerer
 			if e.op == ast.UnaryDeref
 			{
 				addr = self.lowerExpr(e.left)
-				if e.type.isArray() or e.type.isStruct()
+				if e.type.isArray() or e.type.isStruct() or e.type.kind == ast.TypeFunc
 				{
 					ret addr
 				}
@@ -1155,17 +1211,31 @@ class lowerer
 		if e.kind == ast.ExprCall
 		{
 			calleeT = e.left.type
+			fnT = calleeT
+			if calleeT != nil and calleeT.isPtr() and calleeT.elem != nil and calleeT.elem.kind == ast.TypeFunc
+			{
+				fnT = calleeT.elem
+			}
+			isDirect = e.left.kind == ast.ExprIdent and e.left.isFuncRef
 			inst = new Inst(OpCall)
-			inst.callee = e.left.name
+			if isDirect
+			{
+				inst.callee = e.left.name
+			}
+			else
+			{
+				inst.op = OpCallIndirect
+				inst.src1 = self.lowerExpr(e.left)
+			}
 			inst.fixedArgCount = e.fixedArgCount
 			inst.isVariadic = e.isVariadicCall
 			for idx, arg = e.args
 			{
 				v = self.lowerExpr(arg)
 				argT = arg.type
-				if idx < len(calleeT.params)
+				if fnT != nil and idx < len(fnT.params)
 				{
-					targetT = calleeT.params[idx]
+					targetT = fnT.params[idx]
 					v = self.emitConvert(v, argT, targetT)
 					argT = targetT
 				}
@@ -1200,6 +1270,11 @@ class lowerer
 		}
 		if e.kind == ast.ExprBinary
 		{
+			if e.op == ast.BinComma
+			{
+				self.lowerExpr(e.left)
+				ret self.lowerExpr(e.right)
+			}
 			if e.op == ast.BinLogAnd or e.op == ast.BinLogOr
 			{
 				ret self.lowerShortCircuit(e)
@@ -1633,31 +1708,34 @@ fn Lower(tu:ast.TranslationUnit) Module
 			defined[fnDecl.name] = true
 		}
 	}
-	seenExtern = new(map[string]bool)
-	for fnDecl = tu.functions
-	{
-		if !fnDecl.isDefinition and !defined[fnDecl.name] and !seenExtern[fnDecl.name]
-		{
-			seenExtern[fnDecl.name] = true
-			append(mod.externs, fnDecl.name)
-		}
-	}
 	for g = tu.globals
 	{
 		if g.isExtern and !g.hasInit
 		{
-			if !seenExtern[g.name]
-			{
-				seenExtern[g.name] = true
-				append(mod.externs, g.name)
-			}
 			continue
 		}
+		defined[g.name] = true
 		gv = new GlobalVar(g.name, g.type.size, g.type.align, g.isStatic)
 		if g.hasInit
 		{
 			gv.hasInit = true
-			if g.type.isArray() and len(g.initListVals) > 0
+			if g.hasInitBytes
+			{
+				gv.initData = g.initBytes
+				for r = g.initRelocs
+				{
+					if r.isStr
+					{
+						sidx = mod.addString(r.strVal)
+						append(gv.relocs, new GlobalReloc(r.offset, true, sidx, ""))
+					}
+					else
+					{
+						append(gv.relocs, new GlobalReloc(r.offset, false, -1, r.symName))
+					}
+				}
+			}
+			else if g.type.isArray() and len(g.initListVals) > 0
 			{
 				buf = bytes(g.type.size)
 				elemSize = g.type.elem.size
@@ -1695,6 +1773,38 @@ fn Lower(tu:ast.TranslationUnit) Module
 		if fnDecl.isDefinition
 		{
 			l.lowerFunction(fnDecl)
+		}
+	}
+	seenExtern = new(map[string]bool)
+	for f = mod.functions
+	{
+		for inst = f.insts
+		{
+			refName = ""
+			if inst.op == OpCall
+			{
+				refName = inst.callee
+			}
+			else if inst.op == OpAddrGlobal
+			{
+				refName = inst.globalName
+			}
+			if len(refName) > 0 and !defined[refName] and !seenExtern[refName]
+			{
+				seenExtern[refName] = true
+				append(mod.externs, refName)
+			}
+		}
+	}
+	for gv = mod.globals
+	{
+		for r = gv.relocs
+		{
+			if !r.isStr and len(r.symName) > 0 and !defined[r.symName] and !seenExtern[r.symName]
+			{
+				seenExtern[r.symName] = true
+				append(mod.externs, r.symName)
+			}
 		}
 	}
 	ret mod
