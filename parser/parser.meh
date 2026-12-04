@@ -313,20 +313,21 @@ class parser
 		ret t
 	}
 
-	fn parseParamTypes() []ast.Type, bool
+	fn parseParamTypes() []ast.Type, []string, bool
 	{
 		params = new([]ast.Type)
+		names = new([]string)
 		isVar = false
 		self.expect(lexer.TokLParen, "'('")
 		if self.eat(lexer.TokRParen)
 		{
-			ret params, false
+			ret params, names, false
 		}
 		if self.peek().kind == lexer.TokVoid and self.peekAt(1).kind == lexer.TokRParen
 		{
 			self.advance()
 			self.advance()
-			ret params, false
+			ret params, names, false
 		}
 		for
 		{
@@ -336,90 +337,49 @@ class parser
 				break
 			}
 			pBase, _, _, _ = self.parseDeclSpecs()
-			pType, _ = self.parseDeclarator(pBase)
+			pType, pName = self.parseDeclarator(pBase)
 			if pType.isArray()
 			{
 				pType = ast.PtrType(pType.elem)
 			}
 			append(params, pType)
+			append(names, pName)
 			if !self.eat(lexer.TokComma)
 			{
 				break
 			}
 		}
 		self.expect(lexer.TokRParen, "')'")
-		ret params, isVar
+		ret params, names, isVar
 	}
 
 	fn parseDeclarator(base:ast.Type) ast.Type, string
+	{
+		ret self.parseDeclaratorInner(base, false)
+	}
+
+	fn parseDeclaratorInner(base:ast.Type, inParens:bool) ast.Type, string
 	{
 		t = self.parsePointerPrefix(base)
 		self.skipAttributes()
 		if self.peek().kind == lexer.TokLParen and (self.peekAt(1).kind == lexer.TokStar or self.peekAt(1).kind == lexer.TokLParen)
 		{
 			self.advance()
-			ptrCount:int64 = 0
-			for self.eat(lexer.TokStar)
-			{
-				ptrCount += 1
-				for self.eat(lexer.TokConst) or self.eat(lexer.TokVolatile) or self.eat(lexer.TokAtomic)
-				{
-				}
-			}
-			self.skipAttributes()
-			name = ""
-			if self.peek().kind == lexer.TokIdent
-			{
-				name = self.advance().text
-			}
-			// Function returning a function pointer, e.g. void (*signal(int, void (*)(int)))(int);
-			hasInnerFn = false
-			innerParams = new([]ast.Type)
-			innerVar = false
-			if self.peek().kind == lexer.TokLParen
-			{
-				hasInnerFn = true
-				innerParams, innerVar = self.parseParamTypes()
-			}
-			arrDims = new([]int64)
-			for self.eat(lexer.TokLBracket)
-			{
-				dim:int64 = 0
-				if self.peek().kind != lexer.TokRBracket
-				{
-					dim = self.evalConstIntExpr(self.parseExpr())
-					if dim < 0
-					{
-						self.diags.addError(self.peek().span, "array dimension must be non-negative")
-						dim = 0
-					}
-				}
-				self.expect(lexer.TokRBracket, "']'")
-				append(arrDims, dim)
-			}
+			ph = ast.VoidType()
+			inner, name = self.parseDeclaratorInner(ph, true)
 			self.expect(lexer.TokRParen, "')'")
-			res = t
+			suffix = t
 			if self.peek().kind == lexer.TokLParen
 			{
-				params, isVar = self.parseParamTypes()
-				res = ast.FuncType(t, params, isVar)
+				params, pNames, isVar = self.parseParamTypes()
+				suffix = ast.FuncType(t, params, isVar)
+				suffix.paramNames = pNames
 			}
 			else if self.peek().kind == lexer.TokLBracket
 			{
-				res = self.parseArraySuffix(t)
+				suffix = self.parseArraySuffix(t)
 			}
-			for i = 0; i < ptrCount; i += 1
-			{
-				res = ast.PtrType(res)
-			}
-			for i = len(arrDims) - 1; i >= 0; i -= 1
-			{
-				res = ast.ArrayType(res, arrDims[i])
-			}
-			if hasInnerFn
-			{
-				res = ast.FuncType(res, innerParams, innerVar)
-			}
+			res = replacePlaceholderType(inner, ph, suffix)
 			self.skipAttributes()
 			ret res, name
 		}
@@ -433,6 +393,12 @@ class parser
 				name = self.advance().text
 				self.advance()
 				t = self.parseArraySuffix(t)
+				if inParens and self.peek().kind == lexer.TokLParen
+				{
+					params, pNames, isVar = self.parseParamTypes()
+					t = ast.FuncType(t, params, isVar)
+					t.paramNames = pNames
+				}
 				self.skipAttributes()
 				ret t, name
 			}
@@ -443,6 +409,12 @@ class parser
 			name = self.advance().text
 		}
 		t = self.parseArraySuffix(t)
+		if inParens and self.peek().kind == lexer.TokLParen
+		{
+			params, pNames, isVar = self.parseParamTypes()
+			t = ast.FuncType(t, params, isVar)
+			t.paramNames = pNames
+		}
 		self.skipAttributes()
 		ret t, name
 	}
@@ -503,8 +475,10 @@ class parser
 		{
 			if self.peek().kind == lexer.TokLParen
 			{
-				params, isVar = self.parseParamTypes()
+				params, pNames, isVar = self.parseParamTypes()
 				declType = ast.FuncType(declType, params, isVar)
+				declType.paramNames = pNames
+				self.skipAttributes()
 			}
 			self.typedefs[declName] = declType
 			for self.eat(lexer.TokComma)
@@ -512,8 +486,10 @@ class parser
 				nextT, nextName = self.parseDeclarator(baseType)
 				if self.peek().kind == lexer.TokLParen
 				{
-					params, isVar = self.parseParamTypes()
+					params, pNames, isVar = self.parseParamTypes()
 					nextT = ast.FuncType(nextT, params, isVar)
+					nextT.paramNames = pNames
+					self.skipAttributes()
 				}
 				if len(nextName) > 0
 				{
@@ -525,17 +501,31 @@ class parser
 		}
 		if declType.kind == ast.TypeFunc
 		{
-			// Prototype of a function returning a function pointer (e.g. signal)
+			// Function returning a function pointer (prototype or definition)
 			fnDecl = new ast.FunctionDecl(declName, declType.retType, sp)
 			fnDecl.isExtern = isExtern
 			fnDecl.isStatic = isStatic
+			fnDecl.isInline = isInline
 			fnDecl.isVariadic = declType.isVariadic
-			for pt = declType.params
+			for pi, pt = declType.params
 			{
-				append(fnDecl.params, new ast.Param("", pt, sp))
+				pName = ""
+				if pi < len(declType.paramNames)
+				{
+					pName = declType.paramNames[pi]
+				}
+				append(fnDecl.params, new ast.Param(pName, pt, sp))
 			}
 			self.skipAttributes()
-			self.expect(lexer.TokSemi, "';'")
+			if self.eat(lexer.TokSemi)
+			{
+				fnDecl.isDefinition = false
+			}
+			else
+			{
+				fnDecl.isDefinition = true
+				fnDecl.body = self.parseBlock()
+			}
 			append(tu.functions, fnDecl)
 			ret
 		}
@@ -654,6 +644,39 @@ class parser
 	fn parseUnary() ast.Expr { ret parseUnaryImpl(self) }
 	fn parsePostfix() ast.Expr { ret parsePostfixImpl(self) }
 	fn parsePrimary() ast.Expr { ret parsePrimaryImpl(self) }
+}
+
+fn replacePlaceholderType(t:ast.Type, ph:ast.Type, repl:ast.Type) ast.Type
+{
+	if t == nil
+	{
+		ret repl
+	}
+	if t == ph
+	{
+		ret repl
+	}
+	if t.kind == ast.TypePtr
+	{
+		t.elem = replacePlaceholderType(t.elem, ph, repl)
+		ret t
+	}
+	if t.kind == ast.TypeArray
+	{
+		t.elem = replacePlaceholderType(t.elem, ph, repl)
+		if t.elem != nil
+		{
+			t.size = t.elem.size * t.arrayLen
+			t.align = t.elem.align
+		}
+		ret t
+	}
+	if t.kind == ast.TypeFunc
+	{
+		t.retType = replacePlaceholderType(t.retType, ph, repl)
+		ret t
+	}
+	ret t
 }
 
 fn Parse(file:string, tokens:[]lexer.Token, diags:diag.List) ast.TranslationUnit

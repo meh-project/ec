@@ -2,6 +2,50 @@
 @inc ast
 @inc lexer
 
+fn evalOffsetofExpr(p:parser, e:ast.Expr) int64, ast.Type, bool
+{
+	if e == nil
+	{
+		ret 0, nil, false
+	}
+	if e.kind == ast.ExprMember
+	{
+		if e.isArrow
+		{
+			if e.left != nil and e.left.kind == ast.ExprCast and e.left.type != nil and e.left.type.isPtr() and e.left.type.elem != nil and e.left.type.elem.isStruct()
+			{
+				base = p.evalConstIntExpr(e.left.left)
+				f, ok = e.left.type.elem.findField(e.fieldName)
+				if ok
+				{
+					ret base + f.offset, f.type, true
+				}
+			}
+			ret 0, nil, false
+		}
+		baseOff, baseT, ok = evalOffsetofExpr(p, e.left)
+		if ok and baseT != nil and baseT.isStruct()
+		{
+			f, ok2 = baseT.findField(e.fieldName)
+			if ok2
+			{
+				ret baseOff + f.offset, f.type, true
+			}
+		}
+		ret 0, nil, false
+	}
+	if e.kind == ast.ExprUnary and e.op == ast.UnaryDeref and e.left != nil and e.left.kind == ast.ExprBinary and e.left.op == ast.BinAdd
+	{
+		baseOff, baseT, ok = evalOffsetofExpr(p, e.left.left)
+		if ok and baseT != nil and (baseT.isArray() or baseT.isPtr()) and baseT.elem != nil
+		{
+			idx = p.evalConstIntExpr(e.left.right)
+			ret baseOff + idx * baseT.elem.size, baseT.elem, true
+		}
+	}
+	ret 0, nil, false
+}
+
 fn evalConstIntExprImpl(p:parser, e:ast.Expr) int64
 {
 	if e == nil
@@ -37,6 +81,14 @@ fn evalConstIntExprImpl(p:parser, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprUnary
 	{
+		if e.op == ast.UnaryAddr
+		{
+			off, _, ok = evalOffsetofExpr(p, e.left)
+			if ok
+			{
+				ret off
+			}
+		}
 		v = p.evalConstIntExpr(e.left)
 		if e.op == ast.UnaryNeg
 		{

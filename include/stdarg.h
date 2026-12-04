@@ -8,7 +8,7 @@ typedef va_list __gnuc_va_list;
 typedef va_list __builtin_va_list;
 #endif
 
-#define va_start(ap, last) ((ap) = (va_list)&(last) + sizeof(last))
+#define va_start(ap, last) __builtin_va_start(ap, last)
 #define va_arg(ap, type)   (*(type *)(((ap) += ((sizeof(type) + 7) & ~7)) - ((sizeof(type) + 7) & ~7)))
 #define va_copy(dest, src) ((dest) = (src))
 #define va_end(ap)         ((void)0)
