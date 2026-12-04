@@ -1,0 +1,199 @@
+@mod backend
+@inc arm64obj
+@inc formats/enbu
+@inc formats/iff
+@inc object/pooka
+@inc os
+@inc strings
+
+// EncodePOOKAObject encodes an ARM64 ELFProgram into a POOKA relocatable object
+// and attaches an IFF META producer chunk.
+fn EncodePOOKAObject(prog:arm64obj.ELFProgram, producer:string) []byte, error
+{
+	raw, err = arm64obj.EncodePOOKA(prog)
+	if err != nil
+	{
+		ret nil, error("ec: POOKA encode failed: " + err.str())
+	}
+	if len(producer) == 0
+	{
+		ret raw, nil
+	}
+	obj, decErr = pooka.Decode(raw)
+	if decErr != nil
+	{
+		ret nil, error("ec: POOKA decode failed: " + decErr.str())
+	}
+	meta = new pooka.Chunk
+	meta.kind = "PROD"
+	meta.data = strbytes(producer)
+	append(obj.metadata, meta)
+	out, encErr = pooka.Encode(obj)
+	if encErr != nil
+	{
+		ret nil, error("ec: POOKA metadata encode failed: " + encErr.str())
+	}
+	ret out, nil
+}
+
+// FormatPOOKAAssembly renders an ARM64 ELFProgram as AArch64 assembly text.
+fn FormatPOOKAAssembly(prog:arm64obj.ELFProgram) string, error
+{
+	text, err = arm64obj.FormatELFAssembly(prog)
+	if err != nil
+	{
+		ret "", error("ec: format ARM64 assembly: " + err.str())
+	}
+	ret text, nil
+}
+
+// EnnuiLinkOptions holds parameters for linking POOKA objects into an Ennui ENCL or ENBU image.
+class EnnuiLinkOptions
+{
+	outputPath:string
+	objectPaths:[]string
+	entry:string
+	minimumABI:int64
+	buildIdentity:string
+	chunked:bool
+	bundle:bool
+	bundleName:string
+	verbose:bool
+
+	fn init()
+	{
+		self.objectPaths = new([]string)
+		self.minimumABI = 3
+		self.buildIdentity = "ec-ennui"
+		self.chunked = true
+	}
+}
+
+fn hasGlobalSymbol(objs:[]pooka.Object, name:string) bool
+{
+	for obj = objs
+	{
+		for sym = obj.symbols
+		{
+			if sym.name == name and sym.section != pooka.Undefined and sym.binding != pooka.Local
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+// PackageENBU wraps an ENCL executable image inside an ENBU bundle.
+fn PackageENBU(bundleName:string, entryName:string, enclData:[]byte) []byte, error
+{
+	name = bundleName
+	if len(name) == 0
+	{
+		name = "app"
+	}
+	resName = entryName
+	if len(resName) == 0
+	{
+		resName = "main"
+	}
+	bw, err = enbu.NewBufferWriter(iff.Format.IFF85, new iff.Limits, name)
+	if err != nil
+	{
+		ret nil, error("ec: init ENBU writer: " + err.str())
+	}
+	err = bw.Write("ENCL", resName, enclData)
+	if err != nil
+	{
+		ret nil, error("ec: write ENCL to ENBU: " + err.str())
+	}
+	_, err = bw.Finish()
+	if err != nil
+	{
+		ret nil, error("ec: finish ENBU bundle: " + err.str())
+	}
+	data, bErr = bw.Bytes()
+	if bErr != nil
+	{
+		ret nil, error("ec: read ENBU bytes: " + bErr.str())
+	}
+	ret data, nil
+}
+
+// LinkEnnuiExecutable links POOKA objects into an Ennui ENCL executable or ENBU bundle.
+fn LinkEnnuiExecutable(opts:EnnuiLinkOptions) error
+{
+	objs = new([]pooka.Object)
+	for path = opts.objectPaths
+	{
+		raw, err = os.ReadfileBytes(path)
+		if err != nil
+		{
+			ret error("ec: read POOKA object '" + path + "': " + err.str())
+		}
+		obj, decErr = pooka.Decode(raw)
+		if decErr != nil
+		{
+			ret error("ec: decode POOKA object '" + path + "': " + decErr.str())
+		}
+		append(objs, obj)
+	}
+
+	entry = opts.entry
+	if len(entry) == 0
+	{
+		if hasGlobalSymbol(objs, "_start")
+		{
+			entry = "_start"
+		}
+		else
+		{
+			entry = "main"
+		}
+	}
+
+	image = bytes(0)
+	linkErr:error = nil
+	if opts.chunked
+	{
+		if opts.verbose
+		{
+			eprintln("ec: ld (pooka.LinkChunked): entry=" + entry + " abi=" + opts.minimumABI.str())
+		}
+		image, linkErr = pooka.LinkChunked(objs, entry, opts.minimumABI, opts.buildIdentity)
+	}
+	else
+	{
+		if opts.verbose
+		{
+			eprintln("ec: ld (pooka.Link): entry=" + entry + " abi=" + opts.minimumABI.str())
+		}
+		image, linkErr = pooka.Link(objs, entry, opts.minimumABI)
+	}
+	if linkErr != nil
+	{
+		ret error("ec: Ennui link failed: " + linkErr.str())
+	}
+
+	outBytes = image
+	if opts.bundle or strings.HasSuffix(opts.outputPath, ".enbu")
+	{
+		bName = opts.bundleName
+		if len(bName) == 0
+		{
+			_, base = os.SplitPath(opts.outputPath)
+			bName = base
+			if strings.HasSuffix(bName, ".enbu") and len(bName) > 5
+			{
+				bName = strings.Substring(bName, 0, len(bName) - 5)
+			}
+		}
+		packaged, pErr = PackageENBU(bName, entry, image)
+		if pErr != nil
+		{
+			ret pErr
+		}
+		outBytes = packaged
+	}
+	ret WriteBytes(opts.outputPath, outBytes, 0755)
+}

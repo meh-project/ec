@@ -1,6 +1,7 @@
 @mod arm64cg
 @inc arm64
 @inc arm64obj
+@inc elfobj
 @inc ir
 @inc macho
 @inc target
@@ -973,7 +974,7 @@ class emitter
 	fn emitCall(inst:ir.Inst)
 	{
 		fixedLimit = len(inst.args)
-		if inst.isVariadic and inst.fixedArgCount < fixedLimit
+		if self.tgt.os == target.OSDarwin and inst.isVariadic and inst.fixedArgCount < fixedLimit
 		{
 			fixedLimit = inst.fixedArgCount
 		}
@@ -1283,4 +1284,117 @@ fn Emit(mod:ir.Module, tgt:target.Target) arm64obj.Program
 		append(em.prog.sections, em.bssSec)
 	}
 	ret em.prog
+}
+
+// EmitELF lowers an IR Module into an arm64obj.ELFProgram suitable for POOKA or ELF emission.
+fn EmitELF(mod:ir.Module, tgt:target.Target) arm64obj.ELFProgram
+{
+	em = new emitter(tgt)
+	em.emitStrings(mod)
+	em.emitGlobals(mod)
+	for ext = mod.externs
+	{
+		em.declareExternSym(tgt.mangle(ext))
+	}
+	for i, f = mod.functions
+	{
+		em.emitFunction(i, f)
+	}
+
+	prog = new arm64obj.ELFProgram
+	textSec = new arm64obj.ELFOutputSection(".text")
+	textSec.type = elfobj.Progbits
+	textSec.flags = elfobj.Alloc | elfobj.Exec
+	textSec.alignment = 2
+	textSec.items = em.text.items
+	append(prog.sections, textSec)
+
+	if len(em.cstr.items) > 0
+	{
+		roSec = new arm64obj.ELFOutputSection(".rodata")
+		roSec.type = elfobj.Progbits
+		roSec.flags = elfobj.Alloc
+		roSec.alignment = 0
+		roSec.items = em.cstr.items
+		append(prog.sections, roSec)
+	}
+	if len(em.dataSec.items) > 0
+	{
+		dataSec = new arm64obj.ELFOutputSection(".data")
+		dataSec.type = elfobj.Progbits
+		dataSec.flags = elfobj.Alloc | elfobj.Write
+		dataSec.alignment = em.dataSec.alignment
+		dataSec.items = em.dataSec.items
+		append(prog.sections, dataSec)
+	}
+	if len(em.bssSec.items) > 0
+	{
+		bssSec = new arm64obj.ELFOutputSection(".bss")
+		bssSec.type = elfobj.Nobits
+		bssSec.flags = elfobj.Alloc | elfobj.Write
+		bssSec.alignment = em.bssSec.alignment
+		bssSec.items = em.bssSec.items
+		append(prog.sections, bssSec)
+	}
+
+	seenSym = new(map[string]bool)
+	for s = mod.strings
+	{
+		lbl = em.strLabel(s.index)
+		seenSym[lbl] = true
+		sym = new elfobj.Symbol
+		sym.name = lbl
+		sym.binding = elfobj.Local
+		sym.type = elfobj.ObjectType
+		append(prog.symbols, new arm64obj.ELFDeclaration(sym, true))
+	}
+	for g = mod.globals
+	{
+		mangled = tgt.mangle(g.name)
+		seenSym[mangled] = true
+		sym = new elfobj.Symbol
+		sym.name = mangled
+		sym.type = elfobj.ObjectType
+		if g.isStatic
+		{
+			sym.binding = elfobj.Local
+		}
+		else
+		{
+			sym.binding = elfobj.Global
+		}
+		append(prog.symbols, new arm64obj.ELFDeclaration(sym, true))
+	}
+	for f = mod.functions
+	{
+		mangled = tgt.mangle(f.name)
+		seenSym[mangled] = true
+		sym = new elfobj.Symbol
+		sym.name = mangled
+		sym.type = elfobj.Function
+		if f.isStatic
+		{
+			sym.binding = elfobj.Local
+		}
+		else
+		{
+			sym.binding = elfobj.Global
+		}
+		append(prog.symbols, new arm64obj.ELFDeclaration(sym, true))
+	}
+	for ext = mod.externs
+	{
+		mangled = tgt.mangle(ext)
+		if seenSym[mangled]
+		{
+			continue
+		}
+		seenSym[mangled] = true
+		sym = new elfobj.Symbol
+		sym.name = mangled
+		sym.binding = elfobj.Global
+		sym.section = elfobj.Undefined
+		append(prog.symbols, new arm64obj.ELFDeclaration(sym, false))
+	}
+	ret prog
 }

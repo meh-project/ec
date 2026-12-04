@@ -24,6 +24,10 @@ fn printHelp()
 	println("  -c                  Compile to object file (.o) without linking")
 	println("  -S                  Compile to assembly text (.s) without assembling")
 	println("  -E                  Preprocess only (stdout or -o <file>)")
+	println("  --emit-pooka        Emit POOKA relocatable object (.pooka)")
+	println("  --emit-enbu         Package Ennui ENCL executable into an ENBU bundle")
+	println("  --encl-legacy       Emit legacy ENCL rev 1/2 instead of chunked ENCL rev 3")
+	println("  -e, --entry=<sym>   Set entry point symbol for Ennui linking")
 	println("  -o <file>           Write output to <file>")
 	println("  -I<dir>             Add header search directory")
 	println("  -isystem <dir>      Add system header search directory")
@@ -104,7 +108,7 @@ fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List)
 	ret out, nil
 }
 
-fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj.Program, error
+fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, error
 {
 	diags = new diag.List
 	preprocessed, e = preprocessFile(path, opts, tgt, diags)
@@ -130,7 +134,16 @@ fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj
 		diags.printAll()
 		ret nil, error("compilation failed")
 	}
-	irMod = ir.Lower(tu)
+	ret ir.Lower(tu), nil
+}
+
+fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj.Program, error
+{
+	irMod, e = compileSourceToIR(path, opts, tgt)
+	if e != nil
+	{
+		ret nil, e
+	}
 	ret arm64cg.Emit(irMod, tgt), nil
 }
 
@@ -139,6 +152,20 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	if opts.verbose
 	{
 		eprintln("ec: compile: " + path + " (" + tgt.triple + ")")
+	}
+	if opts.emitPooka or tgt.objectFormat == target.FormatPOOKA
+	{
+		irMod, e = compileSourceToIR(path, opts, tgt)
+		if e != nil
+		{
+			ret nil, e
+		}
+		if opts.verbose
+		{
+			eprintln("ec: emit (arm64obj -> POOKA): " + path)
+		}
+		elfProg = arm64cg.EmitELF(irMod, tgt)
+		ret backend.EncodePOOKAObject(elfProg, "ec " + Version)
 	}
 	prog, e = compileSourceToProgram(path, opts, tgt)
 	if e != nil
@@ -219,7 +246,7 @@ fn Run(args:[]string) error
 	}
 	if !tgt.supported
 	{
-		ret error("ec: target '" + tgt.triple + "' is not yet implemented in Milestone 1 (supported: arm64-apple-darwin)")
+		ret error("ec: target '" + tgt.triple + "' is not yet implemented (supported: arm64-apple-darwin, aarch64-ennui)")
 	}
 
 	if opts.mode == ModeAssemblyOnly
@@ -230,15 +257,33 @@ fn Run(args:[]string) error
 		}
 		for input = opts.inputs
 		{
-			prog, err = compileSourceToProgram(input, opts, tgt)
-			if err != nil
+			asmText = ""
+			if tgt.objectFormat == target.FormatPOOKA
 			{
-				ret err
+				irMod, err = compileSourceToIR(input, opts, tgt)
+				if err != nil
+				{
+					ret err
+				}
+				elfProg = arm64cg.EmitELF(irMod, tgt)
+				asmText, err = backend.FormatPOOKAAssembly(elfProg)
+				if err != nil
+				{
+					ret err
+				}
 			}
-			asmText, err = backend.FormatDarwinAssembly(prog)
-			if err != nil
+			else
 			{
-				ret err
+				prog, err = compileSourceToProgram(input, opts, tgt)
+				if err != nil
+				{
+					ret err
+				}
+				asmText, err = backend.FormatDarwinAssembly(prog)
+				if err != nil
+				{
+					ret err
+				}
 			}
 			outPath = opts.outputPath
 			if len(outPath) == 0
@@ -270,7 +315,14 @@ fn Run(args:[]string) error
 			outPath = opts.outputPath
 			if len(outPath) == 0
 			{
-				outPath = replaceExt(input, ".o")
+				if opts.emitPooka
+				{
+					outPath = replaceExt(input, ".pooka")
+				}
+				else
+				{
+					outPath = replaceExt(input, ".o")
+				}
 			}
 			err = backend.WriteBytes(outPath, objBytes, 0644)
 			if err != nil
@@ -281,12 +333,12 @@ fn Run(args:[]string) error
 		ret nil
 	}
 
-	// Link mode: compile .c inputs to temporary .o files, pass existing .o files through
+	// Link mode: compile .c inputs to temporary object files, pass existing objects through
 	objPaths = new([]string)
 	tempObjs = new([]string)
 	for input = opts.inputs
 	{
-		if strings.HasSuffix(input, ".o") or strings.HasSuffix(input, ".a")
+		if strings.HasSuffix(input, ".o") or strings.HasSuffix(input, ".a") or strings.HasSuffix(input, ".pooka")
 		{
 			append(objPaths, input)
 			continue
@@ -312,6 +364,31 @@ fn Run(args:[]string) error
 			ret err
 		}
 		append(objPaths, tmpPath)
+	}
+
+	if tgt.objectFormat == target.FormatPOOKA
+	{
+		ennuiOpts = new backend.EnnuiLinkOptions
+		ennuiOpts.outputPath = opts.outputPath
+		if len(ennuiOpts.outputPath) == 0
+		{
+			if opts.emitEnbu
+			{
+				ennuiOpts.outputPath = "a.enbu"
+			}
+			else
+			{
+				ennuiOpts.outputPath = "a.encl"
+			}
+		}
+		ennuiOpts.objectPaths = objPaths
+		ennuiOpts.entry = opts.entrySymbol
+		ennuiOpts.chunked = !opts.enclLegacy
+		ennuiOpts.bundle = opts.emitEnbu
+		ennuiOpts.verbose = opts.verbose
+		linkErr = backend.LinkEnnuiExecutable(ennuiOpts)
+		cleanupTemps(tempObjs)
+		ret linkErr
 	}
 
 	linkOpts = new backend.LinkOptions

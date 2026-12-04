@@ -1,11 +1,5 @@
 # EC (Ennui C) Roadmap
 
-## Milestone 4 — POOKA & Ennui (Cortex-A76) Target
-- Lower ARM64 backend to `object/pooka` (`CODE`/`DATA`/`BSS `, `pooka.Relocation`, IFF `META` chunks)
-- `--emit-pooka` for POOKA object inspection/roundtripping with `mob`
-- ENCL linking (`pooka.Link`, `pooka.LinkChunked`) and ENBU packaging (`formats/enbu`)
-- Freestanding and Ennui SDK target (`--target=aarch64-ennui`)
-
 ## Milestone 5 — Linux & FreeBSD ELF Targets
 - ARM64 ELF emission via `arm64obj`
 - AMD64 SysV ABI codegen via `amd64`/`amd64obj`
