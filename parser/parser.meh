@@ -17,6 +17,7 @@ class parser
 	lastIsThreadLocal:bool
 	lastIsInline:bool
 	lastExplicitAlign:int64
+	panicMode:bool
 
 	fn init(tokens:[]lexer.Token, diags:diag.List)
 	{
@@ -114,6 +115,16 @@ class parser
 		ret false
 	}
 
+	fn reportError(sp:diag.Span, msg:string)
+	{
+		if self.panicMode
+		{
+			ret
+		}
+		self.diags.addError(sp, msg)
+		self.panicMode = true
+	}
+
 	fn expect(kind:int64, desc:string) lexer.Token
 	{
 		tok = self.peek()
@@ -121,7 +132,7 @@ class parser
 		{
 			ret self.advance()
 		}
-		self.diags.addError(tok.span, "expected " + desc)
+		self.reportError(tok.span, "expected " + desc)
 		ret tok
 	}
 
@@ -450,7 +461,17 @@ class parser
 			{
 				continue
 			}
+			errBefore = self.diags.errorCount
+			posBefore = self.pos
 			self.parseTopLevel(tu)
+			if self.panicMode or self.diags.errorCount > errBefore
+			{
+				self.syncTopLevel()
+				if self.pos == posBefore and self.peek().kind != lexer.TokEOF
+				{
+					self.advance()
+				}
+			}
 		}
 		for k, v = self.enumConsts
 		{
@@ -469,6 +490,10 @@ class parser
 		}
 		sp = self.peek().span
 		baseType, isExtern, isStatic, isTypedef = self.parseDeclSpecs()
+		if self.panicMode
+		{
+			ret
+		}
 		isAuto = self.lastIsAuto
 		isConstexpr = self.lastIsConstexpr
 		isThreadLocal = self.lastIsThreadLocal
@@ -482,8 +507,7 @@ class parser
 		declType, declName = self.parseDeclarator(baseType)
 		if len(declName) == 0
 		{
-			self.diags.addError(self.peek().span, "expected declaration name")
-			self.syncTopLevel()
+			self.reportError(self.peek().span, "expected declaration name")
 			ret
 		}
 		if isTypedef
@@ -576,12 +600,62 @@ class parser
 		self.expect(lexer.TokSemi, "';'")
 	}
 
-	fn syncTopLevel()
+	fn syncStmt()
 	{
+		self.panicMode = false
+		braceDepth:int64 = 0
 		for self.peek().kind != lexer.TokEOF
 		{
 			k = self.peek().kind
-			if k == lexer.TokSemi or k == lexer.TokRBrace
+			if k == lexer.TokLBrace
+			{
+				braceDepth += 1
+				self.advance()
+				continue
+			}
+			if k == lexer.TokRBrace
+			{
+				if braceDepth == 0
+				{
+					ret
+				}
+				braceDepth -= 1
+				self.advance()
+				continue
+			}
+			if k == lexer.TokSemi and braceDepth == 0
+			{
+				self.advance()
+				ret
+			}
+			self.advance()
+		}
+	}
+
+	fn syncTopLevel()
+	{
+		self.panicMode = false
+		braceDepth:int64 = 0
+		for self.peek().kind != lexer.TokEOF
+		{
+			k = self.peek().kind
+			if k == lexer.TokLBrace
+			{
+				braceDepth += 1
+				self.advance()
+				continue
+			}
+			if k == lexer.TokRBrace
+			{
+				self.advance()
+				if braceDepth <= 1
+				{
+					ret
+				}
+				braceDepth -= 1
+				continue
+			}
+			if k == lexer.TokSemi and braceDepth == 0
 			{
 				self.advance()
 				ret

@@ -1,4 +1,5 @@
 @mod diag
+@inc os
 
 const SeverityError:int64 = 1
 const SeverityWarning:int64 = 2
@@ -9,12 +10,14 @@ class Span
 	file:string
 	line:int64
 	col:int64
+	inSystemHeader:bool
 
 	fn init(file:string, line:int64, col:int64)
 	{
 		self.file = file
 		self.line = line
 		self.col = col
+		self.inSystemHeader = false
 	}
 
 	fn format() string
@@ -61,11 +64,60 @@ class List
 {
 	items:[]Diagnostic
 	errorCount:int64
+	macroOrigins:map[string]string
+	fileLines:map[string][]string
+	fileFailed:map[string]bool
 
 	fn init()
 	{
 		self.items = new([]Diagnostic)
 		self.errorCount = 0
+		self.macroOrigins = new(map[string]string)
+		self.fileLines = new(map[string][]string)
+		self.fileFailed = new(map[string]bool)
+	}
+
+	fn setMacroOrigin(file:string, line:int64, macroName:string)
+	{
+		if len(file) == 0 or line <= 0 or len(macroName) == 0
+		{
+			ret
+		}
+		key = file + ":" + line.str()
+		_, exists = self.macroOrigins[key]
+		if !exists
+		{
+			self.macroOrigins[key] = macroName
+		}
+	}
+
+	fn getSourceLine(file:string, line:int64) string, bool
+	{
+		if len(file) == 0 or line <= 0
+		{
+			ret "", false
+		}
+		if self.fileFailed[file]
+		{
+			ret "", false
+		}
+		lines, cached = self.fileLines[file]
+		if !cached
+		{
+			src, err = os.Readfile(file)
+			if err != nil
+			{
+				self.fileFailed[file] = true
+				ret "", false
+			}
+			lines = splitDiagLines(src)
+			self.fileLines[file] = lines
+		}
+		if line > len(lines)
+		{
+			ret "", false
+		}
+		ret lines[line - 1], true
 	}
 
 	fn addError(span:Span, message:string)
@@ -76,6 +128,10 @@ class List
 
 	fn addWarning(span:Span, message:string)
 	{
+		if span != nil and span.inSystemHeader
+		{
+			ret
+		}
 		append(self.items, new Diagnostic(span, SeverityWarning, message))
 	}
 
@@ -89,6 +145,78 @@ class List
 		for item = self.items
 		{
 			eprintln(item.format())
+			if item.span != nil and len(item.span.file) > 0 and item.span.line >= 1
+			{
+				srcLine, ok = self.getSourceLine(item.span.file, item.span.line)
+				if ok
+				{
+					eprintln("    " + srcLine)
+					caret = new([]byte)
+					append(caret, byte(32))
+					append(caret, byte(32))
+					append(caret, byte(32))
+					append(caret, byte(32))
+					targetCol = item.span.col - 1
+					if targetCol < 0
+					{
+						targetCol = 0
+					}
+					if targetCol > len(srcLine)
+					{
+						targetCol = len(srcLine)
+					}
+					for ci = 0; ci < targetCol; ci += 1
+					{
+						if srcLine[ci] == 9
+						{
+							append(caret, byte(9))
+						}
+						else
+						{
+							append(caret, byte(32))
+						}
+					}
+					append(caret, byte(94))
+					eprintln(str(caret))
+				}
+				mName, hasM = self.macroOrigins[item.span.file + ":" + item.span.line.str()]
+				if hasM and len(mName) > 0
+				{
+					eprintln(item.span.format() + ": note: expanded from macro '" + mName + "'")
+				}
+			}
 		}
 	}
+}
+
+fn splitDiagLines(src:string) []string
+{
+	lines = new([]string)
+	cur = new([]byte)
+	n = len(src)
+	for i = 0; i < n; i += 1
+	{
+		if src[i] == 10
+		{
+			if len(cur) > 0 and cur[len(cur) - 1] == 13
+			{
+				cur = cur[:len(cur) - 1]
+			}
+			append(lines, str(cur))
+			cur = new([]byte)
+		}
+		else
+		{
+			append(cur, src[i])
+		}
+	}
+	if len(cur) > 0
+	{
+		if cur[len(cur) - 1] == 13
+		{
+			cur = cur[:len(cur) - 1]
+		}
+		append(lines, str(cur))
+	}
+	ret lines
 }

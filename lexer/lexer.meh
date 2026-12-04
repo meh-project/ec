@@ -10,6 +10,7 @@ class scanner
 	pos:int64
 	line:int64
 	col:int64
+	inSystemHeader:bool
 	diags:diag.List
 
 	fn init(file:string, src:string, diags:diag.List)
@@ -19,6 +20,7 @@ class scanner
 		self.pos = 0
 		self.line = 1
 		self.col = 1
+		self.inSystemHeader = false
 		self.diags = diags
 	}
 
@@ -68,7 +70,111 @@ class scanner
 
 	fn span() diag.Span
 	{
-		ret new diag.Span(self.file, self.line, self.col)
+		sp = new diag.Span(self.file, self.line, self.col)
+		sp.inSystemHeader = self.inSystemHeader
+		ret sp
+	}
+
+	fn parseLineMarker()
+	{
+		// Skip '#'
+		self.advance()
+		for !self.eof() and (self.peek() == 32 or self.peek() == 9)
+		{
+			self.advance()
+		}
+		// Optional "line" keyword
+		if self.peek() == 108 and self.peekAt(1) == 105 and self.peekAt(2) == 110 and self.peekAt(3) == 101 and (self.peekAt(4) == 32 or self.peekAt(4) == 9)
+		{
+			self.advance()
+			self.advance()
+			self.advance()
+			self.advance()
+			for !self.eof() and (self.peek() == 32 or self.peek() == 9)
+			{
+				self.advance()
+			}
+		}
+		hasNum = false
+		newLine:int64 = 0
+		for !self.eof() and isDigit(self.peek())
+		{
+			hasNum = true
+			newLine = newLine * 10 + (self.advance() - 48)
+		}
+		if !hasNum
+		{
+			for !self.eof() and self.peek() != 10
+			{
+				self.advance()
+			}
+			if !self.eof() and self.peek() == 10
+			{
+				self.advance()
+			}
+			ret
+		}
+		for !self.eof() and (self.peek() == 32 or self.peek() == 9)
+		{
+			self.advance()
+		}
+		newFile = ""
+		hasFile = false
+		if self.peek() == 34
+		{
+			hasFile = true
+			self.advance()
+			fbuf = new([]byte)
+			for !self.eof() and self.peek() != 34 and self.peek() != 10
+			{
+				if self.peek() == 92 and self.peekAt(1) != 0 and self.peekAt(1) != 10
+				{
+					self.advance()
+					append(fbuf, byte(self.advance()))
+					continue
+				}
+				append(fbuf, byte(self.advance()))
+			}
+			if self.peek() == 34
+			{
+				self.advance()
+			}
+			newFile = str(fbuf)
+		}
+		sawFlag3 = false
+		for !self.eof() and self.peek() != 10
+		{
+			if self.peek() == 32 or self.peek() == 9 or self.peek() == 13
+			{
+				self.advance()
+				continue
+			}
+			if isDigit(self.peek())
+			{
+				flagVal:int64 = 0
+				for !self.eof() and isDigit(self.peek())
+				{
+					flagVal = flagVal * 10 + (self.advance() - 48)
+				}
+				if flagVal == 3
+				{
+					sawFlag3 = true
+				}
+				continue
+			}
+			self.advance()
+		}
+		if !self.eof() and self.peek() == 10
+		{
+			self.advance()
+		}
+		self.line = newLine
+		self.col = 1
+		if hasFile
+		{
+			self.file = newFile
+			self.inSystemHeader = sawFlag3
+		}
 	}
 
 	fn skipWhitespaceAndComments()
@@ -76,6 +182,11 @@ class scanner
 		for !self.eof()
 		{
 			ch = self.peek()
+			if ch == 35 and self.col == 1
+			{
+				self.parseLineMarker()
+				continue
+			}
 			if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 12
 			{
 				self.advance()

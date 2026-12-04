@@ -111,7 +111,9 @@ class engine
 	outLines:[]string
 	curFile:string
 	curLine:int64
+	inSystemHeader:bool
 	depth:int64
+	lastExpandedMacro:string
 
 	fn init(opts:Options, diags:diag.List)
 	{
@@ -122,8 +124,24 @@ class engine
 		self.outLines = new([]string)
 		self.curFile = ""
 		self.curLine = 1
+		self.inSystemHeader = false
 		self.depth = 0
+		self.lastExpandedMacro = ""
 		self.initPredefined()
+	}
+
+	fn emitLineMarker(lineNo:int64, file:string, flag:int64, isSys:bool)
+	{
+		marker = "# " + lineNo.str() + " \"" + escapeLineFile(file) + "\""
+		if flag > 0
+		{
+			marker = marker + " " + flag.str()
+		}
+		if isSys
+		{
+			marker = marker + " 3"
+		}
+		append(self.outLines, marker)
 	}
 
 	fn defineObject(name:string, val:string)
@@ -253,7 +271,7 @@ class engine
 		}
 	}
 
-	fn processSource(file:string, raw:string)
+	fn processSource(file:string, raw:string, isSystem:bool)
 	{
 		if self.depth > maxIncludeDepth
 		{
@@ -262,8 +280,18 @@ class engine
 		}
 		savedFile = self.curFile
 		savedLine = self.curLine
+		savedSys = self.inSystemHeader
 		self.curFile = file
 		self.curLine = 1
+		self.inSystemHeader = isSystem
+		if self.depth == 0
+		{
+			self.emitLineMarker(1, file, 0, isSystem)
+		}
+		else
+		{
+			self.emitLineMarker(1, file, 1, isSystem)
+		}
 		self.depth += 1
 
 		cleaned = stripCommentsAndSplice(raw)
@@ -279,8 +307,12 @@ class engine
 			if strings.HasPrefix(trimmed, "#")
 			{
 				rest = trimLeftSpaces(strings.Substring(trimmed, 1, len(trimmed) - 1))
+				prevOutLen = len(self.outLines)
 				self.handleDirective(file, self.curLine, rest, stack)
-				append(self.outLines, "")
+				if len(self.outLines) == prevOutLen
+				{
+					append(self.outLines, "")
+				}
 				idx += 1
 				continue
 			}
@@ -303,7 +335,12 @@ class engine
 				extraLines += 1
 				joined = joined + " " + lines[idx]
 			}
+			self.lastExpandedMacro = ""
 			expanded = expandLine(self, joined, new(map[string]bool))
+			if len(self.lastExpandedMacro) > 0
+			{
+				self.diags.setMacroOrigin(file, self.curLine, self.lastExpandedMacro)
+			}
 			append(self.outLines, expanded)
 			for extra = 0; extra < extraLines; extra += 1
 			{
@@ -319,6 +356,7 @@ class engine
 		self.depth -= 1
 		self.curFile = savedFile
 		self.curLine = savedLine
+		self.inSystemHeader = savedSys
 	}
 
 	fn hasUnclosedFuncMacro(text:string) bool
@@ -421,6 +459,7 @@ class engine
 			ret
 		}
 		sp = new diag.Span(file, lineNo, 1)
+		sp.inSystemHeader = self.inSystemHeader
 		name, tail = splitIdentWord(rest)
 		if name == "ifdef" or name == "ifndef"
 		{
@@ -604,6 +643,35 @@ class engine
 		}
 		if name == "line"
 		{
+			expTail = strings.Trim(expandLine(self, tail, new(map[string]bool)))
+			if len(expTail) > 0
+			{
+				numEnd:int64 = 0
+				for numEnd < len(expTail) and expTail[numEnd] >= 48 and expTail[numEnd] <= 57
+				{
+					numEnd += 1
+				}
+				if numEnd > 0
+				{
+					numStr = strings.Substring(expTail, 0, numEnd)
+					lineVal:int64 = 0
+					for k = 0; k < len(numStr); k += 1
+					{
+						lineVal = lineVal * 10 + int64(numStr[k] - 48)
+					}
+					newFile = file
+					rem = strings.Trim(strings.Substring(expTail, numEnd, len(expTail) - numEnd))
+					if len(rem) >= 2 and rem[0] == 34
+					{
+						qEnd = strings.IndexOf(strings.Substring(rem, 1, len(rem) - 1), "\"")
+						if qEnd >= 0
+						{
+							newFile = strings.Substring(rem, 1, qEnd)
+						}
+					}
+					self.emitLineMarker(lineVal, newFile, 0, self.inSystemHeader)
+				}
+			}
 			ret
 		}
 	}
@@ -637,7 +705,7 @@ class engine
 			ret
 		}
 		rel = strings.Substring(expanded, 1, endIdx - 1)
-		resolved, found = self.resolveHeader(currentFile, rel, isAngled)
+		resolved, found, _ = self.resolveHeader(currentFile, rel, isAngled)
 		if !found
 		{
 			self.diags.addError(sp, "embedded file '" + rel + "' not found")
@@ -747,7 +815,7 @@ class engine
 			self.diags.addError(sp, "invalid #include directive")
 			ret
 		}
-		resolved, found = self.resolveHeader(curFile, header, isSystem)
+		resolved, found, fromSys = self.resolveHeader(curFile, header, isSystem)
 		if !found
 		{
 			self.diags.addError(sp, "file not found: '" + header + "'")
@@ -768,10 +836,12 @@ class engine
 			self.diags.addError(sp, "cannot read '" + resolved + "': " + readErr.str())
 			ret
 		}
-		self.processSource(resolved, src)
+		childSys = fromSys or self.inSystemHeader
+		self.processSource(resolved, src, childSys)
+		self.emitLineMarker(sp.line + 1, curFile, 2, self.inSystemHeader)
 	}
 
-	fn resolveHeader(curFile:string, header:string, isSystem:bool) string, bool
+	fn resolveHeader(curFile:string, header:string, isSystem:bool) string, bool, bool
 	{
 		if !isSystem
 		{
@@ -783,7 +853,7 @@ class engine
 			cand = os.PathJoin(dir, header)
 			if os.Exists(cand) and !os.Isdir(cand)
 			{
-				ret cand, true
+				ret cand, true, false
 			}
 		}
 		for dir = self.opts.includeDirs
@@ -791,7 +861,7 @@ class engine
 			cand = os.PathJoin(dir, header)
 			if os.Exists(cand) and !os.Isdir(cand)
 			{
-				ret cand, true
+				ret cand, true, false
 			}
 		}
 		for dir = self.opts.systemDirs
@@ -799,11 +869,25 @@ class engine
 			cand = os.PathJoin(dir, header)
 			if os.Exists(cand) and !os.Isdir(cand)
 			{
-				ret cand, true
+				ret cand, true, true
 			}
 		}
-		ret "", false
+		ret "", false, false
 	}
+}
+
+fn escapeLineFile(s:string) string
+{
+	buf = new([]byte)
+	for i = 0; i < len(s); i += 1
+	{
+		if s[i] == 92 or s[i] == 34
+		{
+			append(buf, byte(92))
+		}
+		append(buf, s[i])
+	}
+	ret str(buf)
 }
 
 fn joinLines(lines:[]string) string
@@ -827,6 +911,6 @@ fn Run(file:string, src:string, opts:Options, diags:diag.List) string
 		opts = new Options
 	}
 	eng = new engine(opts, diags)
-	eng.processSource(file, src)
+	eng.processSource(file, src, false)
 	ret joinLines(eng.outLines)
 }
