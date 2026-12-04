@@ -1,0 +1,320 @@
+@mod ir
+@inc ast
+
+fn loadInt128Parts(l:lowerer, addr:int64) int64, int64
+{
+	lo = l.fnCur.newVreg()
+	ld1 = new Inst(OpLoadMem)
+	ld1.dst = lo
+	ld1.src1 = addr
+	ld1.size = 8
+	ld1.isUnsigned = true
+	l.fnCur.emit(ld1)
+
+	hiAddr = emitBinOp(l, OpAdd, addr, l.emitConst(8, 8), 8, true)
+	hi = l.fnCur.newVreg()
+	ld2 = new Inst(OpLoadMem)
+	ld2.dst = hi
+	ld2.src1 = hiAddr
+	ld2.size = 8
+	ld2.isUnsigned = true
+	l.fnCur.emit(ld2)
+	ret lo, hi
+}
+
+fn storeInt128ToAddr(l:lowerer, dstAddr:int64, lo:int64, hi:int64)
+{
+	st1 = new Inst(OpStoreMem)
+	st1.src1 = dstAddr
+	st1.src2 = lo
+	st1.size = 8
+	l.fnCur.emit(st1)
+
+	hiAddr = emitBinOp(l, OpAdd, dstAddr, l.emitConst(8, 8), 8, true)
+	st2 = new Inst(OpStoreMem)
+	st2.src1 = hiAddr
+	st2.src2 = hi
+	st2.size = 8
+	l.fnCur.emit(st2)
+}
+
+fn allocInt128Temp(l:lowerer, lo:int64, hi:int64) int64
+{
+	slot = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(slot, "__ec_i128_" + slot.str(), 16, true, false))
+	dstAddr = l.fnCur.newVreg()
+	al = new Inst(OpAddrLocal)
+	al.dst = dstAddr
+	al.localIndex = slot
+	al.size = 8
+	l.fnCur.emit(al)
+	storeInt128ToAddr(l, dstAddr, lo, hi)
+	ret dstAddr
+}
+
+fn scalarToInt128Parts(l:lowerer, val:int64, fromT:ast.Type) int64, int64
+{
+	if fromT != nil and fromT.isInt128()
+	{
+		ret loadInt128Parts(l, val)
+	}
+	isU = fromT != nil and (fromT.isUnsigned or fromT.isPtr() or fromT.isBool())
+	lo = l.emitConvert(val, fromT, ast.LongType(isU))
+	hi:int64 = 0
+	if isU
+	{
+		hi = l.emitConst(0, 8)
+	}
+	else
+	{
+		hi = emitBinOp(l, OpAShr, lo, l.emitConst(63, 8), 8, false)
+	}
+	ret lo, hi
+}
+
+fn lowerInt128Operand(l:lowerer, expr:ast.Expr) int64, int64
+{
+	v = l.lowerExpr(expr)
+	ret scalarToInt128Parts(l, v, expr.type)
+}
+
+fn emitInt128Mul(l:lowerer, al:int64, ah:int64, bl:int64, bh:int64) int64, int64
+{
+	mask32 = l.emitConst(uint64(0xffffffff), 8)
+	c32 = l.emitConst(32, 8)
+	a0 = emitBinOp(l, OpAnd, al, mask32, 8, true)
+	a1 = emitBinOp(l, OpLShr, al, c32, 8, true)
+	b0 = emitBinOp(l, OpAnd, bl, mask32, 8, true)
+	b1 = emitBinOp(l, OpLShr, bl, c32, 8, true)
+
+	p00 = emitBinOp(l, OpMul, a0, b0, 8, true)
+	p01 = emitBinOp(l, OpMul, a0, b1, 8, true)
+	p10 = emitBinOp(l, OpMul, a1, b0, 8, true)
+	p11 = emitBinOp(l, OpMul, a1, b1, 8, true)
+
+	mid = emitBinOp(l, OpAdd, emitBinOp(l, OpLShr, p00, c32, 8, true), emitBinOp(l, OpAnd, p01, mask32, 8, true), 8, true)
+	mid = emitBinOp(l, OpAdd, mid, emitBinOp(l, OpAnd, p10, mask32, 8, true), 8, true)
+
+	rl = emitBinOp(l, OpOr, emitBinOp(l, OpAnd, p00, mask32, 8, true), emitBinOp(l, OpShl, mid, c32, 8, true), 8, true)
+
+	rh = emitBinOp(l, OpAdd, p11, emitBinOp(l, OpLShr, p01, c32, 8, true), 8, true)
+	rh = emitBinOp(l, OpAdd, rh, emitBinOp(l, OpLShr, p10, c32, 8, true), 8, true)
+	rh = emitBinOp(l, OpAdd, rh, emitBinOp(l, OpLShr, mid, c32, 8, true), 8, true)
+	rh = emitBinOp(l, OpAdd, rh, emitBinOp(l, OpMul, al, bh, 8, true), 8, true)
+	rh = emitBinOp(l, OpAdd, rh, emitBinOp(l, OpMul, ah, bl, 8, true), 8, true)
+	ret rl, rh
+}
+
+fn emitInt128Shift(l:lowerer, isLeft:bool, isUnsigned:bool, al:int64, ah:int64, shRaw:int64) int64, int64
+{
+	sh = emitBinOp(l, OpAnd, shRaw, l.emitConst(127, 8), 8, true)
+	slot = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(slot, "__ec_i128sh_" + slot.str(), 16, true, false))
+	dstAddr = l.fnCur.newVreg()
+	alI = new Inst(OpAddrLocal)
+	alI.dst = dstAddr
+	alI.localIndex = slot
+	alI.size = 8
+	l.fnCur.emit(alI)
+
+	lblZero = l.fnCur.newLabel()
+	lblNonZero = l.fnCur.newLabel()
+	lblGe64 = l.fnCur.newLabel()
+	lblLt64 = l.fnCur.newLabel()
+	lblDone = l.fnCur.newLabel()
+
+	isZero = emitBinOp(l, OpCmpEq, sh, l.emitConst(0, 8), 8, true)
+	l.emitCondBr(isZero, lblZero, lblNonZero)
+
+	l.emitLabel(lblZero)
+	storeInt128ToAddr(l, dstAddr, al, ah)
+	l.emitBr(lblDone)
+
+	l.emitLabel(lblNonZero)
+	isGe64 = emitBinOp(l, OpCmpUGe, sh, l.emitConst(64, 8), 8, true)
+	l.emitCondBr(isGe64, lblGe64, lblLt64)
+
+	l.emitLabel(lblGe64)
+	shSub = emitBinOp(l, OpSub, sh, l.emitConst(64, 8), 8, true)
+	if isLeft
+	{
+		rl1 = l.emitConst(0, 8)
+		rh1 = emitBinOp(l, OpShl, al, shSub, 8, true)
+		storeInt128ToAddr(l, dstAddr, rl1, rh1)
+	}
+	else if isUnsigned
+	{
+		rl1 = emitBinOp(l, OpLShr, ah, shSub, 8, true)
+		rh1 = l.emitConst(0, 8)
+		storeInt128ToAddr(l, dstAddr, rl1, rh1)
+	}
+	else
+	{
+		rl1 = emitBinOp(l, OpAShr, ah, shSub, 8, false)
+		rh1 = emitBinOp(l, OpAShr, ah, l.emitConst(63, 8), 8, false)
+		storeInt128ToAddr(l, dstAddr, rl1, rh1)
+	}
+	l.emitBr(lblDone)
+
+	l.emitLabel(lblLt64)
+	invSh = emitBinOp(l, OpSub, l.emitConst(64, 8), sh, 8, true)
+	if isLeft
+	{
+		rl2 = emitBinOp(l, OpShl, al, sh, 8, true)
+		rh2 = emitBinOp(l, OpOr, emitBinOp(l, OpShl, ah, sh, 8, true), emitBinOp(l, OpLShr, al, invSh, 8, true), 8, true)
+		storeInt128ToAddr(l, dstAddr, rl2, rh2)
+	}
+	else
+	{
+		rl2 = emitBinOp(l, OpOr, emitBinOp(l, OpLShr, al, sh, 8, true), emitBinOp(l, OpShl, ah, invSh, 8, true), 8, true)
+		rh2:int64 = 0
+		if isUnsigned
+		{
+			rh2 = emitBinOp(l, OpLShr, ah, sh, 8, true)
+		}
+		else
+		{
+			rh2 = emitBinOp(l, OpAShr, ah, sh, 8, false)
+		}
+		storeInt128ToAddr(l, dstAddr, rl2, rh2)
+	}
+	l.emitBr(lblDone)
+
+	l.emitLabel(lblDone)
+	ret loadInt128Parts(l, dstAddr)
+}
+
+fn emitInt128Arith(l:lowerer, op:int64, al:int64, ah:int64, bl:int64, bh:int64, isUnsigned:bool) int64, int64
+{
+	if op == ast.BinAdd
+	{
+		rl = emitBinOp(l, OpAdd, al, bl, 8, true)
+		c32 = emitBinOp(l, OpCmpULt, rl, al, 8, true)
+		c64 = l.emitConvert(c32, ast.IntType(true), ast.LongType(true))
+		rh = emitBinOp(l, OpAdd, emitBinOp(l, OpAdd, ah, bh, 8, true), c64, 8, true)
+		ret rl, rh
+	}
+	if op == ast.BinSub
+	{
+		rl = emitBinOp(l, OpSub, al, bl, 8, true)
+		b32 = emitBinOp(l, OpCmpULt, al, bl, 8, true)
+		b64 = l.emitConvert(b32, ast.IntType(true), ast.LongType(true))
+		rh = emitBinOp(l, OpSub, emitBinOp(l, OpSub, ah, bh, 8, true), b64, 8, true)
+		ret rl, rh
+	}
+	if op == ast.BinMul
+	{
+		ret emitInt128Mul(l, al, ah, bl, bh)
+	}
+	if op == ast.BinBitAnd
+	{
+		ret emitBinOp(l, OpAnd, al, bl, 8, true), emitBinOp(l, OpAnd, ah, bh, 8, true)
+	}
+	if op == ast.BinBitOr
+	{
+		ret emitBinOp(l, OpOr, al, bl, 8, true), emitBinOp(l, OpOr, ah, bh, 8, true)
+	}
+	if op == ast.BinBitXor
+	{
+		ret emitBinOp(l, OpXor, al, bl, 8, true), emitBinOp(l, OpXor, ah, bh, 8, true)
+	}
+	if op == ast.BinShl
+	{
+		ret emitInt128Shift(l, true, isUnsigned, al, ah, bl)
+	}
+	ret emitInt128Shift(l, false, isUnsigned, al, ah, bl)
+}
+
+fn lowerInt128BinOp(l:lowerer, e:ast.Expr) int64
+{
+	al, ah = lowerInt128Operand(l, e.left)
+	bl:int64 = 0
+	bh:int64 = 0
+	if e.op == ast.BinShl or e.op == ast.BinShr
+	{
+		shV = l.lowerExpr(e.right)
+		bl = l.emitConvert(shV, e.right.type, ast.LongType(true))
+		bh = l.emitConst(0, 8)
+	}
+	else
+	{
+		bl, bh = lowerInt128Operand(l, e.right)
+	}
+	rl, rh = emitInt128Arith(l, e.op, al, ah, bl, bh, e.type.isUnsigned)
+	ret allocInt128Temp(l, rl, rh)
+}
+
+fn lowerInt128Cmp(l:lowerer, op:int64, e:ast.Expr) int64
+{
+	al, ah = lowerInt128Operand(l, e.left)
+	bl, bh = lowerInt128Operand(l, e.right)
+	isU = (e.left.type != nil and e.left.type.isInt128() and e.left.type.isUnsigned) or (e.right.type != nil and e.right.type.isInt128() and e.right.type.isUnsigned)
+	if op == ast.BinEq
+	{
+		c1 = emitBinOp(l, OpCmpEq, al, bl, 8, true)
+		c2 = emitBinOp(l, OpCmpEq, ah, bh, 8, true)
+		ret emitBinOp(l, OpAnd, c1, c2, 4, false)
+	}
+	if op == ast.BinNe
+	{
+		c1 = emitBinOp(l, OpCmpNe, al, bl, 8, true)
+		c2 = emitBinOp(l, OpCmpNe, ah, bh, 8, true)
+		ret emitBinOp(l, OpOr, c1, c2, 4, false)
+	}
+	eqH = emitBinOp(l, OpCmpEq, ah, bh, 8, true)
+	hiOp = OpCmpSLt
+	loOp = OpCmpULt
+	if op == ast.BinLt
+	{
+		if isU { hiOp = OpCmpULt } else { hiOp = OpCmpSLt }
+		loOp = OpCmpULt
+	}
+	else if op == ast.BinLe
+	{
+		if isU { hiOp = OpCmpULt } else { hiOp = OpCmpSLt }
+		loOp = OpCmpULe
+	}
+	else if op == ast.BinGt
+	{
+		if isU { hiOp = OpCmpUGt } else { hiOp = OpCmpSGt }
+		loOp = OpCmpUGt
+	}
+	else
+	{
+		if isU { hiOp = OpCmpUGt } else { hiOp = OpCmpSGt }
+		loOp = OpCmpUGe
+	}
+	hiRes = emitBinOp(l, hiOp, ah, bh, 8, isU)
+	loRes = emitBinOp(l, loOp, al, bl, 8, true)
+	ret emitBinOp(l, OpOr, hiRes, emitBinOp(l, OpAnd, eqH, loRes, 4, false), 4, false)
+}
+
+fn lowerInt128Unary(l:lowerer, e:ast.Expr) int64
+{
+	al, ah = lowerInt128Operand(l, e.left)
+	if e.op == ast.UnaryNot
+	{
+		nz = emitBinOp(l, OpOr, al, ah, 8, true)
+		ret emitBinOp(l, OpCmpEq, nz, l.emitConst(0, 8), 8, true)
+	}
+	if e.op == ast.UnaryBitNot
+	{
+		nl = l.fnCur.newVreg()
+		i1 = new Inst(OpBitNot)
+		i1.dst = nl
+		i1.src1 = al
+		i1.size = 8
+		l.fnCur.emit(i1)
+		nh = l.fnCur.newVreg()
+		i2 = new Inst(OpBitNot)
+		i2.dst = nh
+		i2.src1 = ah
+		i2.size = 8
+		l.fnCur.emit(i2)
+		ret allocInt128Temp(l, nl, nh)
+	}
+	// UnaryNeg: 0 - a
+	z = l.emitConst(0, 8)
+	rl, rh = emitInt128Arith(l, ast.BinSub, z, z, al, ah, false)
+	ret allocInt128Temp(l, rl, rh)
+}

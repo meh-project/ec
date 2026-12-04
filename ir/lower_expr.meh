@@ -117,7 +117,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			l.fnCur.emit(inst)
 			ret v
 		}
-		if e.type.isArray() or e.type.isStruct()
+		if e.type.isArray() or e.type.isStruct() or e.type.isInt128()
 		{
 			ret l.lowerAddr(e)
 		}
@@ -147,7 +147,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	if e.kind == ast.ExprMember
 	{
 		addr = l.lowerAddr(e)
-		if e.type.isArray() or e.type.isStruct()
+		if e.type.isArray() or e.type.isStruct() or e.type.isInt128()
 		{
 			ret addr
 		}
@@ -190,7 +190,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	if e.kind == ast.ExprCompoundLit
 	{
 		addr = l.lowerAddr(e)
-		if e.type.isArray() or e.type.isStruct()
+		if e.type.isArray() or e.type.isStruct() or e.type.isInt128()
 		{
 			ret addr
 		}
@@ -326,7 +326,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		if e.op == ast.UnaryDeref
 		{
 			addr = l.lowerExpr(e.left)
-			if e.type.isArray() or e.type.isStruct() or e.type.kind == ast.TypeFunc
+			if e.type.isArray() or e.type.isStruct() or e.type.isInt128() or e.type.kind == ast.TypeFunc
 			{
 				ret addr
 			}
@@ -346,6 +346,10 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		}
 		if e.op == ast.UnaryNeg or e.op == ast.UnaryBitNot or e.op == ast.UnaryNot
 		{
+			if (e.left.type != nil and e.left.type.isInt128()) or (e.type != nil and e.type.isInt128())
+			{
+				ret lowerInt128Unary(l, e)
+			}
 			if e.op == ast.UnaryNeg and e.type.isComplex
 			{
 				src = l.lowerExpr(e.left)
@@ -559,6 +563,35 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprAssign
 	{
+		if e.left.type.isInt128()
+		{
+			dstAddr = l.lowerAddr(e.left)
+			rl:int64 = 0
+			rh:int64 = 0
+			if e.op != 0
+			{
+				al, ah = loadInt128Parts(l, dstAddr)
+				bl:int64 = 0
+				bh:int64 = 0
+				if e.op == ast.BinShl or e.op == ast.BinShr
+				{
+					shV = l.lowerExpr(e.right)
+					bl = l.emitConvert(shV, e.right.type, ast.LongType(true))
+					bh = l.emitConst(0, 8)
+				}
+				else
+				{
+					bl, bh = lowerInt128Operand(l, e.right)
+				}
+				rl, rh = emitInt128Arith(l, e.op, al, ah, bl, bh, e.left.type.isUnsigned)
+			}
+			else
+			{
+				rl, rh = lowerInt128Operand(l, e.right)
+			}
+			storeInt128ToAddr(l, dstAddr, rl, rh)
+			ret dstAddr
+		}
 		if e.left.type.isComplex
 		{
 			dstAddr = l.lowerAddr(e.left)
@@ -657,8 +690,34 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			{
 				opResT = ast.CommonArithType(e.left.type, e.right.type)
 			}
-			val = l.lowerBinaryOp(e.op, lhs, rhs, e.left.type, e.right.type, opResT)
-			val = l.emitConvert(val, opResT, e.left.type)
+			val:int64 = 0
+			if e.left.type.isPtr() and e.right.type.isInt128()
+			{
+				rhs = l.emitConvert(rhs, e.right.type, ast.LongType(false))
+				val = l.lowerBinaryOp(e.op, lhs, rhs, e.left.type, ast.LongType(false), opResT)
+				val = l.emitConvert(val, opResT, e.left.type)
+			}
+			else if !e.left.type.isPtr() and opResT.isInt128()
+			{
+				if e.op == ast.BinShl or e.op == ast.BinShr
+				{
+					rhs = l.emitConvert(rhs, e.right.type, ast.LongType(true))
+					val = l.lowerBinaryOp(e.op, lhs, rhs, e.left.type, ast.LongType(true), e.left.type)
+				}
+				else
+				{
+					al, ah = scalarToInt128Parts(l, lhs, e.left.type)
+					bl, bh = loadInt128Parts(l, rhs)
+					rl, rh = emitInt128Arith(l, e.op, al, ah, bl, bh, opResT.isUnsigned)
+					tmpAddr = allocInt128Temp(l, rl, rh)
+					val = l.emitConvert(tmpAddr, opResT, e.left.type)
+				}
+			}
+			else
+			{
+				val = l.lowerBinaryOp(e.op, lhs, rhs, e.left.type, e.right.type, opResT)
+				val = l.emitConvert(val, opResT, e.left.type)
+			}
 			if isLocal
 			{
 				st = new Inst(OpStoreLocal)
@@ -715,7 +774,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		condV = l.emitCondAsInt(e.cond)
 		l.emitCondBr(condV, tLbl, fLbl)
 		l.emitLabel(tLbl)
-		if e.type.isStruct()
+		if e.type.isStruct() or e.type.isInt128()
 		{
 			dstA = l.fnCur.newVreg()
 			la = new Inst(OpAddrLocal)
@@ -723,11 +782,19 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			la.localIndex = slot
 			la.size = 8
 			l.fnCur.emit(la)
-			cp1 = new Inst(OpCopyMem)
-			cp1.src1 = dstA
-			cp1.src2 = l.lowerAddr(e.left)
-			cp1.size = e.type.size
-			l.fnCur.emit(cp1)
+			if e.type.isInt128()
+			{
+				lo1, hi1 = lowerInt128Operand(l, e.left)
+				storeInt128ToAddr(l, dstA, lo1, hi1)
+			}
+			else
+			{
+				cp1 = new Inst(OpCopyMem)
+				cp1.src1 = dstA
+				cp1.src2 = l.lowerAddr(e.left)
+				cp1.size = e.type.size
+				l.fnCur.emit(cp1)
+			}
 		}
 		else
 		{
@@ -741,7 +808,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		}
 		l.emitBr(endLbl)
 		l.emitLabel(fLbl)
-		if e.type.isStruct()
+		if e.type.isStruct() or e.type.isInt128()
 		{
 			dstA2 = l.fnCur.newVreg()
 			la2 = new Inst(OpAddrLocal)
@@ -749,11 +816,19 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			la2.localIndex = slot
 			la2.size = 8
 			l.fnCur.emit(la2)
-			cp2 = new Inst(OpCopyMem)
-			cp2.src1 = dstA2
-			cp2.src2 = l.lowerAddr(e.right)
-			cp2.size = e.type.size
-			l.fnCur.emit(cp2)
+			if e.type.isInt128()
+			{
+				lo2, hi2 = lowerInt128Operand(l, e.right)
+				storeInt128ToAddr(l, dstA2, lo2, hi2)
+			}
+			else
+			{
+				cp2 = new Inst(OpCopyMem)
+				cp2.src1 = dstA2
+				cp2.src2 = l.lowerAddr(e.right)
+				cp2.size = e.type.size
+				l.fnCur.emit(cp2)
+			}
 		}
 		else
 		{
@@ -767,7 +842,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		}
 		l.emitBr(endLbl)
 		l.emitLabel(endLbl)
-		if e.type.isStruct()
+		if e.type.isStruct() or e.type.isInt128()
 		{
 			resA = l.fnCur.newVreg()
 			la3 = new Inst(OpAddrLocal)
@@ -1067,7 +1142,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				l.fnCur.emit(ld)
 				v = ld.dst
 			}
-			else if argT != nil and argT.isStruct() and argT.size > 8 and argT.size <= 16
+			else if argT != nil and (argT.isStruct() or argT.isInt128()) and argT.size > 8 and argT.size <= 16
 			{
 				ld1 = new Inst(OpLoadMem)
 				ld1.dst = l.fnCur.newVreg()
@@ -1168,7 +1243,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		else if !e.type.isVoid()
 		{
 			inst.dst = l.fnCur.newVreg()
-			if e.type != nil and e.type.isStruct() and e.type.size > 8 and e.type.size <= 16
+			if e.type != nil and (e.type.isStruct() or e.type.isInt128()) and e.type.size > 8 and e.type.size <= 16
 			{
 				inst.dst2 = l.fnCur.newVreg()
 			}
@@ -1198,7 +1273,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			l.fnCur.emit(al)
 			ret addr
 		}
-		if e.type != nil and e.type.isStruct() and e.type.size > 8 and e.type.size <= 16
+		if e.type != nil and (e.type.isStruct() or e.type.isInt128()) and e.type.size > 8 and e.type.size <= 16
 		{
 			slot = len(l.fnCur.locals)
 			append(l.fnCur.locals, new LocalSlot(slot, "__callret_" + slot.str(), 16, true, false))
@@ -1225,6 +1300,14 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprBinary
 	{
+		if e.type != nil and e.type.isInt128() and e.op != ast.BinComma and e.op != ast.BinLogAnd and e.op != ast.BinLogOr
+		{
+			ret lowerInt128BinOp(l, e)
+		}
+		if e.op >= ast.BinEq and e.op <= ast.BinGe and ((e.left.type != nil and e.left.type.isInt128()) or (e.right.type != nil and e.right.type.isInt128()))
+		{
+			ret lowerInt128Cmp(l, e.op, e)
+		}
 		if e.type != nil and e.type.isComplex and (e.op == ast.BinAdd or e.op == ast.BinSub or e.op == ast.BinMul or e.op == ast.BinDiv)
 		{
 			ret lowerComplexBinOp(l, e)
