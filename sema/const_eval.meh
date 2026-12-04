@@ -1,6 +1,67 @@
 @mod sema
 @inc ast
-@inc floatbits
+
+fn resolveGlobalDesignators(c:checker, t:ast.Type, baseOff:int64, desigs:[]ast.Designator) ast.Type, int64, bool
+{
+	curT = t
+	curOff = baseOff
+	for d = desigs
+	{
+		if d.isIndex
+		{
+			if curT == nil or !curT.isArray() or curT.elem == nil
+			{
+				ret nil, 0, false
+			}
+			if d.indexExpr != nil
+			{
+				c.checkExpr(d.indexExpr)
+				iv, ok = c.evalConstInt(d.indexExpr)
+				if ok
+				{
+					d.indexVal = iv
+				}
+			}
+			curOff += d.indexVal * curT.elem.size
+			curT = curT.elem
+		}
+		else
+		{
+			if curT == nil or !curT.isStruct()
+			{
+				ret nil, 0, false
+			}
+			fld, ok = curT.findField(d.fieldName)
+			if !ok
+			{
+				ret nil, 0, false
+			}
+			curOff += fld.offset
+			curT = fld.type
+		}
+	}
+	ret curT, curOff, true
+}
+
+fn findTopFieldIndex(t:ast.Type, name:string) int64
+{
+	for i = 0; i < len(t.fields); i += 1
+	{
+		if t.fields[i].name == name
+		{
+			ret i
+		}
+		if t.fields[i].name == "" and t.fields[i].type != nil and t.fields[i].type.isStruct()
+		{
+			_, ok = t.fields[i].type.findField(name)
+			if ok
+			{
+				ret i
+			}
+		}
+	}
+	ret -1
+}
 
 fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf:[]byte, offset:int64)
 {
@@ -23,9 +84,68 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 		}
 		if e.kind == ast.ExprInitList
 		{
-			for i = 0; i < len(e.args) and i < t.arrayLen; i += 1
+			curIdx:int64 = 0
+			for i = 0; i < len(e.args); i += 1
 			{
-				c.encodeGlobalInit(g, t.elem, e.args[i], buf, offset + i * t.elem.size)
+				item = e.args[i]
+				if item.kind == ast.ExprDesignatedInit
+				{
+					if len(item.designators) > 0 and item.designators[0].isRange
+					{
+						d0 = item.designators[0]
+						if d0.indexExpr != nil
+						{
+							c.checkExpr(d0.indexExpr)
+							iv, ok = c.evalConstInt(d0.indexExpr)
+							if ok { d0.indexVal = iv }
+						}
+						if d0.endExpr != nil
+						{
+							c.checkExpr(d0.endExpr)
+							ev, ok = c.evalConstInt(d0.endExpr)
+							if ok { d0.endVal = ev }
+						}
+						rest = new([]ast.Designator)
+						for ri = 1; ri < len(item.designators); ri += 1
+						{
+							append(rest, item.designators[ri])
+						}
+						for rIdx = d0.indexVal; rIdx <= d0.endVal and rIdx < t.arrayLen; rIdx += 1
+						{
+							if len(rest) == 0
+							{
+								c.encodeGlobalInit(g, t.elem, item.left, buf, offset + rIdx * t.elem.size)
+							}
+							else
+							{
+								subT, subOff, ok = resolveGlobalDesignators(c, t.elem, offset + rIdx * t.elem.size, rest)
+								if ok
+								{
+									c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+								}
+							}
+						}
+						curIdx = d0.endVal + 1
+						continue
+					}
+					subT, subOff, ok = resolveGlobalDesignators(c, t, offset, item.designators)
+					if ok
+					{
+						c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+					}
+					if len(item.designators) > 0 and item.designators[0].isIndex
+					{
+						curIdx = item.designators[0].indexVal + 1
+					}
+				}
+				else
+				{
+					if curIdx < t.arrayLen
+					{
+						c.encodeGlobalInit(g, t.elem, item, buf, offset + curIdx * t.elem.size)
+					}
+					curIdx += 1
+				}
 			}
 			ret
 		}
@@ -36,13 +156,46 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 	{
 		if e.kind == ast.ExprInitList
 		{
-			for i = 0; i < len(e.args) and i < len(t.fields); i += 1
+			curIdx:int64 = 0
+			for i = 0; i < len(e.args); i += 1
 			{
-				c.encodeGlobalInit(g, t.fields[i].type, e.args[i], buf, offset + t.fields[i].offset)
+				item = e.args[i]
+				if item.kind == ast.ExprDesignatedInit
+				{
+					subT, subOff, ok = resolveGlobalDesignators(c, t, offset, item.designators)
+					if ok
+					{
+						c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+					}
+					if len(item.designators) > 0 and !item.designators[0].isIndex
+					{
+						fi = findTopFieldIndex(t, item.designators[0].fieldName)
+						if fi >= 0
+						{
+							curIdx = fi + 1
+						}
+					}
+				}
+				else
+				{
+					if curIdx < len(t.fields)
+					{
+						c.encodeGlobalInit(g, t.fields[curIdx].type, item, buf, offset + t.fields[curIdx].offset)
+					}
+					curIdx += 1
+				}
 			}
 			ret
 		}
 		c.diags.addError(e.span, "invalid struct initialiser for global '" + g.name + "'")
+		ret
+	}
+	if e.kind == ast.ExprInitList
+	{
+		if len(e.args) > 0
+		{
+			c.encodeGlobalInit(g, t, e.args[0], buf, offset)
+		}
 		ret
 	}
 	c.checkExpr(e)
@@ -59,6 +212,14 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 			{
 				inner = inner.left.left
 			}
+		}
+		if inner != nil and inner.kind == ast.ExprLabelAddr and c.currentFn != nil
+		{
+			rel = new ast.GlobalInitReloc(offset)
+			rel.isStr = false
+			rel.symName = "__ec_lbl_" + c.currentFn.name + "_" + inner.name
+			append(g.initRelocs, rel)
+			ret
 		}
 		if inner != nil and inner.kind == ast.ExprStringLit
 		{
@@ -161,6 +322,18 @@ fn evalConstFloatImpl(c:checker, e:ast.Expr) float64, bool
 	{
 		ret f64BitsToFloat64(e.intVal), true
 	}
+	if e.kind == ast.ExprCall and e.left != nil and e.left.kind == ast.ExprIdent
+	{
+		bn = e.left.name
+		if bn == "__nan" or bn == "__builtin_nan" or bn == "__builtin_nanf" or bn == "__builtin_nanl"
+		{
+			ret f64BitsToFloat64(uint64(0x7ff8000000000000)), true
+		}
+		if bn == "__builtin_inf" or bn == "__builtin_inff" or bn == "__builtin_infl" or bn == "__builtin_huge_val" or bn == "__builtin_huge_valf" or bn == "__builtin_huge_vall"
+		{
+			ret f64BitsToFloat64(uint64(0x7ff0000000000000)), true
+		}
+	}
 	if e.kind == ast.ExprIntLit
 	{
 		if e.isUnsigned
@@ -223,8 +396,20 @@ fn evalConstFloatImpl(c:checker, e:ast.Expr) float64, bool
 		{
 			ret l * r, true
 		}
-		if e.op == ast.BinDiv and r != 0.0
+		if e.op == ast.BinDiv
 		{
+			if r == 0.0
+			{
+				if l > 0.0
+				{
+					ret f64BitsToFloat64(uint64(0x7ff0000000000000)), true
+				}
+				if l < 0.0
+				{
+					ret f64BitsToFloat64(uint64(0xfff0000000000000)), true
+				}
+				ret f64BitsToFloat64(uint64(0x7ff8000000000000)), true
+			}
 			ret l / r, true
 		}
 		ret 0.0, false
@@ -519,12 +704,50 @@ fn f64BitsToFloat64(bits:uint64) float64
 
 fn float64ToF64Bits(v:float64) uint64
 {
-	bits, err = floatbits.Decimal64(v.str())
-	if err != nil
+	if v != v
 	{
+		ret uint64(0x7ff8000000000000)
+	}
+	if v > 1.7976931348623157e+308
+	{
+		ret uint64(0x7ff0000000000000)
+	}
+	if v < -1.7976931348623157e+308
+	{
+		ret uint64(0xfff0000000000000)
+	}
+	if v == 0.0
+	{
+		if (1.0 / v) < 0.0
+		{
+			ret uint64(0x8000000000000000)
+		}
 		ret 0
 	}
-	ret bits
+	sign:uint64 = 0
+	if v < 0.0
+	{
+		sign = uint64(0x8000000000000000)
+		v = -v
+	}
+	exp:int64 = 1023
+	for v >= 2.0
+	{
+		v = v * 0.5
+		exp += 1
+	}
+	for v < 1.0 and exp > 0
+	{
+		v = v * 2.0
+		exp -= 1
+	}
+	if exp <= 0
+	{
+		frac = uint64(v * 2251799813685248.0)
+		ret sign | (frac & uint64(0xfffffffffffff))
+	}
+	frac = uint64((v - 1.0) * 4503599627370496.0)
+	ret sign | (uint64(exp) << uint64(52)) | (frac & uint64(0xfffffffffffff))
 }
 
 fn f64BitsToF32BitsSema(bits:uint64) uint64

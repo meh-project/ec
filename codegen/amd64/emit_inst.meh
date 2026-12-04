@@ -36,7 +36,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		em.emitAddrSymbol(em.strLabel(inst.strIndex), inst.dst)
 		ret
 	}
-	if op == ir.OpAddrGlobal
+	if op == ir.OpAddrGlobal or op == ir.OpAddrLabel
 	{
 		em.emitAddrSymbol(em.tgt.mangle(inst.globalName), inst.dst)
 		ret
@@ -58,6 +58,35 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		lea.destination = amd64.GPR(regRAX, 64)
 		lea.memory = em.memDisp(regRBP, 16)
 		em.emitInst(lea)
+		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpFrameAddr
+	{
+		em.emitStoreSlot64(regRBP, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpAlloca
+	{
+		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		add15 = new amd64.Instruction
+		add15.opcode = amd64.ADDImm
+		add15.destination = amd64.GPR(regRAX, 64)
+		add15.immediate = 15
+		add15.immediateWidth = 32
+		em.emitInst(add15)
+		and16 = new amd64.Instruction
+		and16.opcode = amd64.ANDImm
+		and16.destination = amd64.GPR(regRAX, 64)
+		and16.immediate = -16
+		and16.immediateWidth = 32
+		em.emitInst(and16)
+		subRsp = new amd64.Instruction
+		subRsp.opcode = amd64.SUBReg
+		subRsp.destination = amd64.GPR(regRSP, 64)
+		subRsp.source = amd64.GPR(regRAX, 64)
+		em.emitInst(subRsp)
+		em.emitMovReg64(regRAX, regRSP)
 		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
 		ret
 	}
@@ -338,6 +367,22 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	if op == ir.OpLabel
 	{
 		em.emitLabel(em.irLabel(fnIdx, inst.labelId))
+		if inst.globalName != ""
+		{
+			em.emitLabel(em.tgt.mangle(inst.globalName))
+		}
+		ret
+	}
+	if op == ir.OpIndirectBr
+	{
+		em.emitLoadSlot64(regR11, em.vregOffsets[inst.src1])
+		psh = new amd64.Instruction
+		psh.opcode = amd64.PUSH
+		psh.destination = amd64.GPR(regR11, 64)
+		em.emitInst(psh)
+		rt = new amd64.Instruction
+		rt.opcode = amd64.RET
+		em.emitInst(rt)
 		ret
 	}
 	if op == ir.OpBr
@@ -383,6 +428,10 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 			else
 			{
 				em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+				if inst.src2 >= 0
+				{
+					em.emitLoadSlot64(regRDX, em.vregOffsets[inst.src2])
+				}
 			}
 		}
 		jmp = new amd64.Instruction
@@ -536,6 +585,10 @@ fn emitCall(em:emitter, inst:ir.Inst)
 				em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
 			}
 			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			if inst.dst2 >= 0
+			{
+				em.emitStoreSlot64(regRDX, em.vregOffsets[inst.dst2])
+			}
 		}
 	}
 }
@@ -648,6 +701,10 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 				em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
 			}
 			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			if inst.dst2 >= 0
+			{
+				em.emitStoreSlot64(regRDX, em.vregOffsets[inst.dst2])
+			}
 		}
 	}
 }

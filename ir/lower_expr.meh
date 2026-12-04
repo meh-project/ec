@@ -36,6 +36,16 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		l.fnCur.emit(inst)
 		ret v
 	}
+	if e.kind == ast.ExprLabelAddr
+	{
+		v = l.fnCur.newVreg()
+		inst = new Inst(OpAddrLabel)
+		inst.dst = v
+		inst.globalName = "__ec_lbl_" + l.fnCur.name + "_" + e.name
+		inst.size = 8
+		l.fnCur.emit(inst)
+		ret v
+	}
 	if e.kind == ast.ExprIdent
 	{
 		if e.isEnumConst
@@ -472,6 +482,24 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				}
 				ret l.emitConst(0, 8)
 			}
+			if bn == "__builtin_frame_address"
+			{
+				fi = new Inst(OpFrameAddr)
+				fi.dst = l.fnCur.newVreg()
+				fi.size = 8
+				l.fnCur.emit(fi)
+				ret fi.dst
+			}
+			if (bn == "alloca" or bn == "__builtin_alloca") and len(e.args) >= 1
+			{
+				szV = l.emitConvert(l.lowerExpr(e.args[0]), e.args[0].type, ast.LongType(true))
+				ai = new Inst(OpAlloca)
+				ai.dst = l.fnCur.newVreg()
+				ai.src1 = szV
+				ai.size = 8
+				l.fnCur.emit(ai)
+				ret ai.dst
+			}
 			if bn == "__builtin_expect" and len(e.args) >= 1
 			{
 				v = l.lowerExpr(e.args[0])
@@ -529,7 +557,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				l.fnCur.emit(fc)
 				ret v
 			}
-			if bn == "__builtin_nanf"
+			if bn == "__builtin_nanf" or bn == "__nan"
 			{
 				v = l.fnCur.newVreg()
 				fc = new Inst(OpFConst)
@@ -542,6 +570,26 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			if (bn == "__clear_cache" or bn == "__builtin___clear_cache") and len(e.args) >= 2
 			{
 				ret lowerClearCache(l, e.args[0], e.args[1])
+			}
+			if bn == "__atomic_thread_fence" or bn == "__atomic_signal_fence"
+			{
+				ret l.emitConst(0, 8)
+			}
+			if bn == "__atomic_load_n" and len(e.args) >= 1
+			{
+				ret lowerAtomicLoad(l, e.args[0])
+			}
+			if bn == "__atomic_store_n" and len(e.args) >= 2
+			{
+				ret lowerAtomicStore(l, e.args[0], e.args[1])
+			}
+			if (bn == "__atomic_exchange_n" or bn == "__atomic_fetch_add" or bn == "__atomic_fetch_sub" or bn == "__atomic_fetch_and" or bn == "__atomic_fetch_or" or bn == "__atomic_fetch_xor") and len(e.args) >= 2
+			{
+				ret lowerAtomicRMW(l, bn, e.args[0], e.args[1])
+			}
+			if bn == "__atomic_compare_exchange_n" and len(e.args) >= 3
+			{
+				ret lowerAtomicCAS(l, e.args[0], e.args[1], e.args[2])
 			}
 		}
 		calleeT = e.left.type
@@ -644,6 +692,10 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		if !e.type.isVoid()
 		{
 			inst.dst = l.fnCur.newVreg()
+			if e.type != nil and e.type.isStruct() and e.type.size > 8 and e.type.size <= 16
+			{
+				inst.dst2 = l.fnCur.newVreg()
+			}
 			inst.size = e.type.size
 			inst.isFloat = e.type.isFloat()
 			inst.isUnsigned = e.type.isUnsigned
@@ -664,6 +716,29 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			al.localIndex = slot
 			al.size = 8
 			l.fnCur.emit(al)
+			ret addr
+		}
+		if e.type != nil and e.type.isStruct() and e.type.size > 8 and e.type.size <= 16
+		{
+			slot = len(l.fnCur.locals)
+			append(l.fnCur.locals, new LocalSlot(slot, "__callret_" + slot.str(), 16, true, false))
+			addr = l.fnCur.newVreg()
+			al = new Inst(OpAddrLocal)
+			al.dst = addr
+			al.localIndex = slot
+			al.size = 8
+			l.fnCur.emit(al)
+			st1 = new Inst(OpStoreMem)
+			st1.src1 = addr
+			st1.src2 = inst.dst
+			st1.size = 8
+			l.fnCur.emit(st1)
+			addr2 = addConstOffset(l, addr, 8)
+			st2 = new Inst(OpStoreMem)
+			st2.src1 = addr2
+			st2.src2 = inst.dst2
+			st2.size = 8
+			l.fnCur.emit(st2)
 			ret addr
 		}
 		ret inst.dst

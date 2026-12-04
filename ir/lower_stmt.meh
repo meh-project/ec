@@ -41,6 +41,76 @@ fn collectSwitchCasesImpl(l:lowerer, s:ast.Stmt, ctx:switchCtx)
 	}
 }
 
+fn addConstOffset(l:lowerer, baseAddr:int64, off:int64) int64
+{
+	if off == 0
+	{
+		ret baseAddr
+	}
+	offV = l.emitConst(uint64(off), 8)
+	dstAddr = l.fnCur.newVreg()
+	add = new Inst(OpAdd)
+	add.dst = dstAddr
+	add.src1 = baseAddr
+	add.src2 = offV
+	add.size = 8
+	l.fnCur.emit(add)
+	ret dstAddr
+}
+
+fn resolveLocalDesignators(t:ast.Type, desigs:[]ast.Designator) ast.Type, int64, bool
+{
+	curT = t
+	curOff:int64 = 0
+	for d = desigs
+	{
+		if d.isIndex
+		{
+			if curT == nil or !curT.isArray() or curT.elem == nil
+			{
+				ret nil, 0, false
+			}
+			curOff += d.indexVal * curT.elem.size
+			curT = curT.elem
+		}
+		else
+		{
+			if curT == nil or !curT.isStruct()
+			{
+				ret nil, 0, false
+			}
+			fld, ok = curT.findField(d.fieldName)
+			if !ok
+			{
+				ret nil, 0, false
+			}
+			curOff += fld.offset
+			curT = fld.type
+		}
+	}
+	ret curT, curOff, true
+}
+
+fn findLocalTopFieldIndex(t:ast.Type, name:string) int64
+{
+	for i = 0; i < len(t.fields); i += 1
+	{
+		if t.fields[i].name == name
+		{
+			ret i
+		}
+		if t.fields[i].name == "" and t.fields[i].type != nil and t.fields[i].type.isStruct()
+		{
+			_, ok = t.fields[i].type.findField(name)
+			if ok
+			{
+				ret i
+			}
+		}
+	}
+	ret -1
+}
+
 fn emitZeroMemImpl(l:lowerer, baseAddr:int64, size:int64)
 {
 	if size <= 0
@@ -119,21 +189,60 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 		if initExpr.kind == ast.ExprInitList
 		{
 			elemSize = t.elem.size
-			for i = 0; i < len(initExpr.args) and i < t.arrayLen; i += 1
+			curIdx:int64 = 0
+			for i = 0; i < len(initExpr.args); i += 1
 			{
-				dstAddr = baseAddr
-				if i > 0
+				item = initExpr.args[i]
+				if item.kind == ast.ExprDesignatedInit
 				{
-					offV = l.emitConst(uint64(i * elemSize), 8)
-					dstAddr = l.fnCur.newVreg()
-					add = new Inst(OpAdd)
-					add.dst = dstAddr
-					add.src1 = baseAddr
-					add.src2 = offV
-					add.size = 8
-					l.fnCur.emit(add)
+					if len(item.designators) > 0 and item.designators[0].isRange
+					{
+						d0 = item.designators[0]
+						rest = new([]ast.Designator)
+						for ri = 1; ri < len(item.designators); ri += 1
+						{
+							append(rest, item.designators[ri])
+						}
+						for rIdx = d0.indexVal; rIdx <= d0.endVal and rIdx < t.arrayLen; rIdx += 1
+						{
+							elemAddr = addConstOffset(l, baseAddr, rIdx * elemSize)
+							if len(rest) == 0
+							{
+								l.emitLocalInit(elemAddr, t.elem, item.left)
+							}
+							else
+							{
+								subT, subOff, ok = resolveLocalDesignators(t.elem, rest)
+								if ok
+								{
+									dstAddr = addConstOffset(l, elemAddr, subOff)
+									l.emitLocalInit(dstAddr, subT, item.left)
+								}
+							}
+						}
+						curIdx = d0.endVal + 1
+						continue
+					}
+					subT, subOff, ok = resolveLocalDesignators(t, item.designators)
+					if ok
+					{
+						dstAddr = addConstOffset(l, baseAddr, subOff)
+						l.emitLocalInit(dstAddr, subT, item.left)
+					}
+					if len(item.designators) > 0 and item.designators[0].isIndex
+					{
+						curIdx = item.designators[0].indexVal + 1
+					}
 				}
-				l.emitLocalInit(dstAddr, t.elem, initExpr.args[i])
+				else
+				{
+					if curIdx < t.arrayLen
+					{
+						dstAddr = addConstOffset(l, baseAddr, curIdx * elemSize)
+						l.emitLocalInit(dstAddr, t.elem, item)
+					}
+					curIdx += 1
+				}
 			}
 		}
 		ret
@@ -142,22 +251,37 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 	{
 		if initExpr.kind == ast.ExprInitList
 		{
-			for i = 0; i < len(initExpr.args) and i < len(t.fields); i += 1
+			curIdx:int64 = 0
+			for i = 0; i < len(initExpr.args); i += 1
 			{
-				fld = t.fields[i]
-				dstAddr = baseAddr
-				if fld.offset > 0
+				item = initExpr.args[i]
+				if item.kind == ast.ExprDesignatedInit
 				{
-					offV = l.emitConst(uint64(fld.offset), 8)
-					dstAddr = l.fnCur.newVreg()
-					add = new Inst(OpAdd)
-					add.dst = dstAddr
-					add.src1 = baseAddr
-					add.src2 = offV
-					add.size = 8
-					l.fnCur.emit(add)
+					subT, subOff, ok = resolveLocalDesignators(t, item.designators)
+					if ok
+					{
+						dstAddr = addConstOffset(l, baseAddr, subOff)
+						l.emitLocalInit(dstAddr, subT, item.left)
+					}
+					if len(item.designators) > 0 and !item.designators[0].isIndex
+					{
+						fi = findLocalTopFieldIndex(t, item.designators[0].fieldName)
+						if fi >= 0
+						{
+							curIdx = fi + 1
+						}
+					}
 				}
-				l.emitLocalInit(dstAddr, fld.type, initExpr.args[i])
+				else
+				{
+					if curIdx < len(t.fields)
+					{
+						fld = t.fields[curIdx]
+						dstAddr = addConstOffset(l, baseAddr, fld.offset)
+						l.emitLocalInit(dstAddr, fld.type, item)
+					}
+					curIdx += 1
+				}
 			}
 			ret
 		}
@@ -167,6 +291,14 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 		cp.src2 = srcAddr
 		cp.size = t.size
 		l.fnCur.emit(cp)
+		ret
+	}
+	if initExpr.kind == ast.ExprInitList
+	{
+		if len(initExpr.args) > 0
+		{
+			l.emitLocalInit(baseAddr, t, initExpr.args[0])
+		}
 		ret
 	}
 	raw = l.lowerExpr(initExpr)
@@ -195,7 +327,10 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 	}
 	if s.kind == ast.StmtLabel
 	{
-		l.emitLabel(l.getGotoLabel(s.labelName))
+		lblInst = new Inst(OpLabel)
+		lblInst.labelId = l.getGotoLabel(s.labelName)
+		lblInst.globalName = "__ec_lbl_" + l.fnCur.name + "_" + s.labelName
+		l.fnCur.emit(lblInst)
 		if s.body != nil
 		{
 			l.lowerStmt(s.body)
@@ -205,6 +340,14 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 	if s.kind == ast.StmtGoto
 	{
 		l.emitBr(l.getGotoLabel(s.labelName))
+		ret
+	}
+	if s.kind == ast.StmtIndirectGoto
+	{
+		tgtV = l.lowerExpr(s.expr)
+		br = new Inst(OpIndirectBr)
+		br.src1 = tgtV
+		l.fnCur.emit(br)
 		ret
 	}
 	if s.kind == ast.StmtStaticAssert
@@ -315,6 +458,29 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 				ld.isUnsigned = true
 				l.fnCur.emit(ld)
 				v = ld.dst
+			}
+			else if l.fnRetType != nil and l.fnRetType.isStruct() and l.fnRetType.size > 8 and l.fnRetType.size <= 16
+			{
+				ld1 = new Inst(OpLoadMem)
+				ld1.dst = l.fnCur.newVreg()
+				ld1.src1 = v
+				ld1.size = 8
+				ld1.isUnsigned = true
+				l.fnCur.emit(ld1)
+				addr2 = addConstOffset(l, v, 8)
+				rem = l.fnRetType.size - 8
+				if rem != 1 and rem != 2 and rem != 4 and rem != 8
+				{
+					rem = 8
+				}
+				ld2 = new Inst(OpLoadMem)
+				ld2.dst = l.fnCur.newVreg()
+				ld2.src1 = addr2
+				ld2.size = rem
+				ld2.isUnsigned = true
+				l.fnCur.emit(ld2)
+				v = ld1.dst
+				inst.src2 = ld2.dst
 			}
 			else
 			{

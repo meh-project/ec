@@ -178,3 +178,164 @@ fn lowerClearCache(l:lowerer, startExpr:ast.Expr, endExpr:ast.Expr) int64
 	l.fnCur.emit(ci)
 	ret l.emitConst(0, 8)
 }
+
+fn atomicElemType(ptrExpr:ast.Expr) ast.Type
+{
+	if ptrExpr.type != nil and (ptrExpr.type.isPtr() or ptrExpr.type.isArray()) and ptrExpr.type.elem != nil
+	{
+		ret ptrExpr.type.elem
+	}
+	ret ast.IntType(false)
+}
+
+fn lowerAtomicLoad(l:lowerer, ptrExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	addr = l.lowerExpr(ptrExpr)
+	ld = new Inst(OpLoadMem)
+	ld.dst = l.fnCur.newVreg()
+	ld.src1 = addr
+	ld.size = elemT.size
+	ld.isUnsigned = elemT.isUnsigned
+	ld.isFloat = elemT.isFloat()
+	l.fnCur.emit(ld)
+	ret ld.dst
+}
+
+fn lowerAtomicStore(l:lowerer, ptrExpr:ast.Expr, valExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	addr = l.lowerExpr(ptrExpr)
+	val = l.emitConvert(l.lowerExpr(valExpr), valExpr.type, elemT)
+	st = new Inst(OpStoreMem)
+	st.src1 = addr
+	st.src2 = val
+	st.size = elemT.size
+	st.isFloat = elemT.isFloat()
+	l.fnCur.emit(st)
+	ret l.emitConst(0, 8)
+}
+
+fn lowerAtomicRMW(l:lowerer, bn:string, ptrExpr:ast.Expr, valExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	addr = l.lowerExpr(ptrExpr)
+	val = l.emitConvert(l.lowerExpr(valExpr), valExpr.type, elemT)
+	ld = new Inst(OpLoadMem)
+	ld.dst = l.fnCur.newVreg()
+	ld.src1 = addr
+	ld.size = elemT.size
+	ld.isUnsigned = elemT.isUnsigned
+	ld.isFloat = elemT.isFloat()
+	l.fnCur.emit(ld)
+	newVal = val
+	if bn != "__atomic_exchange_n"
+	{
+		op = OpAdd
+		if bn == "__atomic_fetch_sub"
+		{
+			op = OpSub
+		}
+		else if bn == "__atomic_fetch_and"
+		{
+			op = OpAnd
+		}
+		else if bn == "__atomic_fetch_or"
+		{
+			op = OpOr
+		}
+		else if bn == "__atomic_fetch_xor"
+		{
+			op = OpXor
+		}
+		opSz = elemT.size
+		if opSz < 4
+		{
+			opSz = 4
+		}
+		newVal = emitBinOp(l, op, ld.dst, val, opSz, elemT.isUnsigned)
+	}
+	st = new Inst(OpStoreMem)
+	st.src1 = addr
+	st.src2 = newVal
+	st.size = elemT.size
+	st.isFloat = elemT.isFloat()
+	l.fnCur.emit(st)
+	ret ld.dst
+}
+
+fn lowerAtomicCAS(l:lowerer, ptrExpr:ast.Expr, expPtrExpr:ast.Expr, desExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	addr = l.lowerExpr(ptrExpr)
+	expAddr = l.lowerExpr(expPtrExpr)
+	desVal = l.emitConvert(l.lowerExpr(desExpr), desExpr.type, elemT)
+
+	ldCur = new Inst(OpLoadMem)
+	ldCur.dst = l.fnCur.newVreg()
+	ldCur.src1 = addr
+	ldCur.size = elemT.size
+	ldCur.isUnsigned = elemT.isUnsigned
+	ldCur.isFloat = elemT.isFloat()
+	l.fnCur.emit(ldCur)
+
+	ldExp = new Inst(OpLoadMem)
+	ldExp.dst = l.fnCur.newVreg()
+	ldExp.src1 = expAddr
+	ldExp.size = elemT.size
+	ldExp.isUnsigned = elemT.isUnsigned
+	ldExp.isFloat = elemT.isFloat()
+	l.fnCur.emit(ldExp)
+
+	cmpSz = elemT.size
+	if cmpSz < 4
+	{
+		cmpSz = 4
+	}
+	eq = emitBinOp(l, OpCmpEq, ldCur.dst, ldExp.dst, cmpSz, elemT.isUnsigned)
+
+	resLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(resLoc, "__cas_r", 1, true, false))
+
+	lblMatch = l.fnCur.newLabel()
+	lblFail = l.fnCur.newLabel()
+	lblDone = l.fnCur.newLabel()
+	l.emitCondBr(eq, lblMatch, lblFail)
+
+	l.emitLabel(lblMatch)
+	stOk = new Inst(OpStoreMem)
+	stOk.src1 = addr
+	stOk.src2 = desVal
+	stOk.size = elemT.size
+	stOk.isFloat = elemT.isFloat()
+	l.fnCur.emit(stOk)
+	stR1 = new Inst(OpStoreLocal)
+	stR1.localIndex = resLoc
+	stR1.src1 = l.emitConst(1, 1)
+	stR1.size = 1
+	l.fnCur.emit(stR1)
+	l.emitBr(lblDone)
+
+	l.emitLabel(lblFail)
+	stExp = new Inst(OpStoreMem)
+	stExp.src1 = expAddr
+	stExp.src2 = ldCur.dst
+	stExp.size = elemT.size
+	stExp.isFloat = elemT.isFloat()
+	l.fnCur.emit(stExp)
+	stR0 = new Inst(OpStoreLocal)
+	stR0.localIndex = resLoc
+	stR0.src1 = l.emitConst(0, 1)
+	stR0.size = 1
+	l.fnCur.emit(stR0)
+	l.emitBr(lblDone)
+
+	l.emitLabel(lblDone)
+	ldRes = new Inst(OpLoadLocal)
+	ldRes.dst = l.fnCur.newVreg()
+	ldRes.localIndex = resLoc
+	ldRes.size = 1
+	ldRes.isUnsigned = true
+	l.fnCur.emit(ldRes)
+	ret ldRes.dst
+}

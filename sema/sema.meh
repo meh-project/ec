@@ -207,7 +207,7 @@ class checker
 					}
 					else
 					{
-						g.type.arrayLen = len(g.initExpr.args)
+						g.type.arrayLen = self.inferInitArrayLen(g.initExpr)
 					}
 					g.type.size = g.type.elem.size * g.type.arrayLen
 				}
@@ -374,6 +374,11 @@ class checker
 			append(self.gotoStmts, s)
 			ret
 		}
+		if s.kind == ast.StmtIndirectGoto
+		{
+			self.checkExpr(s.expr)
+			ret
+		}
 		if s.kind == ast.StmtStaticAssert
 		{
 			self.checkStaticAssert(s)
@@ -449,7 +454,7 @@ class checker
 				}
 				if s.varType.isArray() and s.varType.arrayLen == 0
 				{
-					s.varType.arrayLen = len(s.initExpr.args)
+					s.varType.arrayLen = self.inferInitArrayLen(s.initExpr)
 					s.varType.size = s.varType.elem.size * s.varType.arrayLen
 				}
 				s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
@@ -639,6 +644,51 @@ class checker
 		}
 		ret false
 	}
+	fn inferInitArrayLen(e:ast.Expr) int64
+	{
+		if e == nil or e.kind != ast.ExprInitList
+		{
+			ret 0
+		}
+		curIdx:int64 = 0
+		maxLen:int64 = 0
+		for item = e.args
+		{
+			if item.kind == ast.ExprDesignatedInit and len(item.designators) > 0 and item.designators[0].isIndex
+			{
+				if item.designators[0].indexExpr != nil
+				{
+					self.checkExpr(item.designators[0].indexExpr)
+					iv, ok = self.evalConstInt(item.designators[0].indexExpr)
+					if ok
+					{
+						item.designators[0].indexVal = iv
+					}
+				}
+				curIdx = item.designators[0].indexVal
+				if item.designators[0].isRange and item.designators[0].endExpr != nil
+				{
+					self.checkExpr(item.designators[0].endExpr)
+					ev, eok = self.evalConstInt(item.designators[0].endExpr)
+					if eok
+					{
+						item.designators[0].endVal = ev
+						if ev > curIdx
+						{
+							curIdx = ev
+						}
+					}
+				}
+			}
+			curIdx += 1
+			if curIdx > maxLen
+			{
+				maxLen = curIdx
+			}
+		}
+		ret maxLen
+	}
+
 	fn checkExpr(e:ast.Expr) ast.Type { ret checkExprImpl(self, e) }
 }
 

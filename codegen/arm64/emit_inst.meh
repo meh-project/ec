@@ -54,21 +54,65 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		}
 		ret
 	}
+	if op == ir.OpAddrLabel
+	{
+		emitAddrSymbol(em, em.tgt.mangle(inst.globalName), inst.dst)
+		ret
+	}
 	if op == ir.OpAddrLocal
 	{
-		em.emitAddImmSP(arm64.GPR(9, 64), arm64.SP(64), em.localOffsets[inst.localIndex])
+		em.emitSlotAddr(9, em.localOffsets[inst.localIndex])
 		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
 		ret
 	}
 	if op == ir.OpVaStart
 	{
-		em.emitAddImmSP(arm64.GPR(9, 64), arm64.SP(64), em.vaStartOffset)
+		em.emitSlotAddr(9, em.vaStartOffset)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpFrameAddr
+	{
+		em.emitStoreSlot64(29, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpAlloca
+	{
+		em.emitLoadSlot64(9, em.vregOffsets[inst.src1])
+		// Align size up to 16 bytes: (x9 + 15) & ~15 via (x9 + 15) >> 4 << 4
+		add15 = new arm64.Instruction
+		add15.opcode = arm64.ADDImm
+		add15.rd = arm64.GPR(9, 64)
+		add15.rn = arm64.GPR(9, 64)
+		add15.immediate = 15
+		em.emitInst(add15)
+		em.emitMovImm64(10, 4)
+		lsr = new arm64.Instruction
+		lsr.opcode = arm64.LSRV
+		lsr.rd = arm64.GPR(9, 64)
+		lsr.rn = arm64.GPR(9, 64)
+		lsr.rm = arm64.GPR(10, 64)
+		em.emitInst(lsr)
+		lsl = new arm64.Instruction
+		lsl.opcode = arm64.LSLV
+		lsl.rd = arm64.GPR(9, 64)
+		lsl.rn = arm64.GPR(9, 64)
+		lsl.rm = arm64.GPR(10, 64)
+		em.emitInst(lsl)
+		subSp = new arm64.Instruction
+		subSp.opcode = arm64.SUBExt
+		subSp.rd = arm64.SP(64)
+		subSp.rn = arm64.SP(64)
+		subSp.rm = arm64.GPR(9, 64)
+		subSp.extension = arm64.UXTX
+		em.emitInst(subSp)
+		em.emitAddImmSP(arm64.GPR(9, 64), arm64.SP(64), 0)
 		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
 		ret
 	}
 	if op == ir.OpLoadLocal
 	{
-		em.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), em.localOffsets[inst.localIndex])
+		em.emitSlotAddr(10, em.localOffsets[inst.localIndex])
 		if inst.isFloat
 		{
 			em.emitLoadMem(0, 10, inst.size, false, true)
@@ -83,7 +127,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	}
 	if op == ir.OpStoreLocal
 	{
-		em.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), em.localOffsets[inst.localIndex])
+		em.emitSlotAddr(10, em.localOffsets[inst.localIndex])
 		if inst.isFloat
 		{
 			em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], inst.size * 8)
@@ -339,6 +383,20 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	if op == ir.OpLabel
 	{
 		em.emitLabel(em.blkLabel(fnIdx, inst.labelId))
+		if inst.globalName != ""
+		{
+			lblSym = em.tgt.mangle(inst.globalName)
+			em.emitLabel(lblSym)
+		}
+		ret
+	}
+	if op == ir.OpIndirectBr
+	{
+		em.emitLoadSlot64(16, em.vregOffsets[inst.src1])
+		br = new arm64.Instruction
+		br.opcode = arm64.BR
+		br.rn = arm64.GPR(16, 64)
+		em.emitInst(br)
 		ret
 	}
 	if op == ir.OpBr
@@ -372,6 +430,10 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 			else
 			{
 				em.emitLoadSlot64(0, em.vregOffsets[inst.src1])
+				if inst.src2 >= 0
+				{
+					em.emitLoadSlot64(1, em.vregOffsets[inst.src2])
+				}
 			}
 		}
 		b = new arm64.Instruction
@@ -509,6 +571,10 @@ fn emitCall(em:emitter, inst:ir.Inst)
 				em.emitExtend(0, inst.size, inst.isUnsigned)
 			}
 			em.emitStoreSlot64(0, em.vregOffsets[inst.dst])
+			if inst.dst2 >= 0
+			{
+				em.emitStoreSlot64(1, em.vregOffsets[inst.dst2])
+			}
 		}
 	}
 }

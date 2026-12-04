@@ -205,6 +205,33 @@ fn parseStmtImpl(p:parser) ast.Stmt
 	{
 		ret p.parseBlock()
 	}
+	if tok.kind == lexer.TokIdent and (tok.text == "asm" or tok.text == "__asm" or tok.text == "__asm__")
+	{
+		p.advance()
+		for p.peek().kind == lexer.TokVolatile or (p.peek().kind == lexer.TokIdent and (p.peek().text == "__volatile" or p.peek().text == "__volatile__" or p.peek().text == "inline" or p.peek().text == "__inline" or p.peek().text == "__inline__")) or p.peek().kind == lexer.TokGoto
+		{
+			p.advance()
+		}
+		if p.eat(lexer.TokLParen)
+		{
+			depth:int64 = 1
+			for depth > 0 and p.peek().kind != lexer.TokEOF
+			{
+				k = p.peek().kind
+				if k == lexer.TokLParen
+				{
+					depth += 1
+				}
+				else if k == lexer.TokRParen
+				{
+					depth -= 1
+				}
+				p.advance()
+			}
+		}
+		p.eat(lexer.TokSemi)
+		ret new ast.Stmt(ast.StmtBlock, tok.span)
+	}
 	if tok.kind == lexer.TokIdent and p.peekAt(1).kind == lexer.TokColon
 	{
 		p.advance()
@@ -337,6 +364,13 @@ fn parseStmtImpl(p:parser) ast.Stmt
 	if tok.kind == lexer.TokGoto
 	{
 		p.advance()
+		if p.eat(lexer.TokStar)
+		{
+			s = new ast.Stmt(ast.StmtIndirectGoto, tok.span)
+			s.expr = p.parseExpr()
+			p.expect(lexer.TokSemi, "';'")
+			ret s
+		}
 		lbl = p.expect(lexer.TokIdent, "label name")
 		p.expect(lexer.TokSemi, "';'")
 		s = new ast.Stmt(ast.StmtGoto, tok.span)
@@ -440,7 +474,38 @@ fn parseInitExprImpl(p:parser) ast.Expr
 		{
 			for p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
 			{
-				append(e.args, p.parseInitExpr())
+				if p.peek().kind == lexer.TokDot or p.peek().kind == lexer.TokLBracket
+				{
+					dsp = p.peek().span
+					de = new ast.Expr(ast.ExprDesignatedInit, dsp)
+					for p.peek().kind == lexer.TokDot or p.peek().kind == lexer.TokLBracket
+					{
+						if p.eat(lexer.TokDot)
+						{
+							fTok = p.expect(lexer.TokIdent, "field name")
+							append(de.designators, new ast.Designator(false, fTok.text, nil))
+						}
+						else if p.eat(lexer.TokLBracket)
+						{
+							idxExpr = p.parseAssign()
+							des = new ast.Designator(true, "", idxExpr)
+							if p.eat(lexer.TokEllipsis)
+							{
+								des.isRange = true
+								des.endExpr = p.parseAssign()
+							}
+							p.expect(lexer.TokRBracket, "']'")
+							append(de.designators, des)
+						}
+					}
+					p.eat(lexer.TokAssign)
+					de.left = p.parseInitExpr()
+					append(e.args, de)
+				}
+				else
+				{
+					append(e.args, p.parseInitExpr())
+				}
 				if !p.eat(lexer.TokComma)
 				{
 					break

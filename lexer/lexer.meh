@@ -284,6 +284,9 @@ class scanner
 			self.advance()
 			self.advance()
 			digits:int64 = 0
+			sig:uint64 = 0
+			extraBits:int64 = 0
+			sticky = false
 			for !self.eof()
 			{
 				if self.peek() == 39 and hexDigit(self.peekAt(1)) >= 0
@@ -299,6 +302,92 @@ class scanner
 				self.advance()
 				val = val * 16 + uint64(d)
 				digits += 1
+				if sig < (uint64(1) << 60)
+				{
+					sig = (sig << 4) | uint64(d)
+				}
+				else
+				{
+					extraBits += 4
+					if d != 0
+					{
+						sticky = true
+					}
+				}
+			}
+			isHexFloat = false
+			if self.peek() == 46
+			{
+				isHexFloat = true
+				self.advance()
+				for !self.eof()
+				{
+					if self.peek() == 39 and hexDigit(self.peekAt(1)) >= 0
+					{
+						self.advance()
+						continue
+					}
+					d = hexDigit(self.peek())
+					if d < 0
+					{
+						break
+					}
+					self.advance()
+					digits += 1
+					if sig < (uint64(1) << 60)
+					{
+						sig = (sig << 4) | uint64(d)
+						extraBits -= 4
+					}
+					else if d != 0
+					{
+						sticky = true
+					}
+				}
+			}
+			if self.peek() == 112 or self.peek() == 80
+			{
+				isHexFloat = true
+				self.advance()
+				expNeg = false
+				if self.peek() == 45
+				{
+					expNeg = true
+					self.advance()
+				}
+				else if self.peek() == 43
+				{
+					self.advance()
+				}
+				decExp:int64 = 0
+				for !self.eof() and isDigit(self.peek())
+				{
+					decExp = decExp * 10 + (self.advance() - 48)
+				}
+				if expNeg
+				{
+					decExp = -decExp
+				}
+				isF32 = false
+				if self.peek() == 102 or self.peek() == 70
+				{
+					isF32 = true
+					self.advance()
+				}
+				else if self.peek() == 108 or self.peek() == 76
+				{
+					self.advance()
+				}
+				bits = encodeHexFloat64(sig, decExp + extraBits, sticky)
+				text = sliceStr(self.src, start, self.pos)
+				tok = new Token(TokFloatLit, text, sp)
+				tok.intVal = bits
+				tok.isFloat32 = isF32
+				ret tok
+			}
+			if isHexFloat
+			{
+				self.diags.addError(sp, "hexadecimal floating-point literal requires exponent")
 			}
 			if digits == 0
 			{
@@ -770,6 +859,76 @@ fn hexDigit(ch:int64) int64
 		ret ch - 87
 	}
 	ret -1
+}
+
+fn encodeHexFloat64(sig:uint64, binExp:int64, sticky:bool) uint64
+{
+	if sig == 0
+	{
+		ret 0
+	}
+	msb:int64 = 63
+	for msb > 0 and ((sig >> uint64(msb)) & 1) == 0
+	{
+		msb -= 1
+	}
+	biasedExp = binExp + msb + 1023
+	if biasedExp >= 2047
+	{
+		ret uint64(0x7ff0000000000000)
+	}
+	if biasedExp >= 1
+	{
+		mant:uint64 = 0
+		if msb > 52
+		{
+			shift = msb - 52
+			half = uint64(1) << uint64(shift - 1)
+			mask = (uint64(1) << uint64(shift)) - 1
+			rem = sig & mask
+			mant = sig >> uint64(shift)
+			if rem > half or (rem == half and (sticky or (mant & 1) == 1))
+			{
+				mant += 1
+				if mant == (uint64(1) << 53)
+				{
+					mant = mant >> 1
+					biasedExp += 1
+					if biasedExp >= 2047
+					{
+						ret uint64(0x7ff0000000000000)
+					}
+				}
+			}
+		}
+		else
+		{
+			mant = sig << uint64(52 - msb)
+		}
+		ret (uint64(biasedExp) << 52) | (mant & ((uint64(1) << 52) - 1))
+	}
+	shift = -1074 - binExp
+	if shift >= 64
+	{
+		if shift == 64 and (sig > (uint64(1) << 63) or (sig == (uint64(1) << 63) and sticky))
+		{
+			ret 1
+		}
+		ret 0
+	}
+	if shift > 0
+	{
+		half = uint64(1) << uint64(shift - 1)
+		mask = (uint64(1) << uint64(shift)) - 1
+		rem = sig & mask
+		mant = sig >> uint64(shift)
+		if rem > half or (rem == half and (sticky or (mant & 1) == 1))
+		{
+			mant += 1
+		}
+		ret mant
+	}
+	ret sig << uint64(-shift)
 }
 
 fn sliceStr(s:string, start:int64, end:int64) string

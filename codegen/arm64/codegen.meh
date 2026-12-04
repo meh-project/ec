@@ -37,6 +37,8 @@ class emitter
 
 	// Per-function frame state
 	frameSize:int64
+	fpSaveOffset:int64
+	hasAlloca:bool
 	vaStartOffset:int64
 	localOffsets:[]int64
 	vregOffsets:[]int64
@@ -199,9 +201,19 @@ class emitter
 		}
 	}
 
+	fn emitSlotAddr(dstReg:int64, spOffset:int64)
+	{
+		if self.hasAlloca
+		{
+			self.emitAddImmSP(arm64.GPR(dstReg, 64), arm64.GPR(29, 64), spOffset - self.fpSaveOffset)
+			ret
+		}
+		self.emitAddImmSP(arm64.GPR(dstReg, 64), arm64.SP(64), spOffset)
+	}
+
 	fn emitLoadSlot64(dstReg:int64, spOffset:int64)
 	{
-		if spOffset >= 0 and spOffset <= 32760 and (spOffset % 8) == 0
+		if !self.hasAlloca and spOffset >= 0 and spOffset <= 32760 and (spOffset % 8) == 0
 		{
 			ins = new arm64.Instruction
 			ins.opcode = arm64.LDR
@@ -210,7 +222,7 @@ class emitter
 			self.emitInst(ins)
 			ret
 		}
-		self.emitAddImmSP(arm64.GPR(17, 64), arm64.SP(64), spOffset)
+		self.emitSlotAddr(17, spOffset)
 		ins = new arm64.Instruction
 		ins.opcode = arm64.LDR
 		ins.rd = arm64.GPR(dstReg, 64)
@@ -220,7 +232,7 @@ class emitter
 
 	fn emitStoreSlot64(srcReg:int64, spOffset:int64)
 	{
-		if spOffset >= 0 and spOffset <= 32760 and (spOffset % 8) == 0
+		if !self.hasAlloca and spOffset >= 0 and spOffset <= 32760 and (spOffset % 8) == 0
 		{
 			ins = new arm64.Instruction
 			ins.opcode = arm64.STR
@@ -229,7 +241,7 @@ class emitter
 			self.emitInst(ins)
 			ret
 		}
-		self.emitAddImmSP(arm64.GPR(17, 64), arm64.SP(64), spOffset)
+		self.emitSlotAddr(17, spOffset)
 		ins = new arm64.Instruction
 		ins.opcode = arm64.STR
 		ins.rd = arm64.GPR(srcReg, 64)
@@ -240,7 +252,7 @@ class emitter
 	fn emitLoadFloatSlot(dstReg:int64, spOffset:int64, bits:int64)
 	{
 		step = bits / 8
-		if spOffset >= 0 and spOffset <= 4095 * step and (spOffset % step) == 0
+		if !self.hasAlloca and spOffset >= 0 and spOffset <= 4095 * step and (spOffset % step) == 0
 		{
 			ins = new arm64.Instruction
 			ins.opcode = arm64.LDR
@@ -249,7 +261,7 @@ class emitter
 			self.emitInst(ins)
 			ret
 		}
-		self.emitAddImmSP(arm64.GPR(17, 64), arm64.SP(64), spOffset)
+		self.emitSlotAddr(17, spOffset)
 		ins = new arm64.Instruction
 		ins.opcode = arm64.LDR
 		ins.rd = arm64.SIMD(dstReg, bits)
@@ -260,7 +272,7 @@ class emitter
 	fn emitStoreFloatSlot(srcReg:int64, spOffset:int64, bits:int64)
 	{
 		step = bits / 8
-		if spOffset >= 0 and spOffset <= 4095 * step and (spOffset % step) == 0
+		if !self.hasAlloca and spOffset >= 0 and spOffset <= 4095 * step and (spOffset % step) == 0
 		{
 			ins = new arm64.Instruction
 			ins.opcode = arm64.STR
@@ -269,7 +281,7 @@ class emitter
 			self.emitInst(ins)
 			ret
 		}
-		self.emitAddImmSP(arm64.GPR(17, 64), arm64.SP(64), spOffset)
+		self.emitSlotAddr(17, spOffset)
 		ins = new arm64.Instruction
 		ins.opcode = arm64.STR
 		ins.rd = arm64.SIMD(srcReg, bits)
@@ -533,7 +545,18 @@ class emitter
 			cursor += 8
 		}
 		fpSaveOffset = ((cursor + 15) / 16) * 16
+		self.fpSaveOffset = fpSaveOffset
 		self.frameSize = fpSaveOffset + 16
+		fnHasAlloca = false
+		for inst = f.insts
+		{
+			if inst.op == ir.OpAlloca
+			{
+				fnHasAlloca = true
+				break
+			}
+		}
+		self.hasAlloca = false
 
 		self.emitLabel(mangled)
 		self.declareSectionSym(mangled, !f.isStatic)
@@ -555,6 +578,7 @@ class emitter
 			self.emitStoreSlot64(30, fpSaveOffset + 8)
 		}
 		self.emitAddImmSP(arm64.GPR(29, 64), arm64.SP(64), fpSaveOffset)
+		self.hasAlloca = fnHasAlloca
 
 		// Spill incoming arguments (GPR x0..x7 and SIMD s0..s7 / d0..d7)
 		intIdx:int64 = 0
@@ -620,6 +644,11 @@ class emitter
 
 		// Epilogue
 		self.emitLabel(self.epilogueLabel)
+		if self.hasAlloca
+		{
+			self.emitAddImmSP(arm64.SP(64), arm64.GPR(29, 64), -fpSaveOffset)
+			self.hasAlloca = false
+		}
 		if fpSaveOffset <= 504
 		{
 			ldp = new arm64.Instruction
