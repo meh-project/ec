@@ -1,6 +1,7 @@
 @mod sema
 @inc ast
 @inc diag
+@inc floatbits
 
 class varSymbol
 {
@@ -36,6 +37,7 @@ class checker
 	currentFn:ast.FunctionDecl
 	breakDepth:int64
 	continueDepth:int64
+	switchDepth:int64
 	definedLabels:map[string]bool
 	gotoStmts:[]ast.Stmt
 
@@ -48,6 +50,7 @@ class checker
 		self.scopes = new([]scope)
 		self.breakDepth = 0
 		self.continueDepth = 0
+		self.switchDepth = 0
 		self.definedLabels = new(map[string]bool)
 		self.gotoStmts = new([]ast.Stmt)
 	}
@@ -103,26 +106,6 @@ class checker
 		for g = tu.globals
 		{
 			self.globals[g.name] = g
-			if g.hasInit and g.initExpr != nil
-			{
-				it = self.checkExpr(g.initExpr)
-				if !isAssignable(g.type, it)
-				{
-					self.diags.addError(g.span, "incompatible initialiser for global '" + g.name + "'")
-				}
-				if g.initExpr.kind == ast.ExprFloatLit
-				{
-					g.initFloatBits = g.initExpr.intVal
-				}
-				else if g.initExpr.kind == ast.ExprUnary and g.initExpr.op == ast.UnaryNeg and g.initExpr.left != nil and g.initExpr.left.kind == ast.ExprFloatLit
-				{
-					g.initFloatBits = g.initExpr.left.intVal ^ (uint64(1) << uint64(63))
-				}
-				else
-				{
-					g.initIntVal = uint64(self.evalConstInt(g.initExpr))
-				}
-			}
 		}
 		for fnDecl = tu.functions
 		{
@@ -143,6 +126,52 @@ class checker
 				self.functions[fnDecl.name] = fnDecl
 			}
 		}
+		for g = tu.globals
+		{
+			if g.hasInit and g.initExpr != nil
+			{
+				it = self.checkExpr(g.initExpr)
+				if !isAssignable(g.type, it)
+				{
+					self.diags.addError(g.span, "incompatible initialiser for global '" + g.name + "'")
+				}
+				if g.type.isFloat()
+				{
+					if g.initExpr.kind == ast.ExprFloatLit
+					{
+						g.initFloatBits = g.initExpr.intVal
+					}
+					else if g.initExpr.kind == ast.ExprUnary and g.initExpr.op == ast.UnaryNeg and g.initExpr.left != nil and g.initExpr.left.kind == ast.ExprFloatLit
+					{
+						g.initFloatBits = g.initExpr.left.intVal ^ (uint64(1) << uint64(63))
+					}
+					else
+					{
+						iv, ok = self.evalConstInt(g.initExpr)
+						if ok
+						{
+							g.initFloatBits = int64ToF64Bits(iv)
+						}
+						else
+						{
+							self.diags.addError(g.span, "non-constant floating-point initialiser for global '" + g.name + "'")
+						}
+					}
+				}
+				else
+				{
+					iv, ok = self.evalConstInt(g.initExpr)
+					if ok
+					{
+						g.initIntVal = uint64(iv)
+					}
+					else
+					{
+						self.diags.addError(g.span, "non-constant initialiser for global '" + g.name + "'")
+					}
+				}
+			}
+		}
 		for fnDecl = tu.functions
 		{
 			if !fnDecl.isDefinition
@@ -153,25 +182,68 @@ class checker
 		}
 	}
 
-	fn evalConstInt(e:ast.Expr) int64
+	fn evalConstInt(e:ast.Expr) int64, bool
 	{
 		if e == nil
 		{
-			ret 0
+			ret 0, false
 		}
 		if e.kind == ast.ExprIntLit
 		{
-			ret int64(e.intVal)
+			ret int64(e.intVal), true
 		}
 		if e.kind == ast.ExprIdent and e.isEnumConst
 		{
-			ret int64(e.intVal)
+			ret int64(e.intVal), true
 		}
-		if e.kind == ast.ExprUnary and e.op == ast.UnaryNeg
+		if e.kind == ast.ExprCast
 		{
-			ret -self.evalConstInt(e.left)
+			ret self.evalConstInt(e.left)
 		}
-		ret 0
+		if e.kind == ast.ExprUnary
+		{
+			v, ok = self.evalConstInt(e.left)
+			if !ok
+			{
+				ret 0, false
+			}
+			if e.op == ast.UnaryNeg
+			{
+				ret -v, true
+			}
+			if e.op == ast.UnaryBitNot
+			{
+				ret -1 ^ v, true
+			}
+			if e.op == ast.UnaryNot
+			{
+				if v == 0
+				{
+					ret 1, true
+				}
+				ret 0, true
+			}
+		}
+		if e.kind == ast.ExprBinary
+		{
+			l, lok = self.evalConstInt(e.left)
+			r, rok = self.evalConstInt(e.right)
+			if !lok or !rok
+			{
+				ret 0, false
+			}
+			if e.op == ast.BinAdd { ret l + r, true }
+			if e.op == ast.BinSub { ret l - r, true }
+			if e.op == ast.BinMul { ret l * r, true }
+			if e.op == ast.BinDiv and r != 0 { ret l / r, true }
+			if e.op == ast.BinMod and r != 0 { ret l % r, true }
+			if e.op == ast.BinShl { ret l << r, true }
+			if e.op == ast.BinShr { ret l >> r, true }
+			if e.op == ast.BinBitOr { ret l | r, true }
+			if e.op == ast.BinBitAnd { ret l & r, true }
+			if e.op == ast.BinBitXor { ret l ^ r, true }
+		}
+		ret 0, false
 	}
 
 	fn checkFunction(fnDecl:ast.FunctionDecl)
@@ -239,6 +311,7 @@ class checker
 		}
 		if s.kind == ast.StmtVarDecl
 		{
+			s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
 			if s.initExpr != nil
 			{
 				initType = self.checkExpr(s.initExpr)
@@ -247,7 +320,6 @@ class checker
 					self.diags.addError(s.span, "incompatible initialiser for '" + s.varName + "'")
 				}
 			}
-			s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
 			ret
 		}
 		if s.kind == ast.StmtExpr
@@ -342,12 +414,18 @@ class checker
 				self.diags.addError(s.expr.span, "switch expression must have integer type")
 			}
 			self.breakDepth += 1
+			self.switchDepth += 1
 			self.checkStmt(s.body)
+			self.switchDepth -= 1
 			self.breakDepth -= 1
 			ret
 		}
 		if s.kind == ast.StmtCase or s.kind == ast.StmtDefault
 		{
+			if self.switchDepth == 0
+			{
+				self.diags.addError(s.span, "case/default label outside switch statement")
+			}
 			if s.body != nil
 			{
 				self.checkStmt(s.body)
@@ -378,6 +456,10 @@ class checker
 		{
 			ret false
 		}
+		if e.type != nil and e.type.isArray()
+		{
+			ret false
+		}
 		if e.kind == ast.ExprIdent and !e.isFuncRef and !e.isEnumConst
 		{
 			ret true
@@ -403,12 +485,19 @@ class checker
 		{
 			if e.op == -1 and e.left != nil
 			{
-				subT = self.checkExpr(e.left)
-				e.intVal = uint64(subT.size)
+				if e.left.kind == ast.ExprStringLit
+				{
+					e.intVal = uint64(len(e.left.strVal) + 1)
+				}
+				else
+				{
+					subT = self.checkExpr(e.left)
+					e.intVal = uint64(subT.size)
+				}
 				e.op = 0
 				e.left = nil
 			}
-			if e.isLong or e.intVal > 2147483647
+			if e.isLong or (!e.isUnsigned and e.intVal > 2147483647) or (e.isUnsigned and e.intVal > uint64(4294967295))
 			{
 				e.type = ast.LongType(e.isUnsigned)
 			}
@@ -574,7 +663,21 @@ class checker
 			{
 				self.diags.addError(e.span, "left side of assignment must be an lvalue")
 			}
-			if !isAssignable(lt, rt)
+			if e.op != 0
+			{
+				if isIntOnlyBinOp(e.op)
+				{
+					if !lt.isInt() or !rt.isInt()
+					{
+						self.diags.addError(e.span, "invalid operand types for compound assignment")
+					}
+				}
+				else if lt.isStruct() or rt.isStruct()
+				{
+					self.diags.addError(e.span, "invalid operand types for compound assignment")
+				}
+			}
+			else if !isAssignable(lt, rt)
 			{
 				self.diags.addError(e.span, "incompatible types in assignment")
 			}
@@ -583,12 +686,20 @@ class checker
 		}
 		if e.kind == ast.ExprTernary
 		{
-			self.checkExpr(e.cond)
+			ct = self.checkExpr(e.cond)
+			if !ct.isScalar()
+			{
+				self.diags.addError(e.cond.span, "ternary condition must have scalar type")
+			}
 			lt = self.checkExpr(e.left)
 			rt = self.checkExpr(e.right)
 			if lt.isArithmetic() and rt.isArithmetic()
 			{
 				e.type = ast.CommonArithType(lt, rt)
+			}
+			else if lt.isInt() and rt.isPtr()
+			{
+				e.type = rt
 			}
 			else
 			{
@@ -643,6 +754,10 @@ class checker
 			rt = decayArray(self.checkExpr(e.right))
 			if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
 			{
+				if !lt.isScalar() or !rt.isScalar()
+				{
+					self.diags.addError(e.span, "invalid operand types for comparison or logical operator")
+				}
 				e.type = ast.IntType(false)
 				ret e.type
 			}
@@ -671,6 +786,29 @@ class checker
 					e.type = ast.LongType(false)
 					ret e.type
 				}
+			}
+			if isIntOnlyBinOp(e.op)
+			{
+				if !lt.isInt() or !rt.isInt()
+				{
+					self.diags.addError(e.span, "integer operands required for binary operator")
+					e.type = ast.IntType(false)
+					ret e.type
+				}
+				if e.op == ast.BinShl or e.op == ast.BinShr
+				{
+					if lt.size < 4
+					{
+						e.type = ast.IntType(false)
+					}
+					else
+					{
+						e.type = lt
+					}
+					ret e.type
+				}
+				e.type = ast.CommonArithType(lt, rt)
+				ret e.type
 			}
 			if lt.isArithmetic() and rt.isArithmetic()
 			{
@@ -723,6 +861,21 @@ fn isAssignable(dst:ast.Type, src:ast.Type) bool
 		ret ast.SameType(dst, srcD)
 	}
 	ret false
+}
+
+fn isIntOnlyBinOp(op:int64) bool
+{
+	ret op == ast.BinMod or op == ast.BinShl or op == ast.BinShr or op == ast.BinBitAnd or op == ast.BinBitOr or op == ast.BinBitXor
+}
+
+fn int64ToF64Bits(v:int64) uint64
+{
+	bits, err = floatbits.Decimal64(v.str())
+	if err != nil
+	{
+		ret 0
+	}
+	ret bits
 }
 
 // Check runs semantic analysis and type checking over a TranslationUnit.

@@ -179,7 +179,12 @@ class lowerer
 		if toT.size < fromT.size
 		{
 			v = self.fnCur.newVreg()
-			inst = new Inst(OpZeroExt)
+			op = OpSignExt
+			if toT.isUnsigned
+			{
+				op = OpZeroExt
+			}
+			inst = new Inst(op)
 			inst.dst = v
 			inst.src1 = val
 			inst.fromSize = toT.size
@@ -620,6 +625,14 @@ class lowerer
 			self.fnCur.emit(add)
 			ret dst
 		}
+		if e.kind == ast.ExprAssign and e.type != nil and e.type.isStruct()
+		{
+			ret self.lowerExpr(e)
+		}
+		if e.kind == ast.ExprTernary and e.type != nil and e.type.isStruct()
+		{
+			ret self.lowerExpr(e)
+		}
 		ret self.emitConst(0, 8)
 	}
 
@@ -681,17 +694,13 @@ class lowerer
 			{
 				ret self.emitConst(e.intVal, 4)
 			}
-			if e.type.isArray()
+			if e.type.isArray() or e.type.isStruct()
 			{
 				ret self.lowerAddr(e)
 			}
 			if e.isGlobalRef
 			{
 				addr = self.lowerAddr(e)
-				if e.type.isStruct()
-				{
-					ret addr
-				}
 				v = self.fnCur.newVreg()
 				inst = new Inst(OpLoadMem)
 				inst.dst = v
@@ -805,26 +814,100 @@ class lowerer
 			}
 			if e.op == ast.UnaryPreInc or e.op == ast.UnaryPreDec or e.op == ast.UnaryPostInc or e.op == ast.UnaryPostDec
 			{
-				oldVal = self.lowerExpr(e.left)
-				step:uint64 = 1
-				if e.left.type.isPtr() and e.left.type.elem.size > 0
+				isLocal = e.left.kind == ast.ExprIdent and !e.left.isGlobalRef
+				addr:int64 = -1
+				oldVal:int64 = 0
+				if isLocal
 				{
-					step = uint64(e.left.type.elem.size)
+					oldVal = self.fnCur.newVreg()
+					ld = new Inst(OpLoadLocal)
+					ld.dst = oldVal
+					ld.localIndex = e.left.localIndex
+					ld.size = e.left.type.size
+					ld.isUnsigned = e.left.type.isUnsigned
+					ld.isFloat = e.left.type.isFloat()
+					self.fnCur.emit(ld)
 				}
-				one = self.emitConst(step, e.type.size)
+				else
+				{
+					addr = self.lowerAddr(e.left)
+					oldVal = self.fnCur.newVreg()
+					ld = new Inst(OpLoadMem)
+					ld.dst = oldVal
+					ld.src1 = addr
+					ld.size = e.left.type.size
+					ld.isUnsigned = e.left.type.isUnsigned
+					ld.isFloat = e.left.type.isFloat()
+					self.fnCur.emit(ld)
+				}
 				newVal = self.fnCur.newVreg()
-				binOp = OpAdd
-				if e.op == ast.UnaryPreDec or e.op == ast.UnaryPostDec
+				if e.left.type.isFloat()
 				{
-					binOp = OpSub
+					one = self.fnCur.newVreg()
+					fc = new Inst(OpFConst)
+					fc.dst = one
+					fc.imm = uint64(0x3ff0000000000000)
+					fc.size = e.left.type.size
+					self.fnCur.emit(fc)
+					binOp = OpFAdd
+					if e.op == ast.UnaryPreDec or e.op == ast.UnaryPostDec
+					{
+						binOp = OpFSub
+					}
+					inst = new Inst(binOp)
+					inst.dst = newVal
+					inst.src1 = oldVal
+					inst.src2 = one
+					inst.size = e.left.type.size
+					self.fnCur.emit(inst)
 				}
-				inst = new Inst(binOp)
-				inst.dst = newVal
-				inst.src1 = oldVal
-				inst.src2 = one
-				inst.size = e.type.size
-				self.fnCur.emit(inst)
-				self.emitStore(e.left, newVal)
+				else
+				{
+					step:uint64 = 1
+					if e.left.type.isPtr() and e.left.type.elem.size > 0
+					{
+						step = uint64(e.left.type.elem.size)
+					}
+					opSz = e.type.size
+					if opSz < 4
+					{
+						opSz = 4
+					}
+					one = self.emitConst(step, opSz)
+					binOp = OpAdd
+					if e.op == ast.UnaryPreDec or e.op == ast.UnaryPostDec
+					{
+						binOp = OpSub
+					}
+					inst = new Inst(binOp)
+					inst.dst = newVal
+					inst.src1 = oldVal
+					inst.src2 = one
+					inst.size = opSz
+					self.fnCur.emit(inst)
+					if e.left.type.size < opSz
+					{
+						newVal = self.emitConvert(newVal, ast.IntType(e.left.type.isUnsigned), e.left.type)
+					}
+				}
+				if isLocal
+				{
+					st = new Inst(OpStoreLocal)
+					st.localIndex = e.left.localIndex
+					st.src1 = newVal
+					st.size = e.left.type.size
+					st.isFloat = e.left.type.isFloat()
+					self.fnCur.emit(st)
+				}
+				else
+				{
+					st = new Inst(OpStoreMem)
+					st.src1 = addr
+					st.src2 = newVal
+					st.size = e.left.type.size
+					st.isFloat = e.left.type.isFloat()
+					self.fnCur.emit(st)
+				}
 				if e.op == ast.UnaryPostInc or e.op == ast.UnaryPostDec
 				{
 					ret oldVal
@@ -845,16 +928,64 @@ class lowerer
 				self.fnCur.emit(cp)
 				ret dstAddr
 			}
-			rhs = self.lowerExpr(e.right)
 			if e.op != 0
 			{
-				lhs = self.lowerExpr(e.left)
-				rhs = self.lowerBinaryOp(e.op, lhs, rhs, e.left.type, e.right.type, e.type)
+				isLocal = e.left.kind == ast.ExprIdent and !e.left.isGlobalRef
+				addr:int64 = -1
+				lhs:int64 = 0
+				if isLocal
+				{
+					lhs = self.fnCur.newVreg()
+					ld = new Inst(OpLoadLocal)
+					ld.dst = lhs
+					ld.localIndex = e.left.localIndex
+					ld.size = e.left.type.size
+					ld.isUnsigned = e.left.type.isUnsigned
+					ld.isFloat = e.left.type.isFloat()
+					self.fnCur.emit(ld)
+				}
+				else
+				{
+					addr = self.lowerAddr(e.left)
+					lhs = self.fnCur.newVreg()
+					ld = new Inst(OpLoadMem)
+					ld.dst = lhs
+					ld.src1 = addr
+					ld.size = e.left.type.size
+					ld.isUnsigned = e.left.type.isUnsigned
+					ld.isFloat = e.left.type.isFloat()
+					self.fnCur.emit(ld)
+				}
+				rhs = self.lowerExpr(e.right)
+				opResT = e.left.type
+				if !e.left.type.isPtr()
+				{
+					opResT = ast.CommonArithType(e.left.type, e.right.type)
+				}
+				val = self.lowerBinaryOp(e.op, lhs, rhs, e.left.type, e.right.type, opResT)
+				val = self.emitConvert(val, opResT, e.left.type)
+				if isLocal
+				{
+					st = new Inst(OpStoreLocal)
+					st.localIndex = e.left.localIndex
+					st.src1 = val
+					st.size = e.left.type.size
+					st.isFloat = e.left.type.isFloat()
+					self.fnCur.emit(st)
+				}
+				else
+				{
+					st = new Inst(OpStoreMem)
+					st.src1 = addr
+					st.src2 = val
+					st.size = e.left.type.size
+					st.isFloat = e.left.type.isFloat()
+					self.fnCur.emit(st)
+				}
+				ret val
 			}
-			else
-			{
-				rhs = self.emitConvert(rhs, e.right.type, e.left.type)
-			}
+			rhs = self.lowerExpr(e.right)
+			rhs = self.emitConvert(rhs, e.right.type, e.left.type)
 			self.emitStore(e.left, rhs)
 			ret rhs
 		}
@@ -868,24 +999,68 @@ class lowerer
 			condV = self.emitCondAsInt(e.cond)
 			self.emitCondBr(condV, tLbl, fLbl)
 			self.emitLabel(tLbl)
-			tv = self.emitConvert(self.lowerExpr(e.left), e.left.type, e.type)
-			st1 = new Inst(OpStoreLocal)
-			st1.localIndex = slot
-			st1.src1 = tv
-			st1.size = e.type.size
-			st1.isFloat = e.type.isFloat()
-			self.fnCur.emit(st1)
+			if e.type.isStruct()
+			{
+				dstA = self.fnCur.newVreg()
+				la = new Inst(OpAddrLocal)
+				la.dst = dstA
+				la.localIndex = slot
+				la.size = 8
+				self.fnCur.emit(la)
+				cp1 = new Inst(OpCopyMem)
+				cp1.src1 = dstA
+				cp1.src2 = self.lowerAddr(e.left)
+				cp1.size = e.type.size
+				self.fnCur.emit(cp1)
+			}
+			else
+			{
+				tv = self.emitConvert(self.lowerExpr(e.left), e.left.type, e.type)
+				st1 = new Inst(OpStoreLocal)
+				st1.localIndex = slot
+				st1.src1 = tv
+				st1.size = e.type.size
+				st1.isFloat = e.type.isFloat()
+				self.fnCur.emit(st1)
+			}
 			self.emitBr(endLbl)
 			self.emitLabel(fLbl)
-			fv = self.emitConvert(self.lowerExpr(e.right), e.right.type, e.type)
-			st2 = new Inst(OpStoreLocal)
-			st2.localIndex = slot
-			st2.src1 = fv
-			st2.size = e.type.size
-			st2.isFloat = e.type.isFloat()
-			self.fnCur.emit(st2)
+			if e.type.isStruct()
+			{
+				dstA2 = self.fnCur.newVreg()
+				la2 = new Inst(OpAddrLocal)
+				la2.dst = dstA2
+				la2.localIndex = slot
+				la2.size = 8
+				self.fnCur.emit(la2)
+				cp2 = new Inst(OpCopyMem)
+				cp2.src1 = dstA2
+				cp2.src2 = self.lowerAddr(e.right)
+				cp2.size = e.type.size
+				self.fnCur.emit(cp2)
+			}
+			else
+			{
+				fv = self.emitConvert(self.lowerExpr(e.right), e.right.type, e.type)
+				st2 = new Inst(OpStoreLocal)
+				st2.localIndex = slot
+				st2.src1 = fv
+				st2.size = e.type.size
+				st2.isFloat = e.type.isFloat()
+				self.fnCur.emit(st2)
+			}
 			self.emitBr(endLbl)
 			self.emitLabel(endLbl)
+			if e.type.isStruct()
+			{
+				resA = self.fnCur.newVreg()
+				la3 = new Inst(OpAddrLocal)
+				la3.dst = resA
+				la3.localIndex = slot
+				la3.size = 8
+				self.fnCur.emit(la3)
+				ret resA
+			}
 			res = self.fnCur.newVreg()
 			ld = new Inst(OpLoadLocal)
 			ld.dst = res
@@ -913,11 +1088,20 @@ class lowerer
 					v = self.emitConvert(v, argT, targetT)
 					argT = targetT
 				}
-				else if e.isVariadicCall and argT.isFloat() and argT.size == 4
+				else if e.isVariadicCall
 				{
-					// C default argument promotion: float -> double in variadic args
-					v = self.emitConvert(v, argT, ast.DoubleType())
-					argT = ast.DoubleType()
+					if argT.isFloat() and argT.size == 4
+					{
+						// C default argument promotion: float -> double in variadic args
+						v = self.emitConvert(v, argT, ast.DoubleType())
+						argT = ast.DoubleType()
+					}
+					else if argT.isInt() and argT.size < 4
+					{
+						// C default integer promotion: char/short -> int
+						v = self.emitConvert(v, argT, ast.IntType(false))
+						argT = ast.IntType(false)
+					}
 				}
 				append(inst.args, v)
 				append(inst.argIsFloat, argT.isFloat())
@@ -928,6 +1112,7 @@ class lowerer
 				inst.dst = self.fnCur.newVreg()
 				inst.size = e.type.size
 				inst.isFloat = e.type.isFloat()
+				inst.isUnsigned = e.type.isUnsigned
 			}
 			self.fnCur.emit(inst)
 			ret inst.dst
@@ -976,13 +1161,18 @@ class lowerer
 
 		self.emitLabel(rhsLbl)
 		rv = self.emitCondAsInt(e.right)
-		zero = self.emitConst(0, 4)
+		rhsSz:int64 = 4
+		if e.right.type != nil and !e.right.type.isFloat() and e.right.type.size == 8
+		{
+			rhsSz = 8
+		}
+		zero = self.emitConst(0, rhsSz)
 		cmp = self.fnCur.newVreg()
 		cInst = new Inst(OpCmpNe)
 		cInst.dst = cmp
 		cInst.src1 = rv
 		cInst.src2 = zero
-		cInst.size = 4
+		cInst.size = rhsSz
 		self.fnCur.emit(cInst)
 		stRhs = new Inst(OpStoreLocal)
 		stRhs.localIndex = slot
@@ -1113,16 +1303,17 @@ class lowerer
 		isUnsigned = resT.isUnsigned
 		if op >= ast.BinEq and op <= ast.BinGe
 		{
-			opSize = lt.size
-			if rt.size > opSize
+			if lt.isPtr() or rt.isPtr()
 			{
-				opSize = rt.size
+				opSize = 8
+				isUnsigned = true
 			}
-			if opSize < 4
+			else
 			{
-				opSize = 4
+				cmpT = ast.CommonArithType(lt, rt)
+				opSize = cmpT.size
+				isUnsigned = cmpT.isUnsigned
 			}
-			isUnsigned = lt.isUnsigned or rt.isUnsigned or lt.isPtr() or rt.isPtr()
 		}
 		commonT = ast.IntType(isUnsigned)
 		if opSize == 8
