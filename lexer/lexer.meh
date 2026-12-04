@@ -1,0 +1,636 @@
+@mod lexer
+@inc diag
+@inc strings
+
+class scanner
+{
+	file:string
+	src:string
+	pos:int64
+	line:int64
+	col:int64
+	diags:diag.List
+
+	fn init(file:string, src:string, diags:diag.List)
+	{
+		self.file = file
+		self.src = src
+		self.pos = 0
+		self.line = 1
+		self.col = 1
+		self.diags = diags
+	}
+
+	fn eof() bool
+	{
+		ret self.pos >= len(self.src)
+	}
+
+	fn peek() int64
+	{
+		if self.pos >= len(self.src)
+		{
+			ret 0
+		}
+		ret int64(self.src[self.pos])
+	}
+
+	fn peekAt(offset:int64) int64
+	{
+		idx = self.pos + offset
+		if idx < 0 or idx >= len(self.src)
+		{
+			ret 0
+		}
+		ret int64(self.src[idx])
+	}
+
+	fn advance() int64
+	{
+		if self.pos >= len(self.src)
+		{
+			ret 0
+		}
+		ch = int64(self.src[self.pos])
+		self.pos += 1
+		if ch == 10
+		{
+			self.line += 1
+			self.col = 1
+		}
+		else
+		{
+			self.col += 1
+		}
+		ret ch
+	}
+
+	fn span() diag.Span
+	{
+		ret new diag.Span(self.file, self.line, self.col)
+	}
+
+	fn skipWhitespaceAndComments()
+	{
+		for !self.eof()
+		{
+			ch = self.peek()
+			if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 12
+			{
+				self.advance()
+				continue
+			}
+			if ch == 47 and self.peekAt(1) == 47
+			{
+				for !self.eof() and self.peek() != 10
+				{
+					self.advance()
+				}
+				continue
+			}
+			if ch == 47 and self.peekAt(1) == 42
+			{
+				startSpan = self.span()
+				self.advance()
+				self.advance()
+				closed = false
+				for !self.eof()
+				{
+					if self.peek() == 42 and self.peekAt(1) == 47
+					{
+						self.advance()
+						self.advance()
+						closed = true
+						break
+					}
+					self.advance()
+				}
+				if !closed
+				{
+					self.diags.addError(startSpan, "unterminated block comment")
+				}
+				continue
+			}
+			break
+		}
+	}
+
+	fn readEscape(sp:diag.Span) int64
+	{
+		if self.eof()
+		{
+			self.diags.addError(sp, "unterminated escape sequence")
+			ret 0
+		}
+		ch = self.advance()
+		if ch == 110
+		{
+			ret 10
+		}
+		if ch == 114
+		{
+			ret 13
+		}
+		if ch == 116
+		{
+			ret 9
+		}
+		if ch == 48
+		{
+			ret 0
+		}
+		if ch == 92
+		{
+			ret 92
+		}
+		if ch == 34
+		{
+			ret 34
+		}
+		if ch == 39
+		{
+			ret 39
+		}
+		if ch == 97
+		{
+			ret 7
+		}
+		if ch == 98
+		{
+			ret 8
+		}
+		if ch == 102
+		{
+			ret 12
+		}
+		if ch == 118
+		{
+			ret 11
+		}
+		if ch == 120
+		{
+			val:int64 = 0
+			digits:int64 = 0
+			for !self.eof()
+			{
+				d = hexDigit(self.peek())
+				if d < 0
+				{
+					break
+				}
+				self.advance()
+				val = (val << 4) | d
+				digits += 1
+			}
+			if digits == 0
+			{
+				self.diags.addError(sp, "expected hex digit after \\x")
+			}
+			ret val & 255
+		}
+		self.diags.addError(sp, "unknown escape sequence")
+		ret ch
+	}
+
+	fn readString(sp:diag.Span) Token
+	{
+		self.advance()
+		buf = new([]byte)
+		closed = false
+		for !self.eof()
+		{
+			ch = self.peek()
+			if ch == 34
+			{
+				self.advance()
+				closed = true
+				break
+			}
+			if ch == 10
+			{
+				break
+			}
+			if ch == 92
+			{
+				self.advance()
+				esc = self.readEscape(sp)
+				append(buf, byte(esc))
+			}
+			else
+			{
+				self.advance()
+				append(buf, byte(ch))
+			}
+		}
+		if !closed
+		{
+			self.diags.addError(sp, "unterminated string literal")
+		}
+		tok = new Token(TokString, "", sp)
+		tok.strVal = buf
+		ret tok
+	}
+
+	fn readChar(sp:diag.Span) Token
+	{
+		self.advance()
+		val:int64 = 0
+		if self.eof() or self.peek() == 39 or self.peek() == 10
+		{
+			self.diags.addError(sp, "empty character literal")
+		}
+		else if self.peek() == 92
+		{
+			self.advance()
+			val = self.readEscape(sp)
+		}
+		else
+		{
+			val = self.advance()
+		}
+		if self.peek() == 39
+		{
+			self.advance()
+		}
+		else
+		{
+			self.diags.addError(sp, "unterminated character literal")
+		}
+		tok = new Token(TokCharLit, "", sp)
+		tok.intVal = uint64(val)
+		ret tok
+	}
+
+	fn readNumber(sp:diag.Span) Token
+	{
+		start = self.pos
+		base:uint64 = 10
+		val:uint64 = 0
+		if self.peek() == 48 and (self.peekAt(1) == 120 or self.peekAt(1) == 88)
+		{
+			base = 16
+			self.advance()
+			self.advance()
+			digits:int64 = 0
+			for !self.eof()
+			{
+				d = hexDigit(self.peek())
+				if d < 0
+				{
+					break
+				}
+				self.advance()
+				val = val * 16 + uint64(d)
+				digits += 1
+			}
+			if digits == 0
+			{
+				self.diags.addError(sp, "invalid hexadecimal literal")
+			}
+		}
+		else if self.peek() == 48 and (self.peekAt(1) == 98 or self.peekAt(1) == 66)
+		{
+			base = 2
+			self.advance()
+			self.advance()
+			for !self.eof() and (self.peek() == 48 or self.peek() == 49)
+			{
+				val = (val << 1) | uint64(self.advance() - 48)
+			}
+		}
+		else if self.peek() == 48 and isDigit(self.peekAt(1))
+		{
+			base = 8
+			for !self.eof() and self.peek() >= 48 and self.peek() <= 55
+			{
+				val = val * 8 + uint64(self.advance() - 48)
+			}
+		}
+		else
+		{
+			for !self.eof() and isDigit(self.peek())
+			{
+				val = val * base + uint64(self.advance() - 48)
+			}
+		}
+		isUnsigned = false
+		isLong = false
+		for !self.eof()
+		{
+			c = self.peek()
+			if c == 117 or c == 85
+			{
+				isUnsigned = true
+				self.advance()
+			}
+			else if c == 108 or c == 76
+			{
+				isLong = true
+				self.advance()
+			}
+			else
+			{
+				break
+			}
+		}
+		text = strings.Substring(self.src, start, self.pos - start)
+		tok = new Token(TokInt, text, sp)
+		tok.intVal = val
+		tok.isUnsigned = isUnsigned
+		tok.isLong = isLong
+		ret tok
+	}
+
+	fn nextToken() Token
+	{
+		self.skipWhitespaceAndComments()
+		sp = self.span()
+		if self.eof()
+		{
+			ret new Token(TokEOF, "", sp)
+		}
+		ch = self.peek()
+		if isIdentStart(ch)
+		{
+			start = self.pos
+			for !self.eof() and isIdentContinue(self.peek())
+			{
+				self.advance()
+			}
+			text = strings.Substring(self.src, start, self.pos - start)
+			ret new Token(keywordKind(text), text, sp)
+		}
+		if isDigit(ch)
+		{
+			ret self.readNumber(sp)
+		}
+		if ch == 34
+		{
+			ret self.readString(sp)
+		}
+		if ch == 39
+		{
+			ret self.readChar(sp)
+		}
+		ret self.readPunctuator(sp)
+	}
+
+	fn readPunctuator(sp:diag.Span) Token
+	{
+		ch = self.advance()
+		next = self.peek()
+		if ch == 40
+		{
+			ret new Token(TokLParen, "(", sp)
+		}
+		if ch == 41
+		{
+			ret new Token(TokRParen, ")", sp)
+		}
+		if ch == 123
+		{
+			ret new Token(TokLBrace, "{", sp)
+		}
+		if ch == 125
+		{
+			ret new Token(TokRBrace, "}", sp)
+		}
+		if ch == 91
+		{
+			ret new Token(TokLBracket, "[", sp)
+		}
+		if ch == 93
+		{
+			ret new Token(TokRBracket, "]", sp)
+		}
+		if ch == 59
+		{
+			ret new Token(TokSemi, ";", sp)
+		}
+		if ch == 44
+		{
+			ret new Token(TokComma, ",", sp)
+		}
+		if ch == 63
+		{
+			ret new Token(TokQuestion, "?", sp)
+		}
+		if ch == 58
+		{
+			ret new Token(TokColon, ":", sp)
+		}
+		if ch == 126
+		{
+			ret new Token(TokTilde, "~", sp)
+		}
+		if ch == 43
+		{
+			if next == 43
+			{
+				self.advance()
+				ret new Token(TokPlusPlus, "++", sp)
+			}
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokPlusAssign, "+=", sp)
+			}
+			ret new Token(TokPlus, "+", sp)
+		}
+		if ch == 45
+		{
+			if next == 45
+			{
+				self.advance()
+				ret new Token(TokMinusMinus, "--", sp)
+			}
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokMinusAssign, "-=", sp)
+			}
+			ret new Token(TokMinus, "-", sp)
+		}
+		if ch == 42
+		{
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokStarAssign, "*=", sp)
+			}
+			ret new Token(TokStar, "*", sp)
+		}
+		if ch == 47
+		{
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokSlashAssign, "/=", sp)
+			}
+			ret new Token(TokSlash, "/", sp)
+		}
+		if ch == 37
+		{
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokPercentAssign, "%=", sp)
+			}
+			ret new Token(TokPercent, "%", sp)
+		}
+		if ch == 38
+		{
+			if next == 38
+			{
+				self.advance()
+				ret new Token(TokAndAnd, "&&", sp)
+			}
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokAmpAssign, "&=", sp)
+			}
+			ret new Token(TokAmp, "&", sp)
+		}
+		if ch == 124
+		{
+			if next == 124
+			{
+				self.advance()
+				ret new Token(TokOrOr, "||", sp)
+			}
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokPipeAssign, "|=", sp)
+			}
+			ret new Token(TokPipe, "|", sp)
+		}
+		if ch == 94
+		{
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokCaretAssign, "^=", sp)
+			}
+			ret new Token(TokCaret, "^", sp)
+		}
+		if ch == 33
+		{
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokNe, "!=", sp)
+			}
+			ret new Token(TokBang, "!", sp)
+		}
+		if ch == 61
+		{
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokEq, "==", sp)
+			}
+			ret new Token(TokAssign, "=", sp)
+		}
+		if ch == 60
+		{
+			if next == 60
+			{
+				self.advance()
+				if self.peek() == 61
+				{
+					self.advance()
+					ret new Token(TokShlAssign, "<<=", sp)
+				}
+				ret new Token(TokShl, "<<", sp)
+			}
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokLe, "<=", sp)
+			}
+			ret new Token(TokLt, "<", sp)
+		}
+		if ch == 62
+		{
+			if next == 62
+			{
+				self.advance()
+				if self.peek() == 61
+				{
+					self.advance()
+					ret new Token(TokShrAssign, ">>=", sp)
+				}
+				ret new Token(TokShr, ">>", sp)
+			}
+			if next == 61
+			{
+				self.advance()
+				ret new Token(TokGe, ">=", sp)
+			}
+			ret new Token(TokGt, ">", sp)
+		}
+		self.diags.addError(sp, "unexpected character in source")
+		ret new Token(TokEOF, "", sp)
+	}
+}
+
+fn isIdentStart(ch:int64) bool
+{
+	ret (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+}
+
+fn isIdentContinue(ch:int64) bool
+{
+	ret isIdentStart(ch) or isDigit(ch)
+}
+
+fn isDigit(ch:int64) bool
+{
+	ret ch >= 48 and ch <= 57
+}
+
+fn hexDigit(ch:int64) int64
+{
+	if ch >= 48 and ch <= 57
+	{
+		ret ch - 48
+	}
+	if ch >= 65 and ch <= 70
+	{
+		ret ch - 55
+	}
+	if ch >= 97 and ch <= 102
+	{
+		ret ch - 87
+	}
+	ret -1
+}
+
+// Tokenise scans a C source string into a token stream ending with TokEOF.
+// Adjacent string literals are concatenated as required by translation phase 6.
+fn Tokenise(file:string, src:string, diags:diag.List) []Token
+{
+	s = new scanner(file, src, diags)
+	out = new([]Token)
+	for
+	{
+		tok = s.nextToken()
+		if tok.kind == TokString and len(out) > 0 and out[len(out) - 1].kind == TokString
+		{
+			prev = out[len(out) - 1]
+			for b = tok.strVal
+			{
+				append(prev.strVal, b)
+			}
+			continue
+		}
+		append(out, tok)
+		if tok.kind == TokEOF
+		{
+			break
+		}
+	}
+	ret out
+}

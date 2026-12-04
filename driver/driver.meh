@@ -1,0 +1,267 @@
+@mod driver
+@inc arm64obj
+@inc backend
+@inc codegen/arm64
+@inc diag
+@inc ir
+@inc lexer
+@inc os
+@inc parser
+@inc sema
+@inc strings
+@inc target
+
+const Version:string = "0.1.0"
+
+fn printHelp()
+{
+	println("ec - Ennui C compiler (" + Version + ")")
+	println("")
+	println("Usage: ec [options] file...")
+	println("")
+	println("Options:")
+	println("  -c                  Compile to object file (.o) without linking")
+	println("  -S                  Compile to assembly text (.s) without assembling")
+	println("  -E                  Preprocess only (scheduled for Milestone 2)")
+	println("  -o <file>           Write output to <file>")
+	println("  -std=<standard>     C language standard (default: c23)")
+	println("  --target=<triple>   Target triple (default: arm64-apple-darwin)")
+	println("  --sysroot=<dir>     Override target SDK sysroot")
+	println("  --as=<path>         Override assembler (or EC_AS envvar; 'internal' forces embedded)")
+	println("  --ld=<path>         Override linker (or EC_LD envvar; 'internal' forces embedded)")
+	println("  -L<dir>             Add library search directory")
+	println("  -l<lib>             Link against library")
+	println("  -v                  Verbose pipeline output")
+	println("  --version           Show version")
+	println("  -h, --help          Show this help")
+}
+
+fn replaceExt(path:string, newExt:string) string
+{
+	_, base = os.SplitPath(path)
+	dot:int64 = -1
+	for i = len(base) - 1; i >= 0; i -= 1
+	{
+		if base[i] == 46
+		{
+			dot = i
+			break
+		}
+	}
+	if dot >= 0
+	{
+		ret strings.Substring(base, 0, dot) + newExt
+	}
+	ret base + newExt
+}
+
+fn compileSourceToProgram(path:string, tgt:target.Target) arm64obj.Program, error
+{
+	src, e = os.Readfile(path)
+	if e != nil
+	{
+		ret nil, error("ec: read '" + path + "': " + e.str())
+	}
+	diags = new diag.List
+	tokens = lexer.Tokenise(path, src, diags)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret nil, error("compilation failed")
+	}
+	tu = parser.Parse(path, tokens, diags)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret nil, error("compilation failed")
+	}
+	sema.Check(tu, diags)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret nil, error("compilation failed")
+	}
+	irMod = ir.Lower(tu)
+	ret arm64cg.Emit(irMod, tgt), nil
+}
+
+fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, error
+{
+	if opts.verbose
+	{
+		eprintln("ec: compile: " + path + " (" + tgt.triple + ")")
+	}
+	prog, e = compileSourceToProgram(path, tgt)
+	if e != nil
+	{
+		ret nil, e
+	}
+	if len(opts.assembler) == 0 or opts.assembler == "internal"
+	{
+		if opts.verbose
+		{
+			eprintln("ec: emit (arm64obj -> Mach-O): " + path)
+		}
+		ret backend.EncodeMachO(prog)
+	}
+	asmText, e = backend.FormatDarwinAssembly(prog)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret backend.AssembleDarwinObject(path, asmText, opts.assembler, opts.verbose)
+}
+
+// Run executes the ec compiler driver with command-line arguments.
+fn Run(args:[]string) error
+{
+	opts, e = ParseOptions(args)
+	if e != nil
+	{
+		ret e
+	}
+	if opts.showHelp
+	{
+		printHelp()
+		ret nil
+	}
+	if opts.showVersion
+	{
+		println("ec " + Version)
+		ret nil
+	}
+	if opts.mode == ModePreprocessOnly
+	{
+		ret error("ec: preprocessor (-E) is scheduled for Milestone 2")
+	}
+	if len(opts.inputs) == 0
+	{
+		ret error("ec: no input files")
+	}
+	tgt, e = ResolveTarget(opts)
+	if e != nil
+	{
+		ret e
+	}
+	if !tgt.supported
+	{
+		ret error("ec: target '" + tgt.triple + "' is not yet implemented in Milestone 1 (supported: arm64-apple-darwin)")
+	}
+
+	if opts.mode == ModeAssemblyOnly
+	{
+		if len(opts.outputPath) > 0 and len(opts.inputs) > 1
+		{
+			ret error("ec: cannot specify -o with -S and multiple input files")
+		}
+		for input = opts.inputs
+		{
+			prog, err = compileSourceToProgram(input, tgt)
+			if err != nil
+			{
+				ret err
+			}
+			asmText, err = backend.FormatDarwinAssembly(prog)
+			if err != nil
+			{
+				ret err
+			}
+			outPath = opts.outputPath
+			if len(outPath) == 0
+			{
+				outPath = replaceExt(input, ".s")
+			}
+			err = os.Writefile(outPath, asmText)
+			if err != nil
+			{
+				ret error("ec: write '" + outPath + "': " + err.str())
+			}
+		}
+		ret nil
+	}
+
+	if opts.mode == ModeCompileOnly
+	{
+		if len(opts.outputPath) > 0 and len(opts.inputs) > 1
+		{
+			ret error("ec: cannot specify -o with -c and multiple input files")
+		}
+		for input = opts.inputs
+		{
+			objBytes, err = compileToObjectBytes(input, tgt, opts)
+			if err != nil
+			{
+				ret err
+			}
+			outPath = opts.outputPath
+			if len(outPath) == 0
+			{
+				outPath = replaceExt(input, ".o")
+			}
+			err = backend.WriteBytes(outPath, objBytes, 0644)
+			if err != nil
+			{
+				ret err
+			}
+		}
+		ret nil
+	}
+
+	// Link mode: compile .c inputs to temporary .o files, pass existing .o files through
+	objPaths = new([]string)
+	tempObjs = new([]string)
+	for input = opts.inputs
+	{
+		if strings.HasSuffix(input, ".o") or strings.HasSuffix(input, ".a")
+		{
+			append(objPaths, input)
+			continue
+		}
+		objBytes, err = compileToObjectBytes(input, tgt, opts)
+		if err != nil
+		{
+			cleanupTemps(tempObjs)
+			ret err
+		}
+		tmpFile, tmpPath, err = os.CreateTemp(os.Tempdir(), "ec-link-*.o", 0600)
+		if err != nil
+		{
+			cleanupTemps(tempObjs)
+			ret error("ec: create temp object: " + err.str())
+		}
+		tmpFile.close()
+		err = backend.WriteBytes(tmpPath, objBytes, 0644)
+		if err != nil
+		{
+			cleanupTemps(tempObjs)
+			ret err
+		}
+		append(tempObjs, tmpPath)
+		append(objPaths, tmpPath)
+	}
+
+	linkOpts = new backend.LinkOptions
+	linkOpts.outputPath = opts.outputPath
+	if len(linkOpts.outputPath) == 0
+	{
+		linkOpts.outputPath = "a.out"
+	}
+	linkOpts.objectPaths = objPaths
+	linkOpts.libDirs = opts.libDirs
+	linkOpts.libs = opts.libs
+	linkOpts.sysroot = opts.sysroot
+	linkOpts.linker = opts.linker
+	linkOpts.verbose = opts.verbose
+
+	linkErr = backend.LinkDarwinExecutable(linkOpts)
+	cleanupTemps(tempObjs)
+	ret linkErr
+}
+
+fn cleanupTemps(paths:[]string)
+{
+	for p = paths
+	{
+		os.Remove(p)
+	}
+}

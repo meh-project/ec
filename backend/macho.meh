@@ -1,0 +1,171 @@
+@mod backend
+@inc arm64obj
+@inc macho
+@inc os
+@inc process
+@inc strings
+
+// EncodeMachO directly encodes a structured arm64obj.Program into Mach-O object bytes.
+fn EncodeMachO(prog:arm64obj.Program) []byte, error
+{
+	ret arm64obj.Encode(prog)
+}
+
+// FormatDarwinAssembly renders an arm64obj.Program to Darwin-compatible ARM64 assembly text.
+fn FormatDarwinAssembly(prog:arm64obj.Program) string, error
+{
+	lines = new([]string)
+	append(lines, "\t.subsections_via_symbols")
+	for sym = prog.symbols
+	{
+		if sym.kind == macho.SymbolSection and sym.external
+		{
+			append(lines, "\t.globl " + sym.name)
+		}
+	}
+	for sec = prog.sections
+	{
+		if sec.segment == "__TEXT" and sec.name == "__text"
+		{
+			append(lines, "\t.section __TEXT,__text,regular,pure_instructions")
+			append(lines, "\t.p2align " + sec.alignment.str())
+			for item = sec.items
+			{
+				text, e = arm64obj.FormatCodeItem(item, prog.features)
+				if e != nil
+				{
+					ret "", e
+				}
+				if item.kind == arm64obj.ItemLabel
+				{
+					append(lines, text)
+				}
+				else
+				{
+					append(lines, "\t" + text)
+				}
+			}
+		}
+		else if sec.segment == "__TEXT" and sec.name == "__cstring"
+		{
+			append(lines, "\t.section __TEXT,__cstring,cstring_literals")
+			for item = sec.items
+			{
+				if item.kind == arm64obj.ItemLabel
+				{
+					append(lines, item.name + ":")
+				}
+				else if item.kind == arm64obj.ItemData and len(item.data) > 0
+				{
+					byteParts = new([]string)
+					for b = item.data
+					{
+						append(byteParts, int64(b).str())
+					}
+					append(lines, "\t.byte " + strings.Join(byteParts, ", "))
+				}
+			}
+		}
+		else
+		{
+			dataText, e = arm64obj.FormatDataSection(sec)
+			if e != nil
+			{
+				ret "", e
+			}
+			append(lines, dataText)
+		}
+	}
+	ret strings.Join(lines, "\n") + "\n", nil
+}
+
+// AssembleDarwinObject assembles Darwin ARM64 assembly text using an external assembler.
+fn AssembleDarwinObject(sourcePath:string, asmText:string, assembler:string, verbose:bool) []byte, error
+{
+	if len(assembler) == 0 or assembler == "internal" or assembler == "nativeasm"
+	{
+		ret nil, error("ec: stdlib nativeasm is currently blocked by a mehc v0.83.0 qualification bug in nativeasm/arm64_debug_line.meh; use direct emission (default) or --as=/usr/bin/as")
+	}
+	tmpAsmFile, tmpAsmPath, e = os.CreateTemp(os.Tempdir(), "ec-asm-*.s", 0600)
+	if e != nil
+	{
+		ret nil, error("ec: create temp assembly file: " + e.str())
+	}
+	tmpAsmFile.close()
+	tmpObjFile, tmpObjPath, e = os.CreateTemp(os.Tempdir(), "ec-obj-*.o", 0600)
+	if e != nil
+	{
+		os.Remove(tmpAsmPath)
+		ret nil, error("ec: create temp object file: " + e.str())
+	}
+	tmpObjFile.close()
+
+	e = os.Writefile(tmpAsmPath, asmText)
+	if e != nil
+	{
+		os.Remove(tmpAsmPath)
+		os.Remove(tmpObjPath)
+		ret nil, error("ec: write temp assembly: " + e.str())
+	}
+
+	args = [assembler, "-arch", "arm64", "-o", tmpObjPath, tmpAsmPath]
+	if verbose
+	{
+		eprintln("ec: exec: " + strings.Join(args, " "))
+	}
+	e = runTool(args)
+	os.Remove(tmpAsmPath)
+	if e != nil
+	{
+		os.Remove(tmpObjPath)
+		ret nil, e
+	}
+	objBytes, e = os.ReadfileBytes(tmpObjPath)
+	os.Remove(tmpObjPath)
+	if e != nil
+	{
+		ret nil, error("ec: read assembled object: " + e.str())
+	}
+	ret objBytes, nil
+}
+
+fn runTool(args:[]string) error
+{
+	cmd = process.New(args)
+	proc, e = cmd.start()
+	if e != nil
+	{
+		ret error("ec: failed to start '" + args[0] + "': " + e.str())
+	}
+	status, e = proc.join()
+	if e != nil
+	{
+		ret error("ec: failed waiting for '" + args[0] + "': " + e.str())
+	}
+	if !status.exited() or status.exitCode != 0
+	{
+		ret error("ec: '" + args[0] + "' exited with status " + status.exitCode.str())
+	}
+	ret nil
+}
+
+// WriteBytes writes a byte slice to path with the given file permissions.
+fn WriteBytes(path:string, data:[]byte, perm:int64) error
+{
+	f, e = os.Create(path, perm)
+	if e != nil
+	{
+		ret error("ec: create '" + path + "': " + e.str())
+	}
+	e = f.WriteAll(data)
+	closeErr = f.close()
+	if e != nil
+	{
+		ret error("ec: write '" + path + "': " + e.str())
+	}
+	if closeErr != nil
+	{
+		ret error("ec: close '" + path + "': " + closeErr.str())
+	}
+	ret nil
+}

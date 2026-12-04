@@ -1,0 +1,283 @@
+@mod driver
+@inc os
+@inc strings
+@inc target
+
+const ModeLink:int64 = 1
+const ModeCompileOnly:int64 = 2
+const ModeAssemblyOnly:int64 = 3
+const ModePreprocessOnly:int64 = 4
+
+// Options holds parsed GCC/Clang-compatible driver flags and tool overrides.
+class Options
+{
+	mode:int64
+	outputPath:string
+	targetTriple:string
+	std:string
+	sysroot:string
+	assembler:string
+	linker:string
+	asFromCLI:bool
+	ldFromCLI:bool
+	verbose:bool
+	showHelp:bool
+	showVersion:bool
+	inputs:[]string
+	includeDirs:[]string
+	defines:[]string
+	libDirs:[]string
+	libs:[]string
+
+	fn init()
+	{
+		self.mode = ModeLink
+		self.std = "c23"
+		self.inputs = new([]string)
+		self.includeDirs = new([]string)
+		self.defines = new([]string)
+		self.libDirs = new([]string)
+		self.libs = new([]string)
+	}
+}
+
+// ParseOptions parses CLI arguments and applies EC_AS / EC_LD environment variable defaults.
+fn ParseOptions(args:[]string) Options, error
+{
+	opts = new Options
+	i:int64 = 0
+	for i < len(args)
+	{
+		arg = args[i]
+		if arg == "-h" or arg == "--help"
+		{
+			opts.showHelp = true
+			i += 1
+			continue
+		}
+		if arg == "--version"
+		{
+			opts.showVersion = true
+			i += 1
+			continue
+		}
+		if arg == "-v"
+		{
+			opts.verbose = true
+			i += 1
+			continue
+		}
+		if arg == "-c"
+		{
+			opts.mode = ModeCompileOnly
+			i += 1
+			continue
+		}
+		if arg == "-S"
+		{
+			opts.mode = ModeAssemblyOnly
+			i += 1
+			continue
+		}
+		if arg == "-E"
+		{
+			opts.mode = ModePreprocessOnly
+			i += 1
+			continue
+		}
+		if arg == "-o"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing filename after '-o'")
+			}
+			opts.outputPath = args[i + 1]
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "-o") and len(arg) > 2
+		{
+			opts.outputPath = strings.Substring(arg, 2, len(arg) - 2)
+			i += 1
+			continue
+		}
+		if arg == "--target"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing value after '--target'")
+			}
+			opts.targetTriple = args[i + 1]
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "--target=")
+		{
+			opts.targetTriple = strings.Substring(arg, 9, len(arg) - 9)
+			i += 1
+			continue
+		}
+		if strings.HasPrefix(arg, "-std=")
+		{
+			opts.std = strings.Substring(arg, 5, len(arg) - 5)
+			i += 1
+			continue
+		}
+		if arg == "--sysroot"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing path after '--sysroot'")
+			}
+			opts.sysroot = args[i + 1]
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "--sysroot=")
+		{
+			opts.sysroot = strings.Substring(arg, 10, len(arg) - 10)
+			i += 1
+			continue
+		}
+		if arg == "--as"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing path after '--as'")
+			}
+			opts.assembler = args[i + 1]
+			opts.asFromCLI = true
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "--as=")
+		{
+			opts.assembler = strings.Substring(arg, 5, len(arg) - 5)
+			opts.asFromCLI = true
+			i += 1
+			continue
+		}
+		if arg == "--ld"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing path after '--ld'")
+			}
+			opts.linker = args[i + 1]
+			opts.ldFromCLI = true
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "--ld=")
+		{
+			opts.linker = strings.Substring(arg, 5, len(arg) - 5)
+			opts.ldFromCLI = true
+			i += 1
+			continue
+		}
+		if arg == "-I"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing directory after '-I'")
+			}
+			append(opts.includeDirs, args[i + 1])
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "-I") and len(arg) > 2
+		{
+			append(opts.includeDirs, strings.Substring(arg, 2, len(arg) - 2))
+			i += 1
+			continue
+		}
+		if arg == "-D"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing macro after '-D'")
+			}
+			append(opts.defines, args[i + 1])
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "-D") and len(arg) > 2
+		{
+			append(opts.defines, strings.Substring(arg, 2, len(arg) - 2))
+			i += 1
+			continue
+		}
+		if arg == "-L"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing directory after '-L'")
+			}
+			append(opts.libDirs, args[i + 1])
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "-L") and len(arg) > 2
+		{
+			append(opts.libDirs, strings.Substring(arg, 2, len(arg) - 2))
+			i += 1
+			continue
+		}
+		if arg == "-l"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing library after '-l'")
+			}
+			append(opts.libs, args[i + 1])
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "-l") and len(arg) > 2
+		{
+			append(opts.libs, strings.Substring(arg, 2, len(arg) - 2))
+			i += 1
+			continue
+		}
+		if strings.HasPrefix(arg, "-O")
+		{
+			i += 1
+			continue
+		}
+		if strings.HasPrefix(arg, "-")
+		{
+			ret nil, error("unknown option '" + arg + "'")
+		}
+		append(opts.inputs, arg)
+		i += 1
+	}
+
+	// Apply environment variable overrides when CLI flag was not supplied.
+	if !opts.asFromCLI
+	{
+		envAs, hasAs = os.Getenv("EC_AS")
+		if hasAs and len(envAs) > 0
+		{
+			opts.assembler = envAs
+		}
+	}
+	if !opts.ldFromCLI
+	{
+		envLd, hasLd = os.Getenv("EC_LD")
+		if hasLd and len(envLd) > 0
+		{
+			opts.linker = envLd
+		}
+	}
+	ret opts, nil
+}
+
+// ResolveTarget parses the requested target triple or returns the host target.
+fn ResolveTarget(opts:Options) target.Target, error
+{
+	if len(opts.targetTriple) == 0
+	{
+		ret target.Host(), nil
+	}
+	ret target.Parse(opts.targetTriple)
+}

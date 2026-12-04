@@ -1,0 +1,521 @@
+@mod sema
+@inc ast
+@inc diag
+
+class varSymbol
+{
+	name:string
+	type:ast.Type
+	localIndex:int64
+
+	fn init(name:string, type:ast.Type, localIndex:int64)
+	{
+		self.name = name
+		self.type = type
+		self.localIndex = localIndex
+	}
+}
+
+class scope
+{
+	vars:map[string]varSymbol
+
+	fn init()
+	{
+		self.vars = new(map[string]varSymbol)
+	}
+}
+
+class checker
+{
+	diags:diag.List
+	functions:map[string]ast.FunctionDecl
+	scopes:[]scope
+	currentFn:ast.FunctionDecl
+	loopDepth:int64
+
+	fn init(diags:diag.List)
+	{
+		self.diags = diags
+		self.functions = new(map[string]ast.FunctionDecl)
+		self.scopes = new([]scope)
+		self.loopDepth = 0
+	}
+
+	fn pushScope()
+	{
+		append(self.scopes, new scope)
+	}
+
+	fn popScope()
+	{
+		if len(self.scopes) > 0
+		{
+			self.scopes = self.scopes[:len(self.scopes) - 1]
+		}
+	}
+
+	fn declareLocal(name:string, t:ast.Type, sp:diag.Span) int64
+	{
+		if t.isVoid()
+		{
+			self.diags.addError(sp, "variable '" + name + "' cannot have type void")
+			t = ast.IntType(false)
+		}
+		top = self.scopes[len(self.scopes) - 1]
+		_, exists = top.vars[name]
+		if exists
+		{
+			self.diags.addError(sp, "redeclaration of '" + name + "' in same scope")
+		}
+		idx = len(self.currentFn.locals)
+		append(self.currentFn.locals, new ast.LocalInfo(name, t, idx))
+		top.vars[name] = new varSymbol(name, t, idx)
+		ret idx
+	}
+
+	fn lookupVar(name:string) varSymbol, bool
+	{
+		for i = len(self.scopes) - 1; i >= 0; i -= 1
+		{
+			sym, found = self.scopes[i].vars[name]
+			if found
+			{
+				ret sym, true
+			}
+		}
+		ret nil, false
+	}
+
+	fn checkUnit(tu:ast.TranslationUnit)
+	{
+		for fnDecl = tu.functions
+		{
+			prev, exists = self.functions[fnDecl.name]
+			if exists
+			{
+				if prev.isDefinition and fnDecl.isDefinition
+				{
+					self.diags.addError(fnDecl.span, "redefinition of function '" + fnDecl.name + "'")
+				}
+				if fnDecl.isDefinition
+				{
+					self.functions[fnDecl.name] = fnDecl
+				}
+			}
+			else
+			{
+				self.functions[fnDecl.name] = fnDecl
+			}
+		}
+		for fnDecl = tu.functions
+		{
+			if !fnDecl.isDefinition
+			{
+				continue
+			}
+			self.checkFunction(fnDecl)
+		}
+	}
+
+	fn checkFunction(fnDecl:ast.FunctionDecl)
+	{
+		self.currentFn = fnDecl
+		self.pushScope()
+		for p = fnDecl.params
+		{
+			name = p.name
+			if len(name) == 0
+			{
+				name = "__anon_" + len(fnDecl.locals).str()
+			}
+			p.localIndex = self.declareLocal(name, p.type, p.span)
+		}
+		self.checkStmt(fnDecl.body)
+		self.popScope()
+		self.currentFn = nil
+	}
+
+	fn checkStmt(s:ast.Stmt)
+	{
+		if s == nil
+		{
+			ret
+		}
+		if s.kind == ast.StmtBlock
+		{
+			self.pushScope()
+			for child = s.stmts
+			{
+				self.checkStmt(child)
+			}
+			self.popScope()
+			ret
+		}
+		if s.kind == ast.StmtVarDecl
+		{
+			if s.initExpr != nil
+			{
+				initType = self.checkExpr(s.initExpr)
+				if !isAssignable(s.varType, initType)
+				{
+					self.diags.addError(s.span, "incompatible initialiser for '" + s.varName + "'")
+				}
+			}
+			s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
+			ret
+		}
+		if s.kind == ast.StmtExpr
+		{
+			if s.expr != nil
+			{
+				self.checkExpr(s.expr)
+			}
+			ret
+		}
+		if s.kind == ast.StmtReturn
+		{
+			if s.expr == nil
+			{
+				if !self.currentFn.retType.isVoid()
+				{
+					self.diags.addError(s.span, "non-void function '" + self.currentFn.name + "' should return a value")
+				}
+				ret
+			}
+			rt = self.checkExpr(s.expr)
+			if self.currentFn.retType.isVoid()
+			{
+				self.diags.addError(s.span, "void function '" + self.currentFn.name + "' should not return a value")
+			}
+			else if !isAssignable(self.currentFn.retType, rt)
+			{
+				self.diags.addError(s.span, "incompatible return type")
+			}
+			ret
+		}
+		if s.kind == ast.StmtIf
+		{
+			ct = self.checkExpr(s.cond)
+			if !ct.isScalar()
+			{
+				self.diags.addError(s.cond.span, "if condition must have scalar type")
+			}
+			self.checkStmt(s.thenBranch)
+			if s.elseBranch != nil
+			{
+				self.checkStmt(s.elseBranch)
+			}
+			ret
+		}
+		if s.kind == ast.StmtWhile
+		{
+			ct = self.checkExpr(s.cond)
+			if !ct.isScalar()
+			{
+				self.diags.addError(s.cond.span, "while condition must have scalar type")
+			}
+			self.loopDepth += 1
+			self.checkStmt(s.body)
+			self.loopDepth -= 1
+			ret
+		}
+		if s.kind == ast.StmtFor
+		{
+			self.pushScope()
+			if s.initStmt != nil
+			{
+				self.checkStmt(s.initStmt)
+			}
+			if s.cond != nil
+			{
+				ct = self.checkExpr(s.cond)
+				if !ct.isScalar()
+				{
+					self.diags.addError(s.cond.span, "for condition must have scalar type")
+				}
+			}
+			if s.postExpr != nil
+			{
+				self.checkExpr(s.postExpr)
+			}
+			self.loopDepth += 1
+			self.checkStmt(s.body)
+			self.loopDepth -= 1
+			self.popScope()
+			ret
+		}
+		if s.kind == ast.StmtBreak or s.kind == ast.StmtContinue
+		{
+			if self.loopDepth == 0
+			{
+				self.diags.addError(s.span, "break/continue outside loop")
+			}
+			ret
+		}
+	}
+
+	fn isLValue(e:ast.Expr) bool
+	{
+		if e == nil
+		{
+			ret false
+		}
+		if e.kind == ast.ExprIdent and !e.isFuncRef
+		{
+			ret true
+		}
+		if e.kind == ast.ExprUnary and e.op == ast.UnaryDeref
+		{
+			ret true
+		}
+		ret false
+	}
+
+	fn checkExpr(e:ast.Expr) ast.Type
+	{
+		if e == nil
+		{
+			ret ast.IntType(false)
+		}
+		if e.kind == ast.ExprIntLit
+		{
+			if e.op == -1 and e.left != nil
+			{
+				subT = self.checkExpr(e.left)
+				e.intVal = uint64(subT.size)
+				e.op = 0
+				e.left = nil
+			}
+			if e.isLong or e.intVal > 2147483647
+			{
+				e.type = ast.LongType(e.isUnsigned)
+			}
+			else
+			{
+				e.type = ast.IntType(e.isUnsigned)
+			}
+			ret e.type
+		}
+		if e.kind == ast.ExprStringLit
+		{
+			e.type = ast.PtrType(ast.CharType(false))
+			ret e.type
+		}
+		if e.kind == ast.ExprIdent
+		{
+			sym, found = self.lookupVar(e.name)
+			if found
+			{
+				e.localIndex = sym.localIndex
+				e.type = sym.type
+				ret e.type
+			}
+			fnDecl, isFn = self.functions[e.name]
+			if isFn
+			{
+				e.isFuncRef = true
+				pTypes = new([]ast.Type)
+				for p = fnDecl.params
+				{
+					append(pTypes, p.type)
+				}
+				e.type = ast.FuncType(fnDecl.retType, pTypes)
+				ret e.type
+			}
+			self.diags.addError(e.span, "undeclared identifier '" + e.name + "'")
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		if e.kind == ast.ExprCast
+		{
+			self.checkExpr(e.left)
+			ret e.type
+		}
+		if e.kind == ast.ExprUnary
+		{
+			t = self.checkExpr(e.left)
+			if e.op == ast.UnaryDeref
+			{
+				if !t.isPtr() or t.elem.isVoid()
+				{
+					self.diags.addError(e.span, "cannot dereference type '" + t.format() + "'")
+					e.type = ast.IntType(false)
+					ret e.type
+				}
+				e.type = t.elem
+				ret e.type
+			}
+			if e.op == ast.UnaryAddr
+			{
+				if !self.isLValue(e.left)
+				{
+					self.diags.addError(e.span, "cannot take address of non-lvalue")
+				}
+				e.type = ast.PtrType(t)
+				ret e.type
+			}
+			if e.op == ast.UnaryNot
+			{
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			if e.op == ast.UnaryPreInc or e.op == ast.UnaryPreDec or e.op == ast.UnaryPostInc or e.op == ast.UnaryPostDec
+			{
+				if !self.isLValue(e.left)
+				{
+					self.diags.addError(e.span, "increment/decrement requires an lvalue")
+				}
+				e.type = t
+				ret e.type
+			}
+			if t.isInt() and t.size < 4
+			{
+				e.type = ast.IntType(false)
+			}
+			else
+			{
+				e.type = t
+			}
+			ret e.type
+		}
+		if e.kind == ast.ExprAssign
+		{
+			lt = self.checkExpr(e.left)
+			rt = self.checkExpr(e.right)
+			if !self.isLValue(e.left)
+			{
+				self.diags.addError(e.span, "left side of assignment must be an lvalue")
+			}
+			if !isAssignable(lt, rt)
+			{
+				self.diags.addError(e.span, "incompatible types in assignment")
+			}
+			e.type = lt
+			ret lt
+		}
+		if e.kind == ast.ExprTernary
+		{
+			self.checkExpr(e.cond)
+			lt = self.checkExpr(e.left)
+			rt = self.checkExpr(e.right)
+			if lt.isInt() and rt.isInt()
+			{
+				e.type = ast.CommonIntType(lt, rt)
+			}
+			else
+			{
+				e.type = lt
+			}
+			ret e.type
+		}
+		if e.kind == ast.ExprCall
+		{
+			calleeT = self.checkExpr(e.left)
+			if e.left.kind != ast.ExprIdent or !e.left.isFuncRef
+			{
+				self.diags.addError(e.span, "direct function call expected in Milestone 1")
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			for arg = e.args
+			{
+				self.checkExpr(arg)
+			}
+			if len(e.args) != len(calleeT.params)
+			{
+				self.diags.addError(e.span, "argument count mismatch in call to '" + e.left.name + "'")
+			}
+			else
+			{
+				for i, arg = e.args
+				{
+					if !isAssignable(calleeT.params[i], arg.type)
+					{
+						self.diags.addError(arg.span, "incompatible argument type in call to '" + e.left.name + "'")
+					}
+				}
+			}
+			e.type = calleeT.retType
+			ret e.type
+		}
+		if e.kind == ast.ExprBinary
+		{
+			lt = self.checkExpr(e.left)
+			rt = self.checkExpr(e.right)
+			if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
+			{
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			if e.op == ast.BinAdd
+			{
+				if lt.isPtr() and rt.isInt()
+				{
+					e.type = lt
+					ret lt
+				}
+				if lt.isInt() and rt.isPtr()
+				{
+					e.type = rt
+					ret rt
+				}
+			}
+			if e.op == ast.BinSub
+			{
+				if lt.isPtr() and rt.isInt()
+				{
+					e.type = lt
+					ret lt
+				}
+				if lt.isPtr() and rt.isPtr()
+				{
+					e.type = ast.LongType(false)
+					ret e.type
+				}
+			}
+			if lt.isInt() and rt.isInt()
+			{
+				e.type = ast.CommonIntType(lt, rt)
+				ret e.type
+			}
+			self.diags.addError(e.span, "invalid operand types for binary operator")
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		e.type = ast.IntType(false)
+		ret e.type
+	}
+}
+
+fn isAssignable(dst:ast.Type, src:ast.Type) bool
+{
+	if dst == nil or src == nil
+	{
+		ret false
+	}
+	if dst.isInt() and src.isInt()
+	{
+		ret true
+	}
+	if dst.isPtr() and src.isPtr()
+	{
+		if dst.elem.isVoid() or src.elem.isVoid()
+		{
+			ret true
+		}
+		ret ast.SameType(dst, src)
+	}
+	if dst.isPtr() and src.isInt()
+	{
+		ret true
+	}
+	ret false
+}
+
+// Check runs semantic analysis and type checking over a TranslationUnit.
+fn Check(tu:ast.TranslationUnit, diags:diag.List)
+{
+	c = new checker(diags)
+	c.checkUnit(tu)
+}

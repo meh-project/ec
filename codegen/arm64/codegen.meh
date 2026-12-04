@@ -1,0 +1,826 @@
+@mod arm64cg
+@inc arm64
+@inc arm64obj
+@inc ir
+@inc macho
+@inc target
+
+const condEQ:int64 = 0
+const condNE:int64 = 1
+const condCS:int64 = 2
+const condCC:int64 = 3
+const condHI:int64 = 8
+const condLS:int64 = 9
+const condGE:int64 = 10
+const condLT:int64 = 11
+const condGT:int64 = 12
+const condLE:int64 = 13
+
+// Mach-O section flags
+const flagText:int64 = 0x80000400
+const flagCString:int64 = 0x00000002
+
+class emitter
+{
+	tgt:target.Target
+	text:arm64obj.OutputSection
+	cstr:arm64obj.OutputSection
+	prog:arm64obj.Program
+	declaredSyms:map[string]bool
+
+	// Per-function frame state
+	fnName:string
+	frameSize:int64
+	localOffsets:[]int64
+	vregOffsets:[]int64
+	epilogueLabel:string
+
+	fn init(tgt:target.Target)
+	{
+		self.tgt = tgt
+		self.prog = new arm64obj.Program
+		self.text = new arm64obj.OutputSection("__TEXT", "__text")
+		self.text.flags = flagText
+		self.text.alignment = 2
+		self.cstr = new arm64obj.OutputSection("__TEXT", "__cstring")
+		self.cstr.flags = flagCString
+		self.cstr.alignment = 0
+		self.declaredSyms = new(map[string]bool)
+		self.localOffsets = new([]int64)
+		self.vregOffsets = new([]int64)
+	}
+
+	fn emitInst(ins:arm64.Instruction)
+	{
+		append(self.text.items, arm64obj.Instruction(ins, nil))
+	}
+
+	fn emitInstRef(ins:arm64.Instruction, sym:string)
+	{
+		append(self.text.items, arm64obj.Instruction(ins, new arm64obj.Expression(sym, 0)))
+	}
+
+	fn emitLabel(name:string)
+	{
+		append(self.text.items, arm64obj.Label(name))
+	}
+
+	fn declareSectionSym(name:string, external:bool)
+	{
+		if self.declaredSyms[name]
+		{
+			ret
+		}
+		self.declaredSyms[name] = true
+		s = new macho.Symbol
+		s.name = name
+		s.kind = macho.SymbolSection
+		s.external = external
+		append(self.prog.symbols, s)
+	}
+
+	fn declareExternSym(name:string)
+	{
+		if self.declaredSyms[name]
+		{
+			ret
+		}
+		self.declaredSyms[name] = true
+		s = new macho.Symbol
+		s.name = name
+		s.kind = macho.SymbolUndefined
+		s.external = true
+		append(self.prog.symbols, s)
+	}
+
+	fn strLabel(index:int64) string
+	{
+		ret "L_.ec.str." + index.str()
+	}
+
+	fn blkLabel(fnIdx:int64, lblId:int64) string
+	{
+		ret "L_.ec.bb." + fnIdx.str() + "." + lblId.str()
+	}
+
+	// Instruction builders
+	fn emitMovImm64(reg:int64, val:uint64)
+	{
+		rd = arm64.GPR(reg, 64)
+		ins = new arm64.Instruction
+		ins.opcode = arm64.MOVZ
+		ins.rd = rd
+		ins.immediate = int64(val & uint64(0xffff))
+		ins.shift = 0
+		self.emitInst(ins)
+
+		for shift = 16; shift < 64; shift += 16
+		{
+			chunk = (val >> uint64(shift)) & uint64(0xffff)
+			if chunk != 0
+			{
+				k = new arm64.Instruction
+				k.opcode = arm64.MOVK
+				k.rd = rd
+				k.immediate = int64(chunk)
+				k.shift = shift
+				self.emitInst(k)
+			}
+		}
+	}
+
+	fn emitAddImmSP(dstReg:arm64.Register, srcReg:arm64.Register, offset:int64)
+	{
+		if offset == 0
+		{
+			ins = new arm64.Instruction
+			ins.opcode = arm64.ADDImm
+			ins.rd = dstReg
+			ins.rn = srcReg
+			ins.immediate = 0
+			self.emitInst(ins)
+			ret
+		}
+		if offset > 0 and offset <= 4095
+		{
+			ins = new arm64.Instruction
+			ins.opcode = arm64.ADDImm
+			ins.rd = dstReg
+			ins.rn = srcReg
+			ins.immediate = offset
+			self.emitInst(ins)
+			ret
+		}
+		if offset < 0 and -offset <= 4095
+		{
+			ins = new arm64.Instruction
+			ins.opcode = arm64.SUBImm
+			ins.rd = dstReg
+			ins.rn = srcReg
+			ins.immediate = -offset
+			self.emitInst(ins)
+			ret
+		}
+		// Large offset: materialise in x16
+		if offset > 0
+		{
+			self.emitMovImm64(16, uint64(offset))
+			ins = new arm64.Instruction
+			ins.opcode = arm64.ADDExt
+			ins.rd = dstReg
+			ins.rn = srcReg
+			ins.rm = arm64.GPR(16, 64)
+			ins.extension = arm64.UXTX
+			self.emitInst(ins)
+		}
+		else
+		{
+			self.emitMovImm64(16, uint64(-offset))
+			ins = new arm64.Instruction
+			ins.opcode = arm64.SUBExt
+			ins.rd = dstReg
+			ins.rn = srcReg
+			ins.rm = arm64.GPR(16, 64)
+			ins.extension = arm64.UXTX
+			self.emitInst(ins)
+		}
+	}
+
+	fn emitLoadSlot64(dstReg:int64, spOffset:int64)
+	{
+		if spOffset >= 0 and spOffset <= 32760 and (spOffset % 8) == 0
+		{
+			ins = new arm64.Instruction
+			ins.opcode = arm64.LDR
+			ins.rd = arm64.GPR(dstReg, 64)
+			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			self.emitInst(ins)
+			ret
+		}
+		self.emitAddImmSP(arm64.GPR(17, 64), arm64.SP(64), spOffset)
+		ins = new arm64.Instruction
+		ins.opcode = arm64.LDR
+		ins.rd = arm64.GPR(dstReg, 64)
+		ins.memory = new arm64.MemoryOperand(arm64.GPR(17, 64), arm64.UnsignedOffset, 0)
+		self.emitInst(ins)
+	}
+
+	fn emitStoreSlot64(srcReg:int64, spOffset:int64)
+	{
+		if spOffset >= 0 and spOffset <= 32760 and (spOffset % 8) == 0
+		{
+			ins = new arm64.Instruction
+			ins.opcode = arm64.STR
+			ins.rd = arm64.GPR(srcReg, 64)
+			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			self.emitInst(ins)
+			ret
+		}
+		self.emitAddImmSP(arm64.GPR(17, 64), arm64.SP(64), spOffset)
+		ins = new arm64.Instruction
+		ins.opcode = arm64.STR
+		ins.rd = arm64.GPR(srcReg, 64)
+		ins.memory = new arm64.MemoryOperand(arm64.GPR(17, 64), arm64.UnsignedOffset, 0)
+		self.emitInst(ins)
+	}
+
+	fn emitLoadMem(dstReg:int64, addrReg:int64, size:int64, isUnsigned:bool)
+	{
+		ins = new arm64.Instruction
+		ins.memory = new arm64.MemoryOperand(arm64.GPR(addrReg, 64), arm64.UnsignedOffset, 0)
+		if size == 1
+		{
+			if isUnsigned
+			{
+				ins.opcode = arm64.LDRB
+				ins.rd = arm64.GPR(dstReg, 32)
+			}
+			else
+			{
+				ins.opcode = arm64.LDRSB
+				ins.rd = arm64.GPR(dstReg, 64)
+			}
+		}
+		else if size == 2
+		{
+			if isUnsigned
+			{
+				ins.opcode = arm64.LDRH
+				ins.rd = arm64.GPR(dstReg, 32)
+			}
+			else
+			{
+				ins.opcode = arm64.LDRSH
+				ins.rd = arm64.GPR(dstReg, 64)
+			}
+		}
+		else if size == 4
+		{
+			if isUnsigned
+			{
+				ins.opcode = arm64.LDR
+				ins.rd = arm64.GPR(dstReg, 32)
+			}
+			else
+			{
+				ins.opcode = arm64.LDRSW
+				ins.rd = arm64.GPR(dstReg, 64)
+			}
+		}
+		else
+		{
+			ins.opcode = arm64.LDR
+			ins.rd = arm64.GPR(dstReg, 64)
+		}
+		self.emitInst(ins)
+	}
+
+	fn emitStoreMem(valReg:int64, addrReg:int64, size:int64)
+	{
+		ins = new arm64.Instruction
+		ins.memory = new arm64.MemoryOperand(arm64.GPR(addrReg, 64), arm64.UnsignedOffset, 0)
+		if size == 1
+		{
+			ins.opcode = arm64.STRB
+			ins.rd = arm64.GPR(valReg, 32)
+		}
+		else if size == 2
+		{
+			ins.opcode = arm64.STRH
+			ins.rd = arm64.GPR(valReg, 32)
+		}
+		else if size == 4
+		{
+			ins.opcode = arm64.STR
+			ins.rd = arm64.GPR(valReg, 32)
+		}
+		else
+		{
+			ins.opcode = arm64.STR
+			ins.rd = arm64.GPR(valReg, 64)
+		}
+		self.emitInst(ins)
+	}
+
+	fn emitExtend(reg:int64, fromSize:int64, isUnsigned:bool)
+	{
+		if fromSize >= 8
+		{
+			ret
+		}
+		ins = new arm64.Instruction
+		if isUnsigned
+		{
+			ins.opcode = arm64.UBFM
+		}
+		else
+		{
+			ins.opcode = arm64.SBFM
+		}
+		ins.rd = arm64.GPR(reg, 64)
+		ins.rn = arm64.GPR(reg, 64)
+		ins.shift = 0
+		if fromSize == 1
+		{
+			ins.bit = 7
+		}
+		else if fromSize == 2
+		{
+			ins.bit = 15
+		}
+		else
+		{
+			ins.bit = 31
+		}
+		self.emitInst(ins)
+	}
+
+	fn emitStrings(mod:ir.Module)
+	{
+		for s = mod.strings
+		{
+			lbl = self.strLabel(s.index)
+			append(self.cstr.items, arm64obj.Label(lbl))
+			append(self.cstr.items, arm64obj.Data(s.data))
+			self.declareSectionSym(lbl, false)
+		}
+	}
+
+	fn emitFunction(fnIdx:int64, f:ir.Function)
+	{
+		mangled = self.tgt.mangle(f.name)
+		self.fnName = mangled
+		self.epilogueLabel = "L_.ec.epilogue." + fnIdx.str()
+
+		// Compute frame layout:
+		// [sp, #0 .. #outArgArea-1]     outgoing stack arguments (if any call has >8 args)
+		// [sp, #localBase ..]           local slots (8 bytes each)
+		// [sp, #vregBase ..]            virtual register slots (8 bytes each)
+		// [sp, #frameSize-16 .. #frameSize-1] saved x29, x30
+		maxStackArgs:int64 = 0
+		for inst = f.insts
+		{
+			if inst.op == ir.OpCall and len(inst.args) > 8
+			{
+				extra = len(inst.args) - 8
+				if extra > maxStackArgs
+				{
+					maxStackArgs = extra
+				}
+			}
+		}
+		outArgArea = ((maxStackArgs * 8) + 15) / 16 * 16
+		cursor = outArgArea
+
+		self.localOffsets = new([]int64)
+		for i = 0; i < len(f.locals); i += 1
+		{
+			append(self.localOffsets, cursor)
+			cursor += 8
+		}
+		self.vregOffsets = new([]int64)
+		for i = 0; i < f.vregCount; i += 1
+		{
+			append(self.vregOffsets, cursor)
+			cursor += 8
+		}
+		fpSaveOffset = ((cursor + 15) / 16) * 16
+		self.frameSize = fpSaveOffset + 16
+
+		self.emitLabel(mangled)
+		self.declareSectionSym(mangled, !f.isStatic)
+
+		// Prologue: allocate frame, save x29/x30 at [sp, #fpSaveOffset], set x29
+		self.emitAddImmSP(arm64.SP(64), arm64.SP(64), -self.frameSize)
+		if fpSaveOffset <= 504
+		{
+			stp = new arm64.Instruction
+			stp.opcode = arm64.STP
+			stp.rd = arm64.GPR(29, 64)
+			stp.rt2 = arm64.GPR(30, 64)
+			stp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, fpSaveOffset)
+			self.emitInst(stp)
+		}
+		else
+		{
+			self.emitStoreSlot64(29, fpSaveOffset)
+			self.emitStoreSlot64(30, fpSaveOffset + 8)
+		}
+		self.emitAddImmSP(arm64.GPR(29, 64), arm64.SP(64), fpSaveOffset)
+
+		// Spill incoming arguments into their local slots
+		for i = 0; i < f.paramCount; i += 1
+		{
+			if i < 8
+			{
+				self.emitStoreSlot64(i, self.localOffsets[i])
+			}
+			else
+			{
+				// Caller placed arg i at caller_sp + (i - 8) * 8 = sp + frameSize + (i - 8) * 8
+				self.emitLoadSlot64(9, self.frameSize + (i - 8) * 8)
+				self.emitStoreSlot64(9, self.localOffsets[i])
+			}
+		}
+
+		// Lower each IR instruction
+		for inst = f.insts
+		{
+			self.emitIRInst(fnIdx, inst)
+		}
+
+		// Epilogue
+		self.emitLabel(self.epilogueLabel)
+		if fpSaveOffset <= 504
+		{
+			ldp = new arm64.Instruction
+			ldp.opcode = arm64.LDP
+			ldp.rd = arm64.GPR(29, 64)
+			ldp.rt2 = arm64.GPR(30, 64)
+			ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, fpSaveOffset)
+			self.emitInst(ldp)
+		}
+		else
+		{
+			self.emitLoadSlot64(29, fpSaveOffset)
+			self.emitLoadSlot64(30, fpSaveOffset + 8)
+		}
+		self.emitAddImmSP(arm64.SP(64), arm64.SP(64), self.frameSize)
+		retIns = new arm64.Instruction
+		retIns.opcode = arm64.RET
+		retIns.rn = arm64.GPR(30, 64)
+		self.emitInst(retIns)
+	}
+
+	fn emitIRInst(fnIdx:int64, inst:ir.Inst)
+	{
+		op = inst.op
+		if op == ir.OpConst
+		{
+			self.emitMovImm64(9, inst.imm)
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op == ir.OpAddrString
+		{
+			lbl = self.strLabel(inst.strIndex)
+			adrp = new arm64.Instruction
+			adrp.opcode = arm64.ADRP
+			adrp.rd = arm64.GPR(9, 64)
+			self.emitInstRef(adrp, lbl)
+
+			add = new arm64.Instruction
+			add.opcode = arm64.ADDImm
+			add.rd = arm64.GPR(9, 64)
+			add.rn = arm64.GPR(9, 64)
+			add.immediate = 0
+			self.emitInstRef(add, lbl)
+
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op == ir.OpAddrLocal
+		{
+			self.emitAddImmSP(arm64.GPR(9, 64), arm64.SP(64), self.localOffsets[inst.localIndex])
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op == ir.OpLoadLocal
+		{
+			self.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), self.localOffsets[inst.localIndex])
+			self.emitLoadMem(9, 10, inst.size, inst.isUnsigned)
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op == ir.OpStoreLocal
+		{
+			self.emitLoadSlot64(9, self.vregOffsets[inst.src1])
+			self.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), self.localOffsets[inst.localIndex])
+			self.emitStoreMem(9, 10, inst.size)
+			ret
+		}
+		if op == ir.OpLoadMem
+		{
+			self.emitLoadSlot64(10, self.vregOffsets[inst.src1])
+			self.emitLoadMem(9, 10, inst.size, inst.isUnsigned)
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op == ir.OpStoreMem
+		{
+			self.emitLoadSlot64(10, self.vregOffsets[inst.src1])
+			self.emitLoadSlot64(9, self.vregOffsets[inst.src2])
+			self.emitStoreMem(9, 10, inst.size)
+			ret
+		}
+		if op == ir.OpSignExt or op == ir.OpZeroExt
+		{
+			self.emitLoadSlot64(9, self.vregOffsets[inst.src1])
+			self.emitExtend(9, inst.fromSize, op == ir.OpZeroExt)
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op == ir.OpNeg
+		{
+			w = widthBits(inst.size)
+			self.emitLoadSlot64(9, self.vregOffsets[inst.src1])
+			ins = new arm64.Instruction
+			ins.opcode = arm64.SUBReg
+			ins.rd = arm64.GPR(9, w)
+			ins.rn = arm64.ZR(w)
+			ins.rm = arm64.GPR(9, w)
+			self.emitInst(ins)
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op == ir.OpBitNot
+		{
+			w = widthBits(inst.size)
+			self.emitLoadSlot64(9, self.vregOffsets[inst.src1])
+			ins = new arm64.Instruction
+			ins.opcode = arm64.ORNReg
+			ins.rd = arm64.GPR(9, w)
+			ins.rn = arm64.ZR(w)
+			ins.rm = arm64.GPR(9, w)
+			self.emitInst(ins)
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op == ir.OpLogNot
+		{
+			self.emitLoadSlot64(9, self.vregOffsets[inst.src1])
+			cmp = new arm64.Instruction
+			cmp.opcode = arm64.SUBSImm
+			cmp.rd = arm64.ZR(64)
+			cmp.rn = arm64.GPR(9, 64)
+			cmp.immediate = 0
+			self.emitInst(cmp)
+
+			cset = new arm64.Instruction
+			cset.opcode = arm64.CSINC
+			cset.rd = arm64.GPR(9, 32)
+			cset.rn = arm64.ZR(32)
+			cset.rm = arm64.ZR(32)
+			cset.condition = condNE
+			self.emitInst(cset)
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+		if op >= ir.OpAdd and op <= ir.OpLShr
+		{
+			self.emitBinary(inst)
+			ret
+		}
+		if op >= ir.OpCmpEq and op <= ir.OpCmpUGe
+		{
+			self.emitCompare(inst)
+			ret
+		}
+		if op == ir.OpCall
+		{
+			// Stack args first (for args >= 8)
+			for i = 8; i < len(inst.args); i += 1
+			{
+				self.emitLoadSlot64(9, self.vregOffsets[inst.args[i]])
+				self.emitStoreSlot64(9, (i - 8) * 8)
+			}
+			// Register args x0..x7
+			regCount = len(inst.args)
+			if regCount > 8
+			{
+				regCount = 8
+			}
+			for i = 0; i < regCount; i += 1
+			{
+				self.emitLoadSlot64(i, self.vregOffsets[inst.args[i]])
+			}
+			bl = new arm64.Instruction
+			bl.opcode = arm64.BL
+			self.emitInstRef(bl, self.tgt.mangle(inst.callee))
+			if inst.dst >= 0
+			{
+				self.emitStoreSlot64(0, self.vregOffsets[inst.dst])
+			}
+			ret
+		}
+		if op == ir.OpLabel
+		{
+			self.emitLabel(self.blkLabel(fnIdx, inst.labelId))
+			ret
+		}
+		if op == ir.OpBr
+		{
+			b = new arm64.Instruction
+			b.opcode = arm64.B
+			self.emitInstRef(b, self.blkLabel(fnIdx, inst.labelId))
+			ret
+		}
+		if op == ir.OpCondBr
+		{
+			self.emitLoadSlot64(9, self.vregOffsets[inst.src1])
+			cbnz = new arm64.Instruction
+			cbnz.opcode = arm64.CBNZ
+			cbnz.rd = arm64.GPR(9, 64)
+			self.emitInstRef(cbnz, self.blkLabel(fnIdx, inst.labelId))
+
+			b = new arm64.Instruction
+			b.opcode = arm64.B
+			self.emitInstRef(b, self.blkLabel(fnIdx, inst.falseLabel))
+			ret
+		}
+		if op == ir.OpRet
+		{
+			if inst.src1 >= 0
+			{
+				self.emitLoadSlot64(0, self.vregOffsets[inst.src1])
+			}
+			b = new arm64.Instruction
+			b.opcode = arm64.B
+			self.emitInstRef(b, self.epilogueLabel)
+			ret
+		}
+	}
+
+	fn emitBinary(inst:ir.Inst)
+	{
+		w = widthBits(inst.size)
+		self.emitLoadSlot64(9, self.vregOffsets[inst.src1])
+		self.emitLoadSlot64(10, self.vregOffsets[inst.src2])
+		r9 = arm64.GPR(9, w)
+		r10 = arm64.GPR(10, w)
+		op = inst.op
+
+		if op == ir.OpSRem or op == ir.OpURem
+		{
+			div = new arm64.Instruction
+			if op == ir.OpURem
+			{
+				div.opcode = arm64.UDIV
+			}
+			else
+			{
+				div.opcode = arm64.SDIV
+			}
+			div.rd = arm64.GPR(11, w)
+			div.rn = r9
+			div.rm = r10
+			self.emitInst(div)
+
+			msub = new arm64.Instruction
+			msub.opcode = arm64.MSUB
+			msub.rd = r9
+			msub.rn = arm64.GPR(11, w)
+			msub.rm = r10
+			msub.ra = r9
+			self.emitInst(msub)
+			self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+			ret
+		}
+
+		ins = new arm64.Instruction
+		ins.rd = r9
+		ins.rn = r9
+		ins.rm = r10
+		if op == ir.OpAdd
+		{
+			ins.opcode = arm64.ADDReg
+		}
+		else if op == ir.OpSub
+		{
+			ins.opcode = arm64.SUBReg
+		}
+		else if op == ir.OpMul
+		{
+			ins.opcode = arm64.MADD
+			ins.ra = arm64.ZR(w)
+		}
+		else if op == ir.OpSDiv
+		{
+			ins.opcode = arm64.SDIV
+		}
+		else if op == ir.OpUDiv
+		{
+			ins.opcode = arm64.UDIV
+		}
+		else if op == ir.OpAnd
+		{
+			ins.opcode = arm64.ANDReg
+		}
+		else if op == ir.OpOr
+		{
+			ins.opcode = arm64.ORRReg
+		}
+		else if op == ir.OpXor
+		{
+			ins.opcode = arm64.EORReg
+		}
+		else if op == ir.OpShl
+		{
+			ins.opcode = arm64.LSLV
+		}
+		else if op == ir.OpAShr
+		{
+			ins.opcode = arm64.ASRV
+		}
+		else
+		{
+			ins.opcode = arm64.LSRV
+		}
+		self.emitInst(ins)
+		self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+	}
+
+	fn emitCompare(inst:ir.Inst)
+	{
+		w = widthBits(inst.size)
+		self.emitLoadSlot64(9, self.vregOffsets[inst.src1])
+		self.emitLoadSlot64(10, self.vregOffsets[inst.src2])
+		cmp = new arm64.Instruction
+		cmp.opcode = arm64.SUBSReg
+		cmp.rd = arm64.ZR(w)
+		cmp.rn = arm64.GPR(9, w)
+		cmp.rm = arm64.GPR(10, w)
+		self.emitInst(cmp)
+
+		cond = mapCond(inst.op)
+		cset = new arm64.Instruction
+		cset.opcode = arm64.CSINC
+		cset.rd = arm64.GPR(9, 32)
+		cset.rn = arm64.ZR(32)
+		cset.rm = arm64.ZR(32)
+		cset.condition = cond ^ 1
+		self.emitInst(cset)
+		self.emitStoreSlot64(9, self.vregOffsets[inst.dst])
+	}
+}
+
+fn widthBits(size:int64) int64
+{
+	if size <= 4
+	{
+		ret 32
+	}
+	ret 64
+}
+
+fn mapCond(op:int64) int64
+{
+	if op == ir.OpCmpEq
+	{
+		ret condEQ
+	}
+	if op == ir.OpCmpNe
+	{
+		ret condNE
+	}
+	if op == ir.OpCmpSLt
+	{
+		ret condLT
+	}
+	if op == ir.OpCmpSLe
+	{
+		ret condLE
+	}
+	if op == ir.OpCmpSGt
+	{
+		ret condGT
+	}
+	if op == ir.OpCmpSGe
+	{
+		ret condGE
+	}
+	if op == ir.OpCmpULt
+	{
+		ret condCC
+	}
+	if op == ir.OpCmpULe
+	{
+		ret condLS
+	}
+	if op == ir.OpCmpUGt
+	{
+		ret condHI
+	}
+	ret condCS
+}
+
+// Emit lowers an IR Module into a structured arm64obj.Program.
+fn Emit(mod:ir.Module, tgt:target.Target) arm64obj.Program
+{
+	em = new emitter(tgt)
+	em.emitStrings(mod)
+	for ext = mod.externs
+	{
+		em.declareExternSym(tgt.mangle(ext))
+	}
+	for i, f = mod.functions
+	{
+		em.emitFunction(i, f)
+	}
+	append(em.prog.sections, em.text)
+	if len(em.cstr.items) > 0
+	{
+		append(em.prog.sections, em.cstr)
+	}
+	ret em.prog
+}

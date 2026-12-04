@@ -1,0 +1,115 @@
+@mod backend
+@inc appletools
+@inc macholink
+@inc os
+@inc strings
+
+// LinkOptions configures the link step for a target executable.
+class LinkOptions
+{
+	outputPath:string
+	objectPaths:[]string
+	libDirs:[]string
+	libs:[]string
+	sysroot:string
+	linker:string
+	verbose:bool
+
+	fn init()
+	{
+		self.objectPaths = new([]string)
+		self.libDirs = new([]string)
+		self.libs = new([]string)
+	}
+}
+
+fn resolveMacOSSDK(sysroot:string) string, error
+{
+	if len(sysroot) > 0
+	{
+		ret sysroot, nil
+	}
+	envSDK, hasEnv = os.Getenv("SDKROOT")
+	if hasEnv and len(envSDK) > 0 and os.Isdir(envSDK)
+	{
+		ret envSDK, nil
+	}
+	dev, e = appletools.DeveloperDirectory()
+	if e != nil
+	{
+		ret "", e
+	}
+	ret appletools.SDKDirectory(dev, "macosx")
+}
+
+// LinkDarwinExecutable links Mach-O object files into a runnable macOS arm64 executable.
+// Uses embedded macholink by default (with ad-hoc code signing) or an external linker if specified.
+fn LinkDarwinExecutable(opts:LinkOptions) error
+{
+	sdk, e = resolveMacOSSDK(opts.sysroot)
+	if e != nil
+	{
+		ret error("ec: locate macOS SDK: " + e.str())
+	}
+
+	ldArgs = new([]string)
+	append(ldArgs, "-arch")
+	append(ldArgs, "arm64")
+	append(ldArgs, "-platform_version")
+	append(ldArgs, "macos")
+	append(ldArgs, "11.0")
+	append(ldArgs, "11.0")
+	append(ldArgs, "-syslibroot")
+	append(ldArgs, sdk)
+	for dir = opts.libDirs
+	{
+		append(ldArgs, "-L" + dir)
+	}
+	for obj = opts.objectPaths
+	{
+		append(ldArgs, obj)
+	}
+	append(ldArgs, "-lSystem")
+	for lib = opts.libs
+	{
+		append(ldArgs, "-l" + lib)
+	}
+	append(ldArgs, "-o")
+	append(ldArgs, opts.outputPath)
+
+	if len(opts.linker) == 0 or opts.linker == "internal" or opts.linker == "macholink"
+	{
+		if opts.verbose
+		{
+			eprintln("ec: ld (macholink): " + strings.Join(ldArgs, " "))
+		}
+		warnings = new([]string)
+		image, _, err = macholink.DarwinCommandImage(ldArgs, warnings)
+		for w = warnings
+		{
+			eprintln("ec: ld warning: " + w)
+		}
+		if err != nil
+		{
+			ret error("ec: link failed: " + err.str())
+		}
+		err = WriteBytes(opts.outputPath, image, 0755)
+		if err != nil
+		{
+			ret err
+		}
+		ret os.Chmod(opts.outputPath, 0755)
+	}
+
+	execArgs = new([]string)
+	append(execArgs, opts.linker)
+	for a = ldArgs
+	{
+		append(execArgs, a)
+	}
+	if opts.verbose
+	{
+		eprintln("ec: exec: " + strings.Join(execArgs, " "))
+	}
+	ret runTool(execArgs)
+}

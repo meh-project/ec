@@ -1,0 +1,921 @@
+@mod parser
+@inc ast
+@inc diag
+@inc lexer
+
+class parser
+{
+	tokens:[]lexer.Token
+	pos:int64
+	diags:diag.List
+
+	fn init(tokens:[]lexer.Token, diags:diag.List)
+	{
+		self.tokens = tokens
+		self.pos = 0
+		self.diags = diags
+	}
+
+	fn peek() lexer.Token
+	{
+		if self.pos >= len(self.tokens)
+		{
+			ret self.tokens[len(self.tokens) - 1]
+		}
+		ret self.tokens[self.pos]
+	}
+
+	fn peekAt(offset:int64) lexer.Token
+	{
+		idx = self.pos + offset
+		if idx < 0 or idx >= len(self.tokens)
+		{
+			ret self.tokens[len(self.tokens) - 1]
+		}
+		ret self.tokens[idx]
+	}
+
+	fn advance() lexer.Token
+	{
+		tok = self.peek()
+		if self.pos < len(self.tokens) - 1
+		{
+			self.pos += 1
+		}
+		ret tok
+	}
+
+	fn eat(kind:int64) bool
+	{
+		if self.peek().kind == kind
+		{
+			self.advance()
+			ret true
+		}
+		ret false
+	}
+
+	fn expect(kind:int64, desc:string) lexer.Token
+	{
+		tok = self.peek()
+		if tok.kind == kind
+		{
+			ret self.advance()
+		}
+		self.diags.addError(tok.span, "expected " + desc)
+		ret tok
+	}
+
+	fn isTypeStart(kind:int64) bool
+	{
+		ret kind == lexer.TokVoid or kind == lexer.TokChar or kind == lexer.TokShort or kind == lexer.TokIntKw or kind == lexer.TokLong or kind == lexer.TokSigned or kind == lexer.TokUnsigned or kind == lexer.TokConst or kind == lexer.TokExtern or kind == lexer.TokStatic
+	}
+
+	fn parseDeclSpecs() ast.Type, bool, bool
+	{
+		isExtern = false
+		isStatic = false
+		isConst = false
+		hasSigned = false
+		hasUnsigned = false
+		hasVoid = false
+		hasChar = false
+		hasShort = false
+		hasInt = false
+		longCount:int64 = 0
+		anySpec = false
+
+		for
+		{
+			k = self.peek().kind
+			if k == lexer.TokExtern
+			{
+				isExtern = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokStatic
+			{
+				isStatic = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokConst
+			{
+				isConst = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokSigned
+			{
+				hasSigned = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokUnsigned
+			{
+				hasUnsigned = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokVoid
+			{
+				hasVoid = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokChar
+			{
+				hasChar = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokShort
+			{
+				hasShort = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokIntKw
+			{
+				hasInt = true
+				anySpec = true
+				self.advance()
+			}
+			else if k == lexer.TokLong
+			{
+				longCount += 1
+				anySpec = true
+				self.advance()
+			}
+			else
+			{
+				break
+			}
+		}
+
+		if !anySpec
+		{
+			self.diags.addError(self.peek().span, "expected type specifier")
+			ret ast.IntType(false), false, false
+		}
+		if hasSigned and hasUnsigned
+		{
+			self.diags.addError(self.peek().span, "cannot combine signed and unsigned")
+		}
+		t:ast.Type = nil
+		if hasVoid
+		{
+			t = ast.VoidType()
+		}
+		else if hasChar
+		{
+			t = ast.CharType(hasUnsigned)
+		}
+		else if hasShort
+		{
+			t = ast.ShortType(hasUnsigned)
+		}
+		else if longCount > 0
+		{
+			t = ast.LongType(hasUnsigned)
+		}
+		else if hasInt or hasSigned or hasUnsigned
+		{
+			t = ast.IntType(hasUnsigned)
+		}
+		else
+		{
+			t = ast.IntType(false)
+		}
+		t.isConst = isConst
+		ret t, isExtern, isStatic
+	}
+
+	fn parsePointerPrefix(base:ast.Type) ast.Type
+	{
+		t = base
+		for self.eat(lexer.TokStar)
+		{
+			t = ast.PtrType(t)
+			for self.eat(lexer.TokConst)
+			{
+				t.isConst = true
+			}
+		}
+		ret t
+	}
+
+	fn parseTypeName() ast.Type
+	{
+		base, _, _ = self.parseDeclSpecs()
+		ret self.parsePointerPrefix(base)
+	}
+
+	fn parseTranslationUnit(file:string) ast.TranslationUnit
+	{
+		tu = new ast.TranslationUnit(file)
+		for self.peek().kind != lexer.TokEOF
+		{
+			if self.eat(lexer.TokSemi)
+			{
+				continue
+			}
+			fnDecl = self.parseFunctionDecl()
+			if fnDecl != nil
+			{
+				append(tu.functions, fnDecl)
+			}
+			else
+			{
+				self.syncTopLevel()
+			}
+		}
+		ret tu
+	}
+
+	fn syncTopLevel()
+	{
+		for self.peek().kind != lexer.TokEOF
+		{
+			k = self.peek().kind
+			if k == lexer.TokSemi or k == lexer.TokRBrace
+			{
+				self.advance()
+				ret
+			}
+			self.advance()
+		}
+	}
+
+	fn parseFunctionDecl() ast.FunctionDecl
+	{
+		sp = self.peek().span
+		baseType, isExtern, isStatic = self.parseDeclSpecs()
+		retType = self.parsePointerPrefix(baseType)
+		nameTok = self.expect(lexer.TokIdent, "function name")
+		if nameTok.kind != lexer.TokIdent
+		{
+			ret nil
+		}
+		fnDecl = new ast.FunctionDecl(nameTok.text, retType, sp)
+		fnDecl.isExtern = isExtern
+		fnDecl.isStatic = isStatic
+		self.expect(lexer.TokLParen, "'('")
+		if !self.eat(lexer.TokRParen)
+		{
+			if self.peek().kind == lexer.TokVoid and self.peekAt(1).kind == lexer.TokRParen
+			{
+				self.advance()
+				self.advance()
+			}
+			else
+			{
+				for
+				{
+					pSpan = self.peek().span
+					pBase, _, _ = self.parseDeclSpecs()
+					pType = self.parsePointerPrefix(pBase)
+					pName = ""
+					if self.peek().kind == lexer.TokIdent
+					{
+						pName = self.advance().text
+					}
+					append(fnDecl.params, new ast.Param(pName, pType, pSpan))
+					if !self.eat(lexer.TokComma)
+					{
+						break
+					}
+				}
+				self.expect(lexer.TokRParen, "')'")
+			}
+		}
+		if self.eat(lexer.TokSemi)
+		{
+			fnDecl.isDefinition = false
+			ret fnDecl
+		}
+		fnDecl.isDefinition = true
+		fnDecl.body = self.parseBlock()
+		ret fnDecl
+	}
+
+	fn parseBlock() ast.Stmt
+	{
+		sp = self.peek().span
+		self.expect(lexer.TokLBrace, "'{'")
+		blk = new ast.Stmt(ast.StmtBlock, sp)
+		for self.peek().kind != lexer.TokRBrace and self.peek().kind != lexer.TokEOF
+		{
+			s = self.parseStmt()
+			if s != nil
+			{
+				append(blk.stmts, s)
+			}
+		}
+		self.expect(lexer.TokRBrace, "'}'")
+		ret blk
+	}
+
+	fn parseStmt() ast.Stmt
+	{
+		tok = self.peek()
+		if tok.kind == lexer.TokLBrace
+		{
+			ret self.parseBlock()
+		}
+		if tok.kind == lexer.TokReturn
+		{
+			self.advance()
+			s = new ast.Stmt(ast.StmtReturn, tok.span)
+			if self.peek().kind != lexer.TokSemi
+			{
+				s.expr = self.parseExpr()
+			}
+			self.expect(lexer.TokSemi, "';'")
+			ret s
+		}
+		if tok.kind == lexer.TokIf
+		{
+			self.advance()
+			s = new ast.Stmt(ast.StmtIf, tok.span)
+			self.expect(lexer.TokLParen, "'('")
+			s.cond = self.parseExpr()
+			self.expect(lexer.TokRParen, "')'")
+			s.thenBranch = self.parseStmt()
+			if self.eat(lexer.TokElse)
+			{
+				s.elseBranch = self.parseStmt()
+			}
+			ret s
+		}
+		if tok.kind == lexer.TokWhile
+		{
+			self.advance()
+			s = new ast.Stmt(ast.StmtWhile, tok.span)
+			self.expect(lexer.TokLParen, "'('")
+			s.cond = self.parseExpr()
+			self.expect(lexer.TokRParen, "')'")
+			s.body = self.parseStmt()
+			ret s
+		}
+		if tok.kind == lexer.TokFor
+		{
+			self.advance()
+			s = new ast.Stmt(ast.StmtFor, tok.span)
+			self.expect(lexer.TokLParen, "'('")
+			if self.peek().kind != lexer.TokSemi
+			{
+				if self.isTypeStart(self.peek().kind)
+				{
+					s.initStmt = self.parseVarDecl()
+				}
+				else
+				{
+					initS = new ast.Stmt(ast.StmtExpr, self.peek().span)
+					initS.expr = self.parseExpr()
+					self.expect(lexer.TokSemi, "';'")
+					s.initStmt = initS
+				}
+			}
+			else
+			{
+				self.advance()
+			}
+			if self.peek().kind != lexer.TokSemi
+			{
+				s.cond = self.parseExpr()
+			}
+			self.expect(lexer.TokSemi, "';'")
+			if self.peek().kind != lexer.TokRParen
+			{
+				s.postExpr = self.parseExpr()
+			}
+			self.expect(lexer.TokRParen, "')'")
+			s.body = self.parseStmt()
+			ret s
+		}
+		if tok.kind == lexer.TokBreak
+		{
+			self.advance()
+			self.expect(lexer.TokSemi, "';'")
+			ret new ast.Stmt(ast.StmtBreak, tok.span)
+		}
+		if tok.kind == lexer.TokContinue
+		{
+			self.advance()
+			self.expect(lexer.TokSemi, "';'")
+			ret new ast.Stmt(ast.StmtContinue, tok.span)
+		}
+		if tok.kind == lexer.TokSemi
+		{
+			self.advance()
+			ret new ast.Stmt(ast.StmtExpr, tok.span)
+		}
+		if self.isTypeStart(tok.kind)
+		{
+			ret self.parseVarDecl()
+		}
+		s = new ast.Stmt(ast.StmtExpr, tok.span)
+		s.expr = self.parseExpr()
+		self.expect(lexer.TokSemi, "';'")
+		ret s
+	}
+
+	fn parseVarDecl() ast.Stmt
+	{
+		sp = self.peek().span
+		baseType, _, _ = self.parseDeclSpecs()
+		vType = self.parsePointerPrefix(baseType)
+		nameTok = self.expect(lexer.TokIdent, "variable name")
+		s = new ast.Stmt(ast.StmtVarDecl, sp)
+		s.varName = nameTok.text
+		s.varType = vType
+		if self.eat(lexer.TokAssign)
+		{
+			s.initExpr = self.parseExpr()
+		}
+		self.expect(lexer.TokSemi, "';'")
+		ret s
+	}
+
+	fn parseExpr() ast.Expr
+	{
+		ret self.parseAssign()
+	}
+
+	fn parseAssign() ast.Expr
+	{
+		left = self.parseTernary()
+		tok = self.peek()
+		op = assignCompoundOp(tok.kind)
+		if tok.kind == lexer.TokAssign or op != 0
+		{
+			self.advance()
+			right = self.parseAssign()
+			e = new ast.Expr(ast.ExprAssign, tok.span)
+			e.op = op
+			e.left = left
+			e.right = right
+			ret e
+		}
+		ret left
+	}
+
+	fn parseTernary() ast.Expr
+	{
+		cond = self.parseLogOr()
+		if self.eat(lexer.TokQuestion)
+		{
+			sp = cond.span
+			thenExpr = self.parseExpr()
+			self.expect(lexer.TokColon, "':'")
+			elseExpr = self.parseTernary()
+			e = new ast.Expr(ast.ExprTernary, sp)
+			e.cond = cond
+			e.left = thenExpr
+			e.right = elseExpr
+			ret e
+		}
+		ret cond
+	}
+
+	fn parseLogOr() ast.Expr
+	{
+		left = self.parseLogAnd()
+		for self.peek().kind == lexer.TokOrOr
+		{
+			tok = self.advance()
+			right = self.parseLogAnd()
+			left = makeBinary(ast.BinLogOr, left, right, tok.span)
+		}
+		ret left
+	}
+
+	fn parseLogAnd() ast.Expr
+	{
+		left = self.parseBitOr()
+		for self.peek().kind == lexer.TokAndAnd
+		{
+			tok = self.advance()
+			right = self.parseBitOr()
+			left = makeBinary(ast.BinLogAnd, left, right, tok.span)
+		}
+		ret left
+	}
+
+	fn parseBitOr() ast.Expr
+	{
+		left = self.parseBitXor()
+		for self.peek().kind == lexer.TokPipe
+		{
+			tok = self.advance()
+			right = self.parseBitXor()
+			left = makeBinary(ast.BinBitOr, left, right, tok.span)
+		}
+		ret left
+	}
+
+	fn parseBitXor() ast.Expr
+	{
+		left = self.parseBitAnd()
+		for self.peek().kind == lexer.TokCaret
+		{
+			tok = self.advance()
+			right = self.parseBitAnd()
+			left = makeBinary(ast.BinBitXor, left, right, tok.span)
+		}
+		ret left
+	}
+
+	fn parseBitAnd() ast.Expr
+	{
+		left = self.parseEquality()
+		for self.peek().kind == lexer.TokAmp
+		{
+			tok = self.advance()
+			right = self.parseEquality()
+			left = makeBinary(ast.BinBitAnd, left, right, tok.span)
+		}
+		ret left
+	}
+
+	fn parseEquality() ast.Expr
+	{
+		left = self.parseRelational()
+		for
+		{
+			k = self.peek().kind
+			if k == lexer.TokEq
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinEq, left, self.parseRelational(), tok.span)
+			}
+			else if k == lexer.TokNe
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinNe, left, self.parseRelational(), tok.span)
+			}
+			else
+			{
+				break
+			}
+		}
+		ret left
+	}
+
+	fn parseRelational() ast.Expr
+	{
+		left = self.parseShift()
+		for
+		{
+			k = self.peek().kind
+			if k == lexer.TokLt
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinLt, left, self.parseShift(), tok.span)
+			}
+			else if k == lexer.TokLe
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinLe, left, self.parseShift(), tok.span)
+			}
+			else if k == lexer.TokGt
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinGt, left, self.parseShift(), tok.span)
+			}
+			else if k == lexer.TokGe
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinGe, left, self.parseShift(), tok.span)
+			}
+			else
+			{
+				break
+			}
+		}
+		ret left
+	}
+
+	fn parseShift() ast.Expr
+	{
+		left = self.parseAdditive()
+		for
+		{
+			k = self.peek().kind
+			if k == lexer.TokShl
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinShl, left, self.parseAdditive(), tok.span)
+			}
+			else if k == lexer.TokShr
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinShr, left, self.parseAdditive(), tok.span)
+			}
+			else
+			{
+				break
+			}
+		}
+		ret left
+	}
+
+	fn parseAdditive() ast.Expr
+	{
+		left = self.parseMultiplicative()
+		for
+		{
+			k = self.peek().kind
+			if k == lexer.TokPlus
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinAdd, left, self.parseMultiplicative(), tok.span)
+			}
+			else if k == lexer.TokMinus
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinSub, left, self.parseMultiplicative(), tok.span)
+			}
+			else
+			{
+				break
+			}
+		}
+		ret left
+	}
+
+	fn parseMultiplicative() ast.Expr
+	{
+		left = self.parseUnary()
+		for
+		{
+			k = self.peek().kind
+			if k == lexer.TokStar
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinMul, left, self.parseUnary(), tok.span)
+			}
+			else if k == lexer.TokSlash
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinDiv, left, self.parseUnary(), tok.span)
+			}
+			else if k == lexer.TokPercent
+			{
+				tok = self.advance()
+				left = makeBinary(ast.BinMod, left, self.parseUnary(), tok.span)
+			}
+			else
+			{
+				break
+			}
+		}
+		ret left
+	}
+
+	fn parseUnary() ast.Expr
+	{
+		tok = self.peek()
+		if tok.kind == lexer.TokMinus
+		{
+			self.advance()
+			ret makeUnary(ast.UnaryNeg, self.parseUnary(), tok.span)
+		}
+		if tok.kind == lexer.TokPlus
+		{
+			self.advance()
+			ret makeUnary(ast.UnaryPos, self.parseUnary(), tok.span)
+		}
+		if tok.kind == lexer.TokBang
+		{
+			self.advance()
+			ret makeUnary(ast.UnaryNot, self.parseUnary(), tok.span)
+		}
+		if tok.kind == lexer.TokTilde
+		{
+			self.advance()
+			ret makeUnary(ast.UnaryBitNot, self.parseUnary(), tok.span)
+		}
+		if tok.kind == lexer.TokStar
+		{
+			self.advance()
+			ret makeUnary(ast.UnaryDeref, self.parseUnary(), tok.span)
+		}
+		if tok.kind == lexer.TokAmp
+		{
+			self.advance()
+			ret makeUnary(ast.UnaryAddr, self.parseUnary(), tok.span)
+		}
+		if tok.kind == lexer.TokPlusPlus
+		{
+			self.advance()
+			ret makeUnary(ast.UnaryPreInc, self.parseUnary(), tok.span)
+		}
+		if tok.kind == lexer.TokMinusMinus
+		{
+			self.advance()
+			ret makeUnary(ast.UnaryPreDec, self.parseUnary(), tok.span)
+		}
+		if tok.kind == lexer.TokSizeof
+		{
+			self.advance()
+			if self.peek().kind == lexer.TokLParen and self.isTypeStart(self.peekAt(1).kind)
+			{
+				self.advance()
+				t = self.parseTypeName()
+				self.expect(lexer.TokRParen, "')'")
+				e = new ast.Expr(ast.ExprIntLit, tok.span)
+				e.intVal = uint64(t.size)
+				e.isUnsigned = true
+				e.isLong = true
+				ret e
+			}
+			sub = self.parseUnary()
+			e = new ast.Expr(ast.ExprIntLit, tok.span)
+			e.intVal = 8
+			e.left = sub
+			e.isUnsigned = true
+			e.isLong = true
+			e.op = -1
+			ret e
+		}
+		if tok.kind == lexer.TokLParen and self.isTypeStart(self.peekAt(1).kind)
+		{
+			self.advance()
+			t = self.parseTypeName()
+			self.expect(lexer.TokRParen, "')'")
+			e = new ast.Expr(ast.ExprCast, tok.span)
+			e.type = t
+			e.left = self.parseUnary()
+			ret e
+		}
+		ret self.parsePostfix()
+	}
+
+	fn parsePostfix() ast.Expr
+	{
+		expr = self.parsePrimary()
+		for
+		{
+			tok = self.peek()
+			if tok.kind == lexer.TokLParen
+			{
+				self.advance()
+				call = new ast.Expr(ast.ExprCall, tok.span)
+				call.left = expr
+				if !self.eat(lexer.TokRParen)
+				{
+					for
+					{
+						append(call.args, self.parseExpr())
+						if !self.eat(lexer.TokComma)
+						{
+							break
+						}
+					}
+					self.expect(lexer.TokRParen, "')'")
+				}
+				expr = call
+			}
+			else if tok.kind == lexer.TokLBracket
+			{
+				self.advance()
+				idx = self.parseExpr()
+				self.expect(lexer.TokRBracket, "']'")
+				sum = makeBinary(ast.BinAdd, expr, idx, tok.span)
+				expr = makeUnary(ast.UnaryDeref, sum, tok.span)
+			}
+			else if tok.kind == lexer.TokPlusPlus
+			{
+				self.advance()
+				expr = makeUnary(ast.UnaryPostInc, expr, tok.span)
+			}
+			else if tok.kind == lexer.TokMinusMinus
+			{
+				self.advance()
+				expr = makeUnary(ast.UnaryPostDec, expr, tok.span)
+			}
+			else
+			{
+				break
+			}
+		}
+		ret expr
+	}
+
+	fn parsePrimary() ast.Expr
+	{
+		tok = self.peek()
+		if tok.kind == lexer.TokInt
+		{
+			self.advance()
+			e = new ast.Expr(ast.ExprIntLit, tok.span)
+			e.intVal = tok.intVal
+			e.isUnsigned = tok.isUnsigned
+			e.isLong = tok.isLong
+			ret e
+		}
+		if tok.kind == lexer.TokCharLit
+		{
+			self.advance()
+			e = new ast.Expr(ast.ExprIntLit, tok.span)
+			e.intVal = tok.intVal
+			ret e
+		}
+		if tok.kind == lexer.TokString
+		{
+			self.advance()
+			e = new ast.Expr(ast.ExprStringLit, tok.span)
+			e.strVal = tok.strVal
+			ret e
+		}
+		if tok.kind == lexer.TokIdent
+		{
+			self.advance()
+			e = new ast.Expr(ast.ExprIdent, tok.span)
+			e.name = tok.text
+			ret e
+		}
+		if tok.kind == lexer.TokLParen
+		{
+			self.advance()
+			inner = self.parseExpr()
+			self.expect(lexer.TokRParen, "')'")
+			ret inner
+		}
+		self.diags.addError(tok.span, "expected expression")
+		self.advance()
+		ret new ast.Expr(ast.ExprIntLit, tok.span)
+	}
+}
+
+fn makeUnary(op:int64, operand:ast.Expr, span:diag.Span) ast.Expr
+{
+	e = new ast.Expr(ast.ExprUnary, span)
+	e.op = op
+	e.left = operand
+	ret e
+}
+
+fn makeBinary(op:int64, left:ast.Expr, right:ast.Expr, span:diag.Span) ast.Expr
+{
+	e = new ast.Expr(ast.ExprBinary, span)
+	e.op = op
+	e.left = left
+	e.right = right
+	ret e
+}
+
+fn assignCompoundOp(kind:int64) int64
+{
+	if kind == lexer.TokPlusAssign
+	{
+		ret ast.BinAdd
+	}
+	if kind == lexer.TokMinusAssign
+	{
+		ret ast.BinSub
+	}
+	if kind == lexer.TokStarAssign
+	{
+		ret ast.BinMul
+	}
+	if kind == lexer.TokSlashAssign
+	{
+		ret ast.BinDiv
+	}
+	if kind == lexer.TokPercentAssign
+	{
+		ret ast.BinMod
+	}
+	if kind == lexer.TokAmpAssign
+	{
+		ret ast.BinBitAnd
+	}
+	if kind == lexer.TokPipeAssign
+	{
+		ret ast.BinBitOr
+	}
+	if kind == lexer.TokCaretAssign
+	{
+		ret ast.BinBitXor
+	}
+	if kind == lexer.TokShlAssign
+	{
+		ret ast.BinShl
+	}
+	if kind == lexer.TokShrAssign
+	{
+		ret ast.BinShr
+	}
+	ret 0
+}
+
+// Parse builds an AST TranslationUnit from a token stream.
+fn Parse(file:string, tokens:[]lexer.Token, diags:diag.List) ast.TranslationUnit
+{
+	p = new parser(tokens, diags)
+	ret p.parseTranslationUnit(file)
+}
