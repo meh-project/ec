@@ -312,7 +312,7 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		}
 		if e.op == ast.UnaryAddr
 		{
-			if !c.isLValue(e.left) and !t.isArray() and !(e.left.kind == ast.ExprIdent and e.left.isFuncRef)
+			if !c.isLValue(e.left) and !t.isArray() and !(e.left.kind == ast.ExprIdent and e.left.isFuncRef) and e.left.kind != ast.ExprCompoundLit
 			{
 				c.diags.addError(e.span, "cannot take address of non-lvalue")
 			}
@@ -360,6 +360,10 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 					c.diags.addError(e.span, "invalid operand types for compound assignment")
 				}
 			}
+			else if lt.isComplex and (rt.isComplex or rt.isArithmetic()) and (e.op == ast.BinAdd or e.op == ast.BinSub or e.op == ast.BinMul or e.op == ast.BinDiv)
+			{
+				// valid complex compound assignment
+			}
 			else if lt.isStruct() or rt.isStruct()
 			{
 				c.diags.addError(e.span, "invalid operand types for compound assignment")
@@ -400,13 +404,22 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		if e.left != nil and e.left.kind == ast.ExprIdent
 		{
 			bn = e.left.name
-			if bn == "__builtin_va_start"
+			if bn == "__builtin_va_start" or bn == "__builtin_va_end" or bn == "__builtin_va_copy"
 			{
 				for arg = e.args
 				{
 					c.checkExpr(arg)
 				}
 				e.type = ast.VoidType()
+				ret e.type
+			}
+			if bn == "__builtin_va_arg"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.type = c.resolveType(e.type)
 				ret e.type
 			}
 			if bn == "__builtin_expect"
@@ -589,6 +602,15 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		rt = decayArray(c.checkExpr(e.right))
 		if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
 		{
+			if (e.op == ast.BinEq or e.op == ast.BinNe) and (lt.isComplex or rt.isComplex)
+			{
+				if (!lt.isComplex and !lt.isArithmetic()) or (!rt.isComplex and !rt.isArithmetic())
+				{
+					c.diags.addError(e.span, "invalid operand types for comparison or logical operator")
+				}
+				e.type = ast.IntType(false)
+				ret e.type
+			}
 			if (!lt.isScalar() and lt.kind != ast.TypeFunc) or (!rt.isScalar() and rt.kind != ast.TypeFunc)
 			{
 				c.diags.addError(e.span, "invalid operand types for comparison or logical operator")
@@ -644,6 +666,23 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 			}
 			e.type = ast.CommonArithType(lt, rt)
 			ret e.type
+		}
+		if lt.isComplex or rt.isComplex
+		{
+			if (lt.isComplex or lt.isArithmetic()) and (rt.isComplex or rt.isArithmetic()) and (e.op == ast.BinAdd or e.op == ast.BinSub or e.op == ast.BinMul or e.op == ast.BinDiv)
+			{
+				lElem = lt
+				if lt.isComplex { lElem = lt.elem }
+				rElem = rt
+				if rt.isComplex { rElem = rt.elem }
+				resElem = ast.CommonArithType(lElem, rElem)
+				if !resElem.isFloat()
+				{
+					resElem = ast.DoubleType()
+				}
+				e.type = ast.ComplexType(resElem)
+				ret e.type
+			}
 		}
 		if lt.isArithmetic() and rt.isArithmetic()
 		{

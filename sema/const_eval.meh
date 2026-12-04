@@ -251,7 +251,26 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 				{
 					if t.arrayLen == 0 or curIdx < t.arrayLen
 					{
-						c.encodeGlobalInit(g, t.elem, item, buf, offset + curIdx * t.elem.size)
+						if t.elem.isArray() and item.kind != ast.ExprInitList and !(item.kind == ast.ExprStringLit and t.elem.elem != nil and t.elem.elem.isInt() and t.elem.elem.size == 1)
+						{
+							nextI = encodeFlatGlobalInit(c, g, t.elem, e.args, i, buf, offset + curIdx * t.elem.size)
+							if nextI > i
+							{
+								i = nextI - 1
+							}
+						}
+						else if t.elem.isStruct() and item.kind != ast.ExprInitList and item.kind != ast.ExprCompoundLit and !(item.kind == ast.ExprIntLit and item.intVal == 0 and len(e.args) == 1)
+						{
+							nextI = encodeFlatGlobalInit(c, g, t.elem, e.args, i, buf, offset + curIdx * t.elem.size)
+							if nextI > i
+							{
+								i = nextI - 1
+							}
+						}
+						else
+						{
+							c.encodeGlobalInit(g, t.elem, item, buf, offset + curIdx * t.elem.size)
+						}
 					}
 					curIdx += 1
 				}
@@ -506,6 +525,67 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 	c.diags.addError(e.span, "non-constant element in global initialiser for '" + g.name + "'")
 }
 
+fn encodeFlatGlobalInit(c:checker, g:ast.GlobalDecl, t:ast.Type, args:[]ast.Expr, idx:int64, buf:[]byte, offset:int64) int64
+{
+	if idx >= len(args)
+	{
+		ret idx
+	}
+	if t.isArray()
+	{
+		if args[idx].kind == ast.ExprInitList or (args[idx].kind == ast.ExprStringLit and t.elem != nil and t.elem.isInt() and t.elem.size == 1)
+		{
+			c.encodeGlobalInit(g, t, args[idx], buf, offset)
+			ret idx + 1
+		}
+		for k = 0; k < t.arrayLen and idx < len(args); k += 1
+		{
+			if args[idx].kind == ast.ExprDesignatedInit
+			{
+				break
+			}
+			idx = encodeFlatGlobalInit(c, g, t.elem, args, idx, buf, offset + k * t.elem.size)
+		}
+		ret idx
+	}
+	if t.isStruct()
+	{
+		if args[idx].kind == ast.ExprInitList or args[idx].kind == ast.ExprCompoundLit
+		{
+			c.encodeGlobalInit(g, t, args[idx], buf, offset)
+			ret idx + 1
+		}
+		for fi = 0; fi < len(t.fields) and idx < len(args); fi += 1
+		{
+			fld = t.fields[fi]
+			if fld.name == "" and fld.bitWidth > 0
+			{
+				continue
+			}
+			if args[idx].kind == ast.ExprDesignatedInit
+			{
+				break
+			}
+			if fld.bitWidth > 0
+			{
+				encodeGlobalBitfield(c, g, fld.type, args[idx], buf, offset + fld.offset, fld.bitWidth, fld.bitOffset)
+				idx += 1
+			}
+			else
+			{
+				idx = encodeFlatGlobalInit(c, g, fld.type, args, idx, buf, offset + fld.offset)
+			}
+			if t.isUnion
+			{
+				break
+			}
+		}
+		ret idx
+	}
+	c.encodeGlobalInit(g, t, args[idx], buf, offset)
+	ret idx + 1
+}
+
 fn evalConstLvalueAddr(c:checker, e:ast.Expr) string, int64, bool
 {
 	if e == nil
@@ -722,6 +802,15 @@ fn evalConstFloatImpl(c:checker, e:ast.Expr) float64, bool
 	}
 	if e.kind == ast.ExprBinary
 	{
+		if isIntOnlyBinOp(e.op)
+		{
+			iv, iok = c.evalConstInt(e)
+			if iok
+			{
+				ret float64(iv), true
+			}
+			ret 0.0, false
+		}
 		l, lok = c.evalConstFloat(e.left)
 		r, rok = c.evalConstFloat(e.right)
 		if !lok or !rok
@@ -768,7 +857,42 @@ fn evalConstFloatImpl(c:checker, e:ast.Expr) float64, bool
 
 fn evalConstMemberAddr(c:checker, m:ast.Expr) int64, bool
 {
-	if m == nil or m.kind != ast.ExprMember
+	if m == nil
+	{
+		ret 0, false
+	}
+	if m.kind == ast.ExprUnary and m.op == ast.UnaryDeref and m.left != nil
+	{
+		inner = m.left
+		if inner.kind == ast.ExprBinary and inner.op == ast.BinAdd
+		{
+			base, ok = evalConstMemberAddr(c, inner.left)
+			if ok
+			{
+				idx, iok = c.evalConstInt(inner.right)
+				if iok
+				{
+					elemSz:int64 = 1
+					if m.type != nil and m.type.size > 0
+					{
+						elemSz = m.type.size
+					}
+					else if inner.left != nil and inner.left.type != nil and inner.left.type.elem != nil
+					{
+						elemSz = inner.left.type.elem.size
+					}
+					ret base + idx * elemSz, true
+				}
+			}
+		}
+		base, ok = c.evalConstInt(inner)
+		if ok
+		{
+			ret base, true
+		}
+		ret 0, false
+	}
+	if m.kind != ast.ExprMember
 	{
 		ret 0, false
 	}
@@ -853,13 +977,17 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 	}
 	if e.kind == ast.ExprUnary
 	{
-		if e.op == ast.UnaryAddr and e.left != nil and e.left.kind == ast.ExprUnary and e.left.op == ast.UnaryDeref
+		if e.op == ast.UnaryAddr and e.left != nil
 		{
-			ret c.evalConstInt(e.left.left)
-		}
-		if e.op == ast.UnaryAddr and e.left != nil and e.left.kind == ast.ExprMember
-		{
-			ret evalConstMemberAddr(c, e.left)
+			mv, mok = evalConstMemberAddr(c, e.left)
+			if mok
+			{
+				ret mv, true
+			}
+			if e.left.kind == ast.ExprUnary and e.left.op == ast.UnaryDeref
+			{
+				ret c.evalConstInt(e.left.left)
+			}
 		}
 		v, ok = c.evalConstInt(e.left)
 		if !ok
@@ -1011,9 +1139,21 @@ fn isAssignable(dst:ast.Type, src:ast.Type) bool
 		{
 			ret true
 		}
+		if dst.elem.isInt() and srcD.elem.isInt() and dst.elem.size == 4 and srcD.elem.size == 4
+		{
+			ret true
+		}
 		ret ast.SameType(dst, srcD)
 	}
 	if dst.isPtr() and srcD.isInt()
+	{
+		ret true
+	}
+	if dst.isComplex and (srcD.isComplex or srcD.isArithmetic())
+	{
+		ret true
+	}
+	if dst.isArithmetic() and srcD.isComplex
 	{
 		ret true
 	}

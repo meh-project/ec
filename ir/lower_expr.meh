@@ -233,6 +233,84 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	if e.kind == ast.ExprCast
 	{
 		src = l.lowerExpr(e.left)
+		if e.left.type != nil and e.left.type.isComplex and e.type != nil and !e.type.isComplex
+		{
+			if e.type.isVoid()
+			{
+				ret 0
+			}
+			reV = l.fnCur.newVreg()
+			ldRe = new Inst(OpLoadMem)
+			ldRe.dst = reV
+			ldRe.src1 = src
+			ldRe.size = e.left.type.elem.size
+			ldRe.isFloat = true
+			l.fnCur.emit(ldRe)
+			ret l.emitConvert(reV, e.left.type.elem, e.type)
+		}
+		if e.type != nil and e.type.isComplex
+		{
+			if e.left.type != nil and e.left.type.isComplex and e.left.type.size == e.type.size
+			{
+				ret src
+			}
+			slot = len(l.fnCur.locals)
+			append(l.fnCur.locals, new LocalSlot(slot, "__ec_cmplx_" + slot.str(), e.type.size, true, false))
+			dstAddr = l.fnCur.newVreg()
+			addrI = new Inst(OpAddrLocal)
+			addrI.dst = dstAddr
+			addrI.localIndex = slot
+			addrI.size = 8
+			l.fnCur.emit(addrI)
+			reVal:int64 = 0
+			imVal:int64 = 0
+			if e.left.type != nil and e.left.type.isComplex
+			{
+				reRaw = l.fnCur.newVreg()
+				ldRe = new Inst(OpLoadMem)
+				ldRe.dst = reRaw
+				ldRe.src1 = src
+				ldRe.size = e.left.type.elem.size
+				ldRe.isFloat = true
+				l.fnCur.emit(ldRe)
+				reVal = l.emitConvert(reRaw, e.left.type.elem, e.type.elem)
+
+				imSrcAddr = emitBinOp(l, OpAdd, src, l.emitConst(uint64(e.left.type.elem.size), 8), 8, true)
+				imRaw = l.fnCur.newVreg()
+				ldIm = new Inst(OpLoadMem)
+				ldIm.dst = imRaw
+				ldIm.src1 = imSrcAddr
+				ldIm.size = e.left.type.elem.size
+				ldIm.isFloat = true
+				l.fnCur.emit(ldIm)
+				imVal = l.emitConvert(imRaw, e.left.type.elem, e.type.elem)
+			}
+			else
+			{
+				reVal = l.emitConvert(src, e.left.type, e.type.elem)
+				imVal = l.fnCur.newVreg()
+				z = new Inst(OpFConst)
+				z.dst = imVal
+				z.imm = 0
+				z.size = e.type.elem.size
+				z.isFloat = true
+				l.fnCur.emit(z)
+			}
+			stRe = new Inst(OpStoreMem)
+			stRe.src1 = dstAddr
+			stRe.src2 = reVal
+			stRe.size = e.type.elem.size
+			stRe.isFloat = true
+			l.fnCur.emit(stRe)
+			imDstAddr = emitBinOp(l, OpAdd, dstAddr, l.emitConst(uint64(e.type.elem.size), 8), 8, true)
+			stIm = new Inst(OpStoreMem)
+			stIm.src1 = imDstAddr
+			stIm.src2 = imVal
+			stIm.size = e.type.elem.size
+			stIm.isFloat = true
+			l.fnCur.emit(stIm)
+			ret dstAddr
+		}
 		ret l.emitConvert(src, e.left.type, e.type)
 	}
 	if e.kind == ast.ExprUnary
@@ -268,6 +346,62 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		}
 		if e.op == ast.UnaryNeg or e.op == ast.UnaryBitNot or e.op == ast.UnaryNot
 		{
+			if e.op == ast.UnaryNeg and e.type.isComplex
+			{
+				src = l.lowerExpr(e.left)
+				eSz = e.type.elem.size
+				reV = l.fnCur.newVreg()
+				ldRe = new Inst(OpLoadMem)
+				ldRe.dst = reV
+				ldRe.src1 = src
+				ldRe.size = eSz
+				ldRe.isFloat = true
+				l.fnCur.emit(ldRe)
+				nRe = l.fnCur.newVreg()
+				fneg1 = new Inst(OpFNeg)
+				fneg1.dst = nRe
+				fneg1.src1 = reV
+				fneg1.size = eSz
+				l.fnCur.emit(fneg1)
+
+				imSrcAddr = emitBinOp(l, OpAdd, src, l.emitConst(uint64(eSz), 8), 8, true)
+				imV = l.fnCur.newVreg()
+				ldIm = new Inst(OpLoadMem)
+				ldIm.dst = imV
+				ldIm.src1 = imSrcAddr
+				ldIm.size = eSz
+				ldIm.isFloat = true
+				l.fnCur.emit(ldIm)
+				nIm = l.fnCur.newVreg()
+				fneg2 = new Inst(OpFNeg)
+				fneg2.dst = nIm
+				fneg2.src1 = imV
+				fneg2.size = eSz
+				l.fnCur.emit(fneg2)
+
+				slot = len(l.fnCur.locals)
+				append(l.fnCur.locals, new LocalSlot(slot, "__ec_cmplx_" + slot.str(), e.type.size, true, false))
+				dstAddr = l.fnCur.newVreg()
+				al = new Inst(OpAddrLocal)
+				al.dst = dstAddr
+				al.localIndex = slot
+				al.size = 8
+				l.fnCur.emit(al)
+				st1 = new Inst(OpStoreMem)
+				st1.src1 = dstAddr
+				st1.src2 = nRe
+				st1.size = eSz
+				st1.isFloat = true
+				l.fnCur.emit(st1)
+				imDstAddr = emitBinOp(l, OpAdd, dstAddr, l.emitConst(uint64(eSz), 8), 8, true)
+				st2 = new Inst(OpStoreMem)
+				st2.src1 = imDstAddr
+				st2.src2 = nIm
+				st2.size = eSz
+				st2.isFloat = true
+				l.fnCur.emit(st2)
+				ret dstAddr
+			}
 			if e.op == ast.UnaryNeg and e.type.isFloat()
 			{
 				src = l.lowerExpr(e.left)
@@ -425,6 +559,52 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprAssign
 	{
+		if e.left.type.isComplex
+		{
+			dstAddr = l.lowerAddr(e.left)
+			elemT = e.left.type.elem
+			eSz = elemT.size
+			rr:int64 = 0
+			ri:int64 = 0
+			if e.op != 0
+			{
+				ar = l.fnCur.newVreg()
+				ld1 = new Inst(OpLoadMem)
+				ld1.dst = ar
+				ld1.src1 = dstAddr
+				ld1.size = eSz
+				ld1.isFloat = true
+				l.fnCur.emit(ld1)
+				imAddr = emitBinOp(l, OpAdd, dstAddr, l.emitConst(uint64(eSz), 8), 8, true)
+				ai = l.fnCur.newVreg()
+				ld2 = new Inst(OpLoadMem)
+				ld2.dst = ai
+				ld2.src1 = imAddr
+				ld2.size = eSz
+				ld2.isFloat = true
+				l.fnCur.emit(ld2)
+				br, bi = lowerComplexOperand(l, e.right, elemT)
+				rr, ri = emitComplexArith(l, e.op, ar, ai, br, bi, eSz)
+			}
+			else
+			{
+				rr, ri = lowerComplexOperand(l, e.right, elemT)
+			}
+			st1 = new Inst(OpStoreMem)
+			st1.src1 = dstAddr
+			st1.src2 = rr
+			st1.size = eSz
+			st1.isFloat = true
+			l.fnCur.emit(st1)
+			imDstAddr = emitBinOp(l, OpAdd, dstAddr, l.emitConst(uint64(eSz), 8), 8, true)
+			st2 = new Inst(OpStoreMem)
+			st2.src1 = imDstAddr
+			st2.src2 = ri
+			st2.size = eSz
+			st2.isFloat = true
+			l.fnCur.emit(st2)
+			ret dstAddr
+		}
 		if e.left.type.isStruct()
 		{
 			dstAddr = l.lowerAddr(e.left)
@@ -612,6 +792,75 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		if e.left != nil and e.left.kind == ast.ExprIdent
 		{
 			bn = e.left.name
+			if bn == "__builtin_va_end"
+			{
+				ret 0
+			}
+			if bn == "__builtin_va_copy"
+			{
+				if len(e.args) >= 2
+				{
+					dstAddr = l.lowerAddr(e.args[0])
+					srcVal = l.lowerExpr(e.args[1])
+					st = new Inst(OpStoreMem)
+					st.src1 = dstAddr
+					st.src2 = srcVal
+					st.size = 8
+					l.fnCur.emit(st)
+				}
+				ret 0
+			}
+			if bn == "__builtin_va_arg"
+			{
+				if len(e.args) >= 1 and e.type != nil
+				{
+					apAddr = l.lowerAddr(e.args[0])
+					curPtr = l.fnCur.newVreg()
+					ldPtr = new Inst(OpLoadMem)
+					ldPtr.dst = curPtr
+					ldPtr.src1 = apAddr
+					ldPtr.size = 8
+					ldPtr.isUnsigned = true
+					l.fnCur.emit(ldPtr)
+					step = ((e.type.size + 7) / 8) * 8
+					if step < 8
+					{
+						step = 8
+					}
+					stepV = l.fnCur.newVreg()
+					ci = new Inst(OpConst)
+					ci.dst = stepV
+					ci.imm = uint64(step)
+					ci.size = 8
+					l.fnCur.emit(ci)
+					nextPtr = l.fnCur.newVreg()
+					addI = new Inst(OpAdd)
+					addI.dst = nextPtr
+					addI.src1 = curPtr
+					addI.src2 = stepV
+					addI.size = 8
+					l.fnCur.emit(addI)
+					stPtr = new Inst(OpStoreMem)
+					stPtr.src1 = apAddr
+					stPtr.src2 = nextPtr
+					stPtr.size = 8
+					l.fnCur.emit(stPtr)
+					if e.type.isStruct()
+					{
+						ret curPtr
+					}
+					res = l.fnCur.newVreg()
+					ldVal = new Inst(OpLoadMem)
+					ldVal.dst = res
+					ldVal.src1 = curPtr
+					ldVal.size = e.type.size
+					ldVal.isUnsigned = e.type.isUnsigned
+					ldVal.isFloat = e.type.isFloat()
+					l.fnCur.emit(ldVal)
+					ret res
+				}
+				ret 0
+			}
 			if bn == "__builtin_va_start"
 			{
 				if len(e.args) >= 1
@@ -976,6 +1225,14 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprBinary
 	{
+		if e.type != nil and e.type.isComplex and (e.op == ast.BinAdd or e.op == ast.BinSub or e.op == ast.BinMul or e.op == ast.BinDiv)
+		{
+			ret lowerComplexBinOp(l, e)
+		}
+		if (e.op == ast.BinEq or e.op == ast.BinNe) and ((e.left.type != nil and e.left.type.isComplex) or (e.right.type != nil and e.right.type.isComplex))
+		{
+			ret lowerComplexCmp(l, e)
+		}
 		if e.op == ast.BinComma
 		{
 			l.lowerExpr(e.left)
@@ -1329,5 +1586,133 @@ fn mapBinaryOp(op:int64, isUnsigned:bool) int64
 		ret OpCmpUGe
 	}
 	ret OpCmpSGe
+}
+
+fn lowerComplexOperand(l:lowerer, expr:ast.Expr, elemT:ast.Type) int64, int64
+{
+	v = l.lowerExpr(expr)
+	if expr.type != nil and expr.type.isComplex
+	{
+		srcSz = expr.type.elem.size
+		reRaw = l.fnCur.newVreg()
+		ld1 = new Inst(OpLoadMem)
+		ld1.dst = reRaw
+		ld1.src1 = v
+		ld1.size = srcSz
+		ld1.isFloat = true
+		l.fnCur.emit(ld1)
+		reV = l.emitConvert(reRaw, expr.type.elem, elemT)
+
+		imAddr = emitBinOp(l, OpAdd, v, l.emitConst(uint64(srcSz), 8), 8, true)
+		imRaw = l.fnCur.newVreg()
+		ld2 = new Inst(OpLoadMem)
+		ld2.dst = imRaw
+		ld2.src1 = imAddr
+		ld2.size = srcSz
+		ld2.isFloat = true
+		l.fnCur.emit(ld2)
+		imV = l.emitConvert(imRaw, expr.type.elem, elemT)
+		ret reV, imV
+	}
+	reV = l.emitConvert(v, expr.type, elemT)
+	imV = l.fnCur.newVreg()
+	z = new Inst(OpFConst)
+	z.dst = imV
+	z.imm = 0
+	z.size = elemT.size
+	z.isFloat = true
+	l.fnCur.emit(z)
+	ret reV, imV
+}
+
+fn emitFBin(l:lowerer, op:int64, a:int64, b:int64, sz:int64) int64
+{
+	dst = l.fnCur.newVreg()
+	ins = new Inst(op)
+	ins.dst = dst
+	ins.src1 = a
+	ins.src2 = b
+	ins.size = sz
+	ins.isFloat = true
+	l.fnCur.emit(ins)
+	ret dst
+}
+
+fn emitComplexArith(l:lowerer, op:int64, ar:int64, ai:int64, br:int64, bi:int64, eSz:int64) int64, int64
+{
+	if op == ast.BinAdd
+	{
+		ret emitFBin(l, OpFAdd, ar, br, eSz), emitFBin(l, OpFAdd, ai, bi, eSz)
+	}
+	if op == ast.BinSub
+	{
+		ret emitFBin(l, OpFSub, ar, br, eSz), emitFBin(l, OpFSub, ai, bi, eSz)
+	}
+	if op == ast.BinMul
+	{
+		rr = emitFBin(l, OpFSub, emitFBin(l, OpFMul, ar, br, eSz), emitFBin(l, OpFMul, ai, bi, eSz), eSz)
+		ri = emitFBin(l, OpFAdd, emitFBin(l, OpFMul, ar, bi, eSz), emitFBin(l, OpFMul, ai, br, eSz), eSz)
+		ret rr, ri
+	}
+	den = emitFBin(l, OpFAdd, emitFBin(l, OpFMul, br, br, eSz), emitFBin(l, OpFMul, bi, bi, eSz), eSz)
+	numR = emitFBin(l, OpFAdd, emitFBin(l, OpFMul, ar, br, eSz), emitFBin(l, OpFMul, ai, bi, eSz), eSz)
+	numI = emitFBin(l, OpFSub, emitFBin(l, OpFMul, ai, br, eSz), emitFBin(l, OpFMul, ar, bi, eSz), eSz)
+	ret emitFBin(l, OpFDiv, numR, den, eSz), emitFBin(l, OpFDiv, numI, den, eSz)
+}
+
+fn lowerComplexCmp(l:lowerer, e:ast.Expr) int64
+{
+	lElem = e.left.type
+	if lElem.isComplex { lElem = lElem.elem }
+	rElem = e.right.type
+	if rElem.isComplex { rElem = rElem.elem }
+	elemT = ast.CommonArithType(lElem, rElem)
+	if !elemT.isFloat()
+	{
+		elemT = ast.DoubleType()
+	}
+	eSz = elemT.size
+	ar, ai = lowerComplexOperand(l, e.left, elemT)
+	br, bi = lowerComplexOperand(l, e.right, elemT)
+	if e.op == ast.BinEq
+	{
+		c1 = emitFBin(l, OpFCmpEq, ar, br, eSz)
+		c2 = emitFBin(l, OpFCmpEq, ai, bi, eSz)
+		ret emitBinOp(l, OpAnd, c1, c2, 4, false)
+	}
+	c1 = emitFBin(l, OpFCmpNe, ar, br, eSz)
+	c2 = emitFBin(l, OpFCmpNe, ai, bi, eSz)
+	ret emitBinOp(l, OpOr, c1, c2, 4, false)
+}
+
+fn lowerComplexBinOp(l:lowerer, e:ast.Expr) int64
+{
+	elemT = e.type.elem
+	eSz = elemT.size
+	ar, ai = lowerComplexOperand(l, e.left, elemT)
+	br, bi = lowerComplexOperand(l, e.right, elemT)
+	rr, ri = emitComplexArith(l, e.op, ar, ai, br, bi, eSz)
+	slot = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(slot, "__ec_cmplx_" + slot.str(), e.type.size, true, false))
+	dstAddr = l.fnCur.newVreg()
+	al = new Inst(OpAddrLocal)
+	al.dst = dstAddr
+	al.localIndex = slot
+	al.size = 8
+	l.fnCur.emit(al)
+	st1 = new Inst(OpStoreMem)
+	st1.src1 = dstAddr
+	st1.src2 = rr
+	st1.size = eSz
+	st1.isFloat = true
+	l.fnCur.emit(st1)
+	imDstAddr = emitBinOp(l, OpAdd, dstAddr, l.emitConst(uint64(eSz), 8), 8, true)
+	st2 = new Inst(OpStoreMem)
+	st2.src1 = imDstAddr
+	st2.src2 = ri
+	st2.size = eSz
+	st2.isFloat = true
+	l.fnCur.emit(st2)
+	ret dstAddr
 }
 

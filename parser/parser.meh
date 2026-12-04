@@ -21,12 +21,14 @@ class parser
 	lastExplicitAlign:int64
 	panicMode:bool
 	tu:ast.TranslationUnit
+	longDoubleSize:int64
 
 	fn init(tokens:[]lexer.Token, diags:diag.List)
 	{
 		self.tokens = tokens
 		self.pos = 0
 		self.diags = diags
+		self.longDoubleSize = 8
 		self.typedefs = new(map[string]ast.Type)
 		self.typedefs["__int128"] = new ast.Type(ast.TypeInt, 16, 16, false)
 		self.typedefs["__int128_t"] = new ast.Type(ast.TypeInt, 16, 16, false)
@@ -275,7 +277,7 @@ class parser
 	fn isTypeStart(tok:lexer.Token) bool
 	{
 		k = tok.kind
-		if k == lexer.TokVoid or k == lexer.TokChar or k == lexer.TokShort or k == lexer.TokIntKw or k == lexer.TokLong or k == lexer.TokSigned or k == lexer.TokUnsigned or k == lexer.TokFloat or k == lexer.TokDouble or k == lexer.TokConst or k == lexer.TokExtern or k == lexer.TokStatic or k == lexer.TokStruct or k == lexer.TokUnion or k == lexer.TokEnum or k == lexer.TokTypedef or k == lexer.TokBool or k == lexer.TokAuto or k == lexer.TokConstexpr or k == lexer.TokTypeof or k == lexer.TokAlignas or k == lexer.TokAtomic or k == lexer.TokThreadLocal or k == lexer.TokBitInt or k == lexer.TokVolatile
+		if k == lexer.TokVoid or k == lexer.TokChar or k == lexer.TokShort or k == lexer.TokIntKw or k == lexer.TokLong or k == lexer.TokSigned or k == lexer.TokUnsigned or k == lexer.TokFloat or k == lexer.TokDouble or k == lexer.TokConst or k == lexer.TokExtern or k == lexer.TokStatic or k == lexer.TokStruct or k == lexer.TokUnion or k == lexer.TokEnum or k == lexer.TokTypedef or k == lexer.TokBool or k == lexer.TokAuto or k == lexer.TokConstexpr or k == lexer.TokTypeof or k == lexer.TokAlignas or k == lexer.TokAtomic or k == lexer.TokThreadLocal or k == lexer.TokBitInt or k == lexer.TokVolatile or k == lexer.TokComplex
 		{
 			ret true
 		}
@@ -523,6 +525,39 @@ class parser
 
 	fn parseTopLevel(tu:ast.TranslationUnit)
 	{
+		if self.peek().kind == lexer.TokIdent and (self.peek().text == "asm" or self.peek().text == "__asm" or self.peek().text == "__asm__")
+		{
+			self.advance()
+			if self.eat(lexer.TokLParen)
+			{
+				asmText = ""
+				for self.peek().kind == lexer.TokString
+				{
+					asmText += str(self.peek().strVal)
+					self.advance()
+				}
+				if len(asmText) > 0
+				{
+					append(tu.topLevelAsms, asmText)
+				}
+				depth:int64 = 1
+				for depth > 0 and self.peek().kind != lexer.TokEOF
+				{
+					k = self.peek().kind
+					self.advance()
+					if k == lexer.TokLParen
+					{
+						depth += 1
+					}
+					else if k == lexer.TokRParen
+					{
+						depth -= 1
+					}
+				}
+			}
+			self.eat(lexer.TokSemi)
+			ret
+		}
 		self.skipAttributes()
 		if self.peek().kind == lexer.TokStaticAssert
 		{
@@ -643,6 +678,65 @@ class parser
 			fnDecl = self.finishFunctionDecl(declName, declType, isExtern, isStatic, sp)
 			fnDecl.isInline = isInline
 			append(tu.functions, fnDecl)
+			if !fnDecl.isDefinition and self.peek().kind == lexer.TokComma
+			{
+				ateSemi = false
+				for self.eat(lexer.TokComma)
+				{
+					ateSemi = false
+					nt, nn = self.parseDeclarator(baseType)
+					if nt.kind == ast.TypeFunc
+					{
+						nd = new ast.FunctionDecl(nn, nt.retType, sp)
+						nd.isExtern = isExtern
+						nd.isStatic = isStatic
+						nd.isInline = isInline
+						nd.isVariadic = nt.isVariadic
+						nd.isDefinition = false
+						for pi, pt = nt.params
+						{
+							pName = ""
+							if pi < len(nt.paramNames)
+							{
+								pName = nt.paramNames[pi]
+							}
+							append(nd.params, new ast.Param(pName, pt, sp))
+						}
+						self.skipAttributes()
+						append(tu.functions, nd)
+					}
+					else if self.peek().kind == lexer.TokLParen
+					{
+						nd = self.finishFunctionDecl(nn, nt, isExtern, isStatic, sp)
+						nd.isInline = isInline
+						append(tu.functions, nd)
+						if self.peek().kind != lexer.TokComma
+						{
+							ateSemi = true
+						}
+					}
+					else
+					{
+						ng = new ast.GlobalDecl(nn, nt, sp)
+						ng.isExtern = isExtern
+						ng.isStatic = isStatic
+						ng.isAuto = isAuto
+						ng.isConstexpr = isConstexpr
+						ng.isThreadLocal = isThreadLocal
+						ng.explicitAlign = explicitAlign
+						if self.eat(lexer.TokAssign)
+						{
+							ng.hasInit = true
+							ng.initExpr = self.parseInitExpr()
+						}
+						append(tu.globals, ng)
+					}
+				}
+				if !ateSemi
+				{
+					self.expect(lexer.TokSemi, "';'")
+				}
+			}
 			ret
 		}
 		// Global variable declaration(s)
@@ -782,6 +876,11 @@ class parser
 			fnDecl.isDefinition = false
 			ret fnDecl
 		}
+		if self.peek().kind == lexer.TokComma
+		{
+			fnDecl.isDefinition = false
+			ret fnDecl
+		}
 		if self.panicMode
 		{
 			fnDecl.isDefinition = false
@@ -856,5 +955,12 @@ fn replacePlaceholderType(t:ast.Type, ph:ast.Type, repl:ast.Type) ast.Type
 fn Parse(file:string, tokens:[]lexer.Token, diags:diag.List) ast.TranslationUnit
 {
 	p = new parser(tokens, diags)
+	ret p.parseTranslationUnit(file)
+}
+
+fn ParseWithLongDoubleSize(file:string, tokens:[]lexer.Token, diags:diag.List, ldSize:int64) ast.TranslationUnit
+{
+	p = new parser(tokens, diags)
+	p.longDoubleSize = ldSize
 	ret p.parseTranslationUnit(file)
 }

@@ -116,6 +116,10 @@ fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 	{
 		append(po.frameworkDirs, d)
 	}
+	if opts.noStdInc
+	{
+		ret po
+	}
 	if tgt.os == target.OSDarwin
 	{
 		sdk, e = backend.ResolveMacOSSDK(opts.sysroot)
@@ -187,7 +191,12 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 		diags.printAll()
 		ret nil, error("compilation failed")
 	}
-	tu = parser.Parse(path, tokens, diags)
+	ldSize:int64 = 8
+	if tgt.os == target.OSLinux
+	{
+		ldSize = 16
+	}
+	tu = parser.ParseWithLongDoubleSize(path, tokens, diags, ldSize)
 	if diags.hasErrors()
 	{
 		diags.printAll()
@@ -234,6 +243,38 @@ fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj
 
 fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, error
 {
+	if strings.HasSuffix(path, ".s") or strings.HasSuffix(path, ".S")
+	{
+		asmText = ""
+		if strings.HasSuffix(path, ".S")
+		{
+			diags = new diag.List
+			pre, pe = preprocessFile(path, opts, tgt, diags)
+			if pe != nil
+			{
+				ret nil, pe
+			}
+			asmText = pre
+		}
+		else
+		{
+			raw, re = os.Readfile(path)
+			if re != nil
+			{
+				ret nil, error("ec: cannot read '" + path + "': " + re.str())
+			}
+			asmText = raw
+		}
+		if tgt.objectFormat == target.FormatELF
+		{
+			ret backend.AssembleELFAssembly(path, asmText, tgt.triple, opts.assembler, opts.verbose)
+		}
+		if tgt.os == target.OSDarwin
+		{
+			ret backend.AssembleDarwinObject(path, asmText, opts.assembler, opts.verbose)
+		}
+		ret nil, error("ec: raw assembly input not supported for target '" + tgt.triple + "'")
+	}
 	if opts.verbose
 	{
 		eprintln("ec: compile: " + path + " (" + tgt.triple + ")")
