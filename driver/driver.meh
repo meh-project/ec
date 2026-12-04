@@ -66,6 +66,38 @@ fn replaceExt(path:string, newExt:string) string
 	ret base + newExt
 }
 
+fn findBundledIncludeDir(exePath:string) string
+{
+	envDir, hasEnv = os.Getenv("EC_INCLUDE")
+	if hasEnv and len(envDir) > 0 and os.Isdir(envDir)
+	{
+		ret envDir
+	}
+	if len(exePath) > 0
+	{
+		exeDir, _ = os.SplitPath(exePath)
+		if len(exeDir) == 0
+		{
+			exeDir = "."
+		}
+		cand1 = os.PathJoin(exeDir, "include")
+		if os.Isdir(cand1)
+		{
+			ret cand1
+		}
+		cand2 = os.PathJoin(exeDir, "../share/ec/include")
+		if os.Isdir(cand2)
+		{
+			ret cand2
+		}
+	}
+	if os.Isdir("include")
+	{
+		ret "include"
+	}
+	ret ""
+}
+
 fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 {
 	po = new preproc.Options
@@ -89,6 +121,26 @@ fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 				append(po.systemDirs, incDir)
 			}
 		}
+	}
+	else if (tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD) and len(opts.sysroot) > 0
+	{
+		incDir = os.PathJoin(opts.sysroot, "usr/include")
+		if os.Isdir(incDir)
+		{
+			append(po.systemDirs, incDir)
+		}
+	}
+	else if (tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD) and os.Isdir("/usr/include")
+	{
+		append(po.systemDirs, "/usr/include")
+	}
+	// Bundled freestanding headers come after OS libc headers so glibc/musl/BSD/Darwin
+	// headers take precedence without clashing, while Ennui and any headers omitted
+	// by the OS SDK (e.g. stdarg.h, stddef.h, stdbool.h, float.h) fall back here.
+	bundled = findBundledIncludeDir(opts.exePath)
+	if len(bundled) > 0
+	{
+		append(po.systemDirs, bundled)
 	}
 	ret po
 }
@@ -243,6 +295,10 @@ fn Run(args:[]string) error
 	if e != nil
 	{
 		ret e
+	}
+	if len(args) > 0
+	{
+		opts.exePath = args[0]
 	}
 	if opts.showHelp
 	{

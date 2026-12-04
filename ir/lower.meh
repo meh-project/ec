@@ -884,6 +884,10 @@ class lowerer
 		{
 			if e.op == ast.UnaryAddr
 			{
+				if e.left != nil and e.left.kind == ast.ExprIdent and e.left.isFuncRef
+				{
+					ret self.lowerExpr(e.left)
+				}
 				ret self.lowerAddr(e.left)
 			}
 			if e.op == ast.UnaryDeref
@@ -1768,11 +1772,53 @@ fn Lower(tu:ast.TranslationUnit) Module
 		append(mod.globals, gv)
 	}
 	l = new lowerer(mod)
+	inlineDefs = new(map[string]ast.FunctionDecl)
 	for fnDecl = tu.functions
 	{
-		if fnDecl.isDefinition
+		if !fnDecl.isDefinition
 		{
-			l.lowerFunction(fnDecl)
+			continue
+		}
+		if fnDecl.isInline
+		{
+			inlineDefs[fnDecl.name] = fnDecl
+			continue
+		}
+		l.lowerFunction(fnDecl)
+	}
+	// Emit any inline functions that were actually referenced.
+	emittedInline = new(map[string]bool)
+	for
+	{
+		added = false
+		for f = mod.functions
+		{
+			for inst = f.insts
+			{
+				refName = ""
+				if inst.op == OpCall
+				{
+					refName = inst.callee
+				}
+				else if inst.op == OpAddrGlobal
+				{
+					refName = inst.globalName
+				}
+				if len(refName) > 0 and !emittedInline[refName]
+				{
+					inl, ok = inlineDefs[refName]
+					if ok
+					{
+						emittedInline[refName] = true
+						l.lowerFunction(inl)
+						added = true
+					}
+				}
+			}
+		}
+		if !added
+		{
+			break
 		}
 	}
 	seenExtern = new(map[string]bool)

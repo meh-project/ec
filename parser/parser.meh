@@ -15,6 +15,7 @@ class parser
 	lastIsAuto:bool
 	lastIsConstexpr:bool
 	lastIsThreadLocal:bool
+	lastIsInline:bool
 	lastExplicitAlign:int64
 
 	fn init(tokens:[]lexer.Token, diags:diag.List)
@@ -23,6 +24,10 @@ class parser
 		self.pos = 0
 		self.diags = diags
 		self.typedefs = new(map[string]ast.Type)
+		self.typedefs["__int128"] = new ast.Type(ast.TypeInt, 16, 16, false)
+		self.typedefs["__int128_t"] = new ast.Type(ast.TypeInt, 16, 16, false)
+		self.typedefs["__uint128_t"] = new ast.Type(ast.TypeInt, 16, 16, true)
+		self.typedefs["__builtin_va_list"] = ast.PtrType(ast.CharType(false))
 		self.tags = new(map[string]ast.Type)
 		self.enumConsts = new(map[string]int64)
 		self.anonCount = 0
@@ -80,24 +85,66 @@ class parser
 
 	fn skipAttributes()
 	{
-		for self.peek().kind == lexer.TokLBracket and self.peekAt(1).kind == lexer.TokLBracket
+		for
 		{
-			self.advance()
-			self.advance()
-			depth:int64 = 2
-			for depth > 0 and self.peek().kind != lexer.TokEOF
+			if self.peek().kind == lexer.TokLBracket and self.peekAt(1).kind == lexer.TokLBracket
 			{
-				k = self.peek().kind
-				if k == lexer.TokLBracket
-				{
-					depth += 1
-				}
-				else if k == lexer.TokRBracket
-				{
-					depth -= 1
-				}
 				self.advance()
+				self.advance()
+				depth:int64 = 2
+				for depth > 0 and self.peek().kind != lexer.TokEOF
+				{
+					k = self.peek().kind
+					if k == lexer.TokLBracket
+					{
+						depth += 1
+					}
+					else if k == lexer.TokRBracket
+					{
+						depth -= 1
+					}
+					self.advance()
+				}
+				continue
 			}
+			if self.peek().kind == lexer.TokIdent
+			{
+				txt = self.peek().text
+				if txt == "__inline" or txt == "__inline__"
+				{
+					self.lastIsInline = true
+					self.advance()
+					continue
+				}
+				if txt == "__extension__" or txt == "__restrict" or txt == "__restrict__" or txt == "__signed" or txt == "__signed__"
+				{
+					self.advance()
+					continue
+				}
+				if txt == "__asm" or txt == "__asm__" or txt == "asm" or txt == "__attribute__" or txt == "__attribute"
+				{
+					self.advance()
+					if self.peek().kind == lexer.TokLParen
+					{
+						self.advance()
+						depth:int64 = 1
+						for depth > 0 and self.peek().kind != lexer.TokEOF
+						{
+							if self.peek().kind == lexer.TokLParen
+							{
+								depth += 1
+							}
+							else if self.peek().kind == lexer.TokRParen
+							{
+								depth -= 1
+							}
+							self.advance()
+						}
+					}
+					continue
+				}
+			}
+			break
 		}
 	}
 
@@ -154,6 +201,19 @@ class parser
 			}
 			self.diags.addError(e.span, "expected integer constant expression")
 			ret 0
+		}
+		if e.kind == ast.ExprTernary
+		{
+			cv = self.evalConstIntExpr(e.cond)
+			if cv != 0
+			{
+				ret self.evalConstIntExpr(e.left)
+			}
+			ret self.evalConstIntExpr(e.right)
+		}
+		if e.kind == ast.ExprCast
+		{
+			ret self.evalConstIntExpr(e.left)
 		}
 		if e.kind == ast.ExprUnary
 		{
@@ -228,6 +288,14 @@ class parser
 			{
 				ret l ^ r
 			}
+			if e.op == ast.BinEq { if l == r { ret 1 } ret 0 }
+			if e.op == ast.BinNe { if l != r { ret 1 } ret 0 }
+			if e.op == ast.BinLt { if l < r { ret 1 } ret 0 }
+			if e.op == ast.BinLe { if l <= r { ret 1 } ret 0 }
+			if e.op == ast.BinGt { if l > r { ret 1 } ret 0 }
+			if e.op == ast.BinGe { if l >= r { ret 1 } ret 0 }
+			if e.op == ast.BinLogAnd { if l != 0 and r != 0 { ret 1 } ret 0 }
+			if e.op == ast.BinLogOr { if l != 0 or r != 0 { ret 1 } ret 0 }
 		}
 		self.diags.addError(e.span, "expected integer constant expression")
 		ret 0
@@ -278,6 +346,10 @@ class parser
 			for
 			{
 				fType, fName = self.parseDeclarator(fBase)
+				if self.eat(lexer.TokColon)
+				{
+					self.evalConstIntExpr(self.parseTernary())
+				}
 				append(t.fields, new ast.Field(fName, fType))
 				if !self.eat(lexer.TokComma)
 				{
@@ -352,6 +424,7 @@ class parser
 		self.lastIsAuto = false
 		self.lastIsConstexpr = false
 		self.lastIsThreadLocal = false
+		self.lastIsInline = false
 		self.lastExplicitAlign = 0
 
 		for
@@ -385,6 +458,11 @@ class parser
 			}
 			else if k == lexer.TokVolatile
 			{
+				if tok.text == "inline"
+				{
+					self.lastIsInline = true
+					isStatic = true
+				}
 				anySpec = true
 				self.advance()
 			}
@@ -614,6 +692,10 @@ class parser
 				t.isAtomic = true
 			}
 		}
+		if self.lastIsInline
+		{
+			isStatic = true
+		}
 		ret t, isExtern, isStatic, isTypedef
 	}
 
@@ -728,6 +810,15 @@ class parser
 			{
 				name = self.advance().text
 			}
+			// Function returning a function pointer, e.g. void (*signal(int, void (*)(int)))(int);
+			hasInnerFn = false
+			innerParams = new([]ast.Type)
+			innerVar = false
+			if self.peek().kind == lexer.TokLParen
+			{
+				hasInnerFn = true
+				innerParams, innerVar = self.parseParamTypes()
+			}
 			arrDims = new([]int64)
 			for self.eat(lexer.TokLBracket)
 			{
@@ -753,6 +844,10 @@ class parser
 			for i = len(arrDims) - 1; i >= 0; i -= 1
 			{
 				res = ast.ArrayType(res, arrDims[i])
+			}
+			if hasInnerFn
+			{
+				res = ast.FuncType(res, innerParams, innerVar)
 			}
 			ret res, name
 		}
@@ -803,6 +898,7 @@ class parser
 		isAuto = self.lastIsAuto
 		isConstexpr = self.lastIsConstexpr
 		isThreadLocal = self.lastIsThreadLocal
+		isInline = self.lastIsInline
 		explicitAlign = self.lastExplicitAlign
 		if self.eat(lexer.TokSemi)
 		{
@@ -830,9 +926,26 @@ class parser
 			self.expect(lexer.TokSemi, "';'")
 			ret
 		}
+		if declType.kind == ast.TypeFunc
+		{
+			// Prototype of a function returning a function pointer (e.g. signal)
+			fnDecl = new ast.FunctionDecl(declName, declType.retType, sp)
+			fnDecl.isExtern = isExtern
+			fnDecl.isStatic = isStatic
+			fnDecl.isVariadic = declType.isVariadic
+			for pt = declType.params
+			{
+				append(fnDecl.params, new ast.Param("", pt, sp))
+			}
+			self.skipAttributes()
+			self.expect(lexer.TokSemi, "';'")
+			append(tu.functions, fnDecl)
+			ret
+		}
 		if self.peek().kind == lexer.TokLParen and !(declType.isPtr() and declType.elem != nil and declType.elem.kind == ast.TypeFunc)
 		{
 			fnDecl = self.finishFunctionDecl(declName, declType, isExtern, isStatic, sp)
+			fnDecl.isInline = isInline
 			append(tu.functions, fnDecl)
 			ret
 		}
@@ -913,6 +1026,7 @@ class parser
 				self.expect(lexer.TokRParen, "')'")
 			}
 		}
+		self.skipAttributes()
 		if self.eat(lexer.TokSemi)
 		{
 			fnDecl.isDefinition = false
