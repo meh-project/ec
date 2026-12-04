@@ -559,23 +559,53 @@ fn encodeLE(val:uint64, size:int64) []byte
 fn Lower(tu:ast.TranslationUnit) Module
 {
 	mod = new Module(tu.file)
+	for asmStr = tu.topLevelAsms
+	{
+		append(mod.topLevelAsms, asmStr)
+	}
 	defined = new(map[string]bool)
+	weakSyms = new(map[string]bool)
+	seenAlias = new(map[string]bool)
 	for fnDecl = tu.functions
 	{
+		if fnDecl.isWeak
+		{
+			weakSyms[fnDecl.name] = true
+		}
+		if len(fnDecl.aliasTarget) > 0 and !seenAlias[fnDecl.name]
+		{
+			seenAlias[fnDecl.name] = true
+			defined[fnDecl.name] = true
+			append(mod.aliases, new SymbolAlias(fnDecl.name, fnDecl.aliasTarget, fnDecl.isWeak, fnDecl.isStatic))
+		}
 		if fnDecl.isDefinition
 		{
 			defined[fnDecl.name] = true
 		}
 	}
+	for g = tu.globals
+	{
+		if g.isWeak
+		{
+			weakSyms[g.name] = true
+		}
+		if len(g.aliasTarget) > 0 and !seenAlias[g.name]
+		{
+			seenAlias[g.name] = true
+			defined[g.name] = true
+			append(mod.aliases, new SymbolAlias(g.name, g.aliasTarget, g.isWeak, g.isStatic))
+		}
+	}
 	globalIdx = new(map[string]int64)
 	for g = tu.globals
 	{
-		if g.isExtern and !g.hasInit
+		if (g.isExtern and !g.hasInit) or len(g.aliasTarget) > 0
 		{
 			continue
 		}
 		defined[g.name] = true
 		gv = new GlobalVar(g.name, g.type.size, g.type.align, g.isStatic)
+		gv.isWeak = weakSyms[g.name]
 		if g.hasInit
 		{
 			gv.hasInit = true
@@ -746,6 +776,20 @@ fn Lower(tu:ast.TranslationUnit) Module
 				}
 			}
 		}
+		for al = mod.aliases
+		{
+			if len(al.target) > 0 and !emittedInline[al.target]
+			{
+				inl, ok = inlineDefs[al.target]
+				if ok
+				{
+					emittedInline[al.target] = true
+					inl.isStatic = true
+					l.lowerFunction(inl)
+					added = true
+				}
+			}
+		}
 		if !added
 		{
 			break
@@ -753,6 +797,10 @@ fn Lower(tu:ast.TranslationUnit) Module
 	}
 	for f = mod.functions
 	{
+		if weakSyms[f.name]
+		{
+			f.isWeak = true
+		}
 		for inst = f.insts
 		{
 			if inst.op == OpLabel and len(inst.globalName) > 0
@@ -791,6 +839,13 @@ fn Lower(tu:ast.TranslationUnit) Module
 				seenExtern[r.symName] = true
 				append(mod.externs, r.symName)
 			}
+		}
+	}
+	for ext = mod.externs
+	{
+		if weakSyms[ext]
+		{
+			mod.weakExterns[ext] = true
 		}
 	}
 	ret mod

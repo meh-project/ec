@@ -41,6 +41,7 @@ class emitter
 	dataSec:amd64obj.ELFOutputSection
 	bssSec:amd64obj.ELFOutputSection
 	prog:amd64obj.ELFProgram
+	aliasesByTarget:map[string][]ir.SymbolAlias
 
 	// Per-function frame state (RBP-relative negative offsets)
 	frameSize:int64
@@ -83,6 +84,7 @@ class emitter
 
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
+		self.aliasesByTarget = new(map[string][]ir.SymbolAlias)
 	}
 
 	fn emitInst(ins:amd64.Instruction)
@@ -307,6 +309,14 @@ class emitter
 				}
 				append(self.dataSec.items, amd64obj.Align(alignExp))
 				append(self.dataSec.items, amd64obj.Label(mangled))
+				als, hasAl = self.aliasesByTarget[g.name]
+				if hasAl
+				{
+					for al = als
+					{
+						append(self.dataSec.items, amd64obj.Label(self.tgt.mangle(al.name)))
+					}
+				}
 				if len(g.relocs) == 0
 				{
 					append(self.dataSec.items, amd64obj.Data(g.initData))
@@ -346,6 +356,14 @@ class emitter
 				}
 				append(self.bssSec.items, amd64obj.Align(alignExp))
 				append(self.bssSec.items, amd64obj.Label(mangled))
+				als, hasAl = self.aliasesByTarget[g.name]
+				if hasAl
+				{
+					for al = als
+					{
+						append(self.bssSec.items, amd64obj.Label(self.tgt.mangle(al.name)))
+					}
+				}
 				sz = g.size
 				if sz < 1
 				{
@@ -384,6 +402,14 @@ class emitter
 		self.frameSize = ((cursor + 15) / 16) * 16
 
 		self.emitLabel(mangled)
+		als, hasAl = self.aliasesByTarget[f.name]
+		if hasAl
+		{
+			for al = als
+			{
+				self.emitLabel(self.tgt.mangle(al.name))
+			}
+		}
 
 		// Standard SysV prologue: push rbp; mov rbp, rsp; sub rsp, frameSize
 		pushRbp = new amd64.Instruction
@@ -544,10 +570,51 @@ fn widthBits(size:int64) int64
 	ret 64
 }
 
+fn resolveAliasRoot(mod:ir.Module, targetName:string) string
+{
+	cur = targetName
+	for hops = 0; hops < 8; hops += 1
+	{
+		found = false
+		for al = mod.aliases
+		{
+			if al.name == cur and len(al.target) > 0 and al.target != cur
+			{
+				cur = al.target
+				found = true
+				break
+			}
+		}
+		if !found
+		{
+			break
+		}
+	}
+	ret cur
+}
+
+fn buildAliasMap(mod:ir.Module) map[string][]ir.SymbolAlias
+{
+	m = new(map[string][]ir.SymbolAlias)
+	for al = mod.aliases
+	{
+		root = resolveAliasRoot(mod, al.target)
+		list, ok = m[root]
+		if !ok
+		{
+			list = new([]ir.SymbolAlias)
+		}
+		append(list, al)
+		m[root] = list
+	}
+	ret m
+}
+
 // EmitELF lowers an IR Module into an amd64obj.ELFProgram for Linux or FreeBSD x86-64.
 fn EmitELF(mod:ir.Module, tgt:target.Target) amd64obj.ELFProgram
 {
 	em = new emitter(tgt)
+	em.aliasesByTarget = buildAliasMap(mod)
 	em.emitStrings(mod)
 	em.emitGlobals(mod)
 	for i, f = mod.functions
@@ -580,14 +647,20 @@ fn EmitELF(mod:ir.Module, tgt:target.Target) amd64obj.ELFProgram
 		sym.type = elfobj.ObjectType
 		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, true))
 	}
+	definedGlobals = new(map[string]bool)
 	for g = mod.globals
 	{
+		definedGlobals[g.name] = true
 		mangled = tgt.mangle(g.name)
 		seenSym[mangled] = true
 		sym = new elfobj.Symbol
 		sym.name = mangled
 		sym.type = elfobj.ObjectType
-		if g.isStatic
+		if g.isWeak
+		{
+			sym.binding = elfobj.Weak
+		}
+		else if g.isStatic
 		{
 			sym.binding = elfobj.Local
 		}
@@ -597,14 +670,59 @@ fn EmitELF(mod:ir.Module, tgt:target.Target) amd64obj.ELFProgram
 		}
 		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, true))
 	}
+	definedFuncs = new(map[string]bool)
 	for f = mod.functions
 	{
+		definedFuncs[f.name] = true
 		mangled = tgt.mangle(f.name)
 		seenSym[mangled] = true
 		sym = new elfobj.Symbol
 		sym.name = mangled
 		sym.type = elfobj.Function
-		if f.isStatic
+		if f.isWeak
+		{
+			sym.binding = elfobj.Weak
+		}
+		else if f.isStatic
+		{
+			sym.binding = elfobj.Local
+		}
+		else
+		{
+			sym.binding = elfobj.Global
+		}
+		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, true))
+	}
+	for al = mod.aliases
+	{
+		root = resolveAliasRoot(mod, al.target)
+		isFn = definedFuncs[root]
+		isGlb = definedGlobals[root]
+		if !isFn and !isGlb
+		{
+			continue
+		}
+		mangled = tgt.mangle(al.name)
+		if seenSym[mangled]
+		{
+			continue
+		}
+		seenSym[mangled] = true
+		sym = new elfobj.Symbol
+		sym.name = mangled
+		if isFn
+		{
+			sym.type = elfobj.Function
+		}
+		else
+		{
+			sym.type = elfobj.ObjectType
+		}
+		if al.isWeak
+		{
+			sym.binding = elfobj.Weak
+		}
+		else if al.isStatic
 		{
 			sym.binding = elfobj.Local
 		}
@@ -624,7 +742,14 @@ fn EmitELF(mod:ir.Module, tgt:target.Target) amd64obj.ELFProgram
 		seenSym[mangled] = true
 		sym = new elfobj.Symbol
 		sym.name = mangled
-		sym.binding = elfobj.Global
+		if mod.weakExterns[ext]
+		{
+			sym.binding = elfobj.Weak
+		}
+		else
+		{
+			sym.binding = elfobj.Global
+		}
 		sym.section = elfobj.Undefined
 		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, false))
 	}
