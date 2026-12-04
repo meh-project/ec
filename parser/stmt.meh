@@ -1,6 +1,7 @@
 @mod parser
 @inc ast
 @inc lexer
+@inc strings
 
 fn evalOffsetofExpr(p:parser, e:ast.Expr) int64, ast.Type, bool
 {
@@ -224,6 +225,98 @@ fn parseStmtImpl(p:parser) ast.Stmt
 		}
 		if p.eat(lexer.TokLParen)
 		{
+			// Collect the template string(s) to detect cpuid inline assembly.
+			tpl = ""
+			for p.peek().kind == lexer.TokString
+			{
+				tpl = tpl + p.peek().text
+				p.advance()
+			}
+			if strings.Contains(tpl, "cpuid") and p.eat(lexer.TokColon)
+			{
+				outs = new([]ast.Expr)
+				for p.peek().kind != lexer.TokColon and p.peek().kind != lexer.TokRParen and p.peek().kind != lexer.TokEOF
+				{
+					if p.peek().kind == lexer.TokString
+					{
+						p.advance()
+					}
+					if p.eat(lexer.TokLParen)
+					{
+						append(outs, p.parseExpr())
+						p.eat(lexer.TokRParen)
+					}
+					if !p.eat(lexer.TokComma)
+					{
+						break
+					}
+				}
+				ins = new([]ast.Expr)
+				if p.eat(lexer.TokColon)
+				{
+					for p.peek().kind != lexer.TokColon and p.peek().kind != lexer.TokRParen and p.peek().kind != lexer.TokEOF
+					{
+						if p.peek().kind == lexer.TokString
+						{
+							p.advance()
+						}
+						if p.eat(lexer.TokLParen)
+						{
+							append(ins, p.parseExpr())
+							p.eat(lexer.TokRParen)
+						}
+						if !p.eat(lexer.TokComma)
+						{
+							break
+						}
+					}
+				}
+				// Skip any remaining clobbers up to closing ')'.
+				depth:int64 = 1
+				for depth > 0 and p.peek().kind != lexer.TokEOF
+				{
+					k = p.peek().kind
+					if k == lexer.TokLParen
+					{
+						depth += 1
+					}
+					else if k == lexer.TokRParen
+					{
+						depth -= 1
+					}
+					p.advance()
+				}
+				p.eat(lexer.TokSemi)
+				if len(outs) >= 4 and len(ins) >= 1
+				{
+					call = new ast.Expr(ast.ExprCall, tok.span)
+					fnId = new ast.Expr(ast.ExprIdent, tok.span)
+					fnId.name = "__ec_x86_cpuid"
+					call.left = fnId
+					for oi = 0; oi < 4; oi += 1
+					{
+						addrE = new ast.Expr(ast.ExprUnary, tok.span)
+						addrE.op = ast.UnaryAddr
+						addrE.left = outs[oi]
+						append(call.args, addrE)
+					}
+					append(call.args, ins[0])
+					if len(ins) >= 2
+					{
+						append(call.args, ins[1])
+					}
+					else
+					{
+						z = new ast.Expr(ast.ExprIntLit, tok.span)
+						z.intVal = 0
+						append(call.args, z)
+					}
+					es = new ast.Stmt(ast.StmtExpr, tok.span)
+					es.expr = call
+					ret es
+				}
+				ret new ast.Stmt(ast.StmtBlock, tok.span)
+			}
 			depth:int64 = 1
 			for depth > 0 and p.peek().kind != lexer.TokEOF
 			{
