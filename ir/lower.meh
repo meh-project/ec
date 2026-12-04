@@ -326,6 +326,17 @@ class lowerer
 				self.fnCur.emit(inst)
 				ret v
 			}
+			if e.type != nil and e.type.isArray() and e.type.arrayLen < 0
+			{
+				v = self.fnCur.newVreg()
+				inst = new Inst(OpLoadLocal)
+				inst.dst = v
+				inst.localIndex = e.localIndex
+				inst.size = 8
+				inst.isUnsigned = true
+				self.fnCur.emit(inst)
+				ret v
+			}
 			v = self.fnCur.newVreg()
 			inst = new Inst(OpAddrLocal)
 			inst.dst = v
@@ -375,6 +386,10 @@ class lowerer
 		{
 			ret self.lowerExpr(e)
 		}
+		if e.kind == ast.ExprCompoundLit
+		{
+			ret self.lowerCompoundLitAddr(e)
+		}
 		if e.kind == ast.ExprBinary and e.op == ast.BinComma
 		{
 			self.lowerExpr(e.left)
@@ -383,8 +398,69 @@ class lowerer
 		ret self.emitConst(0, 8)
 	}
 
+	fn lowerCompoundLitAddr(e:ast.Expr) int64
+	{
+		sz = e.type.size
+		if sz < 1
+		{
+			sz = 1
+		}
+		slot = len(self.fnCur.locals)
+		append(self.fnCur.locals, new LocalSlot(slot, "__clit_" + slot.str(), sz, e.type.isUnsigned, e.type.isFloat()))
+		addr = self.fnCur.newVreg()
+		al = new Inst(OpAddrLocal)
+		al.dst = addr
+		al.localIndex = slot
+		al.size = 8
+		self.fnCur.emit(al)
+		if e.type.isArray() or e.type.isStruct()
+		{
+			self.emitZeroMem(addr, sz)
+		}
+		if e.left != nil
+		{
+			self.emitLocalInit(addr, e.type, e.left)
+		}
+		ret addr
+	}
+
 	fn emitStore(target:ast.Expr, val:int64)
 	{
+		if target.kind == ast.ExprMember and target.fieldBitWidth > 0
+		{
+			addr = self.lowerAddr(target)
+			opSz = target.type.size
+			if opSz < 4
+			{
+				opSz = 4
+			}
+			ld = new Inst(OpLoadMem)
+			ld.dst = self.fnCur.newVreg()
+			ld.src1 = addr
+			ld.size = target.type.size
+			ld.isUnsigned = true
+			self.fnCur.emit(ld)
+			mask:uint64 = uint64(0) - 1
+			if target.fieldBitWidth < 64
+			{
+				mask = (uint64(1) << uint64(target.fieldBitWidth)) - 1
+			}
+			shiftedMask = mask << uint64(target.fieldBitOffset)
+			clearMask = ~shiftedMask
+			cleared = emitBinOp(self, OpAnd, ld.dst, self.emitConst(clearMask, opSz), opSz, true)
+			maskedVal = emitBinOp(self, OpAnd, val, self.emitConst(mask, opSz), opSz, true)
+			if target.fieldBitOffset > 0
+			{
+				maskedVal = emitBinOp(self, OpShl, maskedVal, self.emitConst(uint64(target.fieldBitOffset), opSz), opSz, true)
+			}
+			merged = emitBinOp(self, OpOr, cleared, maskedVal, opSz, true)
+			st = new Inst(OpStoreMem)
+			st.src1 = addr
+			st.src2 = merged
+			st.size = target.type.size
+			self.fnCur.emit(st)
+			ret
+		}
 		if target.kind == ast.ExprIdent and !target.isGlobalRef
 		{
 			inst = new Inst(OpStoreLocal)
@@ -522,6 +598,32 @@ fn Lower(tu:ast.TranslationUnit) Module
 						append(gv.relocs, gr)
 					}
 				}
+				// Sort relocations by offset ascending (stable so later designated overrides win)
+				// and deduplicate identical offsets keeping the last entry.
+				if len(gv.relocs) > 1
+				{
+					for ri = 1; ri < len(gv.relocs); ri += 1
+					{
+						cur = gv.relocs[ri]
+						rj = ri - 1
+						for rj >= 0 and gv.relocs[rj].offset > cur.offset
+						{
+							gv.relocs[rj + 1] = gv.relocs[rj]
+							rj -= 1
+						}
+						gv.relocs[rj + 1] = cur
+					}
+					dedup = new([]GlobalReloc)
+					for ri = 0; ri < len(gv.relocs); ri += 1
+					{
+						if ri + 1 < len(gv.relocs) and gv.relocs[ri + 1].offset == gv.relocs[ri].offset
+						{
+							continue
+						}
+						append(dedup, gv.relocs[ri])
+					}
+					gv.relocs = dedup
+				}
 			}
 			else if g.type.isArray() and len(g.initListVals) > 0
 			{
@@ -568,6 +670,16 @@ fn Lower(tu:ast.TranslationUnit) Module
 		}
 	}
 	l = new lowerer(mod)
+	// Per C99 6.7.4p6, a non-static inline definition provides an external definition
+	// if any file-scope declaration of the same function in this TU omits 'inline' or specifies 'extern'.
+	hasExternDecl = new(map[string]bool)
+	for fnDecl = tu.functions
+	{
+		if !fnDecl.isStatic and (!fnDecl.isInline or fnDecl.isExtern)
+		{
+			hasExternDecl[fnDecl.name] = true
+		}
+	}
 	inlineDefs = new(map[string]ast.FunctionDecl)
 	for fnDecl = tu.functions
 	{
@@ -575,7 +687,7 @@ fn Lower(tu:ast.TranslationUnit) Module
 		{
 			continue
 		}
-		if fnDecl.isInline
+		if fnDecl.isInline and (fnDecl.isStatic or !hasExternDecl[fnDecl.name])
 		{
 			inlineDefs[fnDecl.name] = fnDecl
 			continue
@@ -606,6 +718,7 @@ fn Lower(tu:ast.TranslationUnit) Module
 					if ok
 					{
 						emittedInline[refName] = true
+						inl.isStatic = true
 						l.lowerFunction(inl)
 						added = true
 					}
@@ -622,6 +735,7 @@ fn Lower(tu:ast.TranslationUnit) Module
 					if ok
 					{
 						emittedInline[r.symName] = true
+						inl.isStatic = true
 						l.lowerFunction(inl)
 						added = true
 					}

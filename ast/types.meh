@@ -17,12 +17,16 @@ class Field
 	name:string
 	type:Type
 	offset:int64
+	bitWidth:int64
+	bitOffset:int64
 
 	fn init(name:string, type:Type)
 	{
 		self.name = name
 		self.type = type
 		self.offset = 0
+		self.bitWidth = 0
+		self.bitOffset = 0
 	}
 }
 
@@ -36,6 +40,8 @@ class Type
 	isConst:bool
 	isAtomic:bool
 	isUnion:bool
+	isPacked:bool
+	packAlign:int64
 	isVariadic:bool
 	isComplete:bool
 	bitWidth:int64
@@ -103,6 +109,8 @@ class Type
 		c.dimExpr = self.dimExpr
 		c.tagName = self.tagName
 		c.isUnion = self.isUnion
+		c.isPacked = self.isPacked
+		c.packAlign = self.packAlign
 		c.fields = self.fields
 		c.retType = self.retType
 		c.params = self.params
@@ -331,7 +339,7 @@ fn StructType(tagName:string, isUnion:bool) Type
 fn LayoutStruct(t:Type)
 {
 	maxAlign:int64 = 1
-	offset:int64 = 0
+	bitPos:int64 = 0
 	maxSize:int64 = 0
 	for f = t.fields
 	{
@@ -340,6 +348,14 @@ fn LayoutStruct(t:Type)
 		{
 			fa = 1
 		}
+		if t.isPacked
+		{
+			fa = 1
+		}
+		else if t.packAlign > 0 and fa > t.packAlign
+		{
+			fa = t.packAlign
+		}
 		if fa > maxAlign
 		{
 			maxAlign = fa
@@ -347,16 +363,64 @@ fn LayoutStruct(t:Type)
 		if t.isUnion
 		{
 			f.offset = 0
-			if f.type.size > maxSize
+			f.bitOffset = 0
+			fsz = f.type.size
+			if f.bitWidth > 0
 			{
-				maxSize = f.type.size
+				bBytes = (f.bitWidth + 7) / 8
+				if bBytes > fsz
+				{
+					fsz = bBytes
+				}
 			}
+			if fsz > maxSize
+			{
+				maxSize = fsz
+			}
+		}
+		else if f.bitWidth < 0
+		{
+			// Zero-width bitfield aligns to next storage unit boundary.
+			unitAlignBits = fa * 8
+			bitPos = ((bitPos + unitAlignBits - 1) / unitAlignBits) * unitAlignBits
+			f.offset = bitPos / 8
+			f.bitOffset = 0
+		}
+		else if f.bitWidth > 0
+		{
+			unitBytes = f.type.size
+			if unitBytes < 1
+			{
+				unitBytes = 1
+			}
+			unitBits = unitBytes * 8
+			if !t.isPacked and t.packAlign != 1
+			{
+				if (bitPos / unitBits) != ((bitPos + f.bitWidth - 1) / unitBits)
+				{
+					unitAlignBits = fa * 8
+					bitPos = ((bitPos + unitAlignBits - 1) / unitAlignBits) * unitAlignBits
+				}
+			}
+			if t.isPacked or t.packAlign == 1
+			{
+				f.offset = bitPos / 8
+				f.bitOffset = bitPos - f.offset * 8
+			}
+			else
+			{
+				f.offset = (bitPos / unitBits) * unitBytes
+				f.bitOffset = bitPos - f.offset * 8
+			}
+			bitPos += f.bitWidth
 		}
 		else
 		{
-			offset = ((offset + fa - 1) / fa) * fa
-			f.offset = offset
-			offset += f.type.size
+			byteOff = (bitPos + 7) / 8
+			byteOff = ((byteOff + fa - 1) / fa) * fa
+			f.offset = byteOff
+			f.bitOffset = 0
+			bitPos = (byteOff + f.type.size) * 8
 		}
 	}
 	t.align = maxAlign
@@ -366,7 +430,8 @@ fn LayoutStruct(t:Type)
 	}
 	else
 	{
-		t.size = ((offset + maxAlign - 1) / maxAlign) * maxAlign
+		totalBytes = (bitPos + 7) / 8
+		t.size = ((totalBytes + maxAlign - 1) / maxAlign) * maxAlign
 	}
 	t.isComplete = true
 }

@@ -10,12 +10,14 @@ class parser
 	diags:diag.List
 	typedefs:map[string]ast.Type
 	tagScopes:[]map[string]ast.Type
+	shadowScopes:[]map[string]bool
 	enumConsts:map[string]int64
 	anonCount:int64
 	lastIsAuto:bool
 	lastIsConstexpr:bool
 	lastIsThreadLocal:bool
 	lastIsInline:bool
+	lastAttrPacked:bool
 	lastExplicitAlign:int64
 	panicMode:bool
 
@@ -35,6 +37,8 @@ class parser
 		self.typedefs["_Float128"] = ast.DoubleType()
 		self.tagScopes = new([]map[string]ast.Type)
 		append(self.tagScopes, new(map[string]ast.Type))
+		self.shadowScopes = new([]map[string]bool)
+		append(self.shadowScopes, new(map[string]bool))
 		self.enumConsts = new(map[string]int64)
 		self.anonCount = 0
 	}
@@ -42,6 +46,7 @@ class parser
 	fn pushTagScope()
 	{
 		append(self.tagScopes, new(map[string]ast.Type))
+		append(self.shadowScopes, new(map[string]bool))
 	}
 
 	fn popTagScope()
@@ -50,6 +55,41 @@ class parser
 		{
 			self.tagScopes = self.tagScopes[0:len(self.tagScopes) - 1]
 		}
+		if len(self.shadowScopes) > 1
+		{
+			self.shadowScopes = self.shadowScopes[0:len(self.shadowScopes) - 1]
+		}
+	}
+
+	fn shadowTypedef(name:string)
+	{
+		if len(name) == 0
+		{
+			ret
+		}
+		_, isTd = self.typedefs[name]
+		if isTd and len(self.shadowScopes) > 0
+		{
+			self.shadowScopes[len(self.shadowScopes) - 1][name] = true
+		}
+	}
+
+	fn isTypedefName(name:string) bool
+	{
+		_, isTd = self.typedefs[name]
+		if !isTd
+		{
+			ret false
+		}
+		for i = len(self.shadowScopes) - 1; i >= 0; i -= 1
+		{
+			_, shadowed = self.shadowScopes[i][name]
+			if shadowed
+			{
+				ret false
+			}
+		}
+		ret true
 	}
 
 	fn lookupTag(key:string) ast.Type, bool
@@ -198,6 +238,10 @@ class parser
 							{
 								depth -= 1
 							}
+							else if (txt == "__attribute__" or txt == "__attribute") and self.peek().kind == lexer.TokIdent and (self.peek().text == "packed" or self.peek().text == "__packed__")
+							{
+								self.lastAttrPacked = true
+							}
 							self.advance()
 						}
 					}
@@ -236,8 +280,7 @@ class parser
 		}
 		if k == lexer.TokIdent
 		{
-			_, isTd = self.typedefs[tok.text]
-			ret isTd
+			ret self.isTypedefName(tok.text)
 		}
 		ret false
 	}
@@ -280,6 +323,18 @@ class parser
 			ret false
 		}
 		if e.kind == ast.ExprIntLit and (e.op == -1 or e.op == -2)
+		{
+			ret true
+		}
+		if e.kind == ast.ExprIdent
+		{
+			_, isEnum = self.enumConsts[e.name]
+			if !isEnum
+			{
+				ret true
+			}
+		}
+		if e.kind == ast.ExprCall or e.kind == ast.ExprMember or e.kind == ast.ExprAssign
 		{
 			ret true
 		}
@@ -363,10 +418,14 @@ class parser
 				break
 			}
 			pBase, _, _, _ = self.parseDeclSpecs()
-			pType, pName = self.parseDeclarator(pBase)
+			pType, pName = self.parseDeclaratorInner(pBase, true)
 			if pType.isArray()
 			{
 				pType = ast.PtrType(pType.elem)
+			}
+			else if pType.kind == ast.TypeFunc
+			{
+				pType = ast.PtrType(pType)
 			}
 			append(params, pType)
 			append(names, pName)
@@ -412,7 +471,7 @@ class parser
 		// Parenthesised declarator name, e.g. extern int (foo)(void);
 		if self.peek().kind == lexer.TokLParen and self.peekAt(1).kind == lexer.TokIdent and self.peekAt(2).kind == lexer.TokRParen
 		{
-			_, isTd = self.typedefs[self.peekAt(1).text]
+			isTd = self.isTypedefName(self.peekAt(1).text)
 			if !isTd
 			{
 				self.advance()
@@ -688,10 +747,14 @@ class parser
 					}
 					pSpan = self.peek().span
 					pBase, _, _, _ = self.parseDeclSpecs()
-					pType, pName = self.parseDeclarator(pBase)
+					pType, pName = self.parseDeclaratorInner(pBase, true)
 					if pType.isArray()
 					{
 						pType = ast.PtrType(pType.elem)
+					}
+					else if pType.kind == ast.TypeFunc
+					{
+						pType = ast.PtrType(pType)
 					}
 					append(fnDecl.params, new ast.Param(pName, pType, pSpan))
 					if !self.eat(lexer.TokComma)
@@ -708,8 +771,19 @@ class parser
 			fnDecl.isDefinition = false
 			ret fnDecl
 		}
+		if self.panicMode
+		{
+			fnDecl.isDefinition = false
+			ret fnDecl
+		}
 		fnDecl.isDefinition = true
+		self.pushTagScope()
+		for prm = fnDecl.params
+		{
+			self.shadowTypedef(prm.name)
+		}
 		fnDecl.body = self.parseBlock()
+		self.popTagScope()
 		ret fnDecl
 	}
 

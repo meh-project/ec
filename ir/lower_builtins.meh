@@ -14,6 +14,112 @@ fn emitBinOp(l:lowerer, op:int64, a:int64, b:int64, size:int64, isUnsigned:bool)
 	ret dst
 }
 
+fn lowerBswap(l:lowerer, arg:ast.Expr, bits:int64) int64
+{
+	if bits == 16
+	{
+		v = l.emitConvert(l.lowerExpr(arg), arg.type, ast.IntType(true))
+		v = emitBinOp(l, OpAnd, v, l.emitConst(0xFFFF, 4), 4, true)
+		hi = emitBinOp(l, OpLShr, v, l.emitConst(8, 4), 4, true)
+		lo = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0xFF, 4), 4, true), l.emitConst(8, 4), 4, true)
+		ret emitBinOp(l, OpOr, hi, lo, 4, true)
+	}
+	if bits == 32
+	{
+		v = l.emitConvert(l.lowerExpr(arg), arg.type, ast.IntType(true))
+		b0 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0xFF, 4), 4, true), l.emitConst(24, 4), 4, true)
+		b1 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0xFF00, 4), 4, true), l.emitConst(8, 4), 4, true)
+		b2 = emitBinOp(l, OpLShr, emitBinOp(l, OpAnd, v, l.emitConst(0xFF0000, 4), 4, true), l.emitConst(8, 4), 4, true)
+		b3 = emitBinOp(l, OpLShr, v, l.emitConst(24, 4), 4, true)
+		ret emitBinOp(l, OpOr, emitBinOp(l, OpOr, b0, b1, 4, true), emitBinOp(l, OpOr, b2, b3, 4, true), 4, true)
+	}
+	v = l.emitConvert(l.lowerExpr(arg), arg.type, ast.LongType(true))
+	b0 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0x00000000000000FF, 8), 8, true), l.emitConst(56, 8), 8, true)
+	b1 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0x000000000000FF00, 8), 8, true), l.emitConst(40, 8), 8, true)
+	b2 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0x0000000000FF0000, 8), 8, true), l.emitConst(24, 8), 8, true)
+	b3 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0x00000000FF000000, 8), 8, true), l.emitConst(8, 8), 8, true)
+	b4 = emitBinOp(l, OpLShr, emitBinOp(l, OpAnd, v, l.emitConst(0x000000FF00000000, 8), 8, true), l.emitConst(8, 8), 8, true)
+	b5 = emitBinOp(l, OpLShr, emitBinOp(l, OpAnd, v, l.emitConst(0x0000FF0000000000, 8), 8, true), l.emitConst(24, 8), 8, true)
+	b6 = emitBinOp(l, OpLShr, emitBinOp(l, OpAnd, v, l.emitConst(0x00FF000000000000, 8), 8, true), l.emitConst(40, 8), 8, true)
+	b7 = emitBinOp(l, OpLShr, v, l.emitConst(56, 8), 8, true)
+	lo = emitBinOp(l, OpOr, emitBinOp(l, OpOr, b0, b1, 8, true), emitBinOp(l, OpOr, b2, b3, 8, true), 8, true)
+	hi = emitBinOp(l, OpOr, emitBinOp(l, OpOr, b4, b5, 8, true), emitBinOp(l, OpOr, b6, b7, 8, true), 8, true)
+	ret emitBinOp(l, OpOr, lo, hi, 8, true)
+}
+
+fn lowerPopcount(l:lowerer, arg:ast.Expr, bits:int64) int64
+{
+	sz:int64 = 4
+	targetT = ast.IntType(true)
+	if bits == 64
+	{
+		sz = 8
+		targetT = ast.LongType(true)
+	}
+	v = l.emitConvert(l.lowerExpr(arg), arg.type, targetT)
+
+	valLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(valLoc, "__pc_v", 8, true, false))
+	cntLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(cntLoc, "__pc_c", 4, false, false))
+
+	stV = new Inst(OpStoreLocal)
+	stV.localIndex = valLoc
+	stV.src1 = v
+	stV.size = sz
+	l.fnCur.emit(stV)
+
+	stC = new Inst(OpStoreLocal)
+	stC.localIndex = cntLoc
+	stC.src1 = l.emitConst(0, 4)
+	stC.size = 4
+	l.fnCur.emit(stC)
+
+	lblLoop = l.fnCur.newLabel()
+	lblStep = l.fnCur.newLabel()
+	lblDone = l.fnCur.newLabel()
+	l.emitLabel(lblLoop)
+
+	ldV = new Inst(OpLoadLocal)
+	ldV.dst = l.fnCur.newVreg()
+	ldV.localIndex = valLoc
+	ldV.size = sz
+	ldV.isUnsigned = true
+	l.fnCur.emit(ldV)
+
+	l.emitCondBr(ldV.dst, lblStep, lblDone)
+	l.emitLabel(lblStep)
+
+	vMinus1 = emitBinOp(l, OpSub, ldV.dst, l.emitConst(1, sz), sz, true)
+	vNext = emitBinOp(l, OpAnd, ldV.dst, vMinus1, sz, true)
+	stV2 = new Inst(OpStoreLocal)
+	stV2.localIndex = valLoc
+	stV2.src1 = vNext
+	stV2.size = sz
+	l.fnCur.emit(stV2)
+
+	ldC = new Inst(OpLoadLocal)
+	ldC.dst = l.fnCur.newVreg()
+	ldC.localIndex = cntLoc
+	ldC.size = 4
+	l.fnCur.emit(ldC)
+	cNext = emitBinOp(l, OpAdd, ldC.dst, l.emitConst(1, 4), 4, false)
+	stC2 = new Inst(OpStoreLocal)
+	stC2.localIndex = cntLoc
+	stC2.src1 = cNext
+	stC2.size = 4
+	l.fnCur.emit(stC2)
+	l.emitBr(lblLoop)
+
+	l.emitLabel(lblDone)
+	ldRes = new Inst(OpLoadLocal)
+	ldRes.dst = l.fnCur.newVreg()
+	ldRes.localIndex = cntLoc
+	ldRes.size = 4
+	l.fnCur.emit(ldRes)
+	ret ldRes.dst
+}
+
 fn lowerBitCount(l:lowerer, arg:ast.Expr, bits:int64, isClz:bool) int64
 {
 	sz:int64 = 4
@@ -112,29 +218,6 @@ fn lowerBitCount(l:lowerer, arg:ast.Expr, bits:int64, isClz:bool) int64
 	ret res.dst
 }
 
-fn lowerBswap(l:lowerer, arg:ast.Expr, is64:bool) int64
-{
-	if !is64
-	{
-		v = l.emitConvert(l.lowerExpr(arg), arg.type, ast.IntType(true))
-		b0 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0xff, 4), 4, true), l.emitConst(24, 4), 4, true)
-		b1 = emitBinOp(l, OpShl, emitBinOp(l, OpAnd, v, l.emitConst(0xff00, 4), 4, true), l.emitConst(8, 4), 4, true)
-		b2 = emitBinOp(l, OpAnd, emitBinOp(l, OpLShr, v, l.emitConst(8, 4), 4, true), l.emitConst(0xff00, 4), 4, true)
-		b3 = emitBinOp(l, OpAnd, emitBinOp(l, OpLShr, v, l.emitConst(24, 4), 4, true), l.emitConst(0xff, 4), 4, true)
-		ret emitBinOp(l, OpOr, emitBinOp(l, OpOr, b0, b1, 4, true), emitBinOp(l, OpOr, b2, b3, 4, true), 4, true)
-	}
-	v = l.emitConvert(l.lowerExpr(arg), arg.type, ast.LongType(true))
-	acc = l.emitConst(0, 8)
-	for i = 0; i < 8; i += 1
-	{
-		shifted = emitBinOp(l, OpLShr, v, l.emitConst(uint64(i * 8), 8), 8, true)
-		masked = emitBinOp(l, OpAnd, shifted, l.emitConst(0xff, 8), 8, true)
-		placed = emitBinOp(l, OpShl, masked, l.emitConst(uint64((7 - i) * 8), 8), 8, true)
-		acc = emitBinOp(l, OpOr, acc, placed, 8, true)
-	}
-	ret acc
-}
-
 fn lowerBuiltinFabs(l:lowerer, arg:ast.Expr, isFloat32:bool) int64
 {
 	targetT = ast.DoubleType()
@@ -229,22 +312,22 @@ fn lowerAtomicRMW(l:lowerer, bn:string, ptrExpr:ast.Expr, valExpr:ast.Expr) int6
 	ld.isFloat = elemT.isFloat()
 	l.fnCur.emit(ld)
 	newVal = val
-	if bn != "__atomic_exchange_n"
+	if bn != "__atomic_exchange_n" and bn != "__sync_lock_test_and_set"
 	{
 		op = OpAdd
-		if bn == "__atomic_fetch_sub"
+		if bn == "__atomic_fetch_sub" or bn == "__atomic_sub_fetch" or bn == "__sync_fetch_and_sub" or bn == "__sync_sub_and_fetch"
 		{
 			op = OpSub
 		}
-		else if bn == "__atomic_fetch_and"
+		else if bn == "__atomic_fetch_and" or bn == "__atomic_and_fetch" or bn == "__sync_fetch_and_and" or bn == "__sync_and_and_fetch"
 		{
 			op = OpAnd
 		}
-		else if bn == "__atomic_fetch_or"
+		else if bn == "__atomic_fetch_or" or bn == "__atomic_or_fetch" or bn == "__sync_fetch_and_or" or bn == "__sync_or_and_fetch"
 		{
 			op = OpOr
 		}
-		else if bn == "__atomic_fetch_xor"
+		else if bn == "__atomic_fetch_xor" or bn == "__atomic_xor_fetch" or bn == "__sync_fetch_and_xor" or bn == "__sync_xor_and_fetch"
 		{
 			op = OpXor
 		}
@@ -261,15 +344,100 @@ fn lowerAtomicRMW(l:lowerer, bn:string, ptrExpr:ast.Expr, valExpr:ast.Expr) int6
 	st.size = elemT.size
 	st.isFloat = elemT.isFloat()
 	l.fnCur.emit(st)
+	if bn == "__atomic_add_fetch" or bn == "__atomic_sub_fetch" or bn == "__atomic_and_fetch" or bn == "__atomic_or_fetch" or bn == "__atomic_xor_fetch" or bn == "__sync_add_and_fetch" or bn == "__sync_sub_and_fetch" or bn == "__sync_and_and_fetch" or bn == "__sync_or_and_fetch" or bn == "__sync_xor_and_fetch"
+	{
+		ret newVal
+	}
 	ret ld.dst
 }
 
-fn lowerAtomicCAS(l:lowerer, ptrExpr:ast.Expr, expPtrExpr:ast.Expr, desExpr:ast.Expr) int64
+fn lowerAtomicLoadPtr(l:lowerer, ptrExpr:ast.Expr, retPtrExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	srcAddr = l.lowerExpr(ptrExpr)
+	dstAddr = l.lowerExpr(retPtrExpr)
+	cp = new Inst(OpCopyMem)
+	cp.src1 = dstAddr
+	cp.src2 = srcAddr
+	cp.size = elemT.size
+	l.fnCur.emit(cp)
+	ret l.emitConst(0, 8)
+}
+
+fn lowerAtomicStorePtr(l:lowerer, ptrExpr:ast.Expr, valPtrExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	dstAddr = l.lowerExpr(ptrExpr)
+	srcAddr = l.lowerExpr(valPtrExpr)
+	cp = new Inst(OpCopyMem)
+	cp.src1 = dstAddr
+	cp.src2 = srcAddr
+	cp.size = elemT.size
+	l.fnCur.emit(cp)
+	ret l.emitConst(0, 8)
+}
+
+fn lowerSyncLockRelease(l:lowerer, ptrExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	addr = l.lowerExpr(ptrExpr)
+	st = new Inst(OpStoreMem)
+	st.src1 = addr
+	st.src2 = l.emitConst(0, elemT.size)
+	st.size = elemT.size
+	l.fnCur.emit(st)
+	ret l.emitConst(0, 8)
+}
+
+fn lowerAtomicExchangePtr(l:lowerer, ptrExpr:ast.Expr, valPtrExpr:ast.Expr, retPtrExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	addr = l.lowerExpr(ptrExpr)
+	valAddr = l.lowerExpr(valPtrExpr)
+	retAddr = l.lowerExpr(retPtrExpr)
+	ldNew = new Inst(OpLoadMem)
+	ldNew.dst = l.fnCur.newVreg()
+	ldNew.src1 = valAddr
+	ldNew.size = elemT.size
+	ldNew.isUnsigned = elemT.isUnsigned
+	ldNew.isFloat = elemT.isFloat()
+	l.fnCur.emit(ldNew)
+	cpOld = new Inst(OpCopyMem)
+	cpOld.src1 = retAddr
+	cpOld.src2 = addr
+	cpOld.size = elemT.size
+	l.fnCur.emit(cpOld)
+	st = new Inst(OpStoreMem)
+	st.src1 = addr
+	st.src2 = ldNew.dst
+	st.size = elemT.size
+	st.isFloat = elemT.isFloat()
+	l.fnCur.emit(st)
+	ret l.emitConst(0, 8)
+}
+
+fn lowerAtomicCAS(l:lowerer, ptrExpr:ast.Expr, expPtrExpr:ast.Expr, desExpr:ast.Expr, desIsPtr:bool) int64
 {
 	elemT = atomicElemType(ptrExpr)
 	addr = l.lowerExpr(ptrExpr)
 	expAddr = l.lowerExpr(expPtrExpr)
-	desVal = l.emitConvert(l.lowerExpr(desExpr), desExpr.type, elemT)
+	desVal:int64 = 0
+	if desIsPtr
+	{
+		desAddr = l.lowerExpr(desExpr)
+		ldDes = new Inst(OpLoadMem)
+		ldDes.dst = l.fnCur.newVreg()
+		ldDes.src1 = desAddr
+		ldDes.size = elemT.size
+		ldDes.isUnsigned = elemT.isUnsigned
+		ldDes.isFloat = elemT.isFloat()
+		l.fnCur.emit(ldDes)
+		desVal = ldDes.dst
+	}
+	else
+	{
+		desVal = l.emitConvert(l.lowerExpr(desExpr), desExpr.type, elemT)
+	}
 
 	ldCur = new Inst(OpLoadMem)
 	ldCur.dst = l.fnCur.newVreg()
@@ -331,6 +499,72 @@ fn lowerAtomicCAS(l:lowerer, ptrExpr:ast.Expr, expPtrExpr:ast.Expr, desExpr:ast.
 	l.emitBr(lblDone)
 
 	l.emitLabel(lblDone)
+	ldRes = new Inst(OpLoadLocal)
+	ldRes.dst = l.fnCur.newVreg()
+	ldRes.localIndex = resLoc
+	ldRes.size = 1
+	ldRes.isUnsigned = true
+	l.fnCur.emit(ldRes)
+	ret ldRes.dst
+}
+
+fn lowerSyncCAS(l:lowerer, retVal:bool, ptrExpr:ast.Expr, oldExpr:ast.Expr, newExpr:ast.Expr) int64
+{
+	elemT = atomicElemType(ptrExpr)
+	addr = l.lowerExpr(ptrExpr)
+	oldVal = l.emitConvert(l.lowerExpr(oldExpr), oldExpr.type, elemT)
+	newVal = l.emitConvert(l.lowerExpr(newExpr), newExpr.type, elemT)
+
+	ldCur = new Inst(OpLoadMem)
+	ldCur.dst = l.fnCur.newVreg()
+	ldCur.src1 = addr
+	ldCur.size = elemT.size
+	ldCur.isUnsigned = elemT.isUnsigned
+	ldCur.isFloat = elemT.isFloat()
+	l.fnCur.emit(ldCur)
+
+	cmpSz = elemT.size
+	if cmpSz < 4
+	{
+		cmpSz = 4
+	}
+	eq = emitBinOp(l, OpCmpEq, ldCur.dst, oldVal, cmpSz, elemT.isUnsigned)
+
+	resLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(resLoc, "__scas_r", 1, true, false))
+
+	lblMatch = l.fnCur.newLabel()
+	lblFail = l.fnCur.newLabel()
+	lblDone = l.fnCur.newLabel()
+	l.emitCondBr(eq, lblMatch, lblFail)
+
+	l.emitLabel(lblMatch)
+	stOk = new Inst(OpStoreMem)
+	stOk.src1 = addr
+	stOk.src2 = newVal
+	stOk.size = elemT.size
+	stOk.isFloat = elemT.isFloat()
+	l.fnCur.emit(stOk)
+	stR1 = new Inst(OpStoreLocal)
+	stR1.localIndex = resLoc
+	stR1.src1 = l.emitConst(1, 1)
+	stR1.size = 1
+	l.fnCur.emit(stR1)
+	l.emitBr(lblDone)
+
+	l.emitLabel(lblFail)
+	stR0 = new Inst(OpStoreLocal)
+	stR0.localIndex = resLoc
+	stR0.src1 = l.emitConst(0, 1)
+	stR0.size = 1
+	l.fnCur.emit(stR0)
+	l.emitBr(lblDone)
+
+	l.emitLabel(lblDone)
+	if retVal
+	{
+		ret ldCur.dst
+	}
 	ldRes = new Inst(OpLoadLocal)
 	ldRes.dst = l.fnCur.newVreg()
 	ldRes.localIndex = resLoc

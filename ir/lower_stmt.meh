@@ -58,37 +58,113 @@ fn addConstOffset(l:lowerer, baseAddr:int64, off:int64) int64
 	ret dstAddr
 }
 
-fn resolveLocalDesignators(t:ast.Type, desigs:[]ast.Designator) ast.Type, int64, bool
+fn resolveLocalDesignators(t:ast.Type, desigs:[]ast.Designator) ast.Type, int64, int64, int64, bool
 {
 	curT = t
 	curOff:int64 = 0
+	bitWidth:int64 = 0
+	bitOffset:int64 = 0
 	for d = desigs
 	{
 		if d.isIndex
 		{
 			if curT == nil or !curT.isArray() or curT.elem == nil
 			{
-				ret nil, 0, false
+				ret nil, 0, 0, 0, false
 			}
 			curOff += d.indexVal * curT.elem.size
 			curT = curT.elem
+			bitWidth = 0
+			bitOffset = 0
 		}
 		else
 		{
 			if curT == nil or !curT.isStruct()
 			{
-				ret nil, 0, false
+				ret nil, 0, 0, 0, false
 			}
 			fld, ok = curT.findField(d.fieldName)
 			if !ok
 			{
-				ret nil, 0, false
+				ret nil, 0, 0, 0, false
 			}
 			curOff += fld.offset
 			curT = fld.type
+			bitWidth = fld.bitWidth
+			bitOffset = fld.bitOffset
 		}
 	}
-	ret curT, curOff, true
+	ret curT, curOff, bitWidth, bitOffset, true
+}
+
+fn emitLocalBitfieldInit(l:lowerer, addr:int64, t:ast.Type, initExpr:ast.Expr, bitWidth:int64, bitOffset:int64)
+{
+	if initExpr == nil or t == nil
+	{
+		ret
+	}
+	if initExpr.kind == ast.ExprInitList
+	{
+		if len(initExpr.args) > 0
+		{
+			emitLocalBitfieldInit(l, addr, t, initExpr.args[0], bitWidth, bitOffset)
+		}
+		ret
+	}
+	raw = l.lowerExpr(initExpr)
+	val = l.emitConvert(raw, initExpr.type, t)
+	ld = new Inst(OpLoadMem)
+	ld.dst = l.fnCur.newVreg()
+	ld.src1 = addr
+	ld.size = t.size
+	ld.isUnsigned = true
+	l.fnCur.emit(ld)
+	mask = uint64(0xffffffffffffffff)
+	if bitWidth < 64
+	{
+		mask = (uint64(1) << uint64(bitWidth)) - uint64(1)
+	}
+	maskV = l.emitConst(mask, 8)
+	vMasked = l.fnCur.newVreg()
+	andI = new Inst(OpAnd)
+	andI.dst = vMasked
+	andI.src1 = val
+	andI.src2 = maskV
+	andI.size = 8
+	l.fnCur.emit(andI)
+	vShifted = vMasked
+	if bitOffset > 0
+	{
+		shV = l.emitConst(uint64(bitOffset), 8)
+		vShifted = l.fnCur.newVreg()
+		shlI = new Inst(OpShl)
+		shlI.dst = vShifted
+		shlI.src1 = vMasked
+		shlI.src2 = shV
+		shlI.size = 8
+		l.fnCur.emit(shlI)
+	}
+	clearMask = (mask << uint64(bitOffset)) ^ uint64(0xffffffffffffffff)
+	cmV = l.emitConst(clearMask, 8)
+	cleared = l.fnCur.newVreg()
+	clrI = new Inst(OpAnd)
+	clrI.dst = cleared
+	clrI.src1 = ld.dst
+	clrI.src2 = cmV
+	clrI.size = 8
+	l.fnCur.emit(clrI)
+	merged = l.fnCur.newVreg()
+	orI = new Inst(OpOr)
+	orI.dst = merged
+	orI.src1 = cleared
+	orI.src2 = vShifted
+	orI.size = 8
+	l.fnCur.emit(orI)
+	st = new Inst(OpStoreMem)
+	st.src1 = addr
+	st.src2 = merged
+	st.size = t.size
+	l.fnCur.emit(st)
 }
 
 fn findLocalTopFieldIndex(t:ast.Type, name:string) int64
@@ -212,22 +288,36 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 							}
 							else
 							{
-								subT, subOff, ok = resolveLocalDesignators(t.elem, rest)
+								subT, subOff, bw, bo, ok = resolveLocalDesignators(t.elem, rest)
 								if ok
 								{
 									dstAddr = addConstOffset(l, elemAddr, subOff)
-									l.emitLocalInit(dstAddr, subT, item.left)
+									if bw > 0
+									{
+										emitLocalBitfieldInit(l, dstAddr, subT, item.left, bw, bo)
+									}
+									else
+									{
+										l.emitLocalInit(dstAddr, subT, item.left)
+									}
 								}
 							}
 						}
 						curIdx = d0.endVal + 1
 						continue
 					}
-					subT, subOff, ok = resolveLocalDesignators(t, item.designators)
+					subT, subOff, bw, bo, ok = resolveLocalDesignators(t, item.designators)
 					if ok
 					{
 						dstAddr = addConstOffset(l, baseAddr, subOff)
-						l.emitLocalInit(dstAddr, subT, item.left)
+						if bw > 0
+						{
+							emitLocalBitfieldInit(l, dstAddr, subT, item.left, bw, bo)
+						}
+						else
+						{
+							l.emitLocalInit(dstAddr, subT, item.left)
+						}
 					}
 					if len(item.designators) > 0 and item.designators[0].isIndex
 					{
@@ -257,11 +347,18 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 				item = initExpr.args[i]
 				if item.kind == ast.ExprDesignatedInit
 				{
-					subT, subOff, ok = resolveLocalDesignators(t, item.designators)
+					subT, subOff, bw, bo, ok = resolveLocalDesignators(t, item.designators)
 					if ok
 					{
 						dstAddr = addConstOffset(l, baseAddr, subOff)
-						l.emitLocalInit(dstAddr, subT, item.left)
+						if bw > 0
+						{
+							emitLocalBitfieldInit(l, dstAddr, subT, item.left, bw, bo)
+						}
+						else
+						{
+							l.emitLocalInit(dstAddr, subT, item.left)
+						}
 					}
 					if len(item.designators) > 0 and !item.designators[0].isIndex
 					{
@@ -274,11 +371,22 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 				}
 				else
 				{
+					for curIdx < len(t.fields) and t.fields[curIdx].name == "" and t.fields[curIdx].bitWidth > 0
+					{
+						curIdx += 1
+					}
 					if curIdx < len(t.fields)
 					{
 						fld = t.fields[curIdx]
 						dstAddr = addConstOffset(l, baseAddr, fld.offset)
-						l.emitLocalInit(dstAddr, fld.type, item)
+						if fld.bitWidth > 0
+						{
+							emitLocalBitfieldInit(l, dstAddr, fld.type, item, fld.bitWidth, fld.bitOffset)
+						}
+						else
+						{
+							l.emitLocalInit(dstAddr, fld.type, item)
+						}
 					}
 					curIdx += 1
 				}
@@ -366,6 +474,28 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		}
 		if s.isStatic
 		{
+			ret
+		}
+		if s.varType.isArray() and s.varType.arrayLen < 0 and s.varType.dimExpr != nil
+		{
+			cnt = l.emitConvert(l.lowerExpr(s.varType.dimExpr), s.varType.dimExpr.type, ast.LongType(true))
+			elemSz = s.varType.elem.size
+			if elemSz < 1
+			{
+				elemSz = 1
+			}
+			totalBytes = emitBinOp(l, OpMul, cnt, l.emitConst(uint64(elemSz), 8), 8, true)
+			ptr = l.fnCur.newVreg()
+			al = new Inst(OpAlloca)
+			al.dst = ptr
+			al.src1 = totalBytes
+			al.size = 8
+			l.fnCur.emit(al)
+			st = new Inst(OpStoreLocal)
+			st.localIndex = s.localIndex
+			st.src1 = ptr
+			st.size = 8
+			l.fnCur.emit(st)
 			ret
 		}
 		if s.initExpr != nil

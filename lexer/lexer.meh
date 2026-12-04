@@ -11,6 +11,8 @@ class scanner
 	line:int64
 	col:int64
 	inSystemHeader:bool
+	curPack:int64
+	packStack:[]int64
 	diags:diag.List
 
 	fn init(file:string, src:string, diags:diag.List)
@@ -21,6 +23,8 @@ class scanner
 		self.line = 1
 		self.col = 1
 		self.inSystemHeader = false
+		self.curPack = 0
+		self.packStack = new([]int64)
 		self.diags = diags
 	}
 
@@ -82,6 +86,22 @@ class scanner
 		for !self.eof() and (self.peek() == 32 or self.peek() == 9)
 		{
 			self.advance()
+		}
+		// Optional "pragma pack(...)"
+		if self.peek() == 112 and self.peekAt(1) == 114 and self.peekAt(2) == 97 and self.peekAt(3) == 103 and self.peekAt(4) == 109 and self.peekAt(5) == 97 and (self.peekAt(6) == 32 or self.peekAt(6) == 9)
+		{
+			lineStart = self.pos
+			for !self.eof() and self.peek() != 10
+			{
+				self.advance()
+			}
+			pragmaLine = sliceStr(self.src, lineStart, self.pos)
+			if !self.eof() and self.peek() == 10
+			{
+				self.advance()
+			}
+			self.applyPragmaPack(pragmaLine)
+			ret
 		}
 		// Optional "line" keyword
 		if self.peek() == 108 and self.peekAt(1) == 105 and self.peekAt(2) == 110 and self.peekAt(3) == 101 and (self.peekAt(4) == 32 or self.peekAt(4) == 9)
@@ -174,6 +194,77 @@ class scanner
 		{
 			self.file = newFile
 			self.inSystemHeader = sawFlag3
+		}
+	}
+
+	fn applyPragmaPack(line:string)
+	{
+		rest = strings.Trim(strings.Substring(line, 6, len(line) - 6))
+		if !strings.HasPrefix(rest, "pack")
+		{
+			ret
+		}
+		lp:int64 = -1
+		rp:int64 = -1
+		for idx = 0; idx < len(rest); idx += 1
+		{
+			if rest[idx] == 40 and lp < 0
+			{
+				lp = idx
+			}
+			else if rest[idx] == 41
+			{
+				rp = idx
+			}
+		}
+		if lp < 0 or rp <= lp
+		{
+			ret
+		}
+		inner = strings.Trim(strings.Substring(rest, lp + 1, rp - lp - 1))
+		if len(inner) == 0
+		{
+			self.curPack = 0
+			ret
+		}
+		parts = strings.Split(inner, ",")
+		first = strings.Trim(parts[0])
+		if first == "push"
+		{
+			append(self.packStack, self.curPack)
+			if len(parts) >= 2
+			{
+				last = strings.Trim(parts[len(parts) - 1])
+				v = parseSimplePackInt(last)
+				if v >= 0
+				{
+					self.curPack = v
+				}
+			}
+			ret
+		}
+		if first == "pop"
+		{
+			if len(self.packStack) > 0
+			{
+				self.curPack = self.packStack[len(self.packStack) - 1]
+				nextStack = new([]int64)
+				for i = 0; i < len(self.packStack) - 1; i += 1
+				{
+					append(nextStack, self.packStack[i])
+				}
+				self.packStack = nextStack
+			}
+			else
+			{
+				self.curPack = 0
+			}
+			ret
+		}
+		v = parseSimplePackInt(first)
+		if v >= 0
+		{
+			self.curPack = v
 		}
 	}
 
@@ -707,6 +798,17 @@ class scanner
 				self.advance()
 			}
 			text = sliceStr(self.src, start, self.pos)
+			if (text == "L" or text == "u" or text == "U" or text == "u8") and !self.eof()
+			{
+				if self.peek() == 39
+				{
+					ret self.readChar(sp)
+				}
+				if self.peek() == 34
+				{
+					ret self.readString(sp)
+				}
+			}
 			ret new Token(keywordKind(text), text, sp)
 		}
 		if isDigit(ch) or (ch == 46 and isDigit(self.peekAt(1)))
@@ -1042,6 +1144,25 @@ fn encodeHexFloat64(sig:uint64, binExp:int64, sticky:bool) uint64
 	ret sig << uint64(-shift)
 }
 
+fn parseSimplePackInt(s:string) int64
+{
+	if len(s) == 0
+	{
+		ret -1
+	}
+	val:int64 = 0
+	for i = 0; i < len(s); i += 1
+	{
+		ch = int64(s[i])
+		if ch < 48 or ch > 57
+		{
+			ret -1
+		}
+		val = val * 10 + (ch - 48)
+	}
+	ret val
+}
+
 fn sliceStr(s:string, start:int64, end:int64) string
 {
 	buf = new([]byte)
@@ -1061,6 +1182,7 @@ fn Tokenise(file:string, src:string, diags:diag.List) []Token
 	for
 	{
 		tok = s.nextToken()
+		tok.packAlign = s.curPack
 		if tok.kind == TokString and len(out) > 0 and out[len(out) - 1].kind == TokString
 		{
 			prev = out[len(out) - 1]

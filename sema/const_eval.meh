@@ -1,17 +1,19 @@
 @mod sema
 @inc ast
 
-fn resolveGlobalDesignators(c:checker, t:ast.Type, baseOff:int64, desigs:[]ast.Designator) ast.Type, int64, bool
+fn resolveGlobalDesignators(c:checker, t:ast.Type, baseOff:int64, desigs:[]ast.Designator) ast.Type, int64, int64, int64, bool
 {
 	curT = t
 	curOff = baseOff
+	bitWidth:int64 = 0
+	bitOffset:int64 = 0
 	for d = desigs
 	{
 		if d.isIndex
 		{
 			if curT == nil or !curT.isArray() or curT.elem == nil
 			{
-				ret nil, 0, false
+				ret nil, 0, 0, 0, false
 			}
 			if d.indexExpr != nil
 			{
@@ -24,23 +26,76 @@ fn resolveGlobalDesignators(c:checker, t:ast.Type, baseOff:int64, desigs:[]ast.D
 			}
 			curOff += d.indexVal * curT.elem.size
 			curT = curT.elem
+			bitWidth = 0
+			bitOffset = 0
 		}
 		else
 		{
 			if curT == nil or !curT.isStruct()
 			{
-				ret nil, 0, false
+				ret nil, 0, 0, 0, false
 			}
 			fld, ok = curT.findField(d.fieldName)
 			if !ok
 			{
-				ret nil, 0, false
+				ret nil, 0, 0, 0, false
 			}
 			curOff += fld.offset
 			curT = fld.type
+			bitWidth = fld.bitWidth
+			bitOffset = fld.bitOffset
 		}
 	}
-	ret curT, curOff, true
+	ret curT, curOff, bitWidth, bitOffset, true
+}
+
+fn encodeGlobalBitfield(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf:[]byte, offset:int64, bitWidth:int64, bitOffset:int64)
+{
+	if e == nil or t == nil
+	{
+		ret
+	}
+	if e.kind == ast.ExprInitList
+	{
+		if len(e.args) > 0
+		{
+			encodeGlobalBitfield(c, g, t, e.args[0], buf, offset, bitWidth, bitOffset)
+		}
+		ret
+	}
+	c.checkExpr(e)
+	iv, ok = c.evalConstInt(e)
+	uv = uint64(iv)
+	if !ok
+	{
+		fv, fok = c.evalConstFloat(e)
+		if fok
+		{
+			uv = uint64(int64(fv))
+			ok = true
+		}
+	}
+	if !ok
+	{
+		c.diags.addError(e.span, "non-constant bitfield initialiser for global '" + g.name + "'")
+		ret
+	}
+	mask = uint64(0xffffffffffffffff)
+	if bitWidth < 64
+	{
+		mask = (uint64(1) << uint64(bitWidth)) - uint64(1)
+	}
+	existing:uint64 = 0
+	for b = 0; b < t.size and offset + b < len(buf); b += 1
+	{
+		existing = existing | (uint64(buf[offset + b]) << uint64(b * 8))
+	}
+	shiftedMask = mask << uint64(bitOffset)
+	existing = (existing & (shiftedMask ^ uint64(0xffffffffffffffff))) | ((uv & mask) << uint64(bitOffset))
+	for b = 0; b < t.size and offset + b < len(buf); b += 1
+	{
+		buf[offset + b] = byte((existing >> uint64(b * 8)) & uint64(255))
+	}
 }
 
 fn findTopFieldIndex(t:ast.Type, name:string) int64
@@ -82,8 +137,18 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 			}
 			ret
 		}
-		if e.kind == ast.ExprInitList
+		if e.kind == ast.ExprCompoundLit and e.left != nil
+	{
+		c.encodeGlobalInit(g, t, e.left, buf, offset)
+		ret
+	}
+	if e.kind == ast.ExprInitList
 		{
+			if len(e.args) == 1 and e.args[0].kind == ast.ExprStringLit and t.elem.isInt() and t.elem.size == 1
+			{
+				c.encodeGlobalInit(g, t, e.args[0], buf, offset)
+				ret
+			}
 			curIdx:int64 = 0
 			for i = 0; i < len(e.args); i += 1
 			{
@@ -118,20 +183,34 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 							}
 							else
 							{
-								subT, subOff, ok = resolveGlobalDesignators(c, t.elem, offset + rIdx * t.elem.size, rest)
+								subT, subOff, bw, bo, ok = resolveGlobalDesignators(c, t.elem, offset + rIdx * t.elem.size, rest)
 								if ok
 								{
-									c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+									if bw > 0
+									{
+										encodeGlobalBitfield(c, g, subT, item.left, buf, subOff, bw, bo)
+									}
+									else
+									{
+										c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+									}
 								}
 							}
 						}
 						curIdx = d0.endVal + 1
 						continue
 					}
-					subT, subOff, ok = resolveGlobalDesignators(c, t, offset, item.designators)
+					subT, subOff, bw, bo, ok = resolveGlobalDesignators(c, t, offset, item.designators)
 					if ok
 					{
-						c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+						if bw > 0
+						{
+							encodeGlobalBitfield(c, g, subT, item.left, buf, subOff, bw, bo)
+						}
+						else
+						{
+							c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+						}
 					}
 					if len(item.designators) > 0 and item.designators[0].isIndex
 					{
@@ -154,6 +233,11 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 	}
 	if t.isStruct()
 	{
+		if e.kind == ast.ExprCompoundLit and e.left != nil
+		{
+			c.encodeGlobalInit(g, t, e.left, buf, offset)
+			ret
+		}
 		if e.kind == ast.ExprInitList
 		{
 			curIdx:int64 = 0
@@ -162,10 +246,17 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 				item = e.args[i]
 				if item.kind == ast.ExprDesignatedInit
 				{
-					subT, subOff, ok = resolveGlobalDesignators(c, t, offset, item.designators)
+					subT, subOff, bw, bo, ok = resolveGlobalDesignators(c, t, offset, item.designators)
 					if ok
 					{
-						c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+						if bw > 0
+						{
+							encodeGlobalBitfield(c, g, subT, item.left, buf, subOff, bw, bo)
+						}
+						else
+						{
+							c.encodeGlobalInit(g, subT, item.left, buf, subOff)
+						}
 					}
 					if len(item.designators) > 0 and !item.designators[0].isIndex
 					{
@@ -178,9 +269,21 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 				}
 				else
 				{
+					for curIdx < len(t.fields) and t.fields[curIdx].name == "" and t.fields[curIdx].bitWidth > 0
+					{
+						curIdx += 1
+					}
 					if curIdx < len(t.fields)
 					{
-						c.encodeGlobalInit(g, t.fields[curIdx].type, item, buf, offset + t.fields[curIdx].offset)
+						fld = t.fields[curIdx]
+						if fld.bitWidth > 0
+						{
+							encodeGlobalBitfield(c, g, fld.type, item, buf, offset + fld.offset, fld.bitWidth, fld.bitOffset)
+						}
+						else
+						{
+							c.encodeGlobalInit(g, fld.type, item, buf, offset + fld.offset)
+						}
 					}
 					curIdx += 1
 				}
@@ -188,6 +291,11 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 			ret
 		}
 		c.diags.addError(e.span, "invalid struct initialiser for global '" + g.name + "'")
+		ret
+	}
+	if e.kind == ast.ExprCompoundLit and e.left != nil
+	{
+		c.encodeGlobalInit(g, t, e.left, buf, offset)
 		ret
 	}
 	if e.kind == ast.ExprInitList
@@ -229,38 +337,15 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 			append(g.initRelocs, rel)
 			ret
 		}
-		if inner != nil and inner.kind == ast.ExprIdent and (inner.isFuncRef or (inner.isGlobalRef and inner.type != nil and inner.type.isArray()))
+		symName, addend, okAddr = evalConstGlobalAddr(c, inner)
+		if okAddr
 		{
 			rel = new ast.GlobalInitReloc(offset)
 			rel.isStr = false
-			rel.symName = inner.name
+			rel.symName = symName
+			rel.addend = addend
 			append(g.initRelocs, rel)
 			ret
-		}
-		if inner != nil and inner.kind == ast.ExprUnary and inner.op == ast.UnaryAddr and inner.left != nil and inner.left.kind == ast.ExprIdent and (inner.left.isGlobalRef or inner.left.isFuncRef)
-		{
-			rel = new ast.GlobalInitReloc(offset)
-			rel.isStr = false
-			rel.symName = inner.left.name
-			append(g.initRelocs, rel)
-			ret
-		}
-		if inner != nil and inner.kind == ast.ExprBinary and (inner.op == ast.BinAdd or inner.op == ast.BinSub) and inner.left != nil and inner.left.kind == ast.ExprIdent and inner.left.isGlobalRef and inner.left.type != nil and inner.left.type.isArray()
-		{
-			idxV, idxOk = c.evalConstInt(inner.right)
-			if idxOk
-			{
-				if inner.op == ast.BinSub
-				{
-					idxV = -idxV
-				}
-				rel = new ast.GlobalInitReloc(offset)
-				rel.isStr = false
-				rel.symName = inner.left.name
-				rel.addend = idxV * inner.left.type.elem.size
-				append(g.initRelocs, rel)
-				ret
-			}
 		}
 		iv, ok = c.evalConstInt(e)
 		if ok
@@ -309,7 +394,142 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 		}
 		ret
 	}
+	fv, fok = c.evalConstFloat(e)
+	if fok
+	{
+		uv = uint64(int64(fv))
+		if t.isUnsigned
+		{
+			uv = uint64(fv)
+		}
+		if t.isBool()
+		{
+			if fv != 0.0
+			{
+				uv = 1
+			}
+			else
+			{
+				uv = 0
+			}
+		}
+		for b = 0; b < t.size and offset + b < len(buf); b += 1
+		{
+			buf[offset + b] = byte((uv >> uint64(b * 8)) & uint64(255))
+		}
+		ret
+	}
 	c.diags.addError(e.span, "non-constant element in global initialiser for '" + g.name + "'")
+}
+
+fn evalConstLvalueAddr(c:checker, e:ast.Expr) string, int64, bool
+{
+	if e == nil
+	{
+		ret "", 0, false
+	}
+	if e.kind == ast.ExprIdent and (e.isGlobalRef or e.isFuncRef)
+	{
+		ret e.name, 0, true
+	}
+	if e.kind == ast.ExprMember
+	{
+		if e.isArrow
+		{
+			sym, off, ok = evalConstGlobalAddr(c, e.left)
+			if ok
+			{
+				ret sym, off + int64(e.fieldOffset), true
+			}
+			ret "", 0, false
+		}
+		sym, off, ok = evalConstLvalueAddr(c, e.left)
+		if ok
+		{
+			ret sym, off + int64(e.fieldOffset), true
+		}
+		ret "", 0, false
+	}
+	if e.kind == ast.ExprUnary and e.op == ast.UnaryDeref
+	{
+		ret evalConstGlobalAddr(c, e.left)
+	}
+	ret "", 0, false
+}
+
+fn evalConstGlobalAddr(c:checker, e:ast.Expr) string, int64, bool
+{
+	if e == nil
+	{
+		ret "", 0, false
+	}
+	cur = e
+	for cur != nil and (cur.kind == ast.ExprCast or (cur.kind == ast.ExprUnary and cur.op == ast.UnaryAddr and cur.left != nil and cur.left.kind == ast.ExprUnary and cur.left.op == ast.UnaryDeref))
+	{
+		if cur.kind == ast.ExprCast
+		{
+			cur = cur.left
+		}
+		else
+		{
+			cur = cur.left.left
+		}
+	}
+	if cur == nil
+	{
+		ret "", 0, false
+	}
+	if cur.kind == ast.ExprIdent and (cur.isFuncRef or (cur.isGlobalRef and cur.type != nil and cur.type.isArray()))
+	{
+		ret cur.name, 0, true
+	}
+	if cur.kind == ast.ExprUnary and cur.op == ast.UnaryAddr
+	{
+		ret evalConstLvalueAddr(c, cur.left)
+	}
+	if cur.kind == ast.ExprMember and cur.type != nil and cur.type.isArray()
+	{
+		ret evalConstLvalueAddr(c, cur)
+	}
+	if cur.kind == ast.ExprBinary and (cur.op == ast.BinAdd or cur.op == ast.BinSub)
+	{
+		sym, off, ok = evalConstGlobalAddr(c, cur.left)
+		if ok
+		{
+			idxV, idxOk = c.evalConstInt(cur.right)
+			if idxOk
+			{
+				if cur.op == ast.BinSub
+				{
+					idxV = -idxV
+				}
+				scale = int64(1)
+				if cur.left != nil and cur.left.type != nil and (cur.left.type.isPtr() or cur.left.type.isArray()) and cur.left.type.elem != nil
+				{
+					scale = int64(cur.left.type.elem.size)
+				}
+				ret sym, off + idxV * scale, true
+			}
+		}
+		if cur.op == ast.BinAdd
+		{
+			sym2, off2, ok2 = evalConstGlobalAddr(c, cur.right)
+			if ok2
+			{
+				idxV2, idxOk2 = c.evalConstInt(cur.left)
+				if idxOk2
+				{
+					scale2 = int64(1)
+					if cur.right != nil and cur.right.type != nil and (cur.right.type.isPtr() or cur.right.type.isArray()) and cur.right.type.elem != nil
+					{
+						scale2 = int64(cur.right.type.elem.size)
+					}
+					ret sym2, off2 + idxV2 * scale2, true
+				}
+			}
+		}
+	}
+	ret "", 0, false
 }
 
 fn evalConstFloatImpl(c:checker, e:ast.Expr) float64, bool
@@ -422,6 +642,42 @@ fn evalConstFloatImpl(c:checker, e:ast.Expr) float64, bool
 	ret 0.0, false
 }
 
+fn evalConstMemberAddr(c:checker, m:ast.Expr) int64, bool
+{
+	if m == nil or m.kind != ast.ExprMember
+	{
+		ret 0, false
+	}
+	if m.isArrow
+	{
+		base, ok = c.evalConstInt(m.left)
+		if !ok
+		{
+			ret 0, false
+		}
+		ret base + m.fieldOffset, true
+	}
+	if m.left != nil and m.left.kind == ast.ExprMember
+	{
+		base, ok = evalConstMemberAddr(c, m.left)
+		if !ok
+		{
+			ret 0, false
+		}
+		ret base + m.fieldOffset, true
+	}
+	if m.left != nil and m.left.kind == ast.ExprUnary and m.left.op == ast.UnaryDeref
+	{
+		base, ok = c.evalConstInt(m.left.left)
+		if !ok
+		{
+			ret 0, false
+		}
+		ret base + m.fieldOffset, true
+	}
+	ret 0, false
+}
+
 fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 {
 	if e == nil
@@ -476,6 +732,10 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 		if e.op == ast.UnaryAddr and e.left != nil and e.left.kind == ast.ExprUnary and e.left.op == ast.UnaryDeref
 		{
 			ret c.evalConstInt(e.left.left)
+		}
+		if e.op == ast.UnaryAddr and e.left != nil and e.left.kind == ast.ExprMember
+		{
+			ret evalConstMemberAddr(c, e.left)
 		}
 		v, ok = c.evalConstInt(e.left)
 		if !ok

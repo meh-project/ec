@@ -4,8 +4,10 @@
 
 fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 {
-	p.advance()
+	structTok = p.advance()
+	p.lastAttrPacked = false
 	p.skipAttributes()
+	packedBefore = p.lastAttrPacked
 	tag = ""
 	if p.peek().kind == lexer.TokIdent
 	{
@@ -58,11 +60,22 @@ fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 		for
 		{
 			fType, fName = p.parseDeclarator(fBase)
+			bw:int64 = 0
 			if p.eat(lexer.TokColon)
 			{
-				p.evalConstIntExpr(p.parseTernary())
+				bwVal = p.evalConstIntExpr(p.parseTernary())
+				if bwVal == 0
+				{
+					bw = -1
+				}
+				else
+				{
+					bw = bwVal
+				}
 			}
-			append(t.fields, new ast.Field(fName, fType))
+			fld = new ast.Field(fName, fType)
+			fld.bitWidth = bw
+			append(t.fields, fld)
 			if !p.eat(lexer.TokComma)
 			{
 				break
@@ -76,7 +89,16 @@ fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 		}
 	}
 	p.expect(lexer.TokRBrace, "'}'")
+	p.lastAttrPacked = false
 	p.skipAttributes()
+	if packedBefore or p.lastAttrPacked
+	{
+		t.isPacked = true
+	}
+	if structTok.packAlign > 0
+	{
+		t.packAlign = structTok.packAlign
+	}
 	ast.LayoutStruct(t)
 	ret t
 }
@@ -180,7 +202,6 @@ fn parseDeclSpecsImpl(p:parser) ast.Type, bool, bool, bool
 			if tok.text == "inline"
 			{
 				p.lastIsInline = true
-				isStatic = true
 			}
 			anySpec = true
 			p.advance()
@@ -332,9 +353,9 @@ fn parseDeclSpecsImpl(p:parser) ast.Type, bool, bool, bool
 		}
 		else if k == lexer.TokIdent and explicitType == nil and !hasVoid and !hasBool and !hasChar and !hasShort and !hasInt and !hasFloat and !hasDouble and !hasBitInt and longCount == 0 and !hasSigned and !hasUnsigned
 		{
-			td, isTd = p.typedefs[tok.text]
-			if isTd
+			if p.isTypedefName(tok.text)
 			{
+				td, _ = p.typedefs[tok.text]
 				explicitType = td
 				anySpec = true
 				p.advance()
@@ -422,10 +443,6 @@ fn parseDeclSpecsImpl(p:parser) ast.Type, bool, bool, bool
 		{
 			t.isAtomic = true
 		}
-	}
-	if p.lastIsInline and !isExtern
-	{
-		isStatic = true
 	}
 	ret t, isExtern, isStatic, isTypedef
 }
