@@ -57,10 +57,12 @@ fn lexExpr(src:string) []exTok
 		}
 		if isIdentStartChar(ch)
 		{
+			identStart = i
 			for i < n and isIdentChar(int64(src[i]))
 			{
 				i += 1
 			}
+			identName = strings.Substring(src, identStart, i - identStart)
 			// Consume function-like preprocessor builtins such as __has_feature(...),
 			// __has_builtin(...), __has_attribute(...), etc., evaluating them to 0.
 			j = i
@@ -85,9 +87,18 @@ fn lexExpr(src:string) []exTok
 					j += 1
 				}
 				i = j
+				append(out, new exTok(exNum, 0))
+				continue
 			}
-			// Remaining identifiers in #if evaluate to 0 per C standard.
-			append(out, new exTok(exNum, 0))
+			// C23: 'true' evaluates to 1 in #if expressions; remaining identifiers evaluate to 0.
+			if identName == "true"
+			{
+				append(out, new exTok(exNum, 1))
+			}
+			else
+			{
+				append(out, new exTok(exNum, 0))
+			}
 			continue
 		}
 		if ch >= 48 and ch <= 57
@@ -380,6 +391,7 @@ class exprEval
 				self.suppressErrors += 1
 			}
 			t = self.parseTernary()
+			tu = self.lastUnsigned
 			if c == 0
 			{
 				self.suppressErrors -= 1
@@ -393,10 +405,12 @@ class exprEval
 				self.suppressErrors += 1
 			}
 			f = self.parseTernary()
+			fu = self.lastUnsigned
 			if c != 0
 			{
 				self.suppressErrors -= 1
 			}
+			self.lastUnsigned = tu or fu
 			if c != 0
 			{
 				ret t
@@ -429,6 +443,7 @@ class exprEval
 			{
 				v = 0
 			}
+			self.lastUnsigned = false
 		}
 		ret v
 	}
@@ -456,6 +471,7 @@ class exprEval
 			{
 				v = 0
 			}
+			self.lastUnsigned = false
 		}
 		ret v
 	}
@@ -463,30 +479,42 @@ class exprEval
 	fn parseBitOr() int64
 	{
 		v = self.parseBitXor()
+		lu = self.lastUnsigned
 		for self.eat(exPipe)
 		{
-			v = v | self.parseBitXor()
+			r = self.parseBitXor()
+			lu = lu or self.lastUnsigned
+			v = v | r
 		}
+		self.lastUnsigned = lu
 		ret v
 	}
 
 	fn parseBitXor() int64
 	{
 		v = self.parseBitAnd()
+		lu = self.lastUnsigned
 		for self.eat(exCaret)
 		{
-			v = v ^ self.parseBitAnd()
+			r = self.parseBitAnd()
+			lu = lu or self.lastUnsigned
+			v = v ^ r
 		}
+		self.lastUnsigned = lu
 		ret v
 	}
 
 	fn parseBitAnd() int64
 	{
 		v = self.parseEquality()
+		lu = self.lastUnsigned
 		for self.eat(exAmp)
 		{
-			v = v & self.parseEquality()
+			r = self.parseEquality()
+			lu = lu or self.lastUnsigned
+			v = v & r
 		}
+		self.lastUnsigned = lu
 		ret v
 	}
 
@@ -506,6 +534,7 @@ class exprEval
 				{
 					v = 0
 				}
+				self.lastUnsigned = false
 			}
 			else if self.eat(exNe)
 			{
@@ -518,6 +547,7 @@ class exprEval
 				{
 					v = 0
 				}
+				self.lastUnsigned = false
 			}
 			else
 			{

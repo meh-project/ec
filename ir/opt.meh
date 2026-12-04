@@ -423,7 +423,24 @@ fn promoteLocals(f:Function) bool
 			v, ok = localVal[inst.localIndex]
 			if ok and loc.size > 0 and loc.size <= 8 and inst.size == loc.size and inst.isFloat == loc.isFloat and inst.isUnsigned == loc.isUnsigned
 			{
-				alias[inst.dst] = v
+				if loc.size == 8 or loc.isFloat
+				{
+					alias[inst.dst] = v
+					changed = true
+					continue
+				}
+				ext = new Inst(OpSignExt)
+				if loc.isUnsigned
+				{
+					ext.op = OpZeroExt
+				}
+				ext.dst = inst.dst
+				ext.src1 = v
+				ext.fromSize = loc.size
+				ext.size = 8
+				ext.isUnsigned = loc.isUnsigned
+				append(out, ext)
+				localVal[inst.localIndex] = inst.dst
 				changed = true
 				continue
 			}
@@ -440,13 +457,38 @@ fn promoteLocals(f:Function) bool
 	ret changed
 }
 
-// eliminateUnreachable removes dead instructions after terminators and redundant fall-through jumps.
+// eliminateUnreachable removes unreferenced labels, dead instructions after terminators, and redundant fall-through jumps.
 fn eliminateUnreachable(f:Function) bool
 {
 	changed = false
+	// First strip labels with no incoming branch so dead blocks after folded branches are removed in one pass.
+	usedLabels = new(map[int64]bool)
+	for inst = f.insts
+	{
+		if inst.op == OpBr
+		{
+			usedLabels[inst.labelId] = true
+		}
+		else if inst.op == OpCondBr
+		{
+			usedLabels[inst.labelId] = true
+			usedLabels[inst.falseLabel] = true
+		}
+	}
+	pass0 = new([]Inst)
+	for inst = f.insts
+	{
+		if inst.op == OpLabel and !usedLabels[inst.labelId]
+		{
+			changed = true
+			continue
+		}
+		append(pass0, inst)
+	}
+
 	pass1 = new([]Inst)
 	reachable = true
-	for inst = f.insts
+	for inst = pass0
 	{
 		if inst.op == OpLabel
 		{
@@ -460,7 +502,7 @@ fn eliminateUnreachable(f:Function) bool
 			continue
 		}
 		append(pass1, inst)
-		if inst.op == OpBr or inst.op == OpRet
+		if inst.op == OpBr or inst.op == OpCondBr or inst.op == OpRet
 		{
 			reachable = false
 		}
@@ -479,24 +521,24 @@ fn eliminateUnreachable(f:Function) bool
 		append(pass2, inst)
 	}
 
-	// Remove labels that have no incoming branch.
-	usedLabels = new(map[int64]bool)
+	// Remove any labels that became unreferenced after dead-block or fall-through removal.
+	usedLabels2 = new(map[int64]bool)
 	for inst = pass2
 	{
 		if inst.op == OpBr
 		{
-			usedLabels[inst.labelId] = true
+			usedLabels2[inst.labelId] = true
 		}
 		else if inst.op == OpCondBr
 		{
-			usedLabels[inst.labelId] = true
-			usedLabels[inst.falseLabel] = true
+			usedLabels2[inst.labelId] = true
+			usedLabels2[inst.falseLabel] = true
 		}
 	}
 	pass3 = new([]Inst)
 	for inst = pass2
 	{
-		if inst.op == OpLabel and !usedLabels[inst.labelId]
+		if inst.op == OpLabel and !usedLabels2[inst.labelId]
 		{
 			changed = true
 			continue

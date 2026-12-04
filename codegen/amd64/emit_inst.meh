@@ -221,15 +221,62 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		em.emitLoadFloatSlotAsDouble(1, em.vregOffsets[inst.src2], inst.size)
 		cmp = new amd64.Instruction
 		cmp.opcode = amd64.UCOMISD
-		cmp.destination = amd64.XMM(0)
-		cmp.source = amd64.XMM(1)
+		if op == ir.OpFCmpLt or op == ir.OpFCmpLe
+		{
+			// Swap operands so SETA/SETAE naturally returns 0 for unordered (NaN).
+			cmp.destination = amd64.XMM(1)
+			cmp.source = amd64.XMM(0)
+		}
+		else
+		{
+			cmp.destination = amd64.XMM(0)
+			cmp.source = amd64.XMM(1)
+		}
 		em.emitInst(cmp)
 		em.emitZeroReg(regRAX)
-		set = new amd64.Instruction
-		set.opcode = amd64.SETcc
-		set.destination = amd64.GPR(regRAX, 8)
-		set.condition = mapFloatCond(op)
-		em.emitInst(set)
+		if op == ir.OpFCmpEq or op == ir.OpFCmpNe
+		{
+			em.emitZeroReg(regRDX)
+			set1 = new amd64.Instruction
+			set1.opcode = amd64.SETcc
+			set1.destination = amd64.GPR(regRAX, 8)
+			set2 = new amd64.Instruction
+			set2.opcode = amd64.SETcc
+			set2.destination = amd64.GPR(regRDX, 8)
+			comb = new amd64.Instruction
+			comb.destination = amd64.GPR(regRAX, 8)
+			comb.source = amd64.GPR(regRDX, 8)
+			if op == ir.OpFCmpEq
+			{
+				set1.condition = ccE
+				set2.condition = ccNP
+				comb.opcode = amd64.ANDReg
+			}
+			else
+			{
+				set1.condition = ccNE
+				set2.condition = ccP
+				comb.opcode = amd64.ORReg
+			}
+			em.emitInst(set1)
+			em.emitInst(set2)
+			em.emitInst(comb)
+		}
+		else
+		{
+			set = new amd64.Instruction
+			set.opcode = amd64.SETcc
+			set.destination = amd64.GPR(regRAX, 8)
+			if op == ir.OpFCmpLt or op == ir.OpFCmpGt
+			{
+				set.condition = ccA
+			}
+			else
+			{
+				set.condition = ccAE
+			}
+			em.emitInst(set)
+		}
 		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
 		ret
 	}
@@ -642,6 +689,10 @@ fn emitBinary(em:emitter, inst:ir.Inst)
 		imul.destination = amd64.GPR(regRAX, 64)
 		imul.source = amd64.GPR(regRCX, 64)
 		em.emitInst(imul)
+		if inst.size > 0 and inst.size < 8
+		{
+			em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
+		}
 		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
 		ret
 	}
@@ -701,15 +752,5 @@ fn mapCond(op:int64) int64
 	if op == ir.OpCmpULt { ret ccB }
 	if op == ir.OpCmpULe { ret ccBE }
 	if op == ir.OpCmpUGt { ret ccA }
-	ret ccAE
-}
-
-fn mapFloatCond(op:int64) int64
-{
-	if op == ir.OpFCmpEq { ret ccE }
-	if op == ir.OpFCmpNe { ret ccNE }
-	if op == ir.OpFCmpLt { ret ccB }
-	if op == ir.OpFCmpLe { ret ccBE }
-	if op == ir.OpFCmpGt { ret ccA }
 	ret ccAE
 }
