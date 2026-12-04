@@ -447,7 +447,7 @@ class scanner
 		ret tok
 	}
 
-	fn readChar(sp:diag.Span) Token
+	fn readChar(sp:diag.Span, isWide:bool) Token
 	{
 		self.advance()
 		val:int64 = 0
@@ -471,6 +471,10 @@ class scanner
 		else
 		{
 			self.diags.addError(sp, "unterminated character literal")
+		}
+		if !isWide and val >= 128 and val <= 255
+		{
+			val = val - 256
 		}
 		tok = new Token(TokCharLit, "", sp)
 		tok.intVal = uint64(val)
@@ -802,11 +806,20 @@ class scanner
 			{
 				if self.peek() == 39
 				{
-					ret self.readChar(sp)
+					ret self.readChar(sp, true)
 				}
 				if self.peek() == 34
 				{
-					ret self.readString(sp)
+					st = self.readString(sp)
+					if text == "L" or text == "U"
+					{
+						st.wideKind = 4
+					}
+					else if text == "u"
+					{
+						st.wideKind = 2
+					}
+					ret st
 				}
 			}
 			ret new Token(keywordKind(text), text, sp)
@@ -821,7 +834,7 @@ class scanner
 		}
 		if ch == 39
 		{
-			ret self.readChar(sp)
+			ret self.readChar(sp, false)
 		}
 		ret self.readPunctuator(sp)
 	}
@@ -1186,6 +1199,10 @@ fn Tokenise(file:string, src:string, diags:diag.List) []Token
 		if tok.kind == TokString and len(out) > 0 and out[len(out) - 1].kind == TokString
 		{
 			prev = out[len(out) - 1]
+			if prev.wideKind == 0 and tok.wideKind > 0
+			{
+				prev.wideKind = tok.wideKind
+			}
 			for b = tok.strVal
 			{
 				append(prev.strVal, b)
@@ -1198,5 +1215,73 @@ fn Tokenise(file:string, src:string, diags:diag.List) []Token
 			break
 		}
 	}
+	for t = out
+	{
+		if t.kind == TokString and t.wideKind > 0
+		{
+			t.strVal = encodeWideStringBytes(t.strVal, t.wideKind)
+		}
+	}
 	ret out
+}
+
+fn encodeWideStringBytes(raw:[]byte, wideKind:int64) []byte
+{
+	res = bytes(0)
+	i:int64 = 0
+	n = len(raw)
+	for i < n
+	{
+		b0 = uint64(raw[i])
+		cp = b0
+		if b0 < 0x80
+		{
+			i += 1
+		}
+		else if (b0 & 0xe0) == 0xc0 and i + 1 < n
+		{
+			cp = ((b0 & 0x1f) << 6) | (uint64(raw[i + 1]) & 0x3f)
+			i += 2
+		}
+		else if (b0 & 0xf0) == 0xe0 and i + 2 < n
+		{
+			cp = ((b0 & 0x0f) << 12) | ((uint64(raw[i + 1]) & 0x3f) << 6) | (uint64(raw[i + 2]) & 0x3f)
+			i += 3
+		}
+		else if (b0 & 0xf8) == 0xf0 and i + 3 < n
+		{
+			cp = ((b0 & 0x07) << 18) | ((uint64(raw[i + 1]) & 0x3f) << 12) | ((uint64(raw[i + 2]) & 0x3f) << 6) | (uint64(raw[i + 3]) & 0x3f)
+			i += 4
+		}
+		else
+		{
+			i += 1
+		}
+		if wideKind == 4
+		{
+			append(res, byte(cp & 255))
+			append(res, byte((cp >> 8) & 255))
+			append(res, byte((cp >> 16) & 255))
+			append(res, byte((cp >> 24) & 255))
+		}
+		else
+		{
+			if cp <= 0xffff
+			{
+				append(res, byte(cp & 255))
+				append(res, byte((cp >> 8) & 255))
+			}
+			else
+			{
+				cp -= 0x10000
+				hi = 0xd800 + (cp >> 10)
+				lo = 0xdc00 + (cp & 0x3ff)
+				append(res, byte(hi & 255))
+				append(res, byte((hi >> 8) & 255))
+				append(res, byte(lo & 255))
+				append(res, byte((lo >> 8) & 255))
+			}
+		}
+	}
+	ret res
 }

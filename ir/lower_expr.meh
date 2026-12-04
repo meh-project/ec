@@ -82,7 +82,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprStringLit
 	{
-		idx = l.mod.addString(e.strVal)
+		idx = l.mod.addStringWide(e.strVal, e.wideKind)
 		v = l.fnCur.newVreg()
 		inst = new Inst(OpAddrString)
 		inst.dst = v
@@ -732,6 +732,10 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				l.fnCur.emit(fc)
 				ret v
 			}
+			if bn == "__builtin_flt_rounds"
+			{
+				ret l.emitConst(1, 4)
+			}
 			if (bn == "__clear_cache" or bn == "__builtin___clear_cache") and len(e.args) >= 2
 			{
 				ret lowerClearCache(l, e.args[0], e.args[1])
@@ -853,6 +857,26 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				}
 				continue
 			}
+			else if argT != nil and argT.isStruct() and argT.size > 16
+			{
+				slot = len(l.fnCur.locals)
+				append(l.fnCur.locals, new LocalSlot(slot, "__argcopy_" + slot.str(), argT.size, true, false))
+				copyAddr = l.fnCur.newVreg()
+				al = new Inst(OpAddrLocal)
+				al.dst = copyAddr
+				al.localIndex = slot
+				al.size = 8
+				l.fnCur.emit(al)
+				cp = new Inst(OpCopyMem)
+				cp.src1 = copyAddr
+				cp.src2 = v
+				cp.size = argT.size
+				l.fnCur.emit(cp)
+				append(inst.args, copyAddr)
+				append(inst.argIsFloat, false)
+				append(inst.argSizes, 8)
+				continue
+			}
 			else if fnT != nil and idx < len(fnT.params)
 			{
 				targetT = fnT.params[idx]
@@ -878,7 +902,21 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			append(inst.argIsFloat, argT.isFloat())
 			append(inst.argSizes, argT.size)
 		}
-		if !e.type.isVoid()
+		sretAddr:int64 = -1
+		if e.type != nil and e.type.isStruct() and e.type.size > 16
+		{
+			slot = len(l.fnCur.locals)
+			append(l.fnCur.locals, new LocalSlot(slot, "__callret_" + slot.str(), e.type.size, true, false))
+			sretAddr = l.fnCur.newVreg()
+			al = new Inst(OpAddrLocal)
+			al.dst = sretAddr
+			al.localIndex = slot
+			al.size = 8
+			l.fnCur.emit(al)
+			inst.sretVreg = sretAddr
+			inst.size = e.type.size
+		}
+		else if !e.type.isVoid()
 		{
 			inst.dst = l.fnCur.newVreg()
 			if e.type != nil and e.type.isStruct() and e.type.size > 8 and e.type.size <= 16
@@ -890,6 +928,10 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			inst.isUnsigned = e.type.isUnsigned
 		}
 		l.fnCur.emit(inst)
+		if sretAddr >= 0
+		{
+			ret sretAddr
+		}
 		if e.type != nil and e.type.isStruct() and e.type.size > 0 and e.type.size <= 8
 		{
 			slot = len(l.fnCur.locals)

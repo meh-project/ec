@@ -123,7 +123,7 @@ fn expandIfCondition(pp:engine, expr:string) string
 		out += strings.Substring(expr, i, 1)
 		i += 1
 	}
-	expanded = expandLine(pp, out, new(map[string]bool))
+	expanded = stripBluePaint(expandLine(pp, out, new(map[string]bool)))
 	if strings.Contains(expanded, "__has_include")
 	{
 		ret resolveHasIncludePass(pp, expanded)
@@ -242,6 +242,18 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			out += strings.Substring(text, start, i - start)
 			continue
 		}
+		if ch == 1
+		{
+			// Blue-painted identifier: preserve sentinel and skip macro expansion during rescan.
+			start = i
+			i += 1
+			for i < n and isIdentChar(int64(text[i]))
+			{
+				i += 1
+			}
+			out += strings.Substring(text, start, i - start)
+			continue
+		}
 		if isIdentStartChar(ch)
 		{
 			start = i
@@ -261,9 +273,16 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 				continue
 			}
 			m, found = pp.macros[word]
-			if !found or hide[word]
+			if !found
 			{
 				out += word
+				continue
+			}
+			if hide[word]
+			{
+				bp = bytes(1)
+				bp[0] = 1
+				out += str(bp, 0, 1) + word
 				continue
 			}
 			if !m.isFunc
@@ -376,6 +395,7 @@ fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]boo
 		rawMap[pName] = val
 		expMap[pName] = expandLine(pp, val, hide)
 	}
+	vaKey = "__VA_ARGS__"
 	if m.isVariadic
 	{
 		vaParts = new([]string)
@@ -384,7 +404,6 @@ fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]boo
 			append(vaParts, strings.Trim(rawArgs[k]))
 		}
 		vaRaw = strings.Join(vaParts, ", ")
-		vaKey = "__VA_ARGS__"
 		if len(m.variadicName) > 0
 		{
 			vaKey = m.variadicName
@@ -443,7 +462,22 @@ fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]boo
 				rv, isParam = rawMap[w]
 				if isParam
 				{
-					out += rv
+					if m.isVariadic and w == vaKey and len(out) > 0 and out[len(out) - 1] == 44
+					{
+						if len(rv) == 0
+						{
+							out = strings.Substring(out, 0, len(out) - 1)
+						}
+						else
+						{
+							ev = expMap[w]
+							out += " " + ev
+						}
+					}
+					else
+					{
+						out += rv
+					}
 				}
 				else
 				{
@@ -605,6 +639,8 @@ fn stripCommentsAndSplice(src:string) string
 	i:int64 = 0
 	n = len(src)
 	pendingNewlines:int64 = 0
+	inBlockComment = false
+	inQuote:int64 = 0
 	for i < n
 	{
 		if src[i] == 92
@@ -621,6 +657,68 @@ fn stripCommentsAndSplice(src:string) string
 				i += 3
 				continue
 			}
+		}
+		if inBlockComment
+		{
+			if src[i] == 42 and i + 1 < n and src[i + 1] == 47
+			{
+				append(spliced, src[i])
+				append(spliced, src[i + 1])
+				inBlockComment = false
+				i += 2
+				continue
+			}
+			if src[i] == 10
+			{
+				pendingNewlines += 1
+				append(spliced, byte(32))
+				i += 1
+				continue
+			}
+			append(spliced, src[i])
+			i += 1
+			continue
+		}
+		if inQuote != 0
+		{
+			append(spliced, src[i])
+			if src[i] == 92 and i + 1 < n
+			{
+				i += 1
+				append(spliced, src[i])
+				i += 1
+				continue
+			}
+			if int64(src[i]) == inQuote or src[i] == 10
+			{
+				inQuote = 0
+			}
+			i += 1
+			continue
+		}
+		if src[i] == 34 or src[i] == 39
+		{
+			inQuote = int64(src[i])
+			append(spliced, src[i])
+			i += 1
+			continue
+		}
+		if src[i] == 47 and i + 1 < n and src[i + 1] == 47
+		{
+			for i < n and src[i] != 10
+			{
+				append(spliced, src[i])
+				i += 1
+			}
+			continue
+		}
+		if src[i] == 47 and i + 1 < n and src[i + 1] == 42
+		{
+			inBlockComment = true
+			append(spliced, src[i])
+			append(spliced, src[i + 1])
+			i += 2
+			continue
 		}
 		append(spliced, src[i])
 		if src[i] == 10 and pendingNewlines > 0
@@ -775,12 +873,42 @@ fn isIdentChar(ch:int64) bool
 	ret isIdentStartChar(ch) or (ch >= 48 and ch <= 57)
 }
 
+fn stripBluePaint(s:string) string
+{
+	hasOne = false
+	for i = 0; i < len(s); i += 1
+	{
+		if s[i] == 1
+		{
+			hasOne = true
+			break
+		}
+	}
+	if !hasOne
+	{
+		ret s
+	}
+	out = ""
+	for i = 0; i < len(s); i += 1
+	{
+		if s[i] != 1
+		{
+			out += strings.Substring(s, i, 1)
+		}
+	}
+	ret out
+}
+
 fn escapeString(s:string) string
 {
 	out = ""
 	for i = 0; i < len(s); i += 1
 	{
 		ch = int64(s[i])
+		if ch == 1
+		{
+			continue
+		}
 		if ch == 92
 		{
 			out += "\\\\"

@@ -126,9 +126,14 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 	}
 	if t.isArray()
 	{
-		if e.kind == ast.ExprStringLit and t.elem.isInt() and t.elem.size == 1
+		if e.kind == ast.ExprStringLit and t.elem.isInt() and (t.elem.size == 1 or t.elem.size == e.wideKind)
 		{
-			for i = 0; i < len(e.strVal) and i < t.arrayLen; i += 1
+			maxBytes = t.arrayLen * t.elem.size
+			if t.arrayLen == 0
+			{
+				maxBytes = len(buf) - offset
+			}
+			for i = 0; i < len(e.strVal) and i < maxBytes; i += 1
 			{
 				if offset + i < len(buf)
 				{
@@ -139,12 +144,37 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 		}
 		if e.kind == ast.ExprCompoundLit and e.left != nil
 	{
+		if t.isPtr()
+		{
+			c.checkExpr(e)
+			if e.type != nil and e.type.isArray()
+			{
+				c.staticLocalCount += 1
+				clName = "__ec_cl_" + c.staticLocalCount.str()
+				clg = new ast.GlobalDecl(clName, e.type, e.span)
+				clg.isStatic = true
+				clg.hasInit = true
+				clg.initExpr = e.left
+				c.globals[clName] = clg
+				if c.unit != nil
+				{
+					append(c.unit.globals, clg)
+				}
+				c.checkGlobalDecl(clg)
+				rel = new ast.GlobalInitReloc(offset)
+				rel.isStr = false
+				rel.symName = clName
+				rel.addend = 0
+				append(g.initRelocs, rel)
+				ret
+			}
+		}
 		c.encodeGlobalInit(g, t, e.left, buf, offset)
 		ret
 	}
 	if e.kind == ast.ExprInitList
 		{
-			if len(e.args) == 1 and e.args[0].kind == ast.ExprStringLit and t.elem.isInt() and t.elem.size == 1
+			if len(e.args) == 1 and e.args[0].kind == ast.ExprStringLit and t.elem.isInt() and (t.elem.size == 1 or t.elem.size == e.args[0].wideKind)
 			{
 				c.encodeGlobalInit(g, t, e.args[0], buf, offset)
 				ret
@@ -175,7 +205,7 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 						{
 							append(rest, item.designators[ri])
 						}
-						for rIdx = d0.indexVal; rIdx <= d0.endVal and rIdx < t.arrayLen; rIdx += 1
+						for rIdx = d0.indexVal; rIdx <= d0.endVal and (t.arrayLen == 0 or rIdx < t.arrayLen); rIdx += 1
 						{
 							if len(rest) == 0
 							{
@@ -219,13 +249,17 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 				}
 				else
 				{
-					if curIdx < t.arrayLen
+					if t.arrayLen == 0 or curIdx < t.arrayLen
 					{
 						c.encodeGlobalInit(g, t.elem, item, buf, offset + curIdx * t.elem.size)
 					}
 					curIdx += 1
 				}
 			}
+			ret
+		}
+		if e.kind == ast.ExprIntLit and e.intVal == 0
+		{
 			ret
 		}
 		c.diags.addError(e.span, "invalid array initialiser for global '" + g.name + "'")
@@ -290,11 +324,40 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 			}
 			ret
 		}
+		if e.kind == ast.ExprIntLit and e.intVal == 0
+		{
+			ret
+		}
 		c.diags.addError(e.span, "invalid struct initialiser for global '" + g.name + "'")
 		ret
 	}
 	if e.kind == ast.ExprCompoundLit and e.left != nil
 	{
+		if t.isPtr()
+		{
+			c.checkExpr(e)
+			if e.type != nil and e.type.isArray()
+			{
+				c.staticLocalCount += 1
+				clName = "__ec_cl_" + c.staticLocalCount.str()
+				clg = new ast.GlobalDecl(clName, e.type, e.span)
+				clg.isStatic = true
+				clg.hasInit = true
+				clg.initExpr = e.left
+				c.globals[clName] = clg
+				if c.unit != nil
+				{
+					append(c.unit.globals, clg)
+				}
+				c.checkGlobalDecl(clg)
+				rel = new ast.GlobalInitReloc(offset)
+				rel.isStr = false
+				rel.symName = clName
+				rel.addend = 0
+				append(g.initRelocs, rel)
+				ret
+			}
+		}
 		c.encodeGlobalInit(g, t, e.left, buf, offset)
 		ret
 	}
@@ -310,15 +373,35 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 	if t.isPtr()
 	{
 		inner = e
-		for inner != nil and (inner.kind == ast.ExprCast or (inner.kind == ast.ExprUnary and inner.op == ast.UnaryAddr and inner.left != nil and inner.left.kind == ast.ExprUnary and inner.left.op == ast.UnaryDeref))
+		for inner != nil
 		{
 			if inner.kind == ast.ExprCast
 			{
 				inner = inner.left
 			}
-			else
+			else if inner.kind == ast.ExprUnary and inner.op == ast.UnaryAddr and inner.left != nil and inner.left.kind == ast.ExprUnary and inner.left.op == ast.UnaryDeref
 			{
 				inner = inner.left.left
+			}
+			else if inner.kind == ast.ExprTernary
+			{
+				cv, cok = c.evalConstInt(inner.cond)
+				if !cok
+				{
+					break
+				}
+				if cv != 0
+				{
+					inner = inner.left
+				}
+				else
+				{
+					inner = inner.right
+				}
+			}
+			else
+			{
+				break
 			}
 		}
 		if inner != nil and inner.kind == ast.ExprLabelAddr and c.currentFn != nil
@@ -334,6 +417,7 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 			rel = new ast.GlobalInitReloc(offset)
 			rel.isStr = true
 			rel.strVal = inner.strVal
+			rel.wideKind = inner.wideKind
 			append(g.initRelocs, rel)
 			ret
 		}
@@ -428,6 +512,26 @@ fn evalConstLvalueAddr(c:checker, e:ast.Expr) string, int64, bool
 	{
 		ret "", 0, false
 	}
+	if e.kind == ast.ExprCompoundLit and e.left != nil
+	{
+		c.checkExpr(e)
+		if e.type != nil
+		{
+			c.staticLocalCount += 1
+			clName = "__ec_cl_" + c.staticLocalCount.str()
+			clg = new ast.GlobalDecl(clName, e.type, e.span)
+			clg.isStatic = true
+			clg.hasInit = true
+			clg.initExpr = e.left
+			c.globals[clName] = clg
+			if c.unit != nil
+			{
+				append(c.unit.globals, clg)
+			}
+			c.checkGlobalDecl(clg)
+			ret clName, 0, true
+		}
+	}
 	if e.kind == ast.ExprIdent and (e.isGlobalRef or e.isFuncRef)
 	{
 		ret e.name, 0, true
@@ -464,15 +568,35 @@ fn evalConstGlobalAddr(c:checker, e:ast.Expr) string, int64, bool
 		ret "", 0, false
 	}
 	cur = e
-	for cur != nil and (cur.kind == ast.ExprCast or (cur.kind == ast.ExprUnary and cur.op == ast.UnaryAddr and cur.left != nil and cur.left.kind == ast.ExprUnary and cur.left.op == ast.UnaryDeref))
+	for cur != nil
 	{
 		if cur.kind == ast.ExprCast
 		{
 			cur = cur.left
 		}
-		else
+		else if cur.kind == ast.ExprUnary and cur.op == ast.UnaryAddr and cur.left != nil and cur.left.kind == ast.ExprUnary and cur.left.op == ast.UnaryDeref
 		{
 			cur = cur.left.left
+		}
+		else if cur.kind == ast.ExprTernary
+		{
+			cv, cok = c.evalConstInt(cur.cond)
+			if !cok
+			{
+				break
+			}
+			if cv != 0
+			{
+				cur = cur.left
+			}
+			else
+			{
+				cur = cur.right
+			}
+		}
+		else
+		{
+			break
 		}
 	}
 	if cur == nil

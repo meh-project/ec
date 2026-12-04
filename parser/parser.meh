@@ -20,6 +20,7 @@ class parser
 	lastAttrPacked:bool
 	lastExplicitAlign:int64
 	panicMode:bool
+	tu:ast.TranslationUnit
 
 	fn init(tokens:[]lexer.Token, diags:diag.List)
 	{
@@ -447,7 +448,7 @@ class parser
 	{
 		t = self.parsePointerPrefix(base)
 		self.skipAttributes()
-		if self.peek().kind == lexer.TokLParen and (self.peekAt(1).kind == lexer.TokStar or self.peekAt(1).kind == lexer.TokLParen)
+		if self.peek().kind == lexer.TokLParen and (self.peekAt(1).kind == lexer.TokStar or self.peekAt(1).kind == lexer.TokLParen or (self.peekAt(1).kind == lexer.TokIdent and !self.isTypedefName(self.peekAt(1).text)))
 		{
 			self.advance()
 			ph = ast.VoidType()
@@ -467,26 +468,6 @@ class parser
 			res = replacePlaceholderType(inner, ph, suffix)
 			self.skipAttributes()
 			ret res, name
-		}
-		// Parenthesised declarator name, e.g. extern int (foo)(void);
-		if self.peek().kind == lexer.TokLParen and self.peekAt(1).kind == lexer.TokIdent and self.peekAt(2).kind == lexer.TokRParen
-		{
-			isTd = self.isTypedefName(self.peekAt(1).text)
-			if !isTd
-			{
-				self.advance()
-				name = self.advance().text
-				self.advance()
-				t = self.parseArraySuffix(t)
-				if inParens and self.peek().kind == lexer.TokLParen
-				{
-					params, pNames, isVar = self.parseParamTypes()
-					t = ast.FuncType(t, params, isVar)
-					t.paramNames = pNames
-				}
-				self.skipAttributes()
-				ret t, name
-			}
 		}
 		name = ""
 		if self.peek().kind == lexer.TokIdent
@@ -514,6 +495,7 @@ class parser
 	fn parseTranslationUnit(file:string) ast.TranslationUnit
 	{
 		tu = new ast.TranslationUnit(file)
+		self.tu = tu
 		for self.peek().kind != lexer.TokEOF
 		{
 			if self.eat(lexer.TokSemi)
@@ -618,12 +600,41 @@ class parser
 			if self.eat(lexer.TokSemi)
 			{
 				fnDecl.isDefinition = false
+				append(tu.functions, fnDecl)
+				ret
 			}
-			else
+			if self.peek().kind == lexer.TokComma
 			{
-				fnDecl.isDefinition = true
-				fnDecl.body = self.parseBlock()
+				fnDecl.isDefinition = false
+				append(tu.functions, fnDecl)
+				for self.eat(lexer.TokComma)
+				{
+					nt, nn = self.parseDeclarator(baseType)
+					if nt.kind == ast.TypeFunc
+					{
+						nd = new ast.FunctionDecl(nn, nt.retType, sp)
+						nd.isExtern = isExtern
+						nd.isStatic = isStatic
+						nd.isInline = isInline
+						nd.isVariadic = nt.isVariadic
+						nd.isDefinition = false
+						for pi, pt = nt.params
+						{
+							pName = ""
+							if pi < len(nt.paramNames)
+							{
+								pName = nt.paramNames[pi]
+							}
+							append(nd.params, new ast.Param(pName, pt, sp))
+						}
+						append(tu.functions, nd)
+					}
+				}
+				self.expect(lexer.TokSemi, "';'")
+				ret
 			}
+			fnDecl.isDefinition = true
+			fnDecl.body = self.parseBlock()
 			append(tu.functions, fnDecl)
 			ret
 		}

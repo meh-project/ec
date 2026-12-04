@@ -11,6 +11,7 @@ class Options
 {
 	includeDirs:[]string
 	systemDirs:[]string
+	frameworkDirs:[]string
 	defines:[]string
 	undefs:[]string
 	std:string
@@ -20,6 +21,7 @@ class Options
 	{
 		self.includeDirs = new([]string)
 		self.systemDirs = new([]string)
+		self.frameworkDirs = new([]string)
 		self.defines = new([]string)
 		self.undefs = new([]string)
 		self.std = "c23"
@@ -360,7 +362,7 @@ class engine
 				joined = joined + " " + lines[idx]
 			}
 			self.lastExpandedMacro = ""
-			expanded = expandLine(self, joined, new(map[string]bool))
+			expanded = stripBluePaint(expandLine(self, joined, new(map[string]bool)))
 			if len(self.lastExpandedMacro) > 0
 			{
 				self.diags.setMacroOrigin(file, self.curLine, self.lastExpandedMacro)
@@ -419,6 +421,17 @@ class engine
 				}
 				ident = strings.Substring(text, start, i - start)
 				m, ok = self.macros[ident]
+				hops:int64 = 0
+				for ok and !m.isFunc and hops < 8
+				{
+					target = strings.Trim(m.body)
+					if len(target) == 0 or target == ident
+					{
+						break
+					}
+					m, ok = self.macros[target]
+					hops += 1
+				}
 				if ok and m.isFunc
 				{
 					j = i
@@ -676,7 +689,7 @@ class engine
 		}
 		if name == "line"
 		{
-			expTail = strings.Trim(expandLine(self, tail, new(map[string]bool)))
+			expTail = strings.Trim(stripBluePaint(expandLine(self, tail, new(map[string]bool))))
 			if len(expTail) > 0
 			{
 				numEnd:int64 = 0
@@ -711,7 +724,7 @@ class engine
 
 	fn handleEmbed(currentFile:string, sp:diag.Span, tail:string)
 	{
-		expanded = strings.Trim(expandLine(self, tail, new(map[string]bool)))
+		expanded = strings.Trim(stripBluePaint(expandLine(self, tail, new(map[string]bool))))
 		if len(expanded) < 3 or (expanded[0] != 60 and expanded[0] != 34)
 		{
 			self.diags.addError(sp, "expected \"file\" or <file> after #embed")
@@ -822,7 +835,7 @@ class engine
 		spec = strings.Trim(tail)
 		if len(spec) > 0 and spec[0] != 34 and spec[0] != 60
 		{
-			spec = strings.Trim(expandLine(self, spec, new(map[string]bool)))
+			spec = strings.Trim(stripBluePaint(expandLine(self, spec, new(map[string]bool))))
 		}
 		isSystem = false
 		header = ""
@@ -903,6 +916,23 @@ class engine
 			if os.Exists(cand) and !os.Isdir(cand)
 			{
 				ret cand, true, true
+			}
+		}
+		if len(self.opts.frameworkDirs) > 0
+		{
+			slash = strings.IndexOf(header, "/")
+			if slash > 0 and slash + 1 < len(header)
+			{
+				fwName = strings.Substring(header, 0, slash)
+				subPath = strings.Substring(header, slash + 1, len(header) - slash - 1)
+				for dir = self.opts.frameworkDirs
+				{
+					cand = os.PathJoin(os.PathJoin(os.PathJoin(dir, fwName + ".framework"), "Headers"), subPath)
+					if os.Exists(cand) and !os.Isdir(cand)
+					{
+						ret cand, true, true
+					}
+				}
 			}
 		}
 		ret "", false, false

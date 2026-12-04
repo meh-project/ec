@@ -125,6 +125,26 @@ class checker
 			}
 			ret rt
 		}
+		if t.isStruct() and !t.structResolved and len(t.fields) > 0
+		{
+			t.structResolved = true
+			needsRelayout = false
+			for fld = t.fields
+			{
+				oldSz = fld.type.size
+				oldAl = fld.type.align
+				fld.type = self.resolveType(fld.type)
+				if fld.type.size != oldSz or fld.type.align != oldAl
+				{
+					needsRelayout = true
+				}
+			}
+			if needsRelayout
+			{
+				ast.LayoutStruct(t)
+			}
+			ret t
+		}
 		if t.isPtr()
 		{
 			t.elem = self.resolveType(t.elem)
@@ -216,11 +236,21 @@ class checker
 				{
 					if g.initExpr.kind == ast.ExprStringLit
 					{
-						g.type.arrayLen = len(g.initExpr.strVal) + 1
+						unitSz = g.initExpr.wideKind
+						if unitSz <= 0
+						{
+							unitSz = 1
+						}
+						g.type.arrayLen = len(g.initExpr.strVal) / unitSz + 1
 					}
-					else if g.initExpr.kind == ast.ExprInitList and len(g.initExpr.args) == 1 and g.initExpr.args[0].kind == ast.ExprStringLit and g.type.elem.isInt() and g.type.elem.size == 1
+					else if g.initExpr.kind == ast.ExprInitList and len(g.initExpr.args) == 1 and g.initExpr.args[0].kind == ast.ExprStringLit and g.type.elem.isInt() and (g.type.elem.size == 1 or g.type.elem.size == g.initExpr.args[0].wideKind)
 					{
-						g.type.arrayLen = len(g.initExpr.args[0].strVal) + 1
+						unitSz = g.initExpr.args[0].wideKind
+						if unitSz <= 0
+						{
+							unitSz = 1
+						}
+						g.type.arrayLen = len(g.initExpr.args[0].strVal) / unitSz + 1
 					}
 					else
 					{
@@ -228,7 +258,16 @@ class checker
 					}
 					g.type.size = g.type.elem.size * g.type.arrayLen
 				}
-				buf = bytes(g.type.size)
+				totalSize = g.type.size
+				if g.type.isStruct()
+				{
+					flexSize = self.computeFlexInitSize(g.type, g.initExpr)
+					if flexSize > totalSize
+					{
+						totalSize = flexSize
+					}
+				}
+				buf = bytes(totalSize)
 				self.encodeGlobalInit(g, g.type, g.initExpr, buf, 0)
 				g.initBytes = buf
 				g.hasInitBytes = true
@@ -478,12 +517,17 @@ class checker
 				s.varType = s.varType.clone()
 				s.varType.align = s.explicitAlign
 			}
-			if s.initExpr != nil and s.initExpr.kind == ast.ExprStringLit and s.varType.isArray() and s.varType.elem.isInt() and s.varType.elem.size == 1
+			if s.initExpr != nil and s.initExpr.kind == ast.ExprStringLit and s.varType.isArray() and s.varType.elem.isInt() and (s.varType.elem.size == 1 or s.varType.elem.size == s.initExpr.wideKind)
 			{
 				if s.varType.arrayLen == 0
 				{
-					s.varType.arrayLen = len(s.initExpr.strVal) + 1
-					s.varType.size = s.varType.arrayLen
+					unitSz = s.initExpr.wideKind
+					if unitSz <= 0
+					{
+						unitSz = 1
+					}
+					s.varType.arrayLen = len(s.initExpr.strVal) / unitSz + 1
+					s.varType.size = s.varType.arrayLen * s.varType.elem.size
 				}
 				self.checkExpr(s.initExpr)
 				s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
@@ -491,16 +535,16 @@ class checker
 			}
 			if s.initExpr != nil and s.initExpr.kind == ast.ExprInitList
 			{
-				for elem = s.initExpr.args
-				{
-					self.checkExpr(elem)
-				}
 				if s.varType.isArray() and s.varType.arrayLen == 0
 				{
 					s.varType.arrayLen = self.inferInitArrayLen(s.initExpr)
 					s.varType.size = s.varType.elem.size * s.varType.arrayLen
 				}
 				s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
+				for elem = s.initExpr.args
+				{
+					self.checkExpr(elem)
+				}
 				ret
 			}
 			s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
@@ -687,6 +731,103 @@ class checker
 		}
 		ret false
 	}
+	fn computeFlexInitSize(t:ast.Type, e:ast.Expr) int64
+	{
+		if t == nil or !t.isStruct() or t.isUnion or len(t.fields) == 0 or e == nil
+		{
+			if t != nil
+			{
+				ret t.size
+			}
+			ret 0
+		}
+		curE = e
+		if curE.kind == ast.ExprCompoundLit and curE.left != nil
+		{
+			curE = curE.left
+		}
+		if curE.kind != ast.ExprInitList
+		{
+			ret t.size
+		}
+		lastIdx = len(t.fields) - 1
+		lastF = t.fields[lastIdx]
+		maxSize = t.size
+		curIdx:int64 = 0
+		for item = curE.args
+		{
+			valExpr:ast.Expr = nil
+			if item.kind == ast.ExprDesignatedInit
+			{
+				if len(item.designators) == 1 and !item.designators[0].isIndex and item.designators[0].fieldName == lastF.name
+				{
+					valExpr = item.left
+					curIdx = lastIdx + 1
+				}
+				else if len(item.designators) > 0 and !item.designators[0].isIndex
+				{
+					fi = findTopFieldIndex(t, item.designators[0].fieldName)
+					if fi >= 0
+					{
+						curIdx = fi + 1
+					}
+				}
+			}
+			else
+			{
+				for curIdx < len(t.fields) and t.fields[curIdx].name == "" and t.fields[curIdx].bitWidth > 0
+				{
+					curIdx += 1
+				}
+				if curIdx == lastIdx
+				{
+					valExpr = item
+				}
+				curIdx += 1
+			}
+			if valExpr != nil
+			{
+				if lastF.type.isArray() and lastF.type.arrayLen == 0
+				{
+					n:int64 = 0
+					if valExpr.kind == ast.ExprStringLit
+					{
+						unitSz = valExpr.wideKind
+						if unitSz <= 0 { unitSz = 1 }
+						n = len(valExpr.strVal) / unitSz + 1
+					}
+					else if valExpr.kind == ast.ExprInitList
+					{
+						if len(valExpr.args) == 1 and valExpr.args[0].kind == ast.ExprStringLit and lastF.type.elem.isInt() and (lastF.type.elem.size == 1 or lastF.type.elem.size == valExpr.args[0].wideKind)
+						{
+							unitSz = valExpr.args[0].wideKind
+							if unitSz <= 0 { unitSz = 1 }
+							n = len(valExpr.args[0].strVal) / unitSz + 1
+						}
+						else
+						{
+							n = self.inferInitArrayLen(valExpr)
+						}
+					}
+					need = lastF.offset + n * lastF.type.elem.size
+					if need > maxSize
+					{
+						maxSize = need
+					}
+				}
+				else if lastF.type.isStruct()
+				{
+					need = lastF.offset + self.computeFlexInitSize(lastF.type, valExpr)
+					if need > maxSize
+					{
+						maxSize = need
+					}
+				}
+			}
+		}
+		ret maxSize
+	}
+
 	fn inferInitArrayLen(e:ast.Expr) int64
 	{
 		if e == nil or e.kind != ast.ExprInitList
