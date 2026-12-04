@@ -1,8 +1,10 @@
 @mod driver
 @inc arm64obj
 @inc backend
+@inc codegen/amd64
 @inc codegen/arm64
 @inc diag
+@inc elfobj
 @inc ir
 @inc lexer
 @inc os
@@ -167,6 +169,29 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 		elfProg = arm64cg.EmitELF(irMod, tgt)
 		ret backend.EncodePOOKAObject(elfProg, "ec " + Version)
 	}
+	if tgt.objectFormat == target.FormatELF
+	{
+		irMod, e = compileSourceToIR(path, opts, tgt)
+		if e != nil
+		{
+			ret nil, e
+		}
+		if tgt.arch == target.ArchAMD64
+		{
+			if opts.verbose
+			{
+				eprintln("ec: emit (amd64obj -> ELF): " + path)
+			}
+			elfProg = amd64cg.EmitELF(irMod, tgt)
+			ret backend.EncodeAMD64ELF(elfProg)
+		}
+		if opts.verbose
+		{
+			eprintln("ec: emit (arm64obj -> ELF): " + path)
+		}
+		elfProg = arm64cg.EmitELF(irMod, tgt)
+		ret backend.EncodeARM64ELF(elfProg)
+	}
 	prog, e = compileSourceToProgram(path, opts, tgt)
 	if e != nil
 	{
@@ -246,7 +271,7 @@ fn Run(args:[]string) error
 	}
 	if !tgt.supported
 	{
-		ret error("ec: target '" + tgt.triple + "' is not yet implemented (supported: arm64-apple-darwin, aarch64-ennui)")
+		ret error("ec: target '" + tgt.triple + "' is not yet implemented (supported: arm64-apple-darwin, aarch64-ennui, aarch64-linux, aarch64-freebsd, x86_64-linux, x86_64-freebsd)")
 	}
 
 	if opts.mode == ModeAssemblyOnly
@@ -258,15 +283,23 @@ fn Run(args:[]string) error
 		for input = opts.inputs
 		{
 			asmText = ""
-			if tgt.objectFormat == target.FormatPOOKA
+			if tgt.objectFormat == target.FormatPOOKA or tgt.objectFormat == target.FormatELF
 			{
 				irMod, err = compileSourceToIR(input, opts, tgt)
 				if err != nil
 				{
 					ret err
 				}
-				elfProg = arm64cg.EmitELF(irMod, tgt)
-				asmText, err = backend.FormatPOOKAAssembly(elfProg)
+				if tgt.arch == target.ArchAMD64
+				{
+					amdProg = amd64cg.EmitELF(irMod, tgt)
+					asmText, err = backend.FormatAMD64ELFAssembly(amdProg)
+				}
+				else
+				{
+					armProg = arm64cg.EmitELF(irMod, tgt)
+					asmText, err = backend.FormatPOOKAAssembly(armProg)
+				}
 				if err != nil
 				{
 					ret err
@@ -338,7 +371,7 @@ fn Run(args:[]string) error
 	tempObjs = new([]string)
 	for input = opts.inputs
 	{
-		if strings.HasSuffix(input, ".o") or strings.HasSuffix(input, ".a") or strings.HasSuffix(input, ".pooka")
+		if strings.HasSuffix(input, ".o") or strings.HasSuffix(input, ".a") or strings.HasSuffix(input, ".pooka") or strings.HasSuffix(input, ".so")
 		{
 			append(objPaths, input)
 			continue
@@ -387,6 +420,45 @@ fn Run(args:[]string) error
 		ennuiOpts.bundle = opts.emitEnbu
 		ennuiOpts.verbose = opts.verbose
 		linkErr = backend.LinkEnnuiExecutable(ennuiOpts)
+		cleanupTemps(tempObjs)
+		ret linkErr
+	}
+
+	if tgt.objectFormat == target.FormatELF
+	{
+		elfOpts = new backend.ELFLinkOptions
+		elfOpts.outputPath = opts.outputPath
+		if len(elfOpts.outputPath) == 0
+		{
+			elfOpts.outputPath = "a.out"
+		}
+		elfOpts.objectPaths = objPaths
+		elfOpts.libDirs = opts.libDirs
+		elfOpts.libs = opts.libs
+		elfOpts.entry = opts.entrySymbol
+		if tgt.arch == target.ArchAMD64
+		{
+			elfOpts.machine = elfobj.MachineAMD64
+		}
+		else
+		{
+			elfOpts.machine = elfobj.MachineARM64
+		}
+		if tgt.os == target.OSFreeBSD
+		{
+			elfOpts.osABI = 9
+			elfOpts.isLinux = false
+		}
+		else
+		{
+			elfOpts.osABI = 0
+			elfOpts.isLinux = true
+		}
+		elfOpts.isStatic = opts.isStatic
+		elfOpts.interpreter = opts.interpreter
+		elfOpts.linker = opts.linker
+		elfOpts.verbose = opts.verbose
+		linkErr = backend.LinkELFExecutable(elfOpts)
 		cleanupTemps(tempObjs)
 		ret linkErr
 	}

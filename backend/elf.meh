@@ -1,0 +1,306 @@
+@mod backend
+@inc amd64
+@inc amd64obj
+@inc arm64obj
+@inc elfobj
+@inc os
+@inc strings
+
+// EncodeARM64ELF encodes an ARM64 ELFProgram into an ELF64 relocatable object.
+fn EncodeARM64ELF(prog:arm64obj.ELFProgram) []byte, error
+{
+	obj, err = arm64obj.EncodeELF(prog)
+	if err != nil
+	{
+		ret nil, error("ec: ARM64 ELF encode failed: " + err.str())
+	}
+	ret obj, nil
+}
+
+// EncodeAMD64ELF encodes an AMD64 ELFProgram into an ELF64 relocatable object.
+fn EncodeAMD64ELF(prog:amd64obj.ELFProgram) []byte, error
+{
+	obj, err = amd64obj.EncodeELF(prog)
+	if err != nil
+	{
+		ret nil, error("ec: AMD64 ELF encode failed: " + err.str())
+	}
+	ret obj, nil
+}
+
+// FormatAMD64ELFAssembly renders an AMD64 ELFProgram into AT&T-syntax ELF assembly text.
+fn FormatAMD64ELFAssembly(prog:amd64obj.ELFProgram) string, error
+{
+	lines = new([]string)
+	for entry = prog.symbols
+	{
+		sym = entry.symbol
+		if sym.binding == elfobj.Global
+		{
+			append(lines, ".globl " + sym.name)
+		}
+		else if sym.binding == elfobj.Weak
+		{
+			append(lines, ".weak " + sym.name)
+		}
+		if sym.type == elfobj.Function
+		{
+			append(lines, ".type " + sym.name + ", @function")
+		}
+		else if sym.type == elfobj.ObjectType
+		{
+			append(lines, ".type " + sym.name + ", @object")
+		}
+	}
+	for sec = prog.sections
+	{
+		flags = ""
+		if (sec.flags & elfobj.Alloc) != 0 { flags += "a" }
+		if (sec.flags & elfobj.Write) != 0 { flags += "w" }
+		if (sec.flags & elfobj.Exec) != 0 { flags += "x" }
+		secType = "@progbits"
+		if sec.type == elfobj.Nobits
+		{
+			secType = "@nobits"
+		}
+		append(lines, ".section " + sec.name + ",\"" + flags + "\"," + secType)
+		if sec.alignment > 0
+		{
+			append(lines, ".p2align " + sec.alignment.str())
+		}
+		for item = sec.items
+		{
+			if item.kind == amd64obj.ItemLabel
+			{
+				append(lines, item.name + ":")
+			}
+			else if item.kind == amd64obj.ItemAlign
+			{
+				append(lines, ".p2align " + item.alignment.str())
+			}
+			else if item.kind == amd64obj.ItemReserve
+			{
+				append(lines, ".zero " + item.size.str())
+			}
+			else if item.kind == amd64obj.ItemData
+			{
+				if len(item.data) > 0
+				{
+					parts = new([]string)
+					for b = item.data
+					{
+						append(parts, int64(b).str())
+					}
+					append(lines, "\t.byte " + strings.Join(parts, ", "))
+				}
+			}
+			else if item.kind == amd64obj.ItemInstruction and item.instruction != nil
+			{
+				ins = item.instruction
+				if item.expression != nil and len(item.expression.symbol) > 0
+				{
+					sym = item.expression.symbol
+					if ins.opcode == amd64.CALL
+					{
+						append(lines, "\tcall " + sym)
+						continue
+					}
+					if ins.opcode == amd64.JMP
+					{
+						append(lines, "\tjmp " + sym)
+						continue
+					}
+					if ins.opcode == amd64.LEA
+					{
+						rn, rErr = amd64.RegisterName(ins.destination)
+						if rErr == nil
+						{
+							append(lines, "\tleaq " + sym + "(%rip), %" + rn)
+							continue
+						}
+					}
+					formatted, fErr = amd64.FormatATT(ins)
+					if fErr != nil
+					{
+						ret "", error("ec: format AMD64 instruction: " + fErr.str())
+					}
+					// Replace numeric displacement on Jcc with symbol name
+					spIdx = strings.IndexOf(formatted, " ")
+					if ins.opcode == amd64.Jcc and spIdx > 0
+					{
+						append(lines, "\t" + strings.Substring(formatted, 0, spIdx) + " " + sym)
+					}
+					else
+					{
+						append(lines, "\t" + formatted + " # " + sym)
+					}
+				}
+				else
+				{
+					formatted, fErr = amd64.FormatATT(ins)
+					if fErr != nil
+					{
+						ret "", error("ec: format AMD64 instruction: " + fErr.str())
+					}
+					append(lines, "\t" + formatted)
+				}
+			}
+		}
+	}
+	append(lines, ".section .note.GNU-stack,\"\",@progbits")
+	ret strings.Join(lines, "\n") + "\n", nil
+}
+
+// ELFLinkOptions holds parameters for linking ELF64 executables for Linux and FreeBSD.
+class ELFLinkOptions
+{
+	outputPath:string
+	objectPaths:[]string
+	libDirs:[]string
+	libs:[]string
+	entry:string
+	machine:int64
+	osABI:int64
+	isLinux:bool
+	isStatic:bool
+	interpreter:string
+	linker:string
+	verbose:bool
+
+	fn init()
+	{
+		self.objectPaths = new([]string)
+		self.libDirs = new([]string)
+		self.libs = new([]string)
+	}
+}
+
+fn hasELFGlobalSymbol(objs:[]elfobj.Object, name:string) bool
+{
+	for obj = objs
+	{
+		for sym = obj.symbols
+		{
+			if sym.name == name and sym.section != elfobj.Undefined and sym.binding != elfobj.Local
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+fn defaultELFInterpreter(machine:int64, isLinux:bool) string
+{
+	if !isLinux
+	{
+		ret "/libexec/ld-elf.so.1"
+	}
+	if machine == elfobj.MachineARM64
+	{
+		ret "/lib/ld-linux-aarch64.so.1"
+	}
+	ret "/lib64/ld-linux-x86-64.so.2"
+}
+
+// LinkELFExecutable links ELF64 objects into a Linux or FreeBSD executable.
+fn LinkELFExecutable(opts:ELFLinkOptions) error
+{
+	if len(opts.linker) > 0 and opts.linker != "internal" and opts.linker != "elfobj"
+	{
+		ldArgs = new([]string)
+		if len(opts.entry) > 0
+		{
+			append(ldArgs, "-e")
+			append(ldArgs, opts.entry)
+		}
+		for dir = opts.libDirs
+		{
+			append(ldArgs, "-L" + dir)
+		}
+		for obj = opts.objectPaths
+		{
+			append(ldArgs, obj)
+		}
+		for lib = opts.libs
+		{
+			append(ldArgs, "-l" + lib)
+		}
+		append(ldArgs, "-o")
+		append(ldArgs, opts.outputPath)
+		execArgs = new([]string)
+		append(execArgs, opts.linker)
+		for a = ldArgs
+		{
+			append(execArgs, a)
+		}
+		if opts.verbose
+		{
+			eprintln("ec: exec: " + strings.Join(execArgs, " "))
+		}
+		ret runTool(execArgs)
+	}
+
+	req = new elfobj.LinuxLinkRequest
+	req.machine = opts.machine
+	req.osABI = opts.osABI
+	req.linux = opts.isLinux
+	decoded = new([]elfobj.Object)
+	for path = opts.objectPaths
+	{
+		raw, err = os.ReadfileBytes(path)
+		if err != nil
+		{
+			ret error("ec: read ELF object '" + path + "': " + err.str())
+		}
+		inp = new elfobj.LinuxLinkInput
+		inp.path = path
+		inp.data = raw
+		append(req.inputs, inp)
+
+		obj, _, decErr = elfobj.DecodeRelocatable(raw)
+		if decErr == nil and obj != nil
+		{
+			append(decoded, obj)
+		}
+	}
+
+	entry = opts.entry
+	if len(entry) == 0
+	{
+		if hasELFGlobalSymbol(decoded, "_start")
+		{
+			entry = "_start"
+		}
+		else
+		{
+			entry = "main"
+		}
+	}
+	req.entry = entry
+
+	if opts.isLinux and (opts.isStatic or len(opts.libs) == 0)
+	{
+		req.staticExecutable = true
+	}
+	else
+	{
+		interp = opts.interpreter
+		if len(interp) == 0
+		{
+			interp = defaultELFInterpreter(opts.machine, opts.isLinux)
+		}
+		req.interpreter = interp
+	}
+
+	if opts.verbose
+	{
+		eprintln("ec: ld (elfobj.LinkLinuxHosted): machine=" + req.machine.str() + " osABI=" + req.osABI.str() + " entry=" + req.entry)
+	}
+	res, err = elfobj.LinkLinuxHosted(req)
+	if err != nil
+	{
+		ret error("ec: ELF link failed: " + err.str())
+	}
+	ret WriteBytes(opts.outputPath, res.image, 0755)
+}

@@ -1,0 +1,543 @@
+@mod amd64cg
+@inc amd64
+@inc amd64obj
+@inc elfobj
+@inc ir
+@inc target
+
+// AMD64 GPR numbers
+const regRAX:int64 = 0
+const regRCX:int64 = 1
+const regRDX:int64 = 2
+const regRBX:int64 = 3
+const regRSP:int64 = 4
+const regRBP:int64 = 5
+const regRSI:int64 = 6
+const regRDI:int64 = 7
+const regR8:int64 = 8
+const regR9:int64 = 9
+const regR10:int64 = 10
+const regR11:int64 = 11
+
+// AMD64 condition codes (0..15)
+const ccB:int64 = 2
+const ccAE:int64 = 3
+const ccE:int64 = 4
+const ccNE:int64 = 5
+const ccBE:int64 = 6
+const ccA:int64 = 7
+const ccL:int64 = 12
+const ccGE:int64 = 13
+const ccLE:int64 = 14
+const ccG:int64 = 15
+
+class emitter
+{
+	tgt:target.Target
+	text:amd64obj.ELFOutputSection
+	rodata:amd64obj.ELFOutputSection
+	dataSec:amd64obj.ELFOutputSection
+	bssSec:amd64obj.ELFOutputSection
+	prog:amd64obj.ELFProgram
+
+	// Per-function frame state (RBP-relative negative offsets)
+	frameSize:int64
+	localOffsets:[]int64
+	vregOffsets:[]int64
+	epilogueLabel:string
+
+	fn init(tgt:target.Target)
+	{
+		self.tgt = tgt
+		self.prog = new amd64obj.ELFProgram
+		if tgt.os == target.OSFreeBSD
+		{
+			self.prog.osABI = 9
+		}
+		self.text = new amd64obj.ELFOutputSection(".text")
+		self.text.type = elfobj.Progbits
+		self.text.flags = elfobj.Alloc | elfobj.Exec
+		self.text.alignment = 4
+
+		self.rodata = new amd64obj.ELFOutputSection(".rodata")
+		self.rodata.type = elfobj.Progbits
+		self.rodata.flags = elfobj.Alloc
+		self.rodata.alignment = 0
+
+		self.dataSec = new amd64obj.ELFOutputSection(".data")
+		self.dataSec.type = elfobj.Progbits
+		self.dataSec.flags = elfobj.Alloc | elfobj.Write
+		self.dataSec.alignment = 3
+
+		self.bssSec = new amd64obj.ELFOutputSection(".bss")
+		self.bssSec.type = elfobj.Nobits
+		self.bssSec.flags = elfobj.Alloc | elfobj.Write
+		self.bssSec.alignment = 3
+
+		self.localOffsets = new([]int64)
+		self.vregOffsets = new([]int64)
+	}
+
+	fn emitInst(ins:amd64.Instruction)
+	{
+		append(self.text.items, amd64obj.Instruction(ins, nil))
+	}
+
+	fn emitInstRef(ins:amd64.Instruction, sym:string)
+	{
+		append(self.text.items, amd64obj.Instruction(ins, new amd64obj.Expression(sym, 0)))
+	}
+
+	fn emitLabel(name:string)
+	{
+		append(self.text.items, amd64obj.Label(name))
+	}
+
+	fn strLabel(idx:int64) string
+	{
+		ret ".L.ec.str." + idx.str()
+	}
+
+	fn irLabel(fnIdx:int64, lblId:int64) string
+	{
+		ret ".L.ec.f" + fnIdx.str() + ".b" + lblId.str()
+	}
+
+	fn memDisp(baseReg:int64, disp:int64) amd64.MemoryOperand
+	{
+		m = new amd64.MemoryOperand
+		m.mode = amd64.BaseIndex
+		m.base = amd64.GPR(baseReg, 64)
+		m.displacement = disp
+		ret m
+	}
+
+	fn emitMovImm64(reg:int64, val:uint64)
+	{
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVImm
+		ins.destination = amd64.GPR(reg, 64)
+		ins.immediate = int64(val)
+		ins.immediateWidth = 0
+		self.emitInst(ins)
+	}
+
+	fn emitMovReg64(dst:int64, src:int64)
+	{
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVReg
+		ins.destination = amd64.GPR(dst, 64)
+		ins.source = amd64.GPR(src, 64)
+		self.emitInst(ins)
+	}
+
+	fn emitZeroReg(reg:int64)
+	{
+		ins = new amd64.Instruction
+		ins.opcode = amd64.XORReg
+		ins.destination = amd64.GPR(reg, 32)
+		ins.source = amd64.GPR(reg, 32)
+		self.emitInst(ins)
+	}
+
+	fn emitLoadSlot64(reg:int64, rbpOff:int64)
+	{
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVLoad
+		ins.destination = amd64.GPR(reg, 64)
+		ins.memory = self.memDisp(regRBP, rbpOff)
+		self.emitInst(ins)
+	}
+
+	fn emitStoreSlot64(reg:int64, rbpOff:int64)
+	{
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVStore
+		ins.destination = amd64.GPR(reg, 64)
+		ins.memory = self.memDisp(regRBP, rbpOff)
+		self.emitInst(ins)
+	}
+
+	// Loads an IEEE-754 float (size=4, widened to double) or double (size=8) from a stack slot into xmm.
+	fn emitLoadFloatSlotAsDouble(xmm:int64, rbpOff:int64, size:int64)
+	{
+		if size == 4
+		{
+			self.emitLoadSlot64(regR11, rbpOff)
+			mv = new amd64.Instruction
+			mv.opcode = amd64.MOVQToXMM
+			mv.destination = amd64.XMM(xmm)
+			mv.source = amd64.GPR(regR11, 64)
+			self.emitInst(mv)
+			cvt = new amd64.Instruction
+			cvt.opcode = amd64.CVTSS2SD
+			cvt.destination = amd64.XMM(xmm)
+			cvt.source = amd64.XMM(xmm)
+			self.emitInst(cvt)
+			ret
+		}
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVSDLoad
+		ins.destination = amd64.XMM(xmm)
+		ins.memory = self.memDisp(regRBP, rbpOff)
+		self.emitInst(ins)
+	}
+
+	// Stores an XMM double value into a stack slot as float (size=4, narrowed) or double (size=8).
+	fn emitStoreDoubleToFloatSlot(xmm:int64, rbpOff:int64, size:int64)
+	{
+		if size == 4
+		{
+			cvt = new amd64.Instruction
+			cvt.opcode = amd64.CVTSD2SS
+			cvt.destination = amd64.XMM(xmm)
+			cvt.source = amd64.XMM(xmm)
+			self.emitInst(cvt)
+			mv = new amd64.Instruction
+			mv.opcode = amd64.MOVQFromXMM
+			mv.destination = amd64.GPR(regR11, 64)
+			mv.source = amd64.XMM(xmm)
+			self.emitInst(mv)
+			self.emitStoreSlot64(regR11, rbpOff)
+			ret
+		}
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVSDStore
+		ins.destination = amd64.XMM(xmm)
+		ins.memory = self.memDisp(regRBP, rbpOff)
+		self.emitInst(ins)
+	}
+
+	fn emitExtend(reg:int64, fromSize:int64, isSigned:bool)
+	{
+		if fromSize >= 8 or fromSize <= 0
+		{
+			ret
+		}
+		shiftAmt = 64 - fromSize * 8
+		shl = new amd64.Instruction
+		shl.opcode = amd64.SHLImm
+		shl.destination = amd64.GPR(reg, 64)
+		shl.immediate = shiftAmt
+		shl.immediateWidth = 8
+		self.emitInst(shl)
+
+		shr = new amd64.Instruction
+		if isSigned
+		{
+			shr.opcode = amd64.SARImm
+		}
+		else
+		{
+			shr.opcode = amd64.SHRImm
+		}
+		shr.destination = amd64.GPR(reg, 64)
+		shr.immediate = shiftAmt
+		shr.immediateWidth = 8
+		self.emitInst(shr)
+	}
+
+	fn emitLoadMem(dstReg:int64, addrReg:int64, size:int64, isUnsigned:bool)
+	{
+		w = widthBits(size)
+		if w < 32
+		{
+			self.emitZeroReg(dstReg)
+		}
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVLoad
+		ins.destination = amd64.GPR(dstReg, w)
+		ins.memory = self.memDisp(addrReg, 0)
+		self.emitInst(ins)
+		if !isUnsigned and size < 8
+		{
+			self.emitExtend(dstReg, size, true)
+		}
+	}
+
+	fn emitStoreMem(valReg:int64, addrReg:int64, size:int64)
+	{
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVStore
+		ins.destination = amd64.GPR(valReg, widthBits(size))
+		ins.memory = self.memDisp(addrReg, 0)
+		self.emitInst(ins)
+	}
+
+	fn emitAddrSymbol(sym:string, dstVreg:int64)
+	{
+		mem = new amd64.MemoryOperand
+		mem.mode = amd64.RIPRelative
+		lea = new amd64.Instruction
+		lea.opcode = amd64.LEA
+		lea.destination = amd64.GPR(regRAX, 64)
+		lea.memory = mem
+		self.emitInstRef(lea, sym)
+		self.emitStoreSlot64(regRAX, self.vregOffsets[dstVreg])
+	}
+
+	fn emitStrings(mod:ir.Module)
+	{
+		for s = mod.strings
+		{
+			lbl = self.strLabel(s.index)
+			append(self.rodata.items, amd64obj.Label(lbl))
+			append(self.rodata.items, amd64obj.Data(s.data))
+		}
+	}
+
+	fn emitGlobals(mod:ir.Module)
+	{
+		for g = mod.globals
+		{
+			mangled = self.tgt.mangle(g.name)
+			alignExp = alignExponent(g.align)
+			if g.hasInit
+			{
+				if alignExp > self.dataSec.alignment
+				{
+					self.dataSec.alignment = alignExp
+				}
+				append(self.dataSec.items, amd64obj.Align(alignExp))
+				append(self.dataSec.items, amd64obj.Label(mangled))
+				append(self.dataSec.items, amd64obj.Data(g.initData))
+			}
+			else
+			{
+				if alignExp > self.bssSec.alignment
+				{
+					self.bssSec.alignment = alignExp
+				}
+				append(self.bssSec.items, amd64obj.Align(alignExp))
+				append(self.bssSec.items, amd64obj.Label(mangled))
+				sz = g.size
+				if sz < 1
+				{
+					sz = 1
+				}
+				append(self.bssSec.items, amd64obj.Reserve(sz))
+			}
+		}
+	}
+
+	fn emitFunction(fnIdx:int64, f:ir.Function)
+	{
+		mangled = self.tgt.mangle(f.name)
+		self.epilogueLabel = ".L.ec.epilogue." + fnIdx.str()
+
+		// Allocate RBP-relative negative offsets for locals and vregs
+		self.localOffsets = new([]int64)
+		self.vregOffsets = new([]int64)
+		cursor:int64 = 0
+		for loc = f.locals
+		{
+			sz = loc.size
+			if sz < 8
+			{
+				sz = 8
+			}
+			sz = ((sz + 7) / 8) * 8
+			cursor += sz
+			append(self.localOffsets, -cursor)
+		}
+		for v = 0; v < f.vregCount; v += 1
+		{
+			cursor += 8
+			append(self.vregOffsets, -cursor)
+		}
+		self.frameSize = ((cursor + 15) / 16) * 16
+
+		self.emitLabel(mangled)
+
+		// Standard SysV prologue: push rbp; mov rbp, rsp; sub rsp, frameSize
+		pushRbp = new amd64.Instruction
+		pushRbp.opcode = amd64.PUSH
+		pushRbp.destination = amd64.GPR(regRBP, 64)
+		self.emitInst(pushRbp)
+		self.emitMovReg64(regRBP, regRSP)
+		if self.frameSize > 0
+		{
+			subRsp = new amd64.Instruction
+			subRsp.opcode = amd64.SUBImm
+			subRsp.destination = amd64.GPR(regRSP, 64)
+			subRsp.immediate = self.frameSize
+			subRsp.immediateWidth = 32
+			self.emitInst(subRsp)
+		}
+
+		// Store incoming SysV ABI parameters into their local slots:
+		// Integer/pointer: RDI, RSI, RDX, RCX, R8, R9 (6 regs)
+		// Float/double: XMM0..XMM7 (8 regs)
+		// Stack overflow args: [rbp + 16 + stackIdx*8]
+		intRegs = [regRDI, regRSI, regRDX, regRCX, regR8, regR9]
+		intIdx:int64 = 0
+		fpIdx:int64 = 0
+		stackIdx:int64 = 0
+		for pi = 0; pi < f.paramCount; pi += 1
+		{
+			isF = pi < len(f.paramIsFloat) and f.paramIsFloat[pi]
+			if isF
+			{
+				if fpIdx < 8
+				{
+					mv = new amd64.Instruction
+					mv.opcode = amd64.MOVQFromXMM
+					mv.destination = amd64.GPR(regRAX, 64)
+					mv.source = amd64.XMM(fpIdx)
+					self.emitInst(mv)
+					self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+					fpIdx += 1
+				}
+				else
+				{
+					self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
+					self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+					stackIdx += 1
+				}
+			}
+			else
+			{
+				if intIdx < 6
+				{
+					self.emitStoreSlot64(intRegs[intIdx], self.localOffsets[pi])
+					intIdx += 1
+				}
+				else
+				{
+					self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
+					self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+					stackIdx += 1
+				}
+			}
+		}
+
+		for inst = f.insts
+		{
+			emitIRInst(self, fnIdx, inst)
+		}
+
+		self.emitLabel(self.epilogueLabel)
+		leaveIns = new amd64.Instruction
+		leaveIns.opcode = amd64.LEAVE
+		self.emitInst(leaveIns)
+		retIns = new amd64.Instruction
+		retIns.opcode = amd64.RET
+		self.emitInst(retIns)
+	}
+}
+
+fn alignExponent(align:int64) int64
+{
+	exp:int64 = 0
+	v:int64 = 1
+	for v < align and exp < 12
+	{
+		v = v * 2
+		exp += 1
+	}
+	ret exp
+}
+
+fn widthBits(size:int64) int64
+{
+	if size == 1
+	{
+		ret 8
+	}
+	if size == 2
+	{
+		ret 16
+	}
+	if size == 4
+	{
+		ret 32
+	}
+	ret 64
+}
+
+// EmitELF lowers an IR Module into an amd64obj.ELFProgram for Linux or FreeBSD x86-64.
+fn EmitELF(mod:ir.Module, tgt:target.Target) amd64obj.ELFProgram
+{
+	em = new emitter(tgt)
+	em.emitStrings(mod)
+	em.emitGlobals(mod)
+	for i, f = mod.functions
+	{
+		em.emitFunction(i, f)
+	}
+
+	append(em.prog.sections, em.text)
+	if len(em.rodata.items) > 0
+	{
+		append(em.prog.sections, em.rodata)
+	}
+	if len(em.dataSec.items) > 0
+	{
+		append(em.prog.sections, em.dataSec)
+	}
+	if len(em.bssSec.items) > 0
+	{
+		append(em.prog.sections, em.bssSec)
+	}
+
+	seenSym = new(map[string]bool)
+	for s = mod.strings
+	{
+		lbl = em.strLabel(s.index)
+		seenSym[lbl] = true
+		sym = new elfobj.Symbol
+		sym.name = lbl
+		sym.binding = elfobj.Local
+		sym.type = elfobj.ObjectType
+		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, true))
+	}
+	for g = mod.globals
+	{
+		mangled = tgt.mangle(g.name)
+		seenSym[mangled] = true
+		sym = new elfobj.Symbol
+		sym.name = mangled
+		sym.type = elfobj.ObjectType
+		if g.isStatic
+		{
+			sym.binding = elfobj.Local
+		}
+		else
+		{
+			sym.binding = elfobj.Global
+		}
+		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, true))
+	}
+	for f = mod.functions
+	{
+		mangled = tgt.mangle(f.name)
+		seenSym[mangled] = true
+		sym = new elfobj.Symbol
+		sym.name = mangled
+		sym.type = elfobj.Function
+		if f.isStatic
+		{
+			sym.binding = elfobj.Local
+		}
+		else
+		{
+			sym.binding = elfobj.Global
+		}
+		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, true))
+	}
+	for ext = mod.externs
+	{
+		mangled = tgt.mangle(ext)
+		if seenSym[mangled]
+		{
+			continue
+		}
+		seenSym[mangled] = true
+		sym = new elfobj.Symbol
+		sym.name = mangled
+		sym.binding = elfobj.Global
+		sym.section = elfobj.Undefined
+		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, false))
+	}
+	ret em.prog
+}

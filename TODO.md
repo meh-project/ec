@@ -1,11 +1,5 @@
 # EC (Ennui C) Roadmap
 
-## Milestone 5 — Linux & FreeBSD ELF Targets
-- ARM64 ELF emission via `arm64obj`
-- AMD64 SysV ABI codegen via `amd64`/`amd64obj`
-- Hosted ELF linking via `elfobj.LinkLinuxHosted` (including FreeBSD ABI notes)
-- Targets: `aarch64-linux`, `aarch64-freebsd`, `x86_64-linux`, `x86_64-freebsd`
-
 ## Milestone 6 — Windows PE/COFF Target
 - Win64 ABI codegen via `amd64`/`amd64obj.EncodeCOFF`
 - PE linking via `pelink.Link` and COFF assembly via `nativeasm.AssembleAMD64COFF`

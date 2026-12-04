@@ -1,0 +1,53 @@
+@mod amd64cg
+@inc amd64obj
+@inc diag
+@inc elfobj
+@inc ir
+@inc lexer
+@inc parser
+@inc sema
+@inc target
+@inc test
+
+fn testEmitAMD64ELFAndLink(t:test.Tester)
+{
+	diags = new diag.List
+	src = "int g_x = 10; double g_d = 2.5; int g_z[2];\n"
+	src = src + "int add(int a, int b) { return a + b; }\n"
+	src = src + "int _start(void) { g_z[0] = add(g_x, (int)g_d); return g_z[0]; }\n"
+	toks = lexer.Tokenise("linux.c", src, diags)
+	tu = parser.Parse("linux.c", toks, diags)
+	sema.Check(tu, diags)
+	t.expect(!diags.hasErrors(), "AMD64 ELF frontend clean")
+
+	tgt, te = target.Parse("x86_64-linux")
+	t.expect(te == nil and tgt.supported, "x86_64-linux target supported")
+	mod = ir.Lower(tu)
+	prog = EmitELF(mod, tgt)
+	objBytes, ee = amd64obj.EncodeELF(prog)
+	t.expect(ee == nil, "amd64obj.EncodeELF succeeds")
+	t.expect(len(objBytes) > 64 and objBytes[0] == 0x7f and objBytes[1] == 69 and objBytes[2] == 76 and objBytes[3] == 70, "ELF magic present")
+
+	decoded, mach, de = elfobj.DecodeRelocatable(objBytes)
+	t.expect(de == nil and decoded != nil, "elfobj.DecodeRelocatable succeeds")
+	t.equal(mach, elfobj.MachineAMD64, "ELF machine is AMD64")
+
+	req = new elfobj.LinuxLinkRequest
+	req.machine = elfobj.MachineAMD64
+	req.osABI = 0
+	req.linux = true
+	req.staticExecutable = true
+	req.entry = "_start"
+	inp = new elfobj.LinuxLinkInput
+	inp.path = "linux.o"
+	inp.data = objBytes
+	append(req.inputs, inp)
+	res, le = elfobj.LinkLinuxHosted(req)
+	t.expect(le == nil and len(res.image) > 64, "elfobj.LinkLinuxHosted static x86_64-linux succeeds")
+
+	fbTgt, fte = target.Parse("x86_64-freebsd")
+	t.expect(fte == nil and fbTgt.supported, "x86_64-freebsd target supported")
+	fbProg = EmitELF(mod, fbTgt)
+	fbObj, fee = amd64obj.EncodeELF(fbProg)
+	t.expect(fee == nil and len(fbObj) > 64 and fbObj[7] == 9, "FreeBSD ELF EI_OSABI == 9")
+}
