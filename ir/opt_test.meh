@@ -1,0 +1,54 @@
+@mod ir
+@inc diag
+@inc lexer
+@inc parser
+@inc sema
+@inc test
+
+fn compileIR(src:string) Module
+{
+	diags = new diag.List
+	toks = lexer.Tokenise("opt_test.c", src, diags)
+	tu = parser.Parse("opt_test.c", toks, diags)
+	sema.Check(tu, diags)
+	ret Lower(tu)
+}
+
+fn testOptimizeFoldPromoteDCEAndCompact(t:test.Tester)
+{
+	src = "int f(int a) {\n" +
+		"  int x = (3 + 4) * 6;\n" +
+		"  int dead = 99 + 100;\n" +
+		"  int y = x + a;\n" +
+		"  if (1) { return y + 0; }\n" +
+		"  return dead;\n" +
+		"}\n"
+
+	mod = compileIR(src)
+	t.equal(len(mod.functions), 1, "one function lowered")
+	fn0 = mod.functions[0]
+	beforeInsts = len(fn0.insts)
+	beforeVregs = fn0.vregCount
+
+	Optimize(mod, 2)
+
+	t.expect(len(fn0.insts) < beforeInsts, "optimiser shrinks instruction count")
+	t.expect(fn0.vregCount <= beforeVregs, "vreg compaction shrinks or preserves vreg slots")
+
+	// Verify 42 ((3+4)*6) was constant-folded and no OpCondBr remains.
+	found42 = false
+	foundCondBr = false
+	for inst = fn0.insts
+	{
+		if inst.op == OpConst and inst.imm == uint64(42)
+		{
+			found42 = true
+		}
+		if inst.op == OpCondBr
+		{
+			foundCondBr = true
+		}
+	}
+	t.expect(found42, "constant expression (3+4)*6 folded to 42")
+	t.expect(!foundCondBr, "constant branch if (1) folded away")
+}

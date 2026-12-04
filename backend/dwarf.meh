@@ -1,0 +1,193 @@
+@mod backend
+@inc amd64obj
+@inc arm64obj
+@inc elfobj
+
+const machoAttrDebug:int64 = 0x02000000
+
+// DWARFSections holds minimal DWARF v4 debug sections for a compilation unit.
+class DWARFSections
+{
+	abbrev:[]byte
+	info:[]byte
+
+	fn init()
+	{
+		self.abbrev = bytes(0)
+		self.info = bytes(0)
+	}
+}
+
+fn appendULEB128(buf:[]byte, v:uint64) []byte
+{
+	cur = v
+	for
+	{
+		b = byte(cur & uint64(0x7f))
+		cur = cur >> uint64(7)
+		if cur != uint64(0)
+		{
+			b = b | byte(0x80)
+		}
+		append(buf, b)
+		if cur == uint64(0)
+		{
+			break
+		}
+	}
+	ret buf
+}
+
+fn appendU16LE(buf:[]byte, v:uint64) []byte
+{
+	append(buf, byte(v & uint64(0xff)))
+	append(buf, byte((v >> uint64(8)) & uint64(0xff)))
+	ret buf
+}
+
+fn appendU32LE(buf:[]byte, v:uint64) []byte
+{
+	append(buf, byte(v & uint64(0xff)))
+	append(buf, byte((v >> uint64(8)) & uint64(0xff)))
+	append(buf, byte((v >> uint64(16)) & uint64(0xff)))
+	append(buf, byte((v >> uint64(24)) & uint64(0xff)))
+	ret buf
+}
+
+fn appendCString(buf:[]byte, s:string) []byte
+{
+	for i = 0; i < len(s); i += 1
+	{
+		append(buf, s[i])
+	}
+	append(buf, byte(0))
+	ret buf
+}
+
+// BuildDWARFSections builds valid DWARF v4 .debug_abbrev and .debug_info sections
+// describing the compilation unit and its defined subprograms.
+fn BuildDWARFSections(sourcePath:string, producer:string, funcNames:[]string) DWARFSections
+{
+	secs = new DWARFSections
+
+	// .debug_abbrev:
+	//   Abbrev 1: DW_TAG_compile_unit (0x11), DW_CHILDREN_yes (1)
+	//     DW_AT_producer (0x25) -> DW_FORM_string (0x08)
+	//     DW_AT_language (0x13) -> DW_FORM_data2  (0x05)
+	//     DW_AT_name     (0x03) -> DW_FORM_string (0x08)
+	//   Abbrev 2: DW_TAG_subprogram (0x2e), DW_CHILDREN_no (0)
+	//     DW_AT_name     (0x03) -> DW_FORM_string (0x08)
+	//     DW_AT_external (0x3f) -> DW_FORM_flag   (0x0c)
+	ab = bytes(0)
+	ab = appendULEB128(ab, 1)
+	ab = appendULEB128(ab, 0x11) // DW_TAG_compile_unit
+	append(ab, byte(1))          // DW_CHILDREN_yes
+	ab = appendULEB128(ab, 0x25) // DW_AT_producer
+	ab = appendULEB128(ab, 0x08) // DW_FORM_string
+	ab = appendULEB128(ab, 0x13) // DW_AT_language
+	ab = appendULEB128(ab, 0x05) // DW_FORM_data2
+	ab = appendULEB128(ab, 0x03) // DW_AT_name
+	ab = appendULEB128(ab, 0x08) // DW_FORM_string
+	ab = appendULEB128(ab, 0)
+	ab = appendULEB128(ab, 0)
+
+	ab = appendULEB128(ab, 2)
+	ab = appendULEB128(ab, 0x2e) // DW_TAG_subprogram
+	append(ab, byte(0))          // DW_CHILDREN_no
+	ab = appendULEB128(ab, 0x03) // DW_AT_name
+	ab = appendULEB128(ab, 0x08) // DW_FORM_string
+	ab = appendULEB128(ab, 0x3f) // DW_AT_external
+	ab = appendULEB128(ab, 0x0c) // DW_FORM_flag
+	ab = appendULEB128(ab, 0)
+	ab = appendULEB128(ab, 0)
+	append(ab, byte(0)) // end of abbrev table
+	secs.abbrev = ab
+
+	// .debug_info: DWARF v4 compilation unit header + DIEs
+	body = bytes(0)
+	body = appendU16LE(body, 4) // DWARF version 4
+	body = appendU32LE(body, 0) // debug_abbrev_offset = 0
+	append(body, byte(8))       // address_size = 8
+
+	// Compile unit DIE (abbrev 1)
+	body = appendULEB128(body, 1)
+	body = appendCString(body, producer)
+	body = appendU16LE(body, 0x001d) // DW_LANG_C11
+	body = appendCString(body, sourcePath)
+
+	// Subprogram DIEs (abbrev 2)
+	for fnName = funcNames
+	{
+		body = appendULEB128(body, 2)
+		body = appendCString(body, fnName)
+		append(body, byte(1))
+	}
+	append(body, byte(0)) // end of compile unit children
+
+	info = bytes(0)
+	info = appendU32LE(info, uint64(len(body)))
+	for b = body
+	{
+		append(info, b)
+	}
+	secs.info = info
+	ret secs
+}
+
+// AttachMachODWARF appends DWARF v4 __debug_abbrev and __debug_info sections
+// to a Mach-O arm64obj.Program.
+fn AttachMachODWARF(prog:arm64obj.Program, sourcePath:string, producer:string, funcNames:[]string)
+{
+	secs = BuildDWARFSections(sourcePath, producer, funcNames)
+	abSec = new arm64obj.OutputSection("__DWARF", "__debug_abbrev")
+	abSec.flags = machoAttrDebug
+	abSec.alignment = 0
+	append(abSec.items, arm64obj.Data(secs.abbrev))
+	append(prog.sections, abSec)
+
+	inSec = new arm64obj.OutputSection("__DWARF", "__debug_info")
+	inSec.flags = machoAttrDebug
+	inSec.alignment = 0
+	append(inSec.items, arm64obj.Data(secs.info))
+	append(prog.sections, inSec)
+}
+
+// AttachARM64ELFDWARF appends DWARF v4 .debug_abbrev and .debug_info sections
+// to an ARM64 ELFProgram.
+fn AttachARM64ELFDWARF(prog:arm64obj.ELFProgram, sourcePath:string, producer:string, funcNames:[]string)
+{
+	secs = BuildDWARFSections(sourcePath, producer, funcNames)
+	abSec = new arm64obj.ELFOutputSection(".debug_abbrev")
+	abSec.type = elfobj.Progbits
+	abSec.flags = 0
+	abSec.alignment = 0
+	append(abSec.items, arm64obj.Data(secs.abbrev))
+	append(prog.sections, abSec)
+
+	inSec = new arm64obj.ELFOutputSection(".debug_info")
+	inSec.type = elfobj.Progbits
+	inSec.flags = 0
+	inSec.alignment = 0
+	append(inSec.items, arm64obj.Data(secs.info))
+	append(prog.sections, inSec)
+}
+
+// AttachAMD64ELFDWARF appends DWARF v4 .debug_abbrev and .debug_info sections
+// to an AMD64 ELFProgram.
+fn AttachAMD64ELFDWARF(prog:amd64obj.ELFProgram, sourcePath:string, producer:string, funcNames:[]string)
+{
+	secs = BuildDWARFSections(sourcePath, producer, funcNames)
+	abSec = new amd64obj.ELFOutputSection(".debug_abbrev")
+	abSec.type = elfobj.Progbits
+	abSec.flags = 0
+	abSec.alignment = 0
+	append(abSec.items, amd64obj.Data(secs.abbrev))
+	append(prog.sections, abSec)
+
+	inSec = new amd64obj.ELFOutputSection(".debug_info")
+	inSec.type = elfobj.Progbits
+	inSec.flags = 0
+	inSec.alignment = 0
+	append(inSec.items, amd64obj.Data(secs.info))
+	append(prog.sections, inSec)
+}

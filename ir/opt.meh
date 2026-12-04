@@ -1,0 +1,725 @@
+@mod ir
+
+// Optimize runs mid-end IR optimisation passes according to optLevel (0 = none, 1+ = fold/promote/DCE/compact).
+fn Optimize(mod:Module, optLevel:int64)
+{
+	if mod == nil or optLevel <= 0
+	{
+		ret
+	}
+	for f = mod.functions
+	{
+		optimizeFunction(f, optLevel)
+	}
+}
+
+fn optimizeFunction(f:Function, optLevel:int64)
+{
+	rounds:int64 = 1
+	if optLevel >= 2
+	{
+		rounds = 2
+	}
+	for r = 0; r < rounds; r += 1
+	{
+		changed = false
+		if foldAndSimplify(f)
+		{
+			changed = true
+		}
+		if promoteLocals(f)
+		{
+			changed = true
+		}
+		if eliminateUnreachable(f)
+		{
+			changed = true
+		}
+		if eliminateDeadCode(f)
+		{
+			changed = true
+		}
+		if !changed
+		{
+			break
+		}
+	}
+	compactVregs(f)
+}
+
+fn resolveVreg(v:int64, alias:map[int64]int64) int64
+{
+	cur = v
+	for steps = 0; steps < 64; steps += 1
+	{
+		next, ok = alias[cur]
+		if !ok or next == cur
+		{
+			ret cur
+		}
+		cur = next
+	}
+	ret cur
+}
+
+fn rewriteInstUses(inst:Inst, alias:map[int64]int64)
+{
+	if inst.src1 >= 0
+	{
+		inst.src1 = resolveVreg(inst.src1, alias)
+	}
+	if inst.src2 >= 0
+	{
+		inst.src2 = resolveVreg(inst.src2, alias)
+	}
+	for i = 0; i < len(inst.args); i += 1
+	{
+		if inst.args[i] >= 0
+		{
+			inst.args[i] = resolveVreg(inst.args[i], alias)
+		}
+	}
+}
+
+fn maskToSize(val:uint64, size:int64) uint64
+{
+	if size == 1
+	{
+		ret val & uint64(0xff)
+	}
+	if size == 2
+	{
+		ret val & uint64(0xffff)
+	}
+	if size == 4
+	{
+		ret val & uint64(0xffffffff)
+	}
+	ret val
+}
+
+fn signExtendVal(val:uint64, fromSize:int64) int64
+{
+	if fromSize == 1
+	{
+		v = int64(val & uint64(0xff))
+		if v >= 128
+		{
+			ret v - 256
+		}
+		ret v
+	}
+	if fromSize == 2
+	{
+		v = int64(val & uint64(0xffff))
+		if v >= 32768
+		{
+			ret v - 65536
+		}
+		ret v
+	}
+	if fromSize == 4
+	{
+		v = int64(val & uint64(0xffffffff))
+		if v >= 2147483648
+		{
+			ret v - 4294967296
+		}
+		ret v
+	}
+	ret int64(val)
+}
+
+fn makeConstInst(dst:int64, val:uint64, size:int64) Inst
+{
+	c = new Inst(OpConst)
+	c.dst = dst
+	c.imm = maskToSize(val, size)
+	c.size = size
+	ret c
+}
+
+fn foldAndSimplify(f:Function) bool
+{
+	changed = false
+	isConst = new(map[int64]bool)
+	constVal = new(map[int64]uint64)
+	alias = new(map[int64]int64)
+	out = new([]Inst)
+
+	for inst = f.insts
+	{
+		rewriteInstUses(inst, alias)
+		op = inst.op
+
+		if op == OpConst
+		{
+			isConst[inst.dst] = true
+			constVal[inst.dst] = maskToSize(inst.imm, inst.size)
+			append(out, inst)
+			continue
+		}
+
+		// Fold constant conditional branches into unconditional branches.
+		if op == OpCondBr and isConst[inst.src1]
+		{
+			br = new Inst(OpBr)
+			if constVal[inst.src1] != uint64(0)
+			{
+				br.labelId = inst.labelId
+			}
+			else
+			{
+				br.labelId = inst.falseLabel
+			}
+			append(out, br)
+			changed = true
+			continue
+		}
+
+		// Fold unary integer operations on constants.
+		if (op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt) and isConst[inst.src1]
+		{
+			v = constVal[inst.src1]
+			res:uint64 = 0
+			if op == OpNeg
+			{
+				res = uint64(-signExtendVal(v, inst.size))
+			}
+			else if op == OpBitNot
+			{
+				res = ~v
+			}
+			else if op == OpLogNot
+			{
+				if maskToSize(v, inst.size) == uint64(0)
+				{
+					res = 1
+				}
+				else
+				{
+					res = 0
+				}
+			}
+			else if op == OpSignExt
+			{
+				res = uint64(signExtendVal(v, inst.fromSize))
+			}
+			else if op == OpZeroExt
+			{
+				res = maskToSize(v, inst.fromSize)
+			}
+			c = makeConstInst(inst.dst, res, inst.size)
+			isConst[c.dst] = true
+			constVal[c.dst] = c.imm
+			append(out, c)
+			changed = true
+			continue
+		}
+
+		// Fold binary integer and comparison operations on constants.
+		if op >= OpAdd and op <= OpCmpUGe
+		{
+			lc = isConst[inst.src1]
+			rc = isConst[inst.src2]
+			if lc and rc
+			{
+				folded, ok = foldConstBinOp(op, constVal[inst.src1], constVal[inst.src2], inst.size)
+				if ok
+				{
+					resSize = inst.size
+					if op >= OpCmpEq and op <= OpCmpUGe
+					{
+						resSize = 4
+					}
+					c = makeConstInst(inst.dst, folded, resSize)
+					isConst[c.dst] = true
+					constVal[c.dst] = c.imm
+					append(out, c)
+					changed = true
+					continue
+				}
+			}
+			// Algebraic identities (only when width matches so no implicit truncation is lost).
+			if rc
+			{
+				rv = maskToSize(constVal[inst.src2], inst.size)
+				if (op == OpAdd or op == OpSub or op == OpOr or op == OpXor or op == OpShl or op == OpAShr or op == OpLShr) and rv == uint64(0)
+				{
+					alias[inst.dst] = inst.src1
+					changed = true
+					continue
+				}
+				if op == OpMul and rv == uint64(1)
+				{
+					alias[inst.dst] = inst.src1
+					changed = true
+					continue
+				}
+				if (op == OpMul or op == OpAnd) and rv == uint64(0)
+				{
+					c = makeConstInst(inst.dst, 0, inst.size)
+					isConst[c.dst] = true
+					constVal[c.dst] = 0
+					append(out, c)
+					changed = true
+					continue
+				}
+			}
+			if lc
+			{
+				lv = maskToSize(constVal[inst.src1], inst.size)
+				if (op == OpAdd or op == OpOr or op == OpXor) and lv == uint64(0)
+				{
+					alias[inst.dst] = inst.src2
+					changed = true
+					continue
+				}
+				if op == OpMul and lv == uint64(1)
+				{
+					alias[inst.dst] = inst.src2
+					changed = true
+					continue
+				}
+				if (op == OpMul or op == OpAnd) and lv == uint64(0)
+				{
+					c = makeConstInst(inst.dst, 0, inst.size)
+					isConst[c.dst] = true
+					constVal[c.dst] = 0
+					append(out, c)
+					changed = true
+					continue
+				}
+			}
+		}
+
+		append(out, inst)
+	}
+	f.insts = out
+	ret changed
+}
+
+fn foldConstBinOp(op:int64, lv:uint64, rv:uint64, size:int64) uint64, bool
+{
+	lu = maskToSize(lv, size)
+	ru = maskToSize(rv, size)
+	ls = signExtendVal(lv, size)
+	rs = signExtendVal(rv, size)
+
+	if op == OpAdd { ret lu + ru, true }
+	if op == OpSub { ret lu - ru, true }
+	if op == OpMul { ret lu * ru, true }
+	if op == OpSDiv
+	{
+		if rs == 0 or (ls == (-9223372036854775807 - 1) and rs == -1) or (size == 4 and ls == -2147483648 and rs == -1)
+		{
+			ret 0, false
+		}
+		ret uint64(ls / rs), true
+	}
+	if op == OpUDiv
+	{
+		if ru == uint64(0)
+		{
+			ret 0, false
+		}
+		ret lu / ru, true
+	}
+	if op == OpSRem
+	{
+		if rs == 0 or (ls == (-9223372036854775807 - 1) and rs == -1) or (size == 4 and ls == -2147483648 and rs == -1)
+		{
+			ret 0, false
+		}
+		ret uint64(ls % rs), true
+	}
+	if op == OpURem
+	{
+		if ru == uint64(0)
+		{
+			ret 0, false
+		}
+		ret lu % ru, true
+	}
+	if op == OpAnd { ret lu & ru, true }
+	if op == OpOr { ret lu | ru, true }
+	if op == OpXor { ret lu ^ ru, true }
+	if op == OpShl
+	{
+		sh = ru & uint64(size * 8 - 1)
+		ret lu << sh, true
+	}
+	if op == OpLShr
+	{
+		sh = ru & uint64(size * 8 - 1)
+		ret lu >> sh, true
+	}
+	if op == OpAShr
+	{
+		sh = int64(ru & uint64(size * 8 - 1))
+		ret uint64(ls >> sh), true
+	}
+	if op == OpCmpEq { if lu == ru { ret 1, true } ret 0, true }
+	if op == OpCmpNe { if lu != ru { ret 1, true } ret 0, true }
+	if op == OpCmpSLt { if ls < rs { ret 1, true } ret 0, true }
+	if op == OpCmpSLe { if ls <= rs { ret 1, true } ret 0, true }
+	if op == OpCmpSGt { if ls > rs { ret 1, true } ret 0, true }
+	if op == OpCmpSGe { if ls >= rs { ret 1, true } ret 0, true }
+	if op == OpCmpULt { if lu < ru { ret 1, true } ret 0, true }
+	if op == OpCmpULe { if lu <= ru { ret 1, true } ret 0, true }
+	if op == OpCmpUGt { if lu > ru { ret 1, true } ret 0, true }
+	if op == OpCmpUGe { if lu >= ru { ret 1, true } ret 0, true }
+	ret 0, false
+}
+
+// promoteLocals performs intra-block scalar local forwarding (mem2reg-style) for
+// non-address-taken scalar local slots.
+fn promoteLocals(f:Function) bool
+{
+	addrTaken = new(map[int64]bool)
+	for inst = f.insts
+	{
+		if inst.op == OpAddrLocal and inst.localIndex >= 0
+		{
+			addrTaken[inst.localIndex] = true
+		}
+	}
+
+	changed = false
+	localVal = new(map[int64]int64)
+	alias = new(map[int64]int64)
+	out = new([]Inst)
+
+	for inst = f.insts
+	{
+		rewriteInstUses(inst, alias)
+		op = inst.op
+
+		if op == OpLabel or op == OpBr or op == OpCondBr or op == OpRet
+		{
+			localVal = new(map[int64]int64)
+			append(out, inst)
+			continue
+		}
+
+		if op == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < len(f.locals) and !addrTaken[inst.localIndex]
+		{
+			loc = f.locals[inst.localIndex]
+			if loc.size > 0 and loc.size <= 8 and inst.size == loc.size and inst.isFloat == loc.isFloat
+			{
+				localVal[inst.localIndex] = inst.src1
+			}
+			else
+			{
+				delete(localVal, inst.localIndex)
+			}
+			append(out, inst)
+			continue
+		}
+
+		if op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < len(f.locals) and !addrTaken[inst.localIndex]
+		{
+			loc = f.locals[inst.localIndex]
+			v, ok = localVal[inst.localIndex]
+			if ok and loc.size > 0 and loc.size <= 8 and inst.size == loc.size and inst.isFloat == loc.isFloat and inst.isUnsigned == loc.isUnsigned
+			{
+				alias[inst.dst] = v
+				changed = true
+				continue
+			}
+			// Record loaded value so subsequent back-to-back loads of the same local reuse it.
+			if loc.size > 0 and loc.size <= 8 and inst.size == loc.size and inst.isFloat == loc.isFloat and inst.isUnsigned == loc.isUnsigned
+			{
+				localVal[inst.localIndex] = inst.dst
+			}
+		}
+
+		append(out, inst)
+	}
+	f.insts = out
+	ret changed
+}
+
+// eliminateUnreachable removes dead instructions after terminators and redundant fall-through jumps.
+fn eliminateUnreachable(f:Function) bool
+{
+	changed = false
+	pass1 = new([]Inst)
+	reachable = true
+	for inst = f.insts
+	{
+		if inst.op == OpLabel
+		{
+			reachable = true
+			append(pass1, inst)
+			continue
+		}
+		if !reachable
+		{
+			changed = true
+			continue
+		}
+		append(pass1, inst)
+		if inst.op == OpBr or inst.op == OpRet
+		{
+			reachable = false
+		}
+	}
+
+	// Remove fall-through branches: OpBr L immediately followed by OpLabel L.
+	pass2 = new([]Inst)
+	for i = 0; i < len(pass1); i += 1
+	{
+		inst = pass1[i]
+		if inst.op == OpBr and i + 1 < len(pass1) and pass1[i + 1].op == OpLabel and pass1[i + 1].labelId == inst.labelId
+		{
+			changed = true
+			continue
+		}
+		append(pass2, inst)
+	}
+
+	// Remove labels that have no incoming branch.
+	usedLabels = new(map[int64]bool)
+	for inst = pass2
+	{
+		if inst.op == OpBr
+		{
+			usedLabels[inst.labelId] = true
+		}
+		else if inst.op == OpCondBr
+		{
+			usedLabels[inst.labelId] = true
+			usedLabels[inst.falseLabel] = true
+		}
+	}
+	pass3 = new([]Inst)
+	for inst = pass2
+	{
+		if inst.op == OpLabel and !usedLabels[inst.labelId]
+		{
+			changed = true
+			continue
+		}
+		append(pass3, inst)
+	}
+	f.insts = pass3
+	ret changed
+}
+
+fn isSideEffectFree(op:int64) bool
+{
+	if op == OpStoreLocal or op == OpStoreMem or op == OpCopyMem
+	{
+		ret false
+	}
+	if op == OpCall or op == OpCallIndirect or op == OpLabel or op == OpBr or op == OpCondBr or op == OpRet
+	{
+		ret false
+	}
+	ret true
+}
+
+// eliminateDeadCode removes unused pure instructions and dead stores to never-read locals.
+fn eliminateDeadCode(f:Function) bool
+{
+	changed = false
+	for
+	{
+		useCount = new(map[int64]int64)
+		localLoaded = new(map[int64]bool)
+		addrTaken = new(map[int64]bool)
+		for inst = f.insts
+		{
+			if inst.src1 >= 0
+			{
+				useCount[inst.src1] = useCount[inst.src1] + 1
+			}
+			if inst.src2 >= 0
+			{
+				useCount[inst.src2] = useCount[inst.src2] + 1
+			}
+			for a = inst.args
+			{
+				if a >= 0
+				{
+					useCount[a] = useCount[a] + 1
+				}
+			}
+			if inst.op == OpLoadLocal and inst.localIndex >= 0
+			{
+				localLoaded[inst.localIndex] = true
+			}
+			if inst.op == OpAddrLocal and inst.localIndex >= 0
+			{
+				addrTaken[inst.localIndex] = true
+			}
+		}
+
+		iterChanged = false
+		out = new([]Inst)
+		for inst = f.insts
+		{
+			if isSideEffectFree(inst.op) and inst.dst >= 0 and useCount[inst.dst] == 0
+			{
+				iterChanged = true
+				changed = true
+				continue
+			}
+			if inst.op == OpStoreLocal and inst.localIndex >= 0 and !localLoaded[inst.localIndex] and !addrTaken[inst.localIndex]
+			{
+				iterChanged = true
+				changed = true
+				continue
+			}
+			append(out, inst)
+		}
+		f.insts = out
+		if !iterChanged
+		{
+			break
+		}
+	}
+	ret changed
+}
+
+// compactVregs runs linear-scan liveness compaction over virtual registers,
+// reusing non-overlapping vreg slots to shrink stack frame sizes.
+fn compactVregs(f:Function)
+{
+	n = len(f.insts)
+	if n == 0 or f.vregCount <= 1
+	{
+		ret
+	}
+
+	labelPos = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		if f.insts[i].op == OpLabel
+		{
+			labelPos[f.insts[i].labelId] = i
+		}
+	}
+
+	firstPos = new(map[int64]int64)
+	lastPos = new(map[int64]int64)
+	order = new([]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		recordVregPos(inst.dst, i, firstPos, lastPos, order)
+		recordVregPos(inst.src1, i, firstPos, lastPos, order)
+		recordVregPos(inst.src2, i, firstPos, lastPos, order)
+		for a = inst.args
+		{
+			recordVregPos(a, i, firstPos, lastPos, order)
+		}
+	}
+
+	// Extend live intervals across any enclosing backward branch (loop back-edge).
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr
+		{
+			lp, ok = labelPos[inst.labelId]
+			if ok and lp <= i
+			{
+				extendForLoop(lp, i, firstPos, lastPos, order)
+			}
+		}
+		else if inst.op == OpCondBr
+		{
+			lp1, ok1 = labelPos[inst.labelId]
+			if ok1 and lp1 <= i
+			{
+				extendForLoop(lp1, i, firstPos, lastPos, order)
+			}
+			lp2, ok2 = labelPos[inst.falseLabel]
+			if ok2 and lp2 <= i
+			{
+				extendForLoop(lp2, i, firstPos, lastPos, order)
+			}
+		}
+	}
+
+	// Greedy linear-scan slot assignment in order of first appearance.
+	slotEnd = new([]int64)
+	remap = new(map[int64]int64)
+	for v = order
+	{
+		s = firstPos[v]
+		e = lastPos[v]
+		chosen:int64 = -1
+		for idx = 0; idx < len(slotEnd); idx += 1
+		{
+			if slotEnd[idx] < s
+			{
+				chosen = idx
+				slotEnd[idx] = e
+				break
+			}
+		}
+		if chosen < 0
+		{
+			chosen = len(slotEnd)
+			append(slotEnd, e)
+		}
+		remap[v] = chosen
+	}
+
+	for inst = f.insts
+	{
+		if inst.dst >= 0
+		{
+			inst.dst = remap[inst.dst]
+		}
+		if inst.src1 >= 0
+		{
+			inst.src1 = remap[inst.src1]
+		}
+		if inst.src2 >= 0
+		{
+			inst.src2 = remap[inst.src2]
+		}
+		for i = 0; i < len(inst.args); i += 1
+		{
+			if inst.args[i] >= 0
+			{
+				inst.args[i] = remap[inst.args[i]]
+			}
+		}
+	}
+	f.vregCount = len(slotEnd)
+}
+
+fn recordVregPos(v:int64, pos:int64, firstPos:map[int64]int64, lastPos:map[int64]int64, order:[]int64)
+{
+	if v < 0
+	{
+		ret
+	}
+	_, seen = firstPos[v]
+	if !seen
+	{
+		firstPos[v] = pos
+		lastPos[v] = pos
+		append(order, v)
+	}
+	else if pos > lastPos[v]
+	{
+		lastPos[v] = pos
+	}
+}
+
+fn extendForLoop(loopStart:int64, loopEnd:int64, firstPos:map[int64]int64, lastPos:map[int64]int64, order:[]int64)
+{
+	for v = order
+	{
+		if firstPos[v] <= loopEnd and lastPos[v] >= loopStart and lastPos[v] < loopEnd
+		{
+			lastPos[v] = loopEnd
+		}
+	}
+}

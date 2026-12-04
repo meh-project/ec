@@ -36,12 +36,14 @@ fn printHelp()
 	println("  -D<name>[=<val>]    Define preprocessor macro")
 	println("  -U<name>            Undefine preprocessor macro")
 	println("  -std=<standard>     C language standard (default: c23)")
-	println("  --target=<triple>   Target triple (default: arm64-apple-darwin)")
+	println("  --target=<triple>   Target triple (default: host)")
 	println("  --sysroot=<dir>     Override target SDK sysroot")
 	println("  --as=<path>         Override assembler (or EC_AS envvar; 'internal' forces embedded)")
 	println("  --ld=<path>         Override linker (or EC_LD envvar; 'internal' forces embedded)")
 	println("  -L<dir>             Add library search directory")
 	println("  -l<lib>             Link against library")
+	println("  -O0, -O1, -O2, -Os  Set optimisation level (default: -O0)")
+	println("  -g                  Emit DWARF debug information")
 	println("  -v                  Verbose pipeline output")
 	println("  --version           Show version")
 	println("  -h, --help          Show this help")
@@ -188,7 +190,22 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 		diags.printAll()
 		ret nil, error("compilation failed")
 	}
-	ret ir.Lower(tu), nil
+	irMod = ir.Lower(tu)
+	if opts.optLevel > 0
+	{
+		ir.Optimize(irMod, opts.optLevel)
+	}
+	ret irMod, nil
+}
+
+fn collectFuncNames(mod:ir.Module) []string
+{
+	names = new([]string)
+	for f = mod.functions
+	{
+		append(names, f.name)
+	}
+	ret names
 }
 
 fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj.Program, error
@@ -198,7 +215,12 @@ fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj
 	{
 		ret nil, e
 	}
-	ret arm64cg.Emit(irMod, tgt), nil
+	prog = arm64cg.Emit(irMod, tgt)
+	if opts.debugInfo
+	{
+		backend.AttachMachODWARF(prog, path, "ec " + Version, collectFuncNames(irMod))
+	}
+	ret prog, nil
 }
 
 fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, error
@@ -235,6 +257,10 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 				eprintln("ec: emit (amd64obj -> ELF): " + path)
 			}
 			elfProg = amd64cg.EmitELF(irMod, tgt)
+			if opts.debugInfo
+			{
+				backend.AttachAMD64ELFDWARF(elfProg, path, "ec " + Version, collectFuncNames(irMod))
+			}
 			ret backend.EncodeAMD64ELF(elfProg)
 		}
 		if opts.verbose
@@ -242,6 +268,10 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 			eprintln("ec: emit (arm64obj -> ELF): " + path)
 		}
 		elfProg = arm64cg.EmitELF(irMod, tgt)
+		if opts.debugInfo
+		{
+			backend.AttachARM64ELFDWARF(elfProg, path, "ec " + Version, collectFuncNames(irMod))
+		}
 		ret backend.EncodeARM64ELF(elfProg)
 	}
 	if tgt.objectFormat == target.FormatCOFF

@@ -1,6 +1,6 @@
 # EC (Ennui C) Roadmap
 
-## Milestone 8 — Optimising Mid-End & Native Host Execution
-- SSA IR passes (mem2reg, constant folding, DCE, register allocation)
-- DWARF debug info (`-g` via `object/dwarf`) and static archive support (`ar`)
-- Host-native `ec` execution on FreeBSD, Linux, Windows, and Ennui
+## Future Improvements
+- Full DWARF `.debug_line` line-number tables and local variable location lists
+- Graph-colouring / hardware register allocation across basic blocks
+- Native `aarch64-ennui` host target suffix once `mehc` adds `ennui` target-file filtering

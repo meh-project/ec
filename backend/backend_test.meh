@@ -1,0 +1,77 @@
+@mod backend
+@inc test
+
+fn padRight(s:string, width:int64) string
+{
+	out = s
+	for len(out) < width
+	{
+		out = out + " "
+	}
+	ret out
+}
+
+fn makeArHeader(name:string, size:int64) string
+{
+	ret padRight(name, 16) +
+		padRight("0", 12) +
+		padRight("0", 6) +
+		padRight("0", 6) +
+		padRight("100644", 8) +
+		padRight(size.str(), 10) +
+		"`\n"
+}
+
+fn testExtractArchiveGNUAndBSD(t:test.Tester)
+{
+	// GNU archive with symbol table '/', longname table '//', short member, and long member
+	symTab = "\x00\x00\x00\x00"
+	longNames = "very_long_object_name.o/\n"
+	m1Body = "OBJ1!"
+	m2Body = "OBJ2"
+	gnuText = "!<arch>\n" +
+		makeArHeader("/", len(symTab)) + symTab +
+		makeArHeader("//", len(longNames)) + longNames + "\n" +
+		makeArHeader("short.o/", len(m1Body)) + m1Body + "\n" +
+		makeArHeader("/0", len(m2Body)) + m2Body
+	gnuBytes = strbytes(gnuText)
+	t.expect(IsArchive(gnuBytes), "GNU ar magic recognised")
+	members, err = ExtractArchiveMembers(gnuBytes)
+	t.expect(err == nil, "GNU ar extraction succeeds")
+	t.equal(len(members), 2, "GNU ar extracts 2 object members")
+	t.equalStr(members[0].name, "short.o", "short member name trimmed")
+	t.equalStr(str(members[0].data), "OBJ1!", "short member payload matches")
+	t.equalStr(members[1].name, "very_long_object_name.o", "GNU long member name resolved")
+	t.equalStr(str(members[1].data), "OBJ2", "long member payload matches")
+
+	// BSD archive with __.SYMDEF and #1/ extended filename
+	bsdSymName = "__.SYMDEF SORTED"
+	bsdSymPayload = bsdSymName + "XXXX"
+	extName = "bsd_long_member_name.o"
+	bsdObjPayload = extName + "MACHO"
+	bsdText = "!<arch>\n" +
+		makeArHeader("#1/" + len(bsdSymName).str(), len(bsdSymPayload)) + bsdSymPayload +
+		makeArHeader("#1/" + len(extName).str(), len(bsdObjPayload)) + bsdObjPayload + "\n"
+	bsdBytes = strbytes(bsdText)
+	bsdMembers, bsdErr = ExtractArchiveMembers(bsdBytes)
+	t.expect(bsdErr == nil, "BSD ar extraction succeeds")
+	t.equal(len(bsdMembers), 1, "BSD ar skips __.SYMDEF and returns 1 member")
+	t.equalStr(bsdMembers[0].name, extName, "BSD extended name extracted")
+	t.equalStr(str(bsdMembers[0].data), "MACHO", "BSD member payload matches")
+}
+
+fn testBuildDWARFSections(t:test.Tester)
+{
+	funcs = ["main", "helper"]
+	secs = BuildDWARFSections("test.c", "ec 0.1.0", funcs)
+	t.expect(len(secs.abbrev) > 10, "debug_abbrev non-empty")
+	t.expect(len(secs.info) > 20, "debug_info non-empty")
+	// Verify DWARF v4 unit_length header matches remaining bytes
+	unitLen = int64(secs.info[0]) | (int64(secs.info[1]) << 8) | (int64(secs.info[2]) << 16) | (int64(secs.info[3]) << 24)
+	t.equal(unitLen, len(secs.info) - 4, "DWARF unit_length matches section payload")
+	// DWARF version 4
+	ver = int64(secs.info[4]) | (int64(secs.info[5]) << 8)
+	t.equal(ver, 4, "DWARF version is 4")
+	// Address size 8
+	t.equal(int64(secs.info[10]), 8, "DWARF address size is 8")
+}
