@@ -133,6 +133,36 @@ class lowerer
 		{
 			ret val
 		}
+		if toT.isBool() and !fromT.isBool()
+		{
+			if fromT.isFloat()
+			{
+				zero = self.fnCur.newVreg()
+				zc = new Inst(OpFConst)
+				zc.dst = zero
+				zc.imm = 0
+				zc.size = fromT.size
+				self.fnCur.emit(zc)
+				cmp = self.fnCur.newVreg()
+				ci = new Inst(OpFCmpNe)
+				ci.dst = cmp
+				ci.src1 = val
+				ci.src2 = zero
+				ci.size = fromT.size
+				self.fnCur.emit(ci)
+				ret cmp
+			}
+			zero = self.emitConst(0, fromT.size)
+			cmp = self.fnCur.newVreg()
+			ci = new Inst(OpCmpNe)
+			ci.dst = cmp
+			ci.src1 = val
+			ci.src2 = zero
+			ci.size = fromT.size
+			ci.isUnsigned = fromT.isUnsigned
+			self.fnCur.emit(ci)
+			ret cmp
+		}
 		if fromT.isFloat() and toT.isFloat()
 		{
 			if fromT.size == toT.size
@@ -328,10 +358,57 @@ class lowerer
 			self.emitBr(self.getGotoLabel(s.labelName))
 			ret
 		}
+		if s.kind == ast.StmtStaticAssert
+		{
+			ret
+		}
 		if s.kind == ast.StmtVarDecl
 		{
 			if s.initExpr != nil
 			{
+				if s.initExpr.kind == ast.ExprInitList and s.varType.isArray()
+				{
+					baseAddr = self.fnCur.newVreg()
+					al = new Inst(OpAddrLocal)
+					al.dst = baseAddr
+					al.localIndex = s.localIndex
+					al.size = 8
+					self.fnCur.emit(al)
+					elemSize = s.varType.elem.size
+					total = s.varType.arrayLen
+					for i = 0; i < total; i += 1
+					{
+						ev:int64 = 0
+						if i < len(s.initExpr.args)
+						{
+							raw = self.lowerExpr(s.initExpr.args[i])
+							ev = self.emitConvert(raw, s.initExpr.args[i].type, s.varType.elem)
+						}
+						else
+						{
+							ev = self.emitConst(0, elemSize)
+						}
+						dstAddr = baseAddr
+						if i > 0
+						{
+							offV = self.emitConst(uint64(i * elemSize), 8)
+							dstAddr = self.fnCur.newVreg()
+							add = new Inst(OpAdd)
+							add.dst = dstAddr
+							add.src1 = baseAddr
+							add.src2 = offV
+							add.size = 8
+							self.fnCur.emit(add)
+						}
+						st = new Inst(OpStoreMem)
+						st.src1 = dstAddr
+						st.src2 = ev
+						st.size = elemSize
+						st.isFloat = s.varType.elem.isFloat()
+						self.fnCur.emit(st)
+					}
+					ret
+				}
 				if s.varType.isStruct()
 				{
 					dstAddr = self.fnCur.newVreg()
@@ -662,6 +739,10 @@ class lowerer
 		if e == nil
 		{
 			ret self.emitConst(0, 4)
+		}
+		if e.kind == ast.ExprGeneric
+		{
+			ret self.lowerExpr(e.left)
 		}
 		if e.kind == ast.ExprIntLit
 		{
@@ -1576,7 +1657,21 @@ fn Lower(tu:ast.TranslationUnit) Module
 		if g.hasInit
 		{
 			gv.hasInit = true
-			if g.type.isFloat()
+			if g.type.isArray() and len(g.initListVals) > 0
+			{
+				buf = bytes(g.type.size)
+				elemSize = g.type.elem.size
+				for i = 0; i < len(g.initListVals) and i < g.type.arrayLen; i += 1
+				{
+					v = g.initListVals[i]
+					for b = 0; b < elemSize; b += 1
+					{
+						buf[i * elemSize + b] = byte((v >> uint64(b * 8)) & uint64(255))
+					}
+				}
+				gv.initData = buf
+			}
+			else if g.type.isFloat()
 			{
 				if g.type.size == 4
 				{

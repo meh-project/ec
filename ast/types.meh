@@ -7,6 +7,9 @@ const TypePtr:int64 = 4
 const TypeArray:int64 = 5
 const TypeStruct:int64 = 6
 const TypeFunc:int64 = 7
+const TypeBool:int64 = 8
+const TypeNullptr:int64 = 9
+const TypeTypeof:int64 = 10
 
 // Field describes one member of a struct or union.
 class Field
@@ -31,9 +34,13 @@ class Type
 	align:int64
 	isUnsigned:bool
 	isConst:bool
+	isAtomic:bool
 	isUnion:bool
 	isVariadic:bool
 	isComplete:bool
+	bitWidth:int64
+	typeofUnqual:bool
+	typeofExpr:Expr
 	tagName:string
 	arrayLen:int64
 	elem:Type
@@ -57,9 +64,24 @@ class Type
 		ret self.kind == TypeVoid
 	}
 
+	fn isBool() bool
+	{
+		ret self.kind == TypeBool
+	}
+
+	fn isNullptr() bool
+	{
+		ret self.kind == TypeNullptr
+	}
+
+	fn isTypeof() bool
+	{
+		ret self.kind == TypeTypeof
+	}
+
 	fn isInt() bool
 	{
-		ret self.kind == TypeInt
+		ret self.kind == TypeInt or self.kind == TypeBool
 	}
 
 	fn isFloat() bool
@@ -69,7 +91,7 @@ class Type
 
 	fn isArithmetic() bool
 	{
-		ret self.kind == TypeInt or self.kind == TypeFloat
+		ret self.kind == TypeInt or self.kind == TypeBool or self.kind == TypeFloat
 	}
 
 	fn isPtr() bool
@@ -89,7 +111,7 @@ class Type
 
 	fn isScalar() bool
 	{
-		ret self.kind == TypeInt or self.kind == TypeFloat or self.kind == TypePtr or self.kind == TypeArray
+		ret self.kind == TypeInt or self.kind == TypeBool or self.kind == TypeFloat or self.kind == TypePtr or self.kind == TypeArray or self.kind == TypeNullptr
 	}
 
 	fn findField(name:string) Field, bool
@@ -109,6 +131,18 @@ class Type
 		if self.kind == TypeVoid
 		{
 			ret "void"
+		}
+		if self.kind == TypeBool
+		{
+			ret "bool"
+		}
+		if self.kind == TypeNullptr
+		{
+			ret "nullptr_t"
+		}
+		if self.kind == TypeTypeof
+		{
+			ret "typeof(...)"
 		}
 		if self.kind == TypeFloat
 		{
@@ -141,6 +175,10 @@ class Type
 			{
 				prefix = "unsigned "
 			}
+			if self.bitWidth > 0
+			{
+				ret prefix + "_BitInt(" + self.bitWidth.str() + ")"
+			}
 			if self.size == 1
 			{
 				ret prefix + "char"
@@ -162,6 +200,44 @@ class Type
 fn VoidType() Type
 {
 	ret new Type(TypeVoid, 0, 1, false)
+}
+
+fn BoolType() Type
+{
+	ret new Type(TypeBool, 1, 1, true)
+}
+
+fn NullptrType() Type
+{
+	ret new Type(TypeNullptr, 8, 8, true)
+}
+
+fn TypeofExprType(e:Expr, unqual:bool) Type
+{
+	t = new Type(TypeTypeof, 0, 1, false)
+	t.typeofExpr = e
+	t.typeofUnqual = unqual
+	ret t
+}
+
+fn BitIntType(bits:int64, isUnsigned:bool) Type
+{
+	sz:int64 = 8
+	if bits <= 8
+	{
+		sz = 1
+	}
+	else if bits <= 16
+	{
+		sz = 2
+	}
+	else if bits <= 32
+	{
+		sz = 4
+	}
+	t = new Type(TypeInt, sz, sz, isUnsigned)
+	t.bitWidth = bits
+	ret t
 }
 
 fn CharType(isUnsigned:bool) Type
@@ -283,7 +359,7 @@ fn SameType(a:Type, b:Type) bool
 	}
 	if a.kind == TypeInt
 	{
-		ret a.size == b.size and a.isUnsigned == b.isUnsigned
+		ret a.size == b.size and a.isUnsigned == b.isUnsigned and a.bitWidth == b.bitWidth
 	}
 	if a.kind == TypeFloat
 	{

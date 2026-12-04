@@ -8,6 +8,8 @@ class varSymbol
 	name:string
 	type:ast.Type
 	localIndex:int64
+	hasConstVal:bool
+	constVal:int64
 
 	fn init(name:string, type:ast.Type, localIndex:int64)
 	{
@@ -100,6 +102,58 @@ class checker
 		ret nil, false
 	}
 
+	fn resolveType(t:ast.Type) ast.Type
+	{
+		if t == nil
+		{
+			ret nil
+		}
+		if t.isTypeof()
+		{
+			rt = self.checkExpr(t.typeofExpr)
+			if rt == nil
+			{
+				ret ast.IntType(false)
+			}
+			ret rt
+		}
+		if t.isPtr()
+		{
+			t.elem = self.resolveType(t.elem)
+			ret t
+		}
+		if t.isArray()
+		{
+			t.elem = self.resolveType(t.elem)
+			t.size = t.elem.size * t.arrayLen
+			t.align = t.elem.align
+			ret t
+		}
+		ret t
+	}
+
+	fn checkStaticAssert(s:ast.Stmt)
+	{
+		self.checkExpr(s.cond)
+		v, ok = self.evalConstInt(s.cond)
+		if !ok
+		{
+			self.diags.addError(s.span, "static_assert condition is not an integer constant expression")
+			ret
+		}
+		if v == 0
+		{
+			if len(s.staticAssertMsg) > 0
+			{
+				self.diags.addError(s.span, "static_assert failed: " + s.staticAssertMsg)
+			}
+			else
+			{
+				self.diags.addError(s.span, "static_assert failed")
+			}
+		}
+	}
+
 	fn checkUnit(tu:ast.TranslationUnit)
 	{
 		self.enumConsts = tu.enumConsts
@@ -128,8 +182,47 @@ class checker
 		}
 		for g = tu.globals
 		{
+			g.type = self.resolveType(g.type)
+			if g.isAuto
+			{
+				if !g.hasInit or g.initExpr == nil
+				{
+					self.diags.addError(g.span, "auto global '" + g.name + "' requires an initialiser")
+				}
+				else
+				{
+					g.type = decayArray(self.checkExpr(g.initExpr))
+				}
+			}
+			if g.explicitAlign > 0 and g.explicitAlign > g.type.align
+			{
+				g.type.align = g.explicitAlign
+			}
 			if g.hasInit and g.initExpr != nil
 			{
+				if g.initExpr.kind == ast.ExprInitList
+				{
+					for elem = g.initExpr.args
+					{
+						self.checkExpr(elem)
+						iv, ok = self.evalConstInt(elem)
+						if ok
+						{
+							append(g.initListVals, uint64(iv))
+						}
+						else
+						{
+							self.diags.addError(elem.span, "non-constant element in global initialiser list for '" + g.name + "'")
+							append(g.initListVals, 0)
+						}
+					}
+					if g.type.isArray() and g.type.arrayLen == 0
+					{
+						g.type.arrayLen = len(g.initExpr.args)
+						g.type.size = g.type.elem.size * g.type.arrayLen
+					}
+					continue
+				}
 				it = self.checkExpr(g.initExpr)
 				if !isAssignable(g.type, it)
 				{
@@ -163,7 +256,14 @@ class checker
 					iv, ok = self.evalConstInt(g.initExpr)
 					if ok
 					{
-						g.initIntVal = uint64(iv)
+						if g.type.isBool() and iv != 0
+						{
+							g.initIntVal = 1
+						}
+						else
+						{
+							g.initIntVal = uint64(iv)
+						}
 					}
 					else
 					{
@@ -171,6 +271,10 @@ class checker
 					}
 				}
 			}
+		}
+		for sa = tu.staticAsserts
+		{
+			self.checkStaticAssert(sa)
 		}
 		for fnDecl = tu.functions
 		{
@@ -192,9 +296,40 @@ class checker
 		{
 			ret int64(e.intVal), true
 		}
-		if e.kind == ast.ExprIdent and e.isEnumConst
+		if e.kind == ast.ExprIdent
 		{
-			ret int64(e.intVal), true
+			if e.isEnumConst
+			{
+				ret int64(e.intVal), true
+			}
+			sym, found = self.lookupVar(e.name)
+			if found and sym.hasConstVal
+			{
+				ret sym.constVal, true
+			}
+			g, isGlob = self.globals[e.name]
+			if isGlob and g.isConstexpr and g.hasInit
+			{
+				ret int64(g.initIntVal), true
+			}
+			ret 0, false
+		}
+		if e.kind == ast.ExprGeneric
+		{
+			ret self.evalConstInt(e.left)
+		}
+		if e.kind == ast.ExprTernary
+		{
+			cv, cok = self.evalConstInt(e.cond)
+			if !cok
+			{
+				ret 0, false
+			}
+			if cv != 0
+			{
+				ret self.evalConstInt(e.left)
+			}
+			ret self.evalConstInt(e.right)
 		}
 		if e.kind == ast.ExprCast
 		{
@@ -206,6 +341,10 @@ class checker
 			if !ok
 			{
 				ret 0, false
+			}
+			if e.op == ast.UnaryPos
+			{
+				ret v, true
 			}
 			if e.op == ast.UnaryNeg
 			{
@@ -242,6 +381,14 @@ class checker
 			if e.op == ast.BinBitOr { ret l | r, true }
 			if e.op == ast.BinBitAnd { ret l & r, true }
 			if e.op == ast.BinBitXor { ret l ^ r, true }
+			if e.op == ast.BinEq { if l == r { ret 1, true } ret 0, true }
+			if e.op == ast.BinNe { if l != r { ret 1, true } ret 0, true }
+			if e.op == ast.BinLt { if l < r { ret 1, true } ret 0, true }
+			if e.op == ast.BinLe { if l <= r { ret 1, true } ret 0, true }
+			if e.op == ast.BinGt { if l > r { ret 1, true } ret 0, true }
+			if e.op == ast.BinGe { if l >= r { ret 1, true } ret 0, true }
+			if e.op == ast.BinLogAnd { if l != 0 and r != 0 { ret 1, true } ret 0, true }
+			if e.op == ast.BinLogOr { if l != 0 or r != 0 { ret 1, true } ret 0, true }
 		}
 		ret 0, false
 	}
@@ -309,15 +456,71 @@ class checker
 			append(self.gotoStmts, s)
 			ret
 		}
+		if s.kind == ast.StmtStaticAssert
+		{
+			self.checkStaticAssert(s)
+			ret
+		}
 		if s.kind == ast.StmtVarDecl
 		{
+			s.varType = self.resolveType(s.varType)
+			if s.isAuto
+			{
+				if s.initExpr == nil
+				{
+					self.diags.addError(s.span, "auto variable '" + s.varName + "' requires an initialiser")
+				}
+				else
+				{
+					s.varType = decayArray(self.checkExpr(s.initExpr))
+				}
+			}
+			if s.explicitAlign > 0 and s.explicitAlign > s.varType.align
+			{
+				s.varType.align = s.explicitAlign
+			}
+			if s.initExpr != nil and s.initExpr.kind == ast.ExprInitList
+			{
+				for elem = s.initExpr.args
+				{
+					self.checkExpr(elem)
+				}
+				if s.varType.isArray() and s.varType.arrayLen == 0
+				{
+					s.varType.arrayLen = len(s.initExpr.args)
+					s.varType.size = s.varType.elem.size * s.varType.arrayLen
+				}
+				s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
+				ret
+			}
 			s.localIndex = self.declareLocal(s.varName, s.varType, s.span)
 			if s.initExpr != nil
 			{
-				initType = self.checkExpr(s.initExpr)
+				initType = s.initExpr.type
+				if !s.isAuto
+				{
+					initType = self.checkExpr(s.initExpr)
+				}
 				if !isAssignable(s.varType, initType)
 				{
 					self.diags.addError(s.span, "incompatible initialiser for '" + s.varName + "'")
+				}
+				if s.isConstexpr and !s.varType.isFloat()
+				{
+					cv, ok = self.evalConstInt(s.initExpr)
+					if ok
+					{
+						sym, found = self.lookupVar(s.varName)
+						if found
+						{
+							sym.hasConstVal = true
+							sym.constVal = cv
+						}
+					}
+					else
+					{
+						self.diags.addError(s.span, "constexpr variable '" + s.varName + "' requires constant initialiser")
+					}
 				}
 			}
 			ret
@@ -497,6 +700,23 @@ class checker
 				e.op = 0
 				e.left = nil
 			}
+			else if e.op == -2 and e.left != nil
+			{
+				subT = self.checkExpr(e.left)
+				e.intVal = uint64(subT.align)
+				e.op = 0
+				e.left = nil
+			}
+			if e.isBoolLit
+			{
+				e.type = ast.BoolType()
+				ret e.type
+			}
+			if e.isNullptrLit
+			{
+				e.type = ast.NullptrType()
+				ret e.type
+			}
 			if e.isLong or (!e.isUnsigned and e.intVal > 2147483647) or (e.isUnsigned and e.intVal > uint64(4294967295))
 			{
 				e.type = ast.LongType(e.isUnsigned)
@@ -505,6 +725,42 @@ class checker
 			{
 				e.type = ast.IntType(e.isUnsigned)
 			}
+			ret e.type
+		}
+		if e.kind == ast.ExprGeneric
+		{
+			ctrlT = decayArray(self.checkExpr(e.cond))
+			selected:ast.Expr = nil
+			for i = 0; i < len(e.genericTypes); i += 1
+			{
+				gt = self.resolveType(e.genericTypes[i])
+				if ast.SameType(ctrlT, gt)
+				{
+					selected = e.genericExprs[i]
+					break
+				}
+			}
+			if selected == nil
+			{
+				selected = e.genericDefault
+			}
+			if selected == nil
+			{
+				self.diags.addError(e.span, "no matching association in _Generic for type '" + ctrlT.format() + "'")
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			e.left = selected
+			e.type = self.checkExpr(selected)
+			ret e.type
+		}
+		if e.kind == ast.ExprInitList
+		{
+			for elem = e.args
+			{
+				self.checkExpr(elem)
+			}
+			e.type = ast.IntType(false)
 			ret e.type
 		}
 		if e.kind == ast.ExprFloatLit
@@ -600,6 +856,7 @@ class checker
 		}
 		if e.kind == ast.ExprCast
 		{
+			e.type = self.resolveType(e.type)
 			self.checkExpr(e.left)
 			ret e.type
 		}
@@ -840,7 +1097,19 @@ fn isAssignable(dst:ast.Type, src:ast.Type) bool
 		ret false
 	}
 	srcD = decayArray(src)
+	if dst.isBool() and srcD.isScalar()
+	{
+		ret true
+	}
 	if dst.isArithmetic() and srcD.isArithmetic()
+	{
+		ret true
+	}
+	if dst.isNullptr() and srcD.isNullptr()
+	{
+		ret true
+	}
+	if dst.isPtr() and srcD.isNullptr()
 	{
 		ret true
 	}
