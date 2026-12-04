@@ -1,0 +1,216 @@
+@mod backend
+@inc amd64obj
+@inc nativeasm
+@inc object
+@inc os
+@inc pelink
+@inc strings
+
+// EncodeAMD64COFF encodes an AMD64 program into a Windows x86-64 COFF relocatable object.
+fn EncodeAMD64COFF(prog:amd64obj.ELFProgram) []byte, error
+{
+	obj, err = amd64obj.EncodeCOFF(prog)
+	if err != nil
+	{
+		ret nil, error("ec: AMD64 COFF encode failed: " + err.str())
+	}
+	ret obj, nil
+}
+
+// AssembleAMD64COFFObject assembles AMD64 assembly text into a Windows COFF object
+// via embedded nativeasm or an external assembler.
+fn AssembleAMD64COFFObject(sourcePath:string, asmText:string, assembler:string, verbose:bool) []byte, error
+{
+	if assembler == "nativeasm"
+	{
+		if verbose
+		{
+			eprintln("ec: assemble (nativeasm -> COFF): " + sourcePath)
+		}
+		obj, err = nativeasm.AssembleAMD64COFF(sourcePath, asmText, new([]string))
+		if err != nil
+		{
+			ret nil, error("ec: nativeasm COFF assembly failed: " + err.str())
+		}
+		ret obj, nil
+	}
+
+	tmpAsm, asmPath, err = os.CreateTemp(os.Tempdir(), "ec-asm-*.s", 0600)
+	if err != nil
+	{
+		ret nil, error("ec: create temp assembly file: " + err.str())
+	}
+	tmpAsm.close()
+	tmpObj, objPath, err = os.CreateTemp(os.Tempdir(), "ec-obj-*.obj", 0600)
+	if err != nil
+	{
+		os.Remove(asmPath)
+		ret nil, error("ec: create temp object file: " + err.str())
+	}
+	tmpObj.close()
+
+	err = os.Writefile(asmPath, asmText)
+	if err != nil
+	{
+		os.Remove(asmPath)
+		os.Remove(objPath)
+		ret nil, error("ec: write temp assembly file: " + err.str())
+	}
+
+	args = [assembler, "-o", objPath, asmPath]
+	if verbose
+	{
+		eprintln("ec: exec: " + strings.Join(args, " "))
+	}
+	err = runTool(args)
+	os.Remove(asmPath)
+	if err != nil
+	{
+		os.Remove(objPath)
+		ret nil, err
+	}
+	objBytes, rErr = os.ReadfileBytes(objPath)
+	os.Remove(objPath)
+	if rErr != nil
+	{
+		ret nil, error("ec: read assembled COFF object: " + rErr.str())
+	}
+	ret objBytes, nil
+}
+
+// PELinkOptions holds parameters for linking Windows x86-64 PE executables.
+class PELinkOptions
+{
+	outputPath:string
+	objectPaths:[]string
+	libDirs:[]string
+	libs:[]string
+	entry:string
+	subsystem:string
+	linker:string
+	verbose:bool
+
+	fn init()
+	{
+		self.objectPaths = new([]string)
+		self.libDirs = new([]string)
+		self.libs = new([]string)
+		self.subsystem = "console"
+	}
+}
+
+fn hasCOFFSymbol(objs:[]object.COFFObject, name:string) bool
+{
+	for obj = objs
+	{
+		for sym = obj.symbols
+		{
+			if sym.name == name and sym.section > 0 and sym.storage == object.COFFExternal
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+// LinkPEExecutable links COFF objects and libraries into a Windows PE32+ executable.
+fn LinkPEExecutable(opts:PELinkOptions) error
+{
+	if len(opts.linker) > 0 and opts.linker != "internal" and opts.linker != "pelink"
+	{
+		ldArgs = new([]string)
+		append(ldArgs, opts.linker)
+		if len(opts.entry) > 0
+		{
+			append(ldArgs, "/ENTRY:" + opts.entry)
+		}
+		if len(opts.subsystem) > 0
+		{
+			append(ldArgs, "/SUBSYSTEM:" + opts.subsystem)
+		}
+		for dir = opts.libDirs
+		{
+			append(ldArgs, "/LIBPATH:" + dir)
+		}
+		for obj = opts.objectPaths
+		{
+			append(ldArgs, obj)
+		}
+		for lib = opts.libs
+		{
+			append(ldArgs, lib + ".lib")
+		}
+		append(ldArgs, "/OUT:" + opts.outputPath)
+		if opts.verbose
+		{
+			eprintln("ec: exec: " + strings.Join(ldArgs, " "))
+		}
+		ret runTool(ldArgs)
+	}
+
+	inputs = new([]pelink.Input)
+	decoded = new([]object.COFFObject)
+	for path = opts.objectPaths
+	{
+		raw, err = os.ReadfileBytes(path)
+		if err != nil
+		{
+			ret error("ec: read COFF input '" + path + "': " + err.str())
+		}
+		inp = new pelink.Input(path, raw)
+		if strings.HasSuffix(path, ".def")
+		{
+			inp.moduleDefinition = true
+		}
+		append(inputs, inp)
+
+		if !inp.IsArchive() and !inp.moduleDefinition
+		{
+			coff, decErr = object.DecodeCOFF(raw)
+			if decErr == nil and coff != nil
+			{
+				append(decoded, coff)
+			}
+		}
+	}
+
+	entry = opts.entry
+	if len(entry) == 0
+	{
+		if hasCOFFSymbol(decoded, "mainCRTStartup")
+		{
+			entry = "mainCRTStartup"
+		}
+		else if hasCOFFSymbol(decoded, "_start")
+		{
+			entry = "_start"
+		}
+		else
+		{
+			entry = "main"
+		}
+	}
+
+	peOpts = new pelink.Options
+	peOpts.entry = entry
+	peOpts.subsystem = opts.subsystem
+	if len(peOpts.subsystem) == 0
+	{
+		peOpts.subsystem = "console"
+	}
+	peOpts.libraryPaths = opts.libDirs
+	_, base = os.SplitPath(opts.outputPath)
+	peOpts.imageName = base
+
+	if opts.verbose
+	{
+		eprintln("ec: ld (pelink.Link): entry=" + peOpts.entry + " subsystem=" + peOpts.subsystem)
+	}
+	image, err = pelink.Link(inputs, peOpts)
+	if err != nil
+	{
+		ret error("ec: PE link failed: " + err.str())
+	}
+	ret WriteBytes(opts.outputPath, image, 0755)
+}

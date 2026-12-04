@@ -4,7 +4,9 @@
 @inc elfobj
 @inc ir
 @inc lexer
+@inc object
 @inc parser
+@inc pelink
 @inc sema
 @inc target
 @inc test
@@ -50,4 +52,38 @@ fn testEmitAMD64ELFAndLink(t:test.Tester)
 	fbProg = EmitELF(mod, fbTgt)
 	fbObj, fee = amd64obj.EncodeELF(fbProg)
 	t.expect(fee == nil and len(fbObj) > 64 and fbObj[7] == 9, "FreeBSD ELF EI_OSABI == 9")
+}
+
+fn testEmitAMD64COFFAndLinkPE(t:test.Tester)
+{
+	diags = new diag.List
+	src = "int g_x = 10; double g_d = 2.5;\n"
+	src = src + "int calc(int a, double b, int c, int d, int e) { return a + (int)b + c + d + e; }\n"
+	src = src + "int main(void) { return calc(g_x, g_d, 3, 4, 5); }\n"
+	toks = lexer.Tokenise("win.c", src, diags)
+	tu = parser.Parse("win.c", toks, diags)
+	sema.Check(tu, diags)
+	t.expect(!diags.hasErrors(), "Win64 COFF frontend clean")
+
+	tgt, te = target.Parse("x86_64-windows")
+	t.expect(te == nil and tgt.supported, "x86_64-windows target supported")
+	mod = ir.Lower(tu)
+	prog = EmitELF(mod, tgt)
+	coffBytes, ce = amd64obj.EncodeCOFF(prog)
+	t.expect(ce == nil and len(coffBytes) > 40, "amd64obj.EncodeCOFF succeeds")
+	// AMD64 COFF machine header: 0x8664 little-endian -> 0x64, 0x86
+	t.expect(coffBytes[0] == 0x64 and coffBytes[1] == 0x86, "COFF AMD64 machine magic")
+
+	decoded, de = object.DecodeCOFF(coffBytes)
+	t.expect(de == nil and decoded != nil, "object.DecodeCOFF succeeds")
+
+	inp = new pelink.Input("win.obj", coffBytes)
+	peOpts = new pelink.Options
+	peOpts.entry = "main"
+	peOpts.subsystem = "console"
+	peOpts.imageName = "win.exe"
+	peBytes, le = pelink.Link([inp], peOpts)
+	t.expect(le == nil and len(peBytes) > 128, "pelink.Link succeeds")
+	// DOS MZ magic: 'M', 'Z'
+	t.expect(peBytes[0] == 77 and peBytes[1] == 90, "PE MZ header present")
 }

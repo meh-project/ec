@@ -15,6 +15,11 @@ mehc build
 ./ec -E -Iinclude -DDEBUG=1 hello.c
 ./ec -c foo.c -o foo.o
 ./ec -S foo.c -o foo.s
+./ec --target=aarch64-ennui --emit-pooka app.c -o app.pooka
+./ec --target=aarch64-ennui --emit-enbu app.c -o app.enbu
+./ec --target=x86_64-linux app.c -o app.elf
+./ec --target=x86_64-freebsd app.c -o app.freebsd
+./ec --target=x86_64-windows app.c -o app.exe
 ./ec --as=/usr/bin/as --ld=/usr/bin/ld hello.c -o hello
 EC_AS=/usr/bin/as EC_LD=/usr/bin/ld ./ec hello.c -o hello
 ```
@@ -29,6 +34,7 @@ mehc test lexer
 mehc test sema
 mehc test driver
 mehc test codegen/arm64
+mehc test codegen/amd64
 ```
 
 ## Install & Package

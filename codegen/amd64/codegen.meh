@@ -59,7 +59,12 @@ class emitter
 		self.text.flags = elfobj.Alloc | elfobj.Exec
 		self.text.alignment = 4
 
-		self.rodata = new amd64obj.ELFOutputSection(".rodata")
+		roName = ".rodata"
+		if tgt.os == target.OSWindows
+		{
+			roName = ".rdata"
+		}
+		self.rodata = new amd64obj.ELFOutputSection(roName)
 		self.rodata.type = elfobj.Progbits
 		self.rodata.flags = elfobj.Alloc
 		self.rodata.alignment = 0
@@ -365,48 +370,83 @@ class emitter
 			self.emitInst(subRsp)
 		}
 
-		// Store incoming SysV ABI parameters into their local slots:
-		// Integer/pointer: RDI, RSI, RDX, RCX, R8, R9 (6 regs)
-		// Float/double: XMM0..XMM7 (8 regs)
-		// Stack overflow args: [rbp + 16 + stackIdx*8]
-		intRegs = [regRDI, regRSI, regRDX, regRCX, regR8, regR9]
-		intIdx:int64 = 0
-		fpIdx:int64 = 0
-		stackIdx:int64 = 0
-		for pi = 0; pi < f.paramCount; pi += 1
+		// Store incoming ABI parameters into their local slots.
+		if self.tgt.os == target.OSWindows
 		{
-			isF = pi < len(f.paramIsFloat) and f.paramIsFloat[pi]
-			if isF
+			// Win64 ABI: positional slots 0..3 in RCX/RDX/R8/R9 or XMM0..XMM3;
+			// stack args start at [rbp + 48] (16 = saved rbp + retaddr, 32 = shadow space).
+			winRegs = [regRCX, regRDX, regR8, regR9]
+			for pi = 0; pi < f.paramCount; pi += 1
 			{
-				if fpIdx < 8
+				isF = pi < len(f.paramIsFloat) and f.paramIsFloat[pi]
+				if pi < 4
 				{
-					mv = new amd64.Instruction
-					mv.opcode = amd64.MOVQFromXMM
-					mv.destination = amd64.GPR(regRAX, 64)
-					mv.source = amd64.XMM(fpIdx)
-					self.emitInst(mv)
-					self.emitStoreSlot64(regRAX, self.localOffsets[pi])
-					fpIdx += 1
+					if isF
+					{
+						mv = new amd64.Instruction
+						mv.opcode = amd64.MOVQFromXMM
+						mv.destination = amd64.GPR(regRAX, 64)
+						mv.source = amd64.XMM(pi)
+						self.emitInst(mv)
+						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+					}
+					else
+					{
+						self.emitStoreSlot64(winRegs[pi], self.localOffsets[pi])
+					}
 				}
 				else
 				{
-					self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
+					self.emitLoadSlot64(regRAX, 48 + (pi - 4) * 8)
 					self.emitStoreSlot64(regRAX, self.localOffsets[pi])
-					stackIdx += 1
 				}
 			}
-			else
+		}
+		else
+		{
+			// SysV AMD64 ABI:
+			// Integer/pointer: RDI, RSI, RDX, RCX, R8, R9 (6 regs)
+			// Float/double: XMM0..XMM7 (8 regs)
+			// Stack overflow args: [rbp + 16 + stackIdx*8]
+			intRegs = [regRDI, regRSI, regRDX, regRCX, regR8, regR9]
+			intIdx:int64 = 0
+			fpIdx:int64 = 0
+			stackIdx:int64 = 0
+			for pi = 0; pi < f.paramCount; pi += 1
 			{
-				if intIdx < 6
+				isF = pi < len(f.paramIsFloat) and f.paramIsFloat[pi]
+				if isF
 				{
-					self.emitStoreSlot64(intRegs[intIdx], self.localOffsets[pi])
-					intIdx += 1
+					if fpIdx < 8
+					{
+						mv = new amd64.Instruction
+						mv.opcode = amd64.MOVQFromXMM
+						mv.destination = amd64.GPR(regRAX, 64)
+						mv.source = amd64.XMM(fpIdx)
+						self.emitInst(mv)
+						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						fpIdx += 1
+					}
+					else
+					{
+						self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
+						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						stackIdx += 1
+					}
 				}
 				else
 				{
-					self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
-					self.emitStoreSlot64(regRAX, self.localOffsets[pi])
-					stackIdx += 1
+					if intIdx < 6
+					{
+						self.emitStoreSlot64(intRegs[intIdx], self.localOffsets[pi])
+						intIdx += 1
+					}
+					else
+					{
+						self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
+						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						stackIdx += 1
+					}
 				}
 			}
 		}

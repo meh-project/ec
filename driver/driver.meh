@@ -192,6 +192,29 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 		elfProg = arm64cg.EmitELF(irMod, tgt)
 		ret backend.EncodeARM64ELF(elfProg)
 	}
+	if tgt.objectFormat == target.FormatCOFF
+	{
+		irMod, e = compileSourceToIR(path, opts, tgt)
+		if e != nil
+		{
+			ret nil, e
+		}
+		coffProg = amd64cg.EmitELF(irMod, tgt)
+		if len(opts.assembler) == 0 or opts.assembler == "internal"
+		{
+			if opts.verbose
+			{
+				eprintln("ec: emit (amd64obj -> COFF): " + path)
+			}
+			ret backend.EncodeAMD64COFF(coffProg)
+		}
+		asmText, e = backend.FormatAMD64ELFAssembly(coffProg)
+		if e != nil
+		{
+			ret nil, e
+		}
+		ret backend.AssembleAMD64COFFObject(path, asmText, opts.assembler, opts.verbose)
+	}
 	prog, e = compileSourceToProgram(path, opts, tgt)
 	if e != nil
 	{
@@ -271,7 +294,7 @@ fn Run(args:[]string) error
 	}
 	if !tgt.supported
 	{
-		ret error("ec: target '" + tgt.triple + "' is not yet implemented (supported: arm64-apple-darwin, aarch64-ennui, aarch64-linux, aarch64-freebsd, x86_64-linux, x86_64-freebsd)")
+		ret error("ec: target '" + tgt.triple + "' is not yet implemented")
 	}
 
 	if opts.mode == ModeAssemblyOnly
@@ -283,7 +306,7 @@ fn Run(args:[]string) error
 		for input = opts.inputs
 		{
 			asmText = ""
-			if tgt.objectFormat == target.FormatPOOKA or tgt.objectFormat == target.FormatELF
+			if tgt.objectFormat == target.FormatPOOKA or tgt.objectFormat == target.FormatELF or tgt.objectFormat == target.FormatCOFF
 			{
 				irMod, err = compileSourceToIR(input, opts, tgt)
 				if err != nil
@@ -352,6 +375,10 @@ fn Run(args:[]string) error
 				{
 					outPath = replaceExt(input, ".pooka")
 				}
+				else if tgt.objectFormat == target.FormatCOFF
+				{
+					outPath = replaceExt(input, ".obj")
+				}
 				else
 				{
 					outPath = replaceExt(input, ".o")
@@ -371,7 +398,7 @@ fn Run(args:[]string) error
 	tempObjs = new([]string)
 	for input = opts.inputs
 	{
-		if strings.HasSuffix(input, ".o") or strings.HasSuffix(input, ".a") or strings.HasSuffix(input, ".pooka") or strings.HasSuffix(input, ".so")
+		if strings.HasSuffix(input, ".o") or strings.HasSuffix(input, ".obj") or strings.HasSuffix(input, ".a") or strings.HasSuffix(input, ".lib") or strings.HasSuffix(input, ".def") or strings.HasSuffix(input, ".pooka") or strings.HasSuffix(input, ".so")
 		{
 			append(objPaths, input)
 			continue
@@ -459,6 +486,29 @@ fn Run(args:[]string) error
 		elfOpts.linker = opts.linker
 		elfOpts.verbose = opts.verbose
 		linkErr = backend.LinkELFExecutable(elfOpts)
+		cleanupTemps(tempObjs)
+		ret linkErr
+	}
+
+	if tgt.objectFormat == target.FormatCOFF
+	{
+		peOpts = new backend.PELinkOptions
+		peOpts.outputPath = opts.outputPath
+		if len(peOpts.outputPath) == 0
+		{
+			peOpts.outputPath = "a.exe"
+		}
+		peOpts.objectPaths = objPaths
+		peOpts.libDirs = opts.libDirs
+		peOpts.libs = opts.libs
+		peOpts.entry = opts.entrySymbol
+		if len(opts.subsystem) > 0
+		{
+			peOpts.subsystem = opts.subsystem
+		}
+		peOpts.linker = opts.linker
+		peOpts.verbose = opts.verbose
+		linkErr = backend.LinkPEExecutable(peOpts)
 		cleanupTemps(tempObjs)
 		ret linkErr
 	}

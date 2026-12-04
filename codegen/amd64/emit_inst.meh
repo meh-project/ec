@@ -2,6 +2,7 @@
 @inc amd64
 @inc amd64obj
 @inc ir
+@inc target
 
 fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 {
@@ -344,6 +345,11 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 
 fn emitCall(em:emitter, inst:ir.Inst)
 {
+	if em.tgt.os == target.OSWindows
+	{
+		emitWin64Call(em, inst)
+		ret
+	}
 	intRegs = [regRDI, regRSI, regRDX, regRCX, regR8, regR9]
 	stackArgs = new([]int64)
 	intCount:int64 = 0
@@ -439,6 +445,107 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		addRsp.immediateWidth = 32
 		em.emitInst(addRsp)
 	}
+
+	if inst.dst >= 0
+	{
+		if inst.isFloat
+		{
+			mv = new amd64.Instruction
+			mv.opcode = amd64.MOVQFromXMM
+			mv.destination = amd64.GPR(regRAX, 64)
+			mv.source = amd64.XMM(0)
+			em.emitInst(mv)
+			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		}
+		else
+		{
+			if inst.size > 0 and inst.size < 8
+			{
+				em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
+			}
+			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		}
+	}
+}
+
+fn emitWin64Call(em:emitter, inst:ir.Inst)
+{
+	winRegs = [regRCX, regRDX, regR8, regR9]
+	stackCount:int64 = 0
+	if len(inst.args) > 4
+	{
+		stackCount = len(inst.args) - 4
+	}
+
+	// Maintain 16-byte RSP alignment before CALL (shadow space = 32 bytes is already 16-byte aligned)
+	padBytes:int64 = 0
+	if (stackCount % 2) != 0
+	{
+		padBytes = 8
+		subPad = new amd64.Instruction
+		subPad.opcode = amd64.SUBImm
+		subPad.destination = amd64.GPR(regRSP, 64)
+		subPad.immediate = 8
+		subPad.immediateWidth = 8
+		em.emitInst(subPad)
+	}
+	for k = len(inst.args) - 1; k >= 4; k -= 1
+	{
+		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.args[k]])
+		p = new amd64.Instruction
+		p.opcode = amd64.PUSH
+		p.destination = amd64.GPR(regRAX, 64)
+		em.emitInst(p)
+	}
+
+	// Reserve 32-byte Win64 shadow space
+	subShadow = new amd64.Instruction
+	subShadow.opcode = amd64.SUBImm
+	subShadow.destination = amd64.GPR(regRSP, 64)
+	subShadow.immediate = 32
+	subShadow.immediateWidth = 8
+	em.emitInst(subShadow)
+
+	// Load positional register arguments 0..3
+	regLimit = len(inst.args)
+	if regLimit > 4
+	{
+		regLimit = 4
+	}
+	for i = 0; i < regLimit; i += 1
+	{
+		if inst.argIsFloat[i]
+		{
+			em.emitLoadSlot64(regRAX, em.vregOffsets[inst.args[i]])
+			mv = new amd64.Instruction
+			mv.opcode = amd64.MOVQToXMM
+			mv.destination = amd64.XMM(i)
+			mv.source = amd64.GPR(regRAX, 64)
+			em.emitInst(mv)
+			// Win64 variadic ABI: mirror float/double args into matching GPR
+			if inst.isVariadic
+			{
+				em.emitMovReg64(winRegs[i], regRAX)
+			}
+		}
+		else
+		{
+			em.emitLoadSlot64(winRegs[i], em.vregOffsets[inst.args[i]])
+		}
+	}
+
+	callIns = new amd64.Instruction
+	callIns.opcode = amd64.CALL
+	callIns.displacementWidth = 32
+	em.emitInstRef(callIns, em.tgt.mangle(inst.callee))
+
+	cleanupBytes = 32 + stackCount * 8 + padBytes
+	addRsp = new amd64.Instruction
+	addRsp.opcode = amd64.ADDImm
+	addRsp.destination = amd64.GPR(regRSP, 64)
+	addRsp.immediate = cleanupBytes
+	addRsp.immediateWidth = 32
+	em.emitInst(addRsp)
 
 	if inst.dst >= 0
 	{
