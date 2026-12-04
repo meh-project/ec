@@ -1,11 +1,5 @@
 # EC (Ennui C) Roadmap
 
-## Milestone 2 — C Preprocessor & Standard Headers
-- `#include` (`-I`, `-isystem`, macOS SDK headers)
-- `#define` (object-like and function-like macros, `#` stringification, `##` token pasting)
-- Conditional compilation (`#if`, `#ifdef`, `#ifndef`, `#elif`, `#else`, `#endif`), `#undef`, `#pragma`
-- `-E`, `-D`, `-U`, and predefined target/standard macros
-
 ## Milestone 3 — C89/C99 Types & Aggregates
 - `struct`, `union`, `enum`, `typedef`, arrays, `sizeof` on expressions/types
 - `switch`/`case`/`default`, `goto`, labels

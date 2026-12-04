@@ -12,6 +12,7 @@ mehc build
 
 ```sh
 ./ec hello.c -o hello
+./ec -E -Iinclude -DDEBUG=1 hello.c
 ./ec -c foo.c -o foo.o
 ./ec -S foo.c -o foo.s
 ./ec --as=/usr/bin/as --ld=/usr/bin/ld hello.c -o hello
@@ -23,6 +24,7 @@ Tool override precedence: `--as`/`--ld` > `EC_AS`/`EC_LD` > embedded Meh stdlib 
 ## Test
 
 ```sh
+mehc test preproc
 mehc test lexer
 mehc test sema
 mehc test driver

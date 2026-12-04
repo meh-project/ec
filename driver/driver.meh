@@ -7,6 +7,7 @@
 @inc lexer
 @inc os
 @inc parser
+@inc preproc
 @inc sema
 @inc strings
 @inc target
@@ -22,8 +23,12 @@ fn printHelp()
 	println("Options:")
 	println("  -c                  Compile to object file (.o) without linking")
 	println("  -S                  Compile to assembly text (.s) without assembling")
-	println("  -E                  Preprocess only (scheduled for Milestone 2)")
+	println("  -E                  Preprocess only (stdout or -o <file>)")
 	println("  -o <file>           Write output to <file>")
+	println("  -I<dir>             Add header search directory")
+	println("  -isystem <dir>      Add system header search directory")
+	println("  -D<name>[=<val>]    Define preprocessor macro")
+	println("  -U<name>            Undefine preprocessor macro")
 	println("  -std=<standard>     C language standard (default: c23)")
 	println("  --target=<triple>   Target triple (default: arm64-apple-darwin)")
 	println("  --sysroot=<dir>     Override target SDK sysroot")
@@ -55,15 +60,59 @@ fn replaceExt(path:string, newExt:string) string
 	ret base + newExt
 }
 
-fn compileSourceToProgram(path:string, tgt:target.Target) arm64obj.Program, error
+fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
+{
+	po = new preproc.Options
+	po.includeDirs = opts.includeDirs
+	po.defines = opts.defines
+	po.undefs = opts.undefs
+	po.std = opts.std
+	po.tgt = tgt
+	for d = opts.systemDirs
+	{
+		append(po.systemDirs, d)
+	}
+	if tgt.os == target.OSDarwin
+	{
+		sdk, e = backend.ResolveMacOSSDK(opts.sysroot)
+		if e == nil and len(sdk) > 0
+		{
+			incDir = os.PathJoin(sdk, "usr/include")
+			if os.Isdir(incDir)
+			{
+				append(po.systemDirs, incDir)
+			}
+		}
+	}
+	ret po
+}
+
+fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List) string, error
 {
 	src, e = os.Readfile(path)
 	if e != nil
 	{
-		ret nil, error("ec: read '" + path + "': " + e.str())
+		ret "", error("ec: read '" + path + "': " + e.str())
 	}
+	po = buildPreprocOptions(opts, tgt)
+	out = preproc.Run(path, src, po, diags)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret "", error("preprocessing failed")
+	}
+	ret out, nil
+}
+
+fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj.Program, error
+{
 	diags = new diag.List
-	tokens = lexer.Tokenise(path, src, diags)
+	preprocessed, e = preprocessFile(path, opts, tgt, diags)
+	if e != nil
+	{
+		ret nil, e
+	}
+	tokens = lexer.Tokenise(path, preprocessed, diags)
 	if diags.hasErrors()
 	{
 		diags.printAll()
@@ -91,7 +140,7 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	{
 		eprintln("ec: compile: " + path + " (" + tgt.triple + ")")
 	}
-	prog, e = compileSourceToProgram(path, tgt)
+	prog, e = compileSourceToProgram(path, opts, tgt)
 	if e != nil
 	{
 		ret nil, e
@@ -130,10 +179,6 @@ fn Run(args:[]string) error
 		println("ec " + Version)
 		ret nil
 	}
-	if opts.mode == ModePreprocessOnly
-	{
-		ret error("ec: preprocessor (-E) is scheduled for Milestone 2")
-	}
 	if len(opts.inputs) == 0
 	{
 		ret error("ec: no input files")
@@ -142,6 +187,35 @@ fn Run(args:[]string) error
 	if e != nil
 	{
 		ret e
+	}
+	if opts.mode == ModePreprocessOnly
+	{
+		if len(opts.outputPath) > 0 and len(opts.inputs) > 1
+		{
+			ret error("ec: cannot specify -o with -E and multiple input files")
+		}
+		for input = opts.inputs
+		{
+			diags = new diag.List
+			text, err = preprocessFile(input, opts, tgt, diags)
+			if err != nil
+			{
+				ret err
+			}
+			if len(opts.outputPath) > 0
+			{
+				err = os.Writefile(opts.outputPath, text)
+				if err != nil
+				{
+					ret error("ec: write '" + opts.outputPath + "': " + err.str())
+				}
+			}
+			else
+			{
+				print(text)
+			}
+		}
+		ret nil
 	}
 	if !tgt.supported
 	{
@@ -156,7 +230,7 @@ fn Run(args:[]string) error
 		}
 		for input = opts.inputs
 		{
-			prog, err = compileSourceToProgram(input, tgt)
+			prog, err = compileSourceToProgram(input, opts, tgt)
 			if err != nil
 			{
 				ret err

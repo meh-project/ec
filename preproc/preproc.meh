@@ -1,0 +1,1137 @@
+@mod preproc
+@inc diag
+@inc os
+@inc strings
+@inc target
+
+const maxIncludeDepth:int64 = 128
+
+// Options configures header search paths, command-line macros, and target defaults.
+class Options
+{
+	includeDirs:[]string
+	systemDirs:[]string
+	defines:[]string
+	undefs:[]string
+	std:string
+	tgt:target.Target
+
+	fn init()
+	{
+		self.includeDirs = new([]string)
+		self.systemDirs = new([]string)
+		self.defines = new([]string)
+		self.undefs = new([]string)
+		self.std = "c23"
+		self.tgt = target.Host()
+	}
+}
+
+class macro
+{
+	name:string
+	isFunc:bool
+	isVariadic:bool
+	params:[]string
+	body:string
+
+	fn init(name:string, body:string)
+	{
+		self.name = name
+		self.body = body
+		self.params = new([]string)
+	}
+}
+
+class condFrame
+{
+	parentActive:bool
+	branchTaken:bool
+	active:bool
+	seenElse:bool
+
+	fn init(parentActive:bool, cond:bool)
+	{
+		self.parentActive = parentActive
+		self.active = parentActive and cond
+		self.branchTaken = cond
+		self.seenElse = false
+	}
+}
+
+class condStack
+{
+	frames:[]condFrame
+
+	fn init()
+	{
+		self.frames = new([]condFrame)
+	}
+
+	fn isActive() bool
+	{
+		if len(self.frames) == 0
+		{
+			ret true
+		}
+		ret self.frames[len(self.frames) - 1].active
+	}
+
+	fn empty() bool
+	{
+		ret len(self.frames) == 0
+	}
+
+	fn top() condFrame
+	{
+		ret self.frames[len(self.frames) - 1]
+	}
+
+	fn push(parentActive:bool, cond:bool)
+	{
+		append(self.frames, new condFrame(parentActive, cond))
+	}
+
+	fn pop()
+	{
+		if len(self.frames) > 0
+		{
+			self.frames = self.frames[:len(self.frames) - 1]
+		}
+	}
+}
+
+class engine
+{
+	opts:Options
+	diags:diag.List
+	macros:map[string]macro
+	onceFiles:map[string]bool
+	outLines:[]string
+	curFile:string
+	curLine:int64
+	depth:int64
+
+	fn init(opts:Options, diags:diag.List)
+	{
+		self.opts = opts
+		self.diags = diags
+		self.macros = new(map[string]macro)
+		self.onceFiles = new(map[string]bool)
+		self.outLines = new([]string)
+		self.curFile = ""
+		self.curLine = 1
+		self.depth = 0
+		self.initPredefined()
+	}
+
+	fn defineObject(name:string, val:string)
+	{
+		self.macros[name] = new macro(name, val)
+	}
+
+	fn initPredefined()
+	{
+		self.defineObject("__EC__", "1")
+		self.defineObject("__STDC__", "1")
+		self.defineObject("__STDC_HOSTED__", "1")
+		std = strings.ToLower(self.opts.std)
+		if std == "c99"
+		{
+			self.defineObject("__STDC_VERSION__", "199901L")
+		}
+		else if std == "c11"
+		{
+			self.defineObject("__STDC_VERSION__", "201112L")
+		}
+		else if std == "c17" or std == "c18"
+		{
+			self.defineObject("__STDC_VERSION__", "201710L")
+		}
+		else if std != "c89" and std != "c90"
+		{
+			self.defineObject("__STDC_VERSION__", "202311L")
+		}
+		if self.opts.tgt != nil
+		{
+			if self.opts.tgt.arch == target.ArchARM64
+			{
+				self.defineObject("__aarch64__", "1")
+				self.defineObject("__arm64__", "1")
+				self.defineObject("__LP64__", "1")
+			}
+			else if self.opts.tgt.arch == target.ArchAMD64
+			{
+				self.defineObject("__x86_64__", "1")
+				self.defineObject("__amd64__", "1")
+			}
+			if self.opts.tgt.os == target.OSDarwin
+			{
+				self.defineObject("__APPLE__", "1")
+				self.defineObject("__MACH__", "1")
+			}
+			else if self.opts.tgt.os == target.OSEnnui
+			{
+				self.defineObject("__ennui__", "1")
+			}
+			else if self.opts.tgt.os == target.OSLinux
+			{
+				self.defineObject("__linux__", "1")
+			}
+			else if self.opts.tgt.os == target.OSFreeBSD
+			{
+				self.defineObject("__FreeBSD__", "1")
+			}
+			else if self.opts.tgt.os == target.OSWindows
+			{
+				self.defineObject("_WIN64", "1")
+			}
+		}
+		for def = self.opts.defines
+		{
+			eq = strings.IndexOf(def, "=")
+			if eq >= 0
+			{
+				name = strings.Trim(strings.Substring(def, 0, eq))
+				val = strings.Substring(def, eq + 1, len(def) - eq - 1)
+				self.defineObject(name, val)
+			}
+			else
+			{
+				self.defineObject(strings.Trim(def), "1")
+			}
+		}
+		for u = self.opts.undefs
+		{
+			delete(self.macros, strings.Trim(u))
+		}
+	}
+
+	fn processSource(file:string, raw:string)
+	{
+		if self.depth > maxIncludeDepth
+		{
+			self.diags.addError(new diag.Span(file, 1, 1), "#include nested too deeply")
+			ret
+		}
+		savedFile = self.curFile
+		savedLine = self.curLine
+		self.curFile = file
+		self.curLine = 1
+		self.depth += 1
+
+		cleaned = stripCommentsAndSplice(raw)
+		lines = splitLines(cleaned)
+		stack = new condStack
+
+		for idx, line = lines
+		{
+			self.curLine = idx + 1
+			trimmed = trimLeftSpaces(line)
+			if strings.HasPrefix(trimmed, "#")
+			{
+				rest = trimLeftSpaces(strings.Substring(trimmed, 1, len(trimmed) - 1))
+				self.handleDirective(file, self.curLine, rest, stack)
+				append(self.outLines, "")
+				continue
+			}
+			if !stack.isActive()
+			{
+				append(self.outLines, "")
+				continue
+			}
+			expanded = self.expandLine(line, new(map[string]bool))
+			append(self.outLines, expanded)
+		}
+
+		if !stack.empty()
+		{
+			self.diags.addError(new diag.Span(file, self.curLine, 1), "unterminated conditional directive")
+		}
+		self.depth -= 1
+		self.curFile = savedFile
+		self.curLine = savedLine
+	}
+
+	fn handleDirective(file:string, lineNo:int64, rest:string, stack:condStack)
+	{
+		if len(rest) == 0
+		{
+			ret
+		}
+		sp = new diag.Span(file, lineNo, 1)
+		name, tail = splitIdentWord(rest)
+		if name == "ifdef" or name == "ifndef"
+		{
+			parent = stack.isActive()
+			ident, _ = splitIdentWord(tail)
+			_, exists = self.macros[ident]
+			cond = exists
+			if name == "ifndef"
+			{
+				cond = !exists
+			}
+			stack.push(parent, cond)
+			ret
+		}
+		if name == "if"
+		{
+			parent = stack.isActive()
+			cond = false
+			if parent
+			{
+				evalText = self.expandIfCondition(tail)
+				cond = evalIfExpr(evalText, sp, self.diags) != 0
+			}
+			stack.push(parent, cond)
+			ret
+		}
+		if name == "elif"
+		{
+			if stack.empty()
+			{
+				self.diags.addError(sp, "#elif without matching #if")
+				ret
+			}
+			top = stack.top()
+			if top.seenElse
+			{
+				self.diags.addError(sp, "#elif after #else")
+				ret
+			}
+			if top.parentActive and !top.branchTaken
+			{
+				evalText = self.expandIfCondition(tail)
+				if evalIfExpr(evalText, sp, self.diags) != 0
+				{
+					top.active = true
+					top.branchTaken = true
+				}
+				else
+				{
+					top.active = false
+				}
+			}
+			else
+			{
+				top.active = false
+			}
+			ret
+		}
+		if name == "else"
+		{
+			if stack.empty()
+			{
+				self.diags.addError(sp, "#else without matching #if")
+				ret
+			}
+			top = stack.top()
+			if top.seenElse
+			{
+				self.diags.addError(sp, "duplicate #else")
+				ret
+			}
+			top.seenElse = true
+			top.active = top.parentActive and !top.branchTaken
+			top.branchTaken = true
+			ret
+		}
+		if name == "endif"
+		{
+			if stack.empty()
+			{
+				self.diags.addError(sp, "#endif without matching #if")
+				ret
+			}
+			stack.pop()
+			ret
+		}
+
+		if !stack.isActive()
+		{
+			ret
+		}
+
+		if name == "define"
+		{
+			self.handleDefine(sp, tail)
+			ret
+		}
+		if name == "undef"
+		{
+			ident, _ = splitIdentWord(tail)
+			if len(ident) > 0
+			{
+				delete(self.macros, ident)
+			}
+			ret
+		}
+		if name == "include"
+		{
+			self.handleInclude(file, sp, tail)
+			ret
+		}
+		if name == "pragma"
+		{
+			arg = strings.Trim(tail)
+			if arg == "once"
+			{
+				canon, e = os.AbsPath(file)
+				if e == nil
+				{
+					self.onceFiles[canon] = true
+				}
+				else
+				{
+					self.onceFiles[file] = true
+				}
+			}
+			ret
+		}
+		if name == "error"
+		{
+			self.diags.addError(sp, "#error " + strings.Trim(tail))
+			ret
+		}
+		if name == "warning"
+		{
+			self.diags.addWarning(sp, "#warning " + strings.Trim(tail))
+			ret
+		}
+		if name == "line"
+		{
+			ret
+		}
+	}
+
+	fn handleDefine(sp:diag.Span, tail:string)
+	{
+		s = trimLeftSpaces(tail)
+		if len(s) == 0 or !isIdentStartChar(int64(s[0]))
+		{
+			self.diags.addError(sp, "expected macro name after #define")
+			ret
+		}
+		i:int64 = 0
+		for i < len(s) and isIdentChar(int64(s[i]))
+		{
+			i += 1
+		}
+		name = strings.Substring(s, 0, i)
+		m = new macro(name, "")
+		if i < len(s) and s[i] == 40
+		{
+			// Function-like macro: no whitespace between name and '('
+			m.isFunc = true
+			i += 1
+			closeIdx = strings.IndexOf(strings.Substring(s, i, len(s) - i), ")")
+			if closeIdx < 0
+			{
+				self.diags.addError(sp, "unterminated macro parameter list")
+				ret
+			}
+			paramStr = strings.Substring(s, i, closeIdx)
+			i = i + closeIdx + 1
+			trimmedParams = strings.Trim(paramStr)
+			if len(trimmedParams) > 0
+			{
+				parts = strings.Split(trimmedParams, ",")
+				for p = parts
+				{
+					pt = strings.Trim(p)
+					if pt == "..."
+					{
+						m.isVariadic = true
+					}
+					else if strings.HasSuffix(pt, "...")
+					{
+						m.isVariadic = true
+						append(m.params, strings.Trim(strings.Substring(pt, 0, len(pt) - 3)))
+					}
+					else if len(pt) > 0
+					{
+						append(m.params, pt)
+					}
+				}
+			}
+			m.body = strings.Trim(strings.Substring(s, i, len(s) - i))
+		}
+		else
+		{
+			m.body = strings.Trim(strings.Substring(s, i, len(s) - i))
+		}
+		self.macros[name] = m
+	}
+
+	fn handleInclude(curFile:string, sp:diag.Span, tail:string)
+	{
+		spec = strings.Trim(tail)
+		if len(spec) > 0 and spec[0] != 34 and spec[0] != 60
+		{
+			spec = strings.Trim(self.expandLine(spec, new(map[string]bool)))
+		}
+		isSystem = false
+		header = ""
+		if len(spec) >= 2 and spec[0] == 34
+		{
+			end = strings.IndexOf(strings.Substring(spec, 1, len(spec) - 1), "\"")
+			if end >= 0
+			{
+				header = strings.Substring(spec, 1, end)
+			}
+		}
+		else if len(spec) >= 2 and spec[0] == 60
+		{
+			isSystem = true
+			end = strings.IndexOf(strings.Substring(spec, 1, len(spec) - 1), ">")
+			if end >= 0
+			{
+				header = strings.Substring(spec, 1, end)
+			}
+		}
+		if len(header) == 0
+		{
+			self.diags.addError(sp, "invalid #include directive")
+			ret
+		}
+		resolved, found = self.resolveHeader(curFile, header, isSystem)
+		if !found
+		{
+			self.diags.addError(sp, "file not found: '" + header + "'")
+			ret
+		}
+		canon, e = os.AbsPath(resolved)
+		if e != nil
+		{
+			canon = resolved
+		}
+		if self.onceFiles[canon]
+		{
+			ret
+		}
+		src, readErr = os.Readfile(resolved)
+		if readErr != nil
+		{
+			self.diags.addError(sp, "cannot read '" + resolved + "': " + readErr.str())
+			ret
+		}
+		self.processSource(resolved, src)
+	}
+
+	fn resolveHeader(curFile:string, header:string, isSystem:bool) string, bool
+	{
+		if !isSystem
+		{
+			dir, _ = os.SplitPath(curFile)
+			if len(dir) == 0
+			{
+				dir = "."
+			}
+			cand = os.PathJoin(dir, header)
+			if os.Exists(cand) and !os.Isdir(cand)
+			{
+				ret cand, true
+			}
+		}
+		for dir = self.opts.includeDirs
+		{
+			cand = os.PathJoin(dir, header)
+			if os.Exists(cand) and !os.Isdir(cand)
+			{
+				ret cand, true
+			}
+		}
+		for dir = self.opts.systemDirs
+		{
+			cand = os.PathJoin(dir, header)
+			if os.Exists(cand) and !os.Isdir(cand)
+			{
+				ret cand, true
+			}
+		}
+		ret "", false
+	}
+
+	fn expandIfCondition(expr:string) string
+	{
+		// First resolve defined(NAME) and defined NAME before normal macro expansion.
+		out = ""
+		i:int64 = 0
+		n = len(expr)
+		for i < n
+		{
+			ch = int64(expr[i])
+			if isIdentStartChar(ch)
+			{
+				start = i
+				for i < n and isIdentChar(int64(expr[i]))
+				{
+					i += 1
+				}
+				word = strings.Substring(expr, start, i - start)
+				if word == "defined"
+				{
+					for i < n and (expr[i] == 32 or expr[i] == 9)
+					{
+						i += 1
+					}
+					hasParen = false
+					if i < n and expr[i] == 40
+					{
+						hasParen = true
+						i += 1
+						for i < n and (expr[i] == 32 or expr[i] == 9)
+						{
+							i += 1
+						}
+					}
+					mStart = i
+					for i < n and isIdentChar(int64(expr[i]))
+					{
+						i += 1
+					}
+					mName = strings.Substring(expr, mStart, i - mStart)
+					if hasParen
+					{
+						for i < n and (expr[i] == 32 or expr[i] == 9)
+						{
+							i += 1
+						}
+						if i < n and expr[i] == 41
+						{
+							i += 1
+						}
+					}
+					_, exists = self.macros[mName]
+					if exists
+					{
+						out += "1"
+					}
+					else
+					{
+						out += "0"
+					}
+					continue
+				}
+				out += word
+				continue
+			}
+			out += strings.Substring(expr, i, 1)
+			i += 1
+		}
+		ret self.expandLine(out, new(map[string]bool))
+	}
+
+	fn expandLine(text:string, hide:map[string]bool) string
+	{
+		out = ""
+		i:int64 = 0
+		n = len(text)
+		for i < n
+		{
+			ch = int64(text[i])
+			// Preserve string and character literals verbatim
+			if ch == 34 or ch == 39
+			{
+				quote = ch
+				start = i
+				i += 1
+				for i < n
+				{
+					if text[i] == 92 and i + 1 < n
+					{
+						i += 2
+						continue
+					}
+					if int64(text[i]) == quote
+					{
+						i += 1
+						break
+					}
+					i += 1
+				}
+				out += strings.Substring(text, start, i - start)
+				continue
+			}
+			if isIdentStartChar(ch)
+			{
+				start = i
+				for i < n and isIdentChar(int64(text[i]))
+				{
+					i += 1
+				}
+				word = strings.Substring(text, start, i - start)
+				if word == "__FILE__"
+				{
+					out += "\"" + escapeString(self.curFile) + "\""
+					continue
+				}
+				if word == "__LINE__"
+				{
+					out += self.curLine.str()
+					continue
+				}
+				m, found = self.macros[word]
+				if !found or hide[word]
+				{
+					out += word
+					continue
+				}
+				if !m.isFunc
+				{
+					nextHide = copyHide(hide, word)
+					out += self.expandLine(m.body, nextHide)
+					continue
+				}
+				// Function-like macro requires '(' (after optional whitespace)
+				j = i
+				for j < n and (text[j] == 32 or text[j] == 9)
+				{
+					j += 1
+				}
+				if j >= n or text[j] != 40
+				{
+					out += word
+					continue
+				}
+				args, afterParen, ok = parseMacroArgs(text, j + 1)
+				if !ok
+				{
+					out += word
+					continue
+				}
+				i = afterParen
+				substituted = self.substituteFuncMacro(m, args, hide)
+				nextHide = copyHide(hide, word)
+				out += self.expandLine(substituted, nextHide)
+				continue
+			}
+			out += strings.Substring(text, i, 1)
+			i += 1
+		}
+		ret out
+	}
+
+	fn substituteFuncMacro(m:macro, rawArgs:[]string, hide:map[string]bool) string
+	{
+		// Map parameter names to raw and expanded argument values
+		rawMap = new(map[string]string)
+		expMap = new(map[string]string)
+		for idx, pName = m.params
+		{
+			val = ""
+			if idx < len(rawArgs)
+			{
+				val = strings.Trim(rawArgs[idx])
+			}
+			rawMap[pName] = val
+			expMap[pName] = self.expandLine(val, hide)
+		}
+		if m.isVariadic
+		{
+			vaParts = new([]string)
+			for k = len(m.params); k < len(rawArgs); k += 1
+			{
+				append(vaParts, strings.Trim(rawArgs[k]))
+			}
+			vaRaw = strings.Join(vaParts, ", ")
+			rawMap["__VA_ARGS__"] = vaRaw
+			expMap["__VA_ARGS__"] = self.expandLine(vaRaw, hide)
+		}
+
+		// Single pass over macro body handling #param and ## pasting
+		body = m.body
+		out = ""
+		i:int64 = 0
+		n = len(body)
+		for i < n
+		{
+			ch = int64(body[i])
+			if ch == 34 or ch == 39
+			{
+				quote = ch
+				start = i
+				i += 1
+				for i < n
+				{
+					if body[i] == 92 and i + 1 < n
+					{
+						i += 2
+						continue
+					}
+					if int64(body[i]) == quote
+					{
+						i += 1
+						break
+					}
+					i += 1
+				}
+				out += strings.Substring(body, start, i - start)
+				continue
+			}
+			if ch == 35 and i + 1 < n and body[i + 1] == 35
+			{
+				// Token paste ##: trim trailing spaces from out and leading spaces after ##
+				out = trimRightSpaces(out)
+				i += 2
+				for i < n and (body[i] == 32 or body[i] == 9)
+				{
+					i += 1
+				}
+				if i < n and isIdentStartChar(int64(body[i]))
+				{
+					start = i
+					for i < n and isIdentChar(int64(body[i]))
+					{
+						i += 1
+					}
+					w = strings.Substring(body, start, i - start)
+					rv, isParam = rawMap[w]
+					if isParam
+					{
+						out += rv
+					}
+					else
+					{
+						out += w
+					}
+				}
+				continue
+			}
+			if ch == 35
+			{
+				// Stringification #param
+				i += 1
+				for i < n and (body[i] == 32 or body[i] == 9)
+				{
+					i += 1
+				}
+				start = i
+				for i < n and isIdentChar(int64(body[i]))
+				{
+					i += 1
+				}
+				w = strings.Substring(body, start, i - start)
+				rv, isParam = rawMap[w]
+				if isParam
+				{
+					out += "\"" + escapeString(rv) + "\""
+				}
+				else
+				{
+					out += "#" + w
+				}
+				continue
+			}
+			if isIdentStartChar(ch)
+			{
+				start = i
+				for i < n and isIdentChar(int64(body[i]))
+				{
+					i += 1
+				}
+				w = strings.Substring(body, start, i - start)
+				// Check if followed by ## (use raw arg without expansion)
+				j = i
+				for j < n and (body[j] == 32 or body[j] == 9)
+				{
+					j += 1
+				}
+				nextPaste = j + 1 < n and body[j] == 35 and body[j + 1] == 35
+				if nextPaste
+				{
+					rv, isParam = rawMap[w]
+					if isParam
+					{
+						out += rv
+					}
+					else
+					{
+						out += w
+					}
+				}
+				else
+				{
+					ev, isParam = expMap[w]
+					if isParam
+					{
+						out += ev
+					}
+					else
+					{
+						out += w
+					}
+				}
+				continue
+			}
+			out += strings.Substring(body, i, 1)
+			i += 1
+		}
+		ret out
+	}
+}
+
+fn copyHide(src:map[string]bool, extra:string) map[string]bool
+{
+	dst = new(map[string]bool)
+	for k, v = src
+	{
+		dst[k] = v
+	}
+	dst[extra] = true
+	ret dst
+}
+
+fn parseMacroArgs(text:string, start:int64) []string, int64, bool
+{
+	args = new([]string)
+	depth:int64 = 1
+	i = start
+	n = len(text)
+	argStart = start
+	for i < n
+	{
+		ch = int64(text[i])
+		if ch == 34 or ch == 39
+		{
+			quote = ch
+			i += 1
+			for i < n
+			{
+				if text[i] == 92 and i + 1 < n
+				{
+					i += 2
+					continue
+				}
+				if int64(text[i]) == quote
+				{
+					i += 1
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if ch == 40
+		{
+			depth += 1
+			i += 1
+			continue
+		}
+		if ch == 41
+		{
+			depth -= 1
+			if depth == 0
+			{
+				seg = strings.Substring(text, argStart, i - argStart)
+				if len(args) > 0 or len(strings.Trim(seg)) > 0
+				{
+					append(args, seg)
+				}
+				ret args, i + 1, true
+			}
+			i += 1
+			continue
+		}
+		if ch == 44 and depth == 1
+		{
+			append(args, strings.Substring(text, argStart, i - argStart))
+			argStart = i + 1
+			i += 1
+			continue
+		}
+		i += 1
+	}
+	ret args, start, false
+}
+
+fn stripCommentsAndSplice(src:string) string
+{
+	// Phase 1: splice backslash-newline sequences
+	spliced = new([]byte)
+	i:int64 = 0
+	n = len(src)
+	for i < n
+	{
+		if src[i] == 92
+		{
+			if i + 1 < n and src[i + 1] == 10
+			{
+				i += 2
+				continue
+			}
+			if i + 2 < n and src[i + 1] == 13 and src[i + 2] == 10
+			{
+				i += 3
+				continue
+			}
+		}
+		append(spliced, src[i])
+		i += 1
+	}
+	s = str(spliced)
+
+	// Phase 2: strip // and /* */ comments while preserving newlines and string/char literals
+	out = new([]byte)
+	i = 0
+	n = len(s)
+	for i < n
+	{
+		ch = int64(s[i])
+		if ch == 34 or ch == 39
+		{
+			quote = ch
+			append(out, s[i])
+			i += 1
+			for i < n
+			{
+				append(out, s[i])
+				if s[i] == 92 and i + 1 < n
+				{
+					i += 1
+					append(out, s[i])
+					i += 1
+					continue
+				}
+				if int64(s[i]) == quote
+				{
+					i += 1
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		if ch == 47 and i + 1 < n and s[i + 1] == 47
+		{
+			for i < n and s[i] != 10
+			{
+				i += 1
+			}
+			continue
+		}
+		if ch == 47 and i + 1 < n and s[i + 1] == 42
+		{
+			i += 2
+			append(out, byte(32))
+			for i < n
+			{
+				if s[i] == 10
+				{
+					append(out, byte(10))
+					i += 1
+					continue
+				}
+				if s[i] == 42 and i + 1 < n and s[i + 1] == 47
+				{
+					i += 2
+					break
+				}
+				i += 1
+			}
+			continue
+		}
+		append(out, s[i])
+		i += 1
+	}
+	ret str(out)
+}
+
+fn splitLines(s:string) []string
+{
+	lines = new([]string)
+	start:int64 = 0
+	for i = 0; i < len(s); i += 1
+	{
+		if s[i] == 10
+		{
+			end = i
+			if end > start and s[end - 1] == 13
+			{
+				end -= 1
+			}
+			append(lines, strings.Substring(s, start, end - start))
+			start = i + 1
+		}
+	}
+	if start < len(s)
+	{
+		append(lines, strings.Substring(s, start, len(s) - start))
+	}
+	ret lines
+}
+
+fn trimLeftSpaces(s:string) string
+{
+	i:int64 = 0
+	for i < len(s) and (s[i] == 32 or s[i] == 9)
+	{
+		i += 1
+	}
+	ret strings.Substring(s, i, len(s) - i)
+}
+
+fn trimRightSpaces(s:string) string
+{
+	end = len(s)
+	for end > 0 and (s[end - 1] == 32 or s[end - 1] == 9)
+	{
+		end -= 1
+	}
+	ret strings.Substring(s, 0, end)
+}
+
+fn splitIdentWord(s:string) string, string
+{
+	s = trimLeftSpaces(s)
+	i:int64 = 0
+	for i < len(s) and isIdentChar(int64(s[i]))
+	{
+		i += 1
+	}
+	ret strings.Substring(s, 0, i), strings.Substring(s, i, len(s) - i)
+}
+
+fn isIdentStartChar(ch:int64) bool
+{
+	ret (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+}
+
+fn isIdentChar(ch:int64) bool
+{
+	ret isIdentStartChar(ch) or (ch >= 48 and ch <= 57)
+}
+
+fn escapeString(s:string) string
+{
+	out = ""
+	for i = 0; i < len(s); i += 1
+	{
+		ch = int64(s[i])
+		if ch == 92
+		{
+			out += "\\\\"
+		}
+		else if ch == 34
+		{
+			out += "\\\""
+		}
+		else
+		{
+			out += strings.Substring(s, i, 1)
+		}
+	}
+	ret out
+}
+
+// Run preprocesses a C source string and returns the expanded translation unit text.
+fn Run(file:string, src:string, opts:Options, diags:diag.List) string
+{
+	if opts == nil
+	{
+		opts = new Options
+	}
+	eng = new engine(opts, diags)
+	eng.processSource(file, src)
+	ret strings.Join(eng.outLines, "\n") + "\n"
+}
