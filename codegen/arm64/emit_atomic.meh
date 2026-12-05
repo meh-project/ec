@@ -1,0 +1,144 @@
+@mod arm64cg
+@inc ir
+
+fn emitArm64SignExtX9(em:emitter, size:int64, isUnsigned:bool)
+{
+	if isUnsigned or size >= 8
+	{
+		ret
+	}
+	if size == 1
+	{
+		em.emitRawInst(uint32(0x93401d29)) // sxtb x9, w9
+	}
+	else if size == 2
+	{
+		em.emitRawInst(uint32(0x93403d29)) // sxth x9, w9
+	}
+	else if size == 4
+	{
+		em.emitRawInst(uint32(0x93407d29)) // sxtw x9, w9
+	}
+}
+
+fn arm64SizeBits(size:int64) uint32
+{
+	if size == 1
+	{
+		ret uint32(0) << uint32(30)
+	}
+	if size == 2
+	{
+		ret uint32(1) << uint32(30)
+	}
+	if size == 4
+	{
+		ret uint32(2) << uint32(30)
+	}
+	ret uint32(3) << uint32(30)
+}
+
+fn emitArm64Atomic(em:emitter, inst:ir.Inst)
+{
+	op = inst.op
+	if op == ir.OpAtomicFence
+	{
+		em.emitRawInst(uint32(0xd5033bbf)) // dmb ish
+		ret
+	}
+	szBits = arm64SizeBits(inst.size)
+	if op == ir.OpAtomicLoad
+	{
+		em.emitLoadSlot64(10, em.vregOffsets[inst.src1])
+		// ldar{b,h,w,x} w9/x9, [x10]
+		em.emitRawInst(szBits | uint32(0x08dffd49))
+		emitArm64SignExtX9(em, inst.size, inst.isUnsigned)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpAtomicStore
+	{
+		em.emitLoadSlot64(10, em.vregOffsets[inst.src1])
+		em.emitLoadSlot64(9, em.vregOffsets[inst.src2])
+		// stlr{b,h,w,x} w9/x9, [x10]
+		em.emitRawInst(szBits | uint32(0x089ffd49))
+		ret
+	}
+	if op == ir.OpAtomicRMW
+	{
+		em.emitLoadSlot64(10, em.vregOffsets[inst.src1])
+		em.emitLoadSlot64(11, em.vregOffsets[inst.src2])
+		// loop:
+		// ldaxr{b,h,w,x} w9/x9, [x10]
+		em.emitRawInst(szBits | uint32(0x085ffd49))
+		// compute x12 = op(x9, x11)
+		if inst.imm == 0
+		{
+			em.emitRawInst(uint32(0xaa0b03ec)) // mov x12, x11
+		}
+		else if inst.imm == 1
+		{
+			em.emitRawInst(uint32(0x8b0b012c)) // add x12, x9, x11
+		}
+		else if inst.imm == 2
+		{
+			em.emitRawInst(uint32(0xcb0b012c)) // sub x12, x9, x11
+		}
+		else if inst.imm == 3
+		{
+			em.emitRawInst(uint32(0x8a0b012c)) // and x12, x9, x11
+		}
+		else if inst.imm == 4
+		{
+			em.emitRawInst(uint32(0xaa0b012c)) // orr x12, x9, x11
+		}
+		else
+		{
+			em.emitRawInst(uint32(0xca0b012c)) // eor x12, x9, x11
+		}
+		// stlxr{b,h,w,x} w13, w12/x12, [x10]
+		em.emitRawInst(szBits | uint32(0x080dfd4c))
+		// cbnz w13, -12 (back 3 instructions to ldaxr)
+		em.emitRawInst(uint32(0x35ffffad))
+		emitArm64SignExtX9(em, inst.size, inst.isUnsigned)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+	if op == ir.OpAtomicCAS and len(inst.args) >= 1
+	{
+		em.emitLoadSlot64(10, em.vregOffsets[inst.src1])
+		em.emitLoadSlot64(11, em.vregOffsets[inst.src2])
+		em.emitLoadSlot64(12, em.vregOffsets[inst.args[0]])
+		// Zero-extend expected value in x11 to match ldaxr zero-extension.
+		if inst.size == 1
+		{
+			em.emitRawInst(uint32(0xd3401d6b)) // ubfx x11, x11, #0, #8
+		}
+		else if inst.size == 2
+		{
+			em.emitRawInst(uint32(0xd3403d6b)) // ubfx x11, x11, #0, #16
+		}
+		else if inst.size == 4
+		{
+			em.emitRawInst(uint32(0xd3407d6b)) // ubfx x11, x11, #0, #32
+		}
+		// loop (+0): ldaxr{b,h,w,x} w9/x9, [x10]
+		em.emitRawInst(szBits | uint32(0x085ffd49))
+		// (+4): cmp x9, x11
+		em.emitRawInst(uint32(0xeb0b013f))
+		// (+8): b.ne +16 (to +24 clrex)
+		em.emitRawInst(uint32(0x54000081))
+		// (+12): stlxr{b,h,w,x} w13, w12/x12, [x10]
+		em.emitRawInst(szBits | uint32(0x080dfd4c))
+		// (+16): cbnz w13, -16 (to +0 ldaxr)
+		em.emitRawInst(uint32(0x35ffff8d))
+		// (+20): b +8 (to +28 done)
+		em.emitRawInst(uint32(0x14000002))
+		// (+24): clrex
+		em.emitRawInst(uint32(0xd5033f5f))
+		// (+28): done
+		emitArm64SignExtX9(em, inst.size, inst.isUnsigned)
+		em.emitStoreSlot64(9, em.vregOffsets[inst.dst])
+		ret
+	}
+}

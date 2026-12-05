@@ -22,7 +22,7 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 			}
 			else
 			{
-				subT = c.checkExpr(e.left)
+				subT = c.resolveType(c.checkExpr(e.left))
 				e.intVal = uint64(subT.size)
 			}
 			e.op = 0
@@ -30,10 +30,63 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		}
 		else if e.op == -2 and e.left != nil
 		{
-			subT = c.checkExpr(e.left)
+			subT = c.resolveType(c.checkExpr(e.left))
 			e.intVal = uint64(subT.align)
 			e.op = 0
 			e.left = nil
+		}
+		else if e.op == -3 and e.type != nil
+		{
+			rt = c.resolveType(e.type)
+			e.intVal = uint64(rt.size)
+			e.op = 0
+		}
+		else if e.op == -4 and e.type != nil
+		{
+			rt = c.resolveType(e.type)
+			e.intVal = uint64(rt.align)
+			e.op = 0
+		}
+		else if e.op == -5 and e.type != nil
+		{
+			curT = c.resolveType(e.type)
+			off:int64 = 0
+			for d = e.designators
+			{
+				if curT == nil
+				{
+					break
+				}
+				curT = c.resolveType(curT)
+				if d.isIndex
+				{
+					if (curT.isArray() or curT.isPtr()) and curT.elem != nil
+					{
+						elemT = c.resolveType(curT.elem)
+						if d.indexExpr != nil
+						{
+							c.checkExpr(d.indexExpr)
+							iv, ok = c.evalConstInt(d.indexExpr)
+							if ok
+							{
+								off += iv * elemT.size
+							}
+						}
+						curT = elemT
+					}
+				}
+				else if curT.isStruct()
+				{
+					fld, ok = curT.findField(d.fieldName)
+					if ok
+					{
+						off += fld.offset
+						curT = fld.type
+					}
+				}
+			}
+			e.intVal = uint64(off)
+			e.op = 0
 		}
 		if e.isBoolLit
 		{
@@ -267,6 +320,7 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 				ret e.type
 			}
 		}
+		st = c.resolveType(st)
 		fld, found = st.findField(e.fieldName)
 		if !found
 		{
@@ -510,6 +564,57 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 					c.checkExpr(arg)
 				}
 				e.type = ast.LongType(true)
+				ret e.type
+			}
+			if bn == "__builtin_memcpy" or bn == "__builtin_memmove" or bn == "__builtin_memset" or bn == "__builtin_strcpy" or bn == "__builtin_strncpy" or bn == "__builtin_strchr"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.left.name = strings.Substring(bn, 10, len(bn) - 10)
+				e.left.isFuncRef = true
+				if bn == "__builtin_memcpy" or bn == "__builtin_memmove" or bn == "__builtin_memset"
+				{
+					e.type = ast.PtrType(ast.VoidType())
+				}
+				else
+				{
+					e.type = ast.PtrType(ast.CharType(false))
+				}
+				ret e.type
+			}
+			if bn == "__builtin_memcmp" or bn == "__builtin_strcmp" or bn == "__builtin_strncmp"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.left.name = strings.Substring(bn, 10, len(bn) - 10)
+				e.left.isFuncRef = true
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			if bn == "__builtin_strlen"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.left.name = "strlen"
+				e.left.isFuncRef = true
+				e.type = ast.LongType(true)
+				ret e.type
+			}
+			if bn == "__builtin_abort" or bn == "__builtin_bzero" or bn == "__builtin_bcopy"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.left.name = strings.Substring(bn, 10, len(bn) - 10)
+				e.left.isFuncRef = true
+				e.type = ast.VoidType()
 				ret e.type
 			}
 			if bn == "__builtin_flt_rounds"

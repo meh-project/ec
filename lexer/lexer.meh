@@ -599,7 +599,7 @@ class scanner
 			{
 				self.diags.addError(sp, "invalid hexadecimal literal")
 			}
-			ret self.finishIntToken(start, val, sp)
+			ret self.finishIntToken(start, val, sp, true)
 		}
 		if self.peek() == 48 and (self.peekAt(1) == 98 or self.peekAt(1) == 66)
 		{
@@ -625,7 +625,7 @@ class scanner
 			{
 				self.diags.addError(sp, "invalid binary literal")
 			}
-			ret self.finishIntToken(start, val, sp)
+			ret self.finishIntToken(start, val, sp, true)
 		}
 
 		// Scan decimal/octal digits (allowing C23 ' digit separators); detect floating-point if '.' or 'e'/'E' follows
@@ -733,7 +733,8 @@ class scanner
 		// Integer value (octal if leading 0 and length > 1, else decimal)
 		numStr = numText
 		val:uint64 = 0
-		if len(numStr) > 1 and numStr[0] == 48
+		isOctal = len(numStr) > 1 and numStr[0] == 48
+		if isOctal
 		{
 			for k = 0; k < len(numStr); k += 1
 			{
@@ -752,10 +753,10 @@ class scanner
 				val = val * 10 + uint64(numStr[k] - 48)
 			}
 		}
-		ret self.finishIntToken(start, val, sp)
+		ret self.finishIntToken(start, val, sp, isOctal)
 	}
 
-	fn finishIntToken(start:int64, val:uint64, sp:diag.Span) Token
+	fn finishIntToken(start:int64, val:uint64, sp:diag.Span, isNonDecimal:bool) Token
 	{
 		isUnsigned = false
 		isLong = false
@@ -776,6 +777,44 @@ class scanner
 			{
 				break
 			}
+		}
+		// C99/C11 6.4.4.1 integer constant typing on LP64:
+		// Hex/octal/binary constants without U suffix use unsigned int for (INT_MAX, UINT_MAX]
+		// and unsigned long for > LONG_MAX; decimal constants skip unsigned int.
+		if !isUnsigned
+		{
+			if isNonDecimal
+			{
+				if !isLong and val > uint64(2147483647) and val <= uint64(4294967295)
+				{
+					isUnsigned = true
+				}
+				else if val > uint64(9223372036854775807)
+				{
+					isUnsigned = true
+					isLong = true
+				}
+				else if val > uint64(4294967295)
+				{
+					isLong = true
+				}
+			}
+			else
+			{
+				if val > uint64(9223372036854775807)
+				{
+					isUnsigned = true
+					isLong = true
+				}
+				else if val > uint64(2147483647)
+				{
+					isLong = true
+				}
+			}
+		}
+		else if val > uint64(4294967295)
+		{
+			isLong = true
 		}
 		text = sliceStr(self.src, start, self.pos)
 		tok = new Token(TokInt, text, sp)

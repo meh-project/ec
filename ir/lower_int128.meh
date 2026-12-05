@@ -184,6 +184,169 @@ fn emitInt128Shift(l:lowerer, isLeft:bool, isUnsigned:bool, al:int64, ah:int64, 
 	ret loadInt128Parts(l, dstAddr)
 }
 
+fn allocLocal64(l:lowerer, name:string, initVal:int64) int64
+{
+	loc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(loc, name, 8, true, false))
+	st = new Inst(OpStoreLocal)
+	st.localIndex = loc
+	st.src1 = initVal
+	st.size = 8
+	l.fnCur.emit(st)
+	ret loc
+}
+
+fn loadLocal64(l:lowerer, loc:int64) int64
+{
+	ld = new Inst(OpLoadLocal)
+	ld.dst = l.fnCur.newVreg()
+	ld.localIndex = loc
+	ld.size = 8
+	ld.isUnsigned = true
+	l.fnCur.emit(ld)
+	ret ld.dst
+}
+
+fn storeLocal64(l:lowerer, loc:int64, val:int64)
+{
+	st = new Inst(OpStoreLocal)
+	st.localIndex = loc
+	st.src1 = val
+	st.size = 8
+	l.fnCur.emit(st)
+}
+
+fn emitInt128Neg(l:lowerer, al:int64, ah:int64) int64, int64
+{
+	z = l.emitConst(0, 8)
+	rl = emitBinOp(l, OpSub, z, al, 8, true)
+	b32 = emitBinOp(l, OpCmpULt, z, al, 8, true)
+	b64 = l.emitConvert(b32, ast.IntType(true), ast.LongType(true))
+	rh = emitBinOp(l, OpSub, emitBinOp(l, OpSub, z, ah, 8, true), b64, 8, true)
+	ret rl, rh
+}
+
+fn emitInt128CondNeg(l:lowerer, cond:int64, al:int64, ah:int64) int64, int64
+{
+	locL = allocLocal64(l, "__i128_cnl", al)
+	locH = allocLocal64(l, "__i128_cnh", ah)
+	lblNeg = l.fnCur.newLabel()
+	lblDone = l.fnCur.newLabel()
+	l.emitCondBr(cond, lblNeg, lblDone)
+	l.emitLabel(lblNeg)
+	nl, nh = emitInt128Neg(l, al, ah)
+	storeLocal64(l, locL, nl)
+	storeLocal64(l, locH, nh)
+	l.emitBr(lblDone)
+	l.emitLabel(lblDone)
+	ret loadLocal64(l, locL), loadLocal64(l, locH)
+}
+
+fn emitInt128DivMod(l:lowerer, isMod:bool, isUnsigned:bool, al:int64, ah:int64, bl:int64, bh:int64) int64, int64
+{
+	c1 = l.emitConst(1, 8)
+	c63 = l.emitConst(63, 8)
+	c0 = l.emitConst(0, 8)
+	negA = c0
+	negB = c0
+	if !isUnsigned
+	{
+		negA = emitBinOp(l, OpLShr, ah, c63, 8, true)
+		negB = emitBinOp(l, OpLShr, bh, c63, 8, true)
+		al, ah = emitInt128CondNeg(l, negA, al, ah)
+		bl, bh = emitInt128CondNeg(l, negB, bl, bh)
+	}
+
+	locNL = allocLocal64(l, "__i128_nl", al)
+	locNH = allocLocal64(l, "__i128_nh", ah)
+	locQL = allocLocal64(l, "__i128_ql", c0)
+	locQH = allocLocal64(l, "__i128_qh", c0)
+	locRL = allocLocal64(l, "__i128_rl", c0)
+	locRH = allocLocal64(l, "__i128_rh", c0)
+	locI = allocLocal64(l, "__i128_di", c0)
+
+	lblLoop = l.fnCur.newLabel()
+	lblBody = l.fnCur.newLabel()
+	lblSub = l.fnCur.newLabel()
+	lblNext = l.fnCur.newLabel()
+	lblEnd = l.fnCur.newLabel()
+
+	l.emitBr(lblLoop)
+	l.emitLabel(lblLoop)
+	curI = loadLocal64(l, locI)
+	condI = emitBinOp(l, OpCmpULt, curI, l.emitConst(128, 8), 8, true)
+	l.emitCondBr(condI, lblBody, lblEnd)
+
+	l.emitLabel(lblBody)
+	nl = loadLocal64(l, locNL)
+	nh = loadLocal64(l, locNH)
+	ql = loadLocal64(l, locQL)
+	qh = loadLocal64(l, locQH)
+	rl = loadLocal64(l, locRL)
+	rh = loadLocal64(l, locRH)
+
+	// r = (r << 1) | (n >> 127)
+	topN = emitBinOp(l, OpLShr, nh, c63, 8, true)
+	topRL = emitBinOp(l, OpLShr, rl, c63, 8, true)
+	newRH = emitBinOp(l, OpOr, emitBinOp(l, OpShl, rh, c1, 8, true), topRL, 8, true)
+	newRL = emitBinOp(l, OpOr, emitBinOp(l, OpShl, rl, c1, 8, true), topN, 8, true)
+	storeLocal64(l, locRH, newRH)
+	storeLocal64(l, locRL, newRL)
+
+	// n <<= 1
+	topNL = emitBinOp(l, OpLShr, nl, c63, 8, true)
+	storeLocal64(l, locNH, emitBinOp(l, OpOr, emitBinOp(l, OpShl, nh, c1, 8, true), topNL, 8, true))
+	storeLocal64(l, locNL, emitBinOp(l, OpShl, nl, c1, 8, true))
+
+	// q <<= 1
+	topQL = emitBinOp(l, OpLShr, ql, c63, 8, true)
+	newQH = emitBinOp(l, OpOr, emitBinOp(l, OpShl, qh, c1, 8, true), topQL, 8, true)
+	newQL = emitBinOp(l, OpShl, ql, c1, 8, true)
+	storeLocal64(l, locQH, newQH)
+	storeLocal64(l, locQL, newQL)
+
+	// if (r >= b)
+	gtH = emitBinOp(l, OpCmpUGt, newRH, bh, 8, true)
+	eqH = emitBinOp(l, OpCmpEq, newRH, bh, 8, true)
+	geL = emitBinOp(l, OpCmpUGe, newRL, bl, 8, true)
+	geR = emitBinOp(l, OpOr, gtH, emitBinOp(l, OpAnd, eqH, geL, 4, false), 4, false)
+	l.emitCondBr(geR, lblSub, lblNext)
+
+	l.emitLabel(lblSub)
+	srl = emitBinOp(l, OpSub, newRL, bl, 8, true)
+	b32 = emitBinOp(l, OpCmpULt, newRL, bl, 8, true)
+	b64 = l.emitConvert(b32, ast.IntType(true), ast.LongType(true))
+	srh = emitBinOp(l, OpSub, emitBinOp(l, OpSub, newRH, bh, 8, true), b64, 8, true)
+	storeLocal64(l, locRL, srl)
+	storeLocal64(l, locRH, srh)
+	storeLocal64(l, locQL, emitBinOp(l, OpOr, newQL, c1, 8, true))
+	l.emitBr(lblNext)
+
+	l.emitLabel(lblNext)
+	storeLocal64(l, locI, emitBinOp(l, OpAdd, curI, c1, 8, true))
+	l.emitBr(lblLoop)
+
+	l.emitLabel(lblEnd)
+	if isMod
+	{
+		resL = loadLocal64(l, locRL)
+		resH = loadLocal64(l, locRH)
+		if !isUnsigned
+		{
+			resL, resH = emitInt128CondNeg(l, negA, resL, resH)
+		}
+		ret resL, resH
+	}
+	resL = loadLocal64(l, locQL)
+	resH = loadLocal64(l, locQH)
+	if !isUnsigned
+	{
+		negQ = emitBinOp(l, OpXor, negA, negB, 8, true)
+		resL, resH = emitInt128CondNeg(l, negQ, resL, resH)
+	}
+	ret resL, resH
+}
+
 fn emitInt128Arith(l:lowerer, op:int64, al:int64, ah:int64, bl:int64, bh:int64, isUnsigned:bool) int64, int64
 {
 	if op == ast.BinAdd
@@ -205,6 +368,14 @@ fn emitInt128Arith(l:lowerer, op:int64, al:int64, ah:int64, bl:int64, bh:int64, 
 	if op == ast.BinMul
 	{
 		ret emitInt128Mul(l, al, ah, bl, bh)
+	}
+	if op == ast.BinDiv
+	{
+		ret emitInt128DivMod(l, false, isUnsigned, al, ah, bl, bh)
+	}
+	if op == ast.BinMod
+	{
+		ret emitInt128DivMod(l, true, isUnsigned, al, ah, bl, bh)
 	}
 	if op == ast.BinBitAnd
 	{

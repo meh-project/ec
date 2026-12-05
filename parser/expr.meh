@@ -313,6 +313,12 @@ fn parseUnaryImpl(p:parser) ast.Expr
 				e.left = t.typeofExpr
 				e.op = -1
 			}
+			else if typeNeedsSemaResolve(t)
+			{
+				e.type = t
+				e.intVal = uint64(t.size)
+				e.op = -3
+			}
 			else
 			{
 				e.intVal = uint64(t.size)
@@ -343,6 +349,12 @@ fn parseUnaryImpl(p:parser) ast.Expr
 			{
 				e.left = t.typeofExpr
 				e.op = -2
+			}
+			else if typeNeedsSemaResolve(t)
+			{
+				e.type = t
+				e.intVal = uint64(t.align)
+				e.op = -4
 			}
 			else
 			{
@@ -566,7 +578,10 @@ fn parsePrimaryImpl(p:parser) ast.Expr
 			off:int64 = 0
 			dynExpr:ast.Expr = nil
 			curT = baseT
+			deferOffset = typeNeedsSemaResolve(baseT)
+			offDesigs = new([]ast.Designator)
 			first = p.expect(lexer.TokIdent, "field name")
+			append(offDesigs, new ast.Designator(false, first.text, nil))
 			if curT != nil and curT.isStruct()
 			{
 				f, ok = curT.findField(first.text)
@@ -581,6 +596,7 @@ fn parsePrimaryImpl(p:parser) ast.Expr
 				if p.eat(lexer.TokDot)
 				{
 					sub = p.expect(lexer.TokIdent, "field name")
+					append(offDesigs, new ast.Designator(false, sub.text, nil))
 					if curT != nil and curT.isStruct()
 					{
 						f, ok = curT.findField(sub.text)
@@ -598,17 +614,29 @@ fn parsePrimaryImpl(p:parser) ast.Expr
 					p.expect(lexer.TokRBracket, "']'")
 					if curT != nil and (curT.isArray() or curT.isPtr()) and curT.elem != nil
 					{
-						if isConstOffsetIndex(p, idxExpr)
+						if isConstOffsetIndex(p, idxExpr) and !p.hasDeferredSizeof(idxExpr)
 						{
 							idxVal = p.evalConstIntExpr(idxExpr)
 							off += idxVal * curT.elem.size
+							append(offDesigs, new ast.Designator(true, "", idxExpr))
+						}
+						else if p.hasDeferredSizeof(idxExpr) and isConstOffsetIndex(p, idxExpr)
+						{
+							deferOffset = true
+							append(offDesigs, new ast.Designator(true, "", idxExpr))
 						}
 						else
 						{
+							append(offDesigs, new ast.Designator(true, "", nil))
 							szLit = new ast.Expr(ast.ExprIntLit, tok.span)
 							szLit.intVal = uint64(curT.elem.size)
 							szLit.isUnsigned = true
 							szLit.isLong = true
+							if typeNeedsSemaResolve(curT.elem)
+							{
+								szLit.type = curT.elem
+								szLit.op = -3
+							}
 							term = makeBinary(ast.BinMul, idxExpr, szLit, tok.span)
 							if dynExpr == nil
 							{
@@ -630,6 +658,12 @@ fn parsePrimaryImpl(p:parser) ast.Expr
 			lit.intVal = uint64(off)
 			lit.isUnsigned = true
 			lit.isLong = true
+			if deferOffset
+			{
+				lit.type = baseT
+				lit.designators = offDesigs
+				lit.op = -5
+			}
 			if dynExpr != nil
 			{
 				ret makeBinary(ast.BinAdd, lit, dynExpr, tok.span)
@@ -651,6 +685,37 @@ fn parsePrimaryImpl(p:parser) ast.Expr
 	p.reportError(tok.span, "expected expression")
 	p.advance()
 	ret new ast.Expr(ast.ExprIntLit, tok.span)
+}
+
+fn typeNeedsSemaResolve(t:ast.Type) bool
+{
+	if t == nil
+	{
+		ret false
+	}
+	if t.isTypeof()
+	{
+		ret true
+	}
+	if t.isArray()
+	{
+		if t.dimExpr != nil
+		{
+			ret true
+		}
+		ret typeNeedsSemaResolve(t.elem)
+	}
+	if t.isStruct()
+	{
+		for fld = t.fields
+		{
+			if typeNeedsSemaResolve(fld.type)
+			{
+				ret true
+			}
+		}
+	}
+	ret false
 }
 
 fn isConstOffsetIndex(p:parser, e:ast.Expr) bool
