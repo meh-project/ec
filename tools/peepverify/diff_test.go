@@ -203,6 +203,62 @@ func TestDifferentialAgainstSilicon(t *testing.T) {
 			insts:   []string{"cmp x1, x2", "csneg x0, x3, x1, le"},
 			asmBody: `cmp x1, x2\n\tcsneg x0, x3, x1, le`,
 		},
+		{
+			name:    "orr_imm32",
+			insts:   []string{"orr w0, w1, #0x20"},
+			asmBody: "orr w0, w1, #0x20",
+		},
+		{
+			name:    "eor_imm64",
+			insts:   []string{"eor x0, x1, #0x0f0f0f0f0f0f0f0f"},
+			asmBody: "eor x0, x1, #0x0f0f0f0f0f0f0f0f",
+		},
+		{
+			name:       "tst_imm32",
+			insts:      []string{"tst w1, #0x40"},
+			asmBody:    "tst w1, #0x40",
+			checkFlags: true,
+		},
+		{
+			name:       "tst_reg64",
+			insts:      []string{"tst x1, x2"},
+			asmBody:    "tst x1, x2",
+			checkFlags: true,
+		},
+		{
+			name:    "add_sxtw3",
+			insts:   []string{"add x0, x1, w2, sxtw #3"},
+			asmBody: "add x0, x1, w2, sxtw #3",
+		},
+		{
+			name:    "sub_uxtw",
+			insts:   []string{"sub x0, x1, w2, uxtw"},
+			asmBody: "sub x0, x1, w2, uxtw",
+		},
+		{
+			name:       "cmp_sxtw",
+			insts:      []string{"cmp x1, w2, sxtw"},
+			asmBody:    "cmp x1, w2, sxtw",
+			checkFlags: true,
+		},
+		{
+			name:       "cmp_lsl12",
+			insts:      []string{"cmp w1, #1, lsl #12"},
+			asmBody:    "cmp w1, #1, lsl #12",
+			checkFlags: true,
+		},
+		{
+			name:       "cmn_imm32",
+			insts:      []string{"cmn w1, #5"},
+			asmBody:    "cmn w1, #5",
+			checkFlags: true,
+		},
+		{
+			name:       "cmn_imm64",
+			insts:      []string{"cmn x1, #5"},
+			asmBody:    "cmn x1, #5",
+			checkFlags: true,
+		},
 	}
 
 	// Build a single C harness that runs 64 boundary + PRNG vectors per opcode on real silicon.
@@ -307,6 +363,7 @@ int main(void) {
 		var diffs []string
 		for idx, v := range vecs {
 			st := b.newState(fmt.Sprintf("v%d", idx))
+			st.regs["x0"] = bvLit(0, 64)
 			st.regs["x1"] = bvLit(v.a, 64)
 			st.regs["x2"] = bvLit(v.b, 64)
 			st.regs["x3"] = bvLit(v.c, 64)

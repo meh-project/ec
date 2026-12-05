@@ -662,7 +662,7 @@ func (s *State) step(line string) error {
 		expr := fmt.Sprintf("(bvor (bvand %s %s) %s)", rd, bvLit(^mask, w), srcShifted)
 		s.writeReg(args[0], w, s.b.defBV(s.prefix+"_bfi", w, expr))
 
-	case "sxtw", "sxth", "sxtb", "uxth", "uxtb":
+	case "sxtw", "sxth", "sxtb", "uxtw", "uxth", "uxtb":
 		w := regWidth(args[0])
 		v64 := s.readReg64(args[1])
 		srcBits := 32
