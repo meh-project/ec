@@ -74,7 +74,7 @@ fn emitBCondBranch(em:emitter, fnIdx:int64, cond:int64, trueLbl:int64, falseLbl:
 	em.emitInstRef(bf, em.blkLabel(fnIdx, falseLbl))
 }
 
-fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, trueLbl:int64, falseLbl:int64, nextIsTrue:bool, nextIsFalse:bool, shortBranches:bool)
+fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, w:int64, trueLbl:int64, falseLbl:int64, nextIsTrue:bool, nextIsFalse:bool, shortBranches:bool)
 {
 	if nextIsTrue
 	{
@@ -82,7 +82,7 @@ fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, trueLbl:int64, falseLb
 		{
 			cbz = new arm64.Instruction
 			cbz.opcode = arm64.CBZ
-			cbz.rd = arm64.GPR(condReg, 64)
+			cbz.rd = arm64.GPR(condReg, w)
 			em.emitInstRef(cbz, em.blkLabel(fnIdx, falseLbl))
 			ret
 		}
@@ -90,7 +90,7 @@ fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, trueLbl:int64, falseLb
 		skipLbl = "L_.ec.cbr." + fnIdx.str() + "." + em.condBrSeq.str()
 		cbnz = new arm64.Instruction
 		cbnz.opcode = arm64.CBNZ
-		cbnz.rd = arm64.GPR(condReg, 64)
+		cbnz.rd = arm64.GPR(condReg, w)
 		em.emitInstRef(cbnz, skipLbl)
 		bf = new arm64.Instruction
 		bf.opcode = arm64.B
@@ -104,7 +104,7 @@ fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, trueLbl:int64, falseLb
 		{
 			cbnz = new arm64.Instruction
 			cbnz.opcode = arm64.CBNZ
-			cbnz.rd = arm64.GPR(condReg, 64)
+			cbnz.rd = arm64.GPR(condReg, w)
 			em.emitInstRef(cbnz, em.blkLabel(fnIdx, trueLbl))
 			ret
 		}
@@ -112,7 +112,7 @@ fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, trueLbl:int64, falseLb
 		skipLbl = "L_.ec.cbr." + fnIdx.str() + "." + em.condBrSeq.str()
 		cbz = new arm64.Instruction
 		cbz.opcode = arm64.CBZ
-		cbz.rd = arm64.GPR(condReg, 64)
+		cbz.rd = arm64.GPR(condReg, w)
 		em.emitInstRef(cbz, skipLbl)
 		bt = new arm64.Instruction
 		bt.opcode = arm64.B
@@ -124,7 +124,7 @@ fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, trueLbl:int64, falseLb
 	{
 		cbnz = new arm64.Instruction
 		cbnz.opcode = arm64.CBNZ
-		cbnz.rd = arm64.GPR(condReg, 64)
+		cbnz.rd = arm64.GPR(condReg, w)
 		em.emitInstRef(cbnz, em.blkLabel(fnIdx, trueLbl))
 		bf = new arm64.Instruction
 		bf.opcode = arm64.B
@@ -135,7 +135,7 @@ fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, trueLbl:int64, falseLb
 	skipLbl = "L_.ec.cbr." + fnIdx.str() + "." + em.condBrSeq.str()
 	cbz = new arm64.Instruction
 	cbz.opcode = arm64.CBZ
-	cbz.rd = arm64.GPR(condReg, 64)
+	cbz.rd = arm64.GPR(condReg, w)
 	em.emitInstRef(cbz, skipLbl)
 	bt = new arm64.Instruction
 	bt.opcode = arm64.B
@@ -144,6 +144,143 @@ fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, trueLbl:int64, falseLb
 	bf = new arm64.Instruction
 	bf.opcode = arm64.B
 	em.emitInstRef(bf, em.blkLabel(fnIdx, falseLbl))
+}
+
+fn instUsesVreg(inst:ir.Inst, v:int64) bool
+{
+	if inst.src1 == v or inst.src2 == v or inst.sretVreg == v
+	{
+		ret true
+	}
+	if inst.op == ir.OpInlineAsm
+	{
+		for ai = 0; ai < len(inst.asmArgs); ai += 1
+		{
+			aa = inst.asmArgs[ai]
+			if (!aa.isOutput or aa.isReadWrite or aa.isMem) and ai < len(inst.args) and inst.args[ai] == v
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+	for a = inst.args
+	{
+		if a == v
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn instDefinesVreg(inst:ir.Inst, v:int64) bool
+{
+	if inst.dst == v or inst.dst2 == v
+	{
+		ret true
+	}
+	if inst.op == ir.OpInlineAsm
+	{
+		for ai = 0; ai < len(inst.asmArgs); ai += 1
+		{
+			aa = inst.asmArgs[ai]
+			if aa.isOutput and !aa.isMem and ai < len(inst.args) and inst.args[ai] == v
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+// isDeadAfter reports whether v's value immediately before consumerIdx is never
+// read after consumerIdx.
+fn isDeadAfter(insts:[]ir.Inst, ra:regAllocResult, consumerIdx:int64, v:int64, vregUses:[]int64) bool
+{
+	if v < 0
+	{
+		ret true
+	}
+	// If the consumer itself overwrites v, the pre-consumer value cannot escape.
+	if instDefinesVreg(insts[consumerIdx], v)
+	{
+		ret true
+	}
+	if ra.hasLiveness
+	{
+		b = ra.instToBB[consumerIdx]
+		end = ra.bbEnd[b]
+		for j = consumerIdx + 1; j < end; j += 1
+		{
+			if instUsesVreg(insts[j], v)
+			{
+				ret false
+			}
+			if instDefinesVreg(insts[j], v)
+			{
+				ret true
+			}
+		}
+		if v < len(ra.excluded) and ra.excluded[v]
+		{
+			ret false
+		}
+		if v < len(ra.vregReg)
+		{
+			w = v / 64
+			bit = uint64(1) << uint64(v % 64)
+			ret (ra.bbLiveOut[b][w] & bit) == uint64(0)
+		}
+		ret false
+	}
+	// Fallback when regalloc liveness was skipped (giant functions / setjmp).
+	if v < len(vregUses) and vregUses[v] == 1
+	{
+		ret true
+	}
+	// Also scan forward within the current straight-line sequence for a redefinition.
+	n = len(insts)
+	for j = consumerIdx + 1; j < n; j += 1
+	{
+		ins = insts[j]
+		op = ins.op
+		if op == ir.OpLabel or op == ir.OpBr or op == ir.OpCondBr or op == ir.OpRet or op == ir.OpIndirectBr
+		{
+			ret false
+		}
+		if instUsesVreg(ins, v)
+		{
+			ret false
+		}
+		if instDefinesVreg(ins, v)
+		{
+			ret true
+		}
+	}
+	ret true
+}
+
+// lowBitMaskWidth returns k (1..63) if mask == (1 << k) - 1, or 0 otherwise.
+fn lowBitMaskWidth(mask:uint64) int64
+{
+	if mask == uint64(0)
+	{
+		ret 0
+	}
+	p = mask + uint64(1)
+	if (p & mask) != uint64(0)
+	{
+		ret 0
+	}
+	k:int64 = 0
+	m = mask
+	for m != uint64(0)
+	{
+		m = m >> uint64(1)
+		k += 1
+	}
+	ret k
 }
 
 fn nextLabelMatches(insts:[]ir.Inst, nextIdx:int64, lbl:int64) bool
@@ -155,24 +292,27 @@ fn nextLabelMatches(insts:[]ir.Inst, nextIdx:int64, lbl:int64) bool
 	ret false
 }
 
-fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
+fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 {
 	n = len(f.insts)
 	vregUses = new([]int64)
-	for v = 0; v < f.vregCount; v += 1
+	if !ra.hasLiveness
 	{
-		append(vregUses, 0)
-	}
-	usesTmp = new([]int64)
-	for inst = f.insts
-	{
-		usesTmp = new([]int64)
-		regallocCollectUses(inst, usesTmp)
-		for u = usesTmp
+		for v = 0; v < f.vregCount; v += 1
 		{
-			if u >= 0 and u < f.vregCount
+			append(vregUses, 0)
+		}
+		usesTmp = new([]int64)
+		for inst = f.insts
+		{
+			usesTmp = usesTmp[:0]
+			regallocCollectUses(inst, usesTmp)
+			for u = usesTmp
 			{
-				vregUses[u] += 1
+				if u >= 0 and u < f.vregCount
+				{
+					vregUses[u] += 1
+				}
 			}
 		}
 	}
@@ -237,10 +377,10 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 
 		// Redundant zero-extension after unsigned narrow load (LDRB/LDRH/LDR W
 		// already zero-extend to 64 bits on ARM64).
-		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.isUnsigned and inst.size < 8 and inst.dst >= 0 and inst.dst < f.vregCount and vregUses[inst.dst] == 1 and i + 1 < n
+		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.isUnsigned and inst.size < 8 and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
 		{
 			next = f.insts[i + 1]
-			if next.op == ir.OpZeroExt and next.src1 == inst.dst and next.fromSize >= inst.size
+			if next.op == ir.OpZeroExt and next.src1 == inst.dst and next.fromSize >= inst.size and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
 			{
 				rd = em.dstVregReg(next.dst, 9)
 				if op == ir.OpLoadLocal
@@ -249,8 +389,8 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 				}
 				else
 				{
-					ra = em.loadVregReg(inst.src1, 10)
-					em.emitLoadMem(rd, ra, inst.size, true, false)
+					raddr = em.loadVregReg(inst.src1, 10)
+					em.emitLoadMem(rd, raddr, inst.size, true, false)
 				}
 				em.commitVreg(rd, next.dst)
 				i += 2
@@ -260,12 +400,12 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 
 		// Fold local struct field access: OpAddrLocal + OpConst + OpAdd + OpLoadMem/OpStoreMem
 		// directly into a single [sp, #(localOffset + imm)] instruction.
-		if op == ir.OpAddrLocal and !em.hasAlloca and inst.dst >= 0 and inst.dst < f.vregCount and vregUses[inst.dst] == 1 and i + 3 < n
+		if op == ir.OpAddrLocal and !em.hasAlloca and inst.dst >= 0 and inst.dst < f.vregCount and i + 3 < n
 		{
 			cInst = f.insts[i + 1]
 			aInst = f.insts[i + 2]
 			mInst = f.insts[i + 3]
-			if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst < f.vregCount and vregUses[cInst.dst] == 1 and aInst.op == ir.OpAdd and aInst.src1 == inst.dst and aInst.src2 == cInst.dst and aInst.dst >= 0 and aInst.dst < f.vregCount and vregUses[aInst.dst] == 1
+			if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst != inst.dst and cInst.dst < f.vregCount and aInst.op == ir.OpAdd and aInst.src1 == inst.dst and aInst.src2 == cInst.dst and aInst.dst >= 0 and aInst.dst < f.vregCount and isDeadAfter(f.insts, ra, i + 2, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, cInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 3, aInst.dst, vregUses)
 			{
 				if cInst.imm <= 32760
 				{
@@ -305,16 +445,23 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 			}
 		}
 
-		// Single-use immediate constant folding into next Add/Sub/Shift/Cmp (+CondBr)
+		// Single-use immediate constant folding into next Add/Sub/Shift/And/Cmp (+CondBr)
 		// and [base, #offset] memory loads/stores.
-		if op == ir.OpConst and inst.dst >= 0 and inst.dst < f.vregCount and vregUses[inst.dst] == 1 and i + 1 < n
+		if op == ir.OpConst and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
 		{
 			next = f.insts[i + 1]
 			nop = next.op
-			if next.src2 == inst.dst and next.src1 != inst.dst
+			constOnRight = next.src2 == inst.dst and next.src1 != inst.dst
+			constOnLeft = next.src1 == inst.dst and next.src2 != inst.dst and (nop == ir.OpAdd or nop == ir.OpAnd or nop == ir.OpCmpEq or nop == ir.OpCmpNe)
+			if constOnRight or constOnLeft
 			{
+				otherSrc = next.src1
+				if constOnLeft
+				{
+					otherSrc = next.src2
+				}
 				// Fold OpConst(off) + OpAdd(base, off) + OpLoadMem/OpStoreMem -> LDR/STR [base, #off]
-				if nop == ir.OpAdd and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and vregUses[next.dst] == 1 and i + 2 < n
+				if nop == ir.OpAdd and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and i + 2 < n and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
 				{
 					mInst = f.insts[i + 2]
 					if (mInst.op == ir.OpLoadMem and mInst.src1 == next.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == next.dst and mInst.src2 != next.dst)
@@ -327,28 +474,28 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 						if inst.imm <= uint64(4095 * step) and (int64(inst.imm) % step) == 0
 						{
 							off = int64(inst.imm)
-							ra = em.loadVregReg(next.src1, 10)
+							raddr = em.loadVregReg(otherSrc, 10)
 							if mInst.op == ir.OpLoadMem
 							{
 								if mInst.isFloat
 								{
-									em.emitLoadMemOff(0, ra, off, mInst.size, false, true)
+									em.emitLoadMemOff(0, raddr, off, mInst.size, false, true)
 									em.emitStoreFloatSlot(0, em.vregOffsets[mInst.dst], mInst.size * 8)
 									i += 3
 									continue
 								}
 								// Also fold trailing redundant OpZeroExt after unsigned narrow load.
-								if mInst.isUnsigned and mInst.size < 8 and mInst.dst >= 0 and mInst.dst < f.vregCount and vregUses[mInst.dst] == 1 and i + 3 < n and f.insts[i + 3].op == ir.OpZeroExt and f.insts[i + 3].src1 == mInst.dst and f.insts[i + 3].fromSize >= mInst.size
+								if mInst.isUnsigned and mInst.size < 8 and mInst.dst >= 0 and mInst.dst < f.vregCount and i + 3 < n and f.insts[i + 3].op == ir.OpZeroExt and f.insts[i + 3].src1 == mInst.dst and f.insts[i + 3].fromSize >= mInst.size and isDeadAfter(f.insts, ra, i + 3, mInst.dst, vregUses)
 								{
 									zInst = f.insts[i + 3]
 									rd = em.dstVregReg(zInst.dst, 9)
-									em.emitLoadMemOff(rd, ra, off, mInst.size, true, false)
+									em.emitLoadMemOff(rd, raddr, off, mInst.size, true, false)
 									em.commitVreg(rd, zInst.dst)
 									i += 4
 									continue
 								}
 								rd = em.dstVregReg(mInst.dst, 9)
-								em.emitLoadMemOff(rd, ra, off, mInst.size, mInst.isUnsigned, false)
+								em.emitLoadMemOff(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
 								em.commitVreg(rd, mInst.dst)
 								i += 3
 								continue
@@ -356,22 +503,22 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 							if mInst.isFloat
 							{
 								em.emitLoadFloatSlot(0, em.vregOffsets[mInst.src2], mInst.size * 8)
-								em.emitStoreMemOff(0, ra, off, mInst.size, true)
+								em.emitStoreMemOff(0, raddr, off, mInst.size, true)
 							}
 							else
 							{
 								rv = em.loadVregReg(mInst.src2, 9)
-								em.emitStoreMemOff(rv, ra, off, mInst.size, false)
+								em.emitStoreMemOff(rv, raddr, off, mInst.size, false)
 							}
 							i += 3
 							continue
 						}
 					}
 				}
-				if (nop == ir.OpAdd or nop == ir.OpSub) and inst.imm <= 4095
+				if (nop == ir.OpAdd or (nop == ir.OpSub and constOnRight)) and inst.imm <= 4095
 				{
 					w = widthBits(next.size)
-					r1 = em.loadVregReg(next.src1, 9)
+					r1 = em.loadVregReg(otherSrc, 9)
 					rd = em.dstVregReg(next.dst, 9)
 					ins = new arm64.Instruction
 					if nop == ir.OpAdd
@@ -390,13 +537,13 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 					i += 2
 					continue
 				}
-				if (nop == ir.OpShl or nop == ir.OpLShr or nop == ir.OpAShr)
+				if constOnRight and (nop == ir.OpShl or nop == ir.OpLShr or nop == ir.OpAShr)
 				{
 					w = widthBits(next.size)
 					k = int64(inst.imm)
 					if k >= 1 and k < w
 					{
-						r1 = em.loadVregReg(next.src1, 9)
+						r1 = em.loadVregReg(otherSrc, 9)
 						rd = em.dstVregReg(next.dst, 9)
 						ins = new arm64.Instruction
 						if nop == ir.OpAShr
@@ -425,10 +572,51 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 						continue
 					}
 				}
+				// Fold OpConst((1<<k)-1) + OpAnd -> single UBFM rd, rn, #0, #(k-1)
+				if nop == ir.OpAnd
+				{
+					w = widthBits(next.size)
+					bits = lowBitMaskWidth(inst.imm)
+					if bits >= 1 and (bits < w or (w == 32 and bits == 32))
+					{
+						r1 = em.loadVregReg(otherSrc, 9)
+						rd = em.dstVregReg(next.dst, 9)
+						ins = new arm64.Instruction
+						ins.opcode = arm64.UBFM
+						uw = w
+						if bits == 32
+						{
+							uw = 64
+						}
+						ins.rd = arm64.GPR(rd, uw)
+						ins.rn = arm64.GPR(r1, uw)
+						ins.shift = 0
+						ins.bit = bits - 1
+						em.emitInst(ins)
+						em.commitVreg(rd, next.dst)
+						i += 2
+						continue
+					}
+				}
 				if nop >= ir.OpCmpEq and nop <= ir.OpCmpUGe and inst.imm <= 4095
 				{
 					w = widthBits(next.size)
-					r1 = em.loadVregReg(next.src1, 9)
+					r1 = em.loadVregReg(otherSrc, 9)
+					// Direct CBZ/CBNZ when comparing against 0 for a conditional branch.
+					if inst.imm == uint64(0) and (nop == ir.OpCmpEq or nop == ir.OpCmpNe) and i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
+					{
+						br = f.insts[i + 2]
+						if nop == ir.OpCmpNe
+						{
+							emitZeroBranch(em, fnIdx, r1, w, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel), shortBranches)
+						}
+						else
+						{
+							emitZeroBranch(em, fnIdx, r1, w, br.falseLabel, br.labelId, nextLabelMatches(f.insts, i + 3, br.falseLabel), nextLabelMatches(f.insts, i + 3, br.labelId), shortBranches)
+						}
+						i += 3
+						continue
+					}
 					cmp = new arm64.Instruction
 					cmp.opcode = arm64.SUBSImm
 					cmp.rd = arm64.ZR(w)
@@ -436,7 +624,7 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 					cmp.immediate = int64(inst.imm)
 					em.emitInst(cmp)
 					cond = mapCond(nop)
-					if i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and vregUses[next.dst] == 1 and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst
+					if i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
 					{
 						br = f.insts[i + 2]
 						emitBCondBranch(em, fnIdx, cond, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel), shortBranches)
@@ -459,10 +647,10 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 		}
 
 		// Fuse integer comparison directly into conditional branch.
-		if op >= ir.OpCmpEq and op <= ir.OpCmpUGe and inst.dst >= 0 and inst.dst < f.vregCount and vregUses[inst.dst] == 1 and i + 1 < n
+		if op >= ir.OpCmpEq and op <= ir.OpCmpUGe and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
 		{
 			next = f.insts[i + 1]
-			if next.op == ir.OpCondBr and next.src1 == inst.dst
+			if next.op == ir.OpCondBr and next.src1 == inst.dst and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
 			{
 				w = widthBits(inst.size)
 				r1 = em.loadVregReg(inst.src1, 9)
@@ -480,10 +668,10 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 		}
 
 		// Fuse float comparison directly into conditional branch.
-		if op >= ir.OpFCmpEq and op <= ir.OpFCmpGe and inst.dst >= 0 and inst.dst < f.vregCount and vregUses[inst.dst] == 1 and i + 1 < n
+		if op >= ir.OpFCmpEq and op <= ir.OpFCmpGe and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
 		{
 			next = f.insts[i + 1]
-			if next.op == ir.OpCondBr and next.src1 == inst.dst
+			if next.op == ir.OpCondBr and next.src1 == inst.dst and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
 			{
 				bits:int64 = 64
 				if inst.fromSize == 4
@@ -507,7 +695,7 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 		if op == ir.OpCondBr
 		{
 			rc = em.loadVregReg(inst.src1, 9)
-			emitZeroBranch(em, fnIdx, rc, inst.labelId, inst.falseLabel, nextLabelMatches(f.insts, i + 1, inst.labelId), nextLabelMatches(f.insts, i + 1, inst.falseLabel), shortBranches)
+			emitZeroBranch(em, fnIdx, rc, 64, inst.labelId, inst.falseLabel, nextLabelMatches(f.insts, i + 1, inst.labelId), nextLabelMatches(f.insts, i + 1, inst.falseLabel), shortBranches)
 			i += 1
 			continue
 		}
