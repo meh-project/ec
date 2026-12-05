@@ -1,0 +1,482 @@
+@mod ir
+@inc strings
+
+fn constraintWantsImm(c:string) bool
+{
+	for i = 0; i < len(c); i += 1
+	{
+		ch = int64(c[i])
+		if ch == 'i' or ch == 'I' or ch == 'n' or ch == 'N' or ch == 'K' or ch == 'L' or ch == 'M' or ch == 'J'
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn funcHasImmAsmParam(f:Function) bool
+{
+	for inst = f.insts
+	{
+		if inst.op == OpInlineAsm
+		{
+			for aa = inst.asmArgs
+			{
+				if !aa.isOutput and !aa.hasImmVal and !aa.isMem and constraintWantsImm(aa.constraint)
+				{
+					ret true
+				}
+			}
+		}
+	}
+	ret false
+}
+
+fn canInlineFunc(callee:Function) bool
+{
+	if callee == nil
+	{
+		ret false
+	}
+	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee)
+	{
+		ret false
+	}
+	if !callee.isStatic and !callee.isInline
+	{
+		ret false
+	}
+	if len(callee.insts) == 0 or len(callee.insts) > 300
+	{
+		ret false
+	}
+	if callee.retSize > 8
+	{
+		ret false
+	}
+	for ps = callee.paramSizes
+	{
+		if ps > 8
+		{
+			ret false
+		}
+	}
+	for inst = callee.insts
+	{
+		if inst.op == OpCall and inst.callee == callee.name
+		{
+			ret false
+		}
+		if inst.op == OpAddrLabel or inst.op == OpIndirectBr or inst.op == OpVaStart
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, uniqueTag:string) Inst
+{
+	dst = new Inst(src.op)
+	if src.dst >= 0 { dst.dst = src.dst + vregBase }
+	if src.dst2 >= 0 { dst.dst2 = src.dst2 + vregBase }
+	if src.src1 >= 0 { dst.src1 = src.src1 + vregBase }
+	if src.src2 >= 0 { dst.src2 = src.src2 + vregBase }
+	if src.sretVreg >= 0 { dst.sretVreg = src.sretVreg + vregBase }
+	dst.imm = src.imm
+	dst.size = src.size
+	dst.fromSize = src.fromSize
+	dst.isUnsigned = src.isUnsigned
+	dst.isFloat = src.isFloat
+	if src.localIndex >= 0 and (src.op == OpLoadLocal or src.op == OpStoreLocal or src.op == OpAddrLocal)
+	{
+		dst.localIndex = src.localIndex + slotBase
+	}
+	else
+	{
+		dst.localIndex = src.localIndex
+	}
+	dst.strIndex = src.strIndex
+	dst.globalName = src.globalName
+	dst.callee = src.callee
+	dst.fixedArgCount = src.fixedArgCount
+	dst.isVariadic = src.isVariadic
+	if src.op == OpLabel or src.op == OpBr or src.op == OpCondBr
+	{
+		dst.labelId = src.labelId + lblBase
+		if src.op == OpCondBr
+		{
+			dst.falseLabel = src.falseLabel + lblBase
+		}
+		if src.op == OpLabel and len(src.globalName) > 0
+		{
+			dst.globalName = src.globalName + "_" + uniqueTag
+		}
+	}
+	else
+	{
+		dst.labelId = src.labelId
+		dst.falseLabel = src.falseLabel
+	}
+	for a = src.args
+	{
+		if a >= 0
+		{
+			append(dst.args, a + vregBase)
+		}
+		else
+		{
+			append(dst.args, a)
+		}
+	}
+	for af = src.argIsFloat
+	{
+		append(dst.argIsFloat, af)
+	}
+	for asz = src.argSizes
+	{
+		append(dst.argSizes, asz)
+	}
+	dst.asmTemplate = src.asmTemplate
+	for aa = src.asmArgs
+	{
+		na = new AsmArg(aa.symName, aa.constraint, aa.size)
+		na.isOutput = aa.isOutput
+		na.isReadWrite = aa.isReadWrite
+		na.isMem = aa.isMem
+		na.isImm = aa.isImm
+		na.hasImmVal = aa.hasImmVal
+		na.immVal = aa.immVal
+		na.immSym = aa.immSym
+		append(dst.asmArgs, na)
+	}
+	for cl = src.asmClobbers
+	{
+		append(dst.asmClobbers, cl)
+	}
+	for al = src.asmLabels
+	{
+		append(dst.asmLabels, al + lblBase)
+	}
+	for an = src.asmGotoNames
+	{
+		append(dst.asmGotoNames, an)
+	}
+	ret dst
+}
+
+fn inlineOneRound(mod:Module, fnByName:map[string]Function) bool
+{
+	anyChanged = false
+	for caller = mod.functions
+	{
+		callerChanged = false
+		newInsts = new([]Inst)
+		for inst = caller.insts
+		{
+			if inst.op == OpCall and len(inst.callee) > 0 and inst.callee != caller.name
+			{
+				callee, ok = fnByName[inst.callee]
+				if ok and canInlineFunc(callee) and len(inst.args) >= callee.paramCount
+				{
+					vregBase = caller.vregCount
+					slotBase = len(caller.locals)
+					lblBase = caller.labelCount
+					caller.vregCount += callee.vregCount
+					caller.labelCount += callee.labelCount + 1
+					retLbl = caller.labelCount - 1
+					uniqueTag = "inl" + lblBase.str()
+
+					for li = 0; li < len(callee.locals); li += 1
+					{
+						loc = callee.locals[li]
+						append(caller.locals, new LocalSlot(slotBase + li, loc.name, loc.size, loc.isUnsigned, loc.isFloat))
+					}
+					retSlot:int64 = -1
+					if inst.dst >= 0 and callee.retSize > 0
+					{
+						retSlot = len(caller.locals)
+						append(caller.locals, new LocalSlot(retSlot, "__inl_ret_" + uniqueTag, callee.retSize, false, callee.retIsFloat))
+					}
+					for pi = 0; pi < callee.paramCount; pi += 1
+					{
+						if pi < len(callee.locals)
+						{
+							st = new Inst(OpStoreLocal)
+							st.localIndex = slotBase + pi
+							st.src1 = inst.args[pi]
+							st.size = callee.locals[pi].size
+							st.isFloat = callee.locals[pi].isFloat
+							append(newInsts, st)
+						}
+					}
+					for ci = callee.insts
+					{
+						if ci.op == OpRet
+						{
+							if retSlot >= 0 and ci.src1 >= 0
+							{
+								stRet = new Inst(OpStoreLocal)
+								stRet.localIndex = retSlot
+								stRet.src1 = ci.src1 + vregBase
+								stRet.size = callee.retSize
+								stRet.isFloat = callee.retIsFloat
+								append(newInsts, stRet)
+							}
+							br = new Inst(OpBr)
+							br.labelId = retLbl
+							append(newInsts, br)
+							continue
+						}
+						append(newInsts, cloneInstForInline(ci, vregBase, slotBase, lblBase, uniqueTag))
+					}
+					rl = new Inst(OpLabel)
+					rl.labelId = retLbl
+					append(newInsts, rl)
+					if retSlot >= 0
+					{
+						ldRet = new Inst(OpLoadLocal)
+						ldRet.dst = inst.dst
+						ldRet.localIndex = retSlot
+						ldRet.size = callee.retSize
+						ldRet.isFloat = callee.retIsFloat
+						append(newInsts, ldRet)
+					}
+					callerChanged = true
+					anyChanged = true
+					continue
+				}
+			}
+			append(newInsts, inst)
+		}
+		if callerChanged
+		{
+			caller.insts = newInsts
+		}
+	}
+	ret anyChanged
+}
+
+fn propagateAsmImmediates(f:Function)
+{
+	// Promote non-address-taken locals (including inlined parameters) and fold
+	// constants so constant arguments propagate directly into OpInlineAsm "i" operands.
+	promoteLocals(f)
+	foldAndSimplify(f)
+
+	// Find local slots that are never address-taken and written exactly once.
+	addrTaken = new(map[int64]bool)
+	storeCount = new(map[int64]int64)
+	storeSrc = new(map[int64]int64)
+	for inst = f.insts
+	{
+		if inst.op == OpAddrLocal and inst.localIndex >= 0
+		{
+			addrTaken[inst.localIndex] = true
+		}
+		else if inst.op == OpStoreLocal and inst.localIndex >= 0
+		{
+			storeCount[inst.localIndex] = storeCount[inst.localIndex] + 1
+			storeSrc[inst.localIndex] = inst.src1
+		}
+	}
+
+	consts = new(map[int64]int64)
+	for pass = 0; pass < 3; pass += 1
+	{
+		for inst = f.insts
+		{
+			if inst.op == OpConst and inst.dst >= 0
+			{
+				consts[inst.dst] = int64(inst.imm)
+			}
+			else if (inst.op == OpZeroExt or inst.op == OpSignExt) and inst.dst >= 0 and inst.src1 >= 0
+			{
+				cv, ok = consts[inst.src1]
+				if ok
+				{
+					consts[inst.dst] = cv
+				}
+			}
+			else if inst.op == OpLoadLocal and inst.dst >= 0 and inst.localIndex >= 0
+			{
+				if !addrTaken[inst.localIndex] and storeCount[inst.localIndex] == 1
+				{
+					sv, sok = storeSrc[inst.localIndex]
+					if sok
+					{
+						cv, cok = consts[sv]
+						if cok
+						{
+							consts[inst.dst] = cv
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for inst = f.insts
+	{
+		if inst.op == OpInlineAsm
+		{
+			for k = 0; k < len(inst.asmArgs); k += 1
+			{
+				aa = inst.asmArgs[k]
+				if !aa.isOutput and !aa.hasImmVal and !aa.isMem and constraintWantsImm(aa.constraint)
+				{
+					if k < len(inst.args) and inst.args[k] >= 0
+					{
+						cv, ok = consts[inst.args[k]]
+						if ok
+						{
+							aa.isImm = true
+							aa.hasImmVal = true
+							aa.immVal = cv
+							inst.args[k] = -1
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+fn pruneDeadStaticInlines(mod:Module)
+{
+	fnByName = new(map[string]Function)
+	live = new(map[string]bool)
+	worklist = new([]string)
+
+	for f = mod.functions
+	{
+		fnByName[f.name] = f
+		if !(f.isStatic and f.isInline)
+		{
+			live[f.name] = true
+			append(worklist, f.name)
+		}
+	}
+	for gv = mod.globals
+	{
+		for r = gv.relocs
+		{
+			if !r.isStr and len(r.symName) > 0 and !live[r.symName]
+			{
+				_, isFn = fnByName[r.symName]
+				if isFn
+				{
+					live[r.symName] = true
+					append(worklist, r.symName)
+				}
+			}
+		}
+	}
+	for al = mod.aliases
+	{
+		if len(al.target) > 0 and !live[al.target]
+		{
+			_, isFn = fnByName[al.target]
+			if isFn
+			{
+				live[al.target] = true
+				append(worklist, al.target)
+			}
+		}
+	}
+
+	wi:int64 = 0
+	for wi < len(worklist)
+	{
+		name = worklist[wi]
+		wi += 1
+		f, ok = fnByName[name]
+		if !ok
+		{
+			continue
+		}
+		for inst = f.insts
+		{
+			ref = ""
+			if inst.op == OpCall
+			{
+				ref = inst.callee
+			}
+			else if inst.op == OpAddrGlobal
+			{
+				ref = inst.globalName
+			}
+			if len(ref) > 0 and !live[ref]
+			{
+				_, isFn = fnByName[ref]
+				if isFn
+				{
+					live[ref] = true
+					append(worklist, ref)
+				}
+			}
+			if inst.op == OpInlineAsm
+			{
+				for aa = inst.asmArgs
+				{
+					if len(aa.immSym) > 0 and !live[aa.immSym]
+					{
+						_, isFn = fnByName[aa.immSym]
+						if isFn
+						{
+							live[aa.immSym] = true
+							append(worklist, aa.immSym)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	kept = new([]Function)
+	for f = mod.functions
+	{
+		if live[f.name]
+		{
+			append(kept, f)
+		}
+	}
+	mod.functions = kept
+}
+
+fn inlineAndPrune(mod:Module)
+{
+	if mod == nil or len(mod.functions) == 0
+	{
+		ret
+	}
+	fnByName = new(map[string]Function)
+	for f = mod.functions
+	{
+		fnByName[f.name] = f
+	}
+	for round = 0; round < 4; round += 1
+	{
+		if !inlineOneRound(mod, fnByName)
+		{
+			break
+		}
+	}
+	pruneDeadStaticInlines(mod)
+	for f = mod.functions
+	{
+		hasAsm = false
+		for inst = f.insts
+		{
+			if inst.op == OpInlineAsm
+			{
+				hasAsm = true
+				break
+			}
+		}
+		if hasAsm
+		{
+			propagateAsmImmediates(f)
+		}
+	}
+}
