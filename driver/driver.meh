@@ -14,7 +14,7 @@
 @inc strings
 @inc target
 
-const Version:string = "0.1.0"
+const Version:string = "0.19.0"
 
 fn printHelp()
 {
@@ -236,7 +236,7 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 		ret nil, error("compilation failed")
 	}
 	ldSize:int64 = 8
-	if tgt.os == target.OSLinux
+	if tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD
 	{
 		ldSize = 16
 	}
@@ -442,6 +442,20 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	ret backend.AssembleDarwinObject(path, asmText, opts.assembler, opts.verbose)
 }
 
+fn writeDepFile(depFile:string, targetName:string, input:string) error
+{
+	if len(depFile) == 0
+	{
+		ret nil
+	}
+	err = os.Writefile(depFile, targetName + ": " + input + "\n")
+	if err != nil
+	{
+		ret error("ec: write depfile '" + depFile + "': " + err.str())
+	}
+	ret nil
+}
+
 // Run executes the ec compiler driver with command-line arguments.
 fn Run(args:[]string) error
 {
@@ -449,6 +463,10 @@ fn Run(args:[]string) error
 	if e != nil
 	{
 		ret e
+	}
+	if len(opts.exePath) == 0 and len(args) > 0
+	{
+		opts.exePath = args[0]
 	}
 	if opts.showHelp
 	{
@@ -531,7 +549,11 @@ fn Run(args:[]string) error
 				{
 					targetName = input
 				}
-				_ = os.Writefile(opts.depFile, targetName + ": " + input + "\n")
+				depErr = writeDepFile(opts.depFile, targetName, input)
+				if depErr != nil
+				{
+					ret depErr
+				}
 			}
 		}
 		ret nil
@@ -602,9 +624,10 @@ fn Run(args:[]string) error
 			{
 				ret error("ec: write '" + outPath + "': " + err.str())
 			}
-			if len(opts.depFile) > 0
+			depErr = writeDepFile(opts.depFile, outPath, input)
+			if depErr != nil
 			{
-				_ = os.Writefile(opts.depFile, outPath + ": " + input + "\n")
+				ret depErr
 			}
 		}
 		ret nil
@@ -644,9 +667,10 @@ fn Run(args:[]string) error
 			{
 				ret err
 			}
-			if len(opts.depFile) > 0
+			depErr = writeDepFile(opts.depFile, outPath, input)
+			if depErr != nil
 			{
-				_ = os.Writefile(opts.depFile, outPath + ": " + input + "\n")
+				ret depErr
 			}
 		}
 		ret nil
@@ -793,6 +817,7 @@ fn Run(args:[]string) error
 	linkOpts.installName = opts.installName
 	linkOpts.compatVersion = opts.compatVersion
 	linkOpts.currentVersion = opts.currentVersion
+	linkOpts.noStdLib = opts.noStdLib
 	linkOpts.verbose = opts.verbose
 
 	linkErr = backend.LinkDarwinExecutable(linkOpts)
