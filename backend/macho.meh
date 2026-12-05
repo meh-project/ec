@@ -115,7 +115,13 @@ fn AssembleDarwinObject(sourcePath:string, asmText:string, assembler:string, ver
 		{
 			eprintln("ec: as (nativeasm): " + sourcePath)
 		}
-		ret nativeasm.AssembleARM64(sourcePath, asmText, true, 11 << 16)
+		objBytes, e = nativeasm.AssembleARM64(sourcePath, asmText, true, 11 << 16)
+		if e != nil
+		{
+			ret nil, e
+		}
+		patchDarwinInitTermFlags(objBytes)
+		ret objBytes, nil
 	}
 	tmpAsmFile, tmpAsmPath, e = os.CreateTemp(os.Tempdir(), "ec-asm-*.s", 0600)
 	if e != nil
@@ -199,4 +205,86 @@ fn WriteBytes(path:string, data:[]byte, perm:int64) error
 		ret error("ec: close '" + path + "': " + closeErr.str())
 	}
 	ret nil
+}
+
+fn readLE32(b:[]byte, off:int64) uint32
+{
+	ret uint32(b[off]) | (uint32(b[off + 1]) << 8) | (uint32(b[off + 2]) << 16) | (uint32(b[off + 3]) << 24)
+}
+
+fn matchCName16(b:[]byte, off:int64, name:string) bool
+{
+	if len(name) > 16
+	{
+		ret false
+	}
+	for i = 0; i < len(name); i += 1
+	{
+		if b[off + i] != name[i]
+		{
+			ret false
+		}
+	}
+	if len(name) < 16 and b[off + len(name)] != 0
+	{
+		ret false
+	}
+	ret true
+}
+
+// patchDarwinInitTermFlags sets S_MOD_INIT_FUNC_POINTERS / S_MOD_TERM_FUNC_POINTERS
+// on __DATA,__mod_init_func and __DATA,__mod_term_func Mach-O 64-bit sections.
+fn patchDarwinInitTermFlags(b:[]byte)
+{
+	if len(b) < 32
+	{
+		ret
+	}
+	if readLE32(b, 0) != uint32(0xfeedfacf)
+	{
+		ret
+	}
+	ncmds = int64(readLE32(b, 16))
+	off:int64 = 32
+	for c = 0; c < ncmds; c += 1
+	{
+		if off + 8 > len(b)
+		{
+			break
+		}
+		cmd = readLE32(b, off)
+		cmdsize = int64(readLE32(b, off + 4))
+		if cmdsize < 8 or off + cmdsize > len(b)
+		{
+			break
+		}
+		if cmd == uint32(0x19) and cmdsize >= 72
+		{
+			nsects = int64(readLE32(b, off + 64))
+			sOff = off + 72
+			for s = 0; s < nsects; s += 1
+			{
+				if sOff + 80 > off + cmdsize
+				{
+					break
+				}
+				if matchCName16(b, sOff, "__mod_init_func")
+				{
+					b[sOff + 64] = 9
+					b[sOff + 65] = 0
+					b[sOff + 66] = 0
+					b[sOff + 67] = 0
+				}
+				else if matchCName16(b, sOff, "__mod_term_func")
+				{
+					b[sOff + 64] = 10
+					b[sOff + 65] = 0
+					b[sOff + 66] = 0
+					b[sOff + 67] = 0
+				}
+				sOff += 80
+			}
+		}
+		off += cmdsize
+	}
 }

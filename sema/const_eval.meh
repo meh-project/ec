@@ -277,6 +277,11 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 			}
 			ret
 		}
+		if e.kind == ast.ExprCompoundLit and e.left != nil
+		{
+			c.encodeGlobalInit(g, t, e.left, buf, offset)
+			ret
+		}
 		if e.kind == ast.ExprIntLit and e.intVal == 0
 		{
 			ret
@@ -341,6 +346,11 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 					curIdx += 1
 				}
 			}
+			ret
+		}
+		if e.kind == ast.ExprCompoundLit and e.left != nil
+		{
+			c.encodeGlobalInit(g, t, e.left, buf, offset)
 			ret
 		}
 		if e.kind == ast.ExprIntLit and e.intVal == 0
@@ -980,6 +990,23 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 		}
 		ret 0, false
 	}
+	if e.kind == ast.ExprChooseExpr
+	{
+		cv, cok = c.evalConstInt(e.cond)
+		if !cok
+		{
+			ret 0, false
+		}
+		if cv != 0
+		{
+			if e.left == nil
+			{
+				ret cv, true
+			}
+			ret c.evalConstInt(e.left)
+		}
+		ret c.evalConstInt(e.right)
+	}
 	if e.kind == ast.ExprGeneric
 	{
 		ret c.evalConstInt(e.left)
@@ -993,13 +1020,48 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 		}
 		if cv != 0
 		{
+			if e.left == nil
+			{
+				ret cv, true
+			}
 			ret c.evalConstInt(e.left)
 		}
 		ret c.evalConstInt(e.right)
 	}
 	if e.kind == ast.ExprCast
 	{
-		ret c.evalConstInt(e.left)
+		v, ok = c.evalConstInt(e.left)
+		if !ok
+		{
+			ret 0, false
+		}
+		if e.type != nil
+		{
+			if e.type.isBool()
+			{
+				if v != 0 { ret 1, true }
+				ret 0, true
+			}
+			if e.type.isInt()
+			{
+				if e.type.size == 1
+				{
+					if e.type.isUnsigned { ret int64(uint64(v) & uint64(0xff)), true }
+					ret int64(int8(v)), true
+				}
+				if e.type.size == 2
+				{
+					if e.type.isUnsigned { ret int64(uint64(v) & uint64(0xffff)), true }
+					ret int64(int16(v)), true
+				}
+				if e.type.size == 4
+				{
+					if e.type.isUnsigned { ret int64(uint64(v) & uint64(0xffffffff)), true }
+					ret int64(int32(v)), true
+				}
+			}
+		}
+		ret v, true
 	}
 	if e.kind == ast.ExprUnary
 	{
@@ -1105,7 +1167,14 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 			ret l % r, true
 		}
 		if e.op == ast.BinShl { ret l << r, true }
-		if e.op == ast.BinShr { ret l >> r, true }
+		if e.op == ast.BinShr
+		{
+			if isUnsignedConstExprSema(e.left)
+			{
+				ret int64(uint64(l) >> uint64(r)), true
+			}
+			ret l >> r, true
+		}
 		if e.op == ast.BinBitOr { ret l | r, true }
 		if e.op == ast.BinBitAnd { ret l & r, true }
 		if e.op == ast.BinBitXor { ret l ^ r, true }
@@ -1117,6 +1186,47 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 		if e.op == ast.BinGe { if l >= r { ret 1, true } ret 0, true }
 	}
 	ret 0, false
+}
+
+fn isUnsignedConstExprSema(e:ast.Expr) bool
+{
+	if e == nil
+	{
+		ret false
+	}
+	if e.type != nil and e.type.isInt()
+	{
+		ret e.type.isUnsigned
+	}
+	if e.kind == ast.ExprIntLit
+	{
+		ret e.isUnsigned
+	}
+	if e.kind == ast.ExprCast
+	{
+		ret e.type != nil and e.type.isInt() and e.type.isUnsigned
+	}
+	if e.kind == ast.ExprUnary
+	{
+		ret isUnsignedConstExprSema(e.left)
+	}
+	if e.kind == ast.ExprBinary
+	{
+		if e.op == ast.BinShl or e.op == ast.BinShr
+		{
+			ret isUnsignedConstExprSema(e.left)
+		}
+		if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
+		{
+			ret false
+		}
+		ret isUnsignedConstExprSema(e.left) or isUnsignedConstExprSema(e.right)
+	}
+	if e.kind == ast.ExprTernary
+	{
+		ret isUnsignedConstExprSema(e.left) or isUnsignedConstExprSema(e.right)
+	}
+	ret false
 }
 
 fn decayArray(t:ast.Type) ast.Type
@@ -1168,6 +1278,13 @@ fn isAssignable(dst:ast.Type, src:ast.Type) bool
 		if dst.elem.isInt() and srcD.elem.isInt() and dst.elem.size == srcD.elem.size
 		{
 			ret true
+		}
+		if dst.elem.isArray() and srcD.elem.isArray() and ast.SameType(dst.elem.elem, srcD.elem.elem)
+		{
+			if dst.elem.arrayLen <= 0 or srcD.elem.arrayLen <= 0
+			{
+				ret true
+			}
 		}
 		ret ast.SameType(dst, srcD)
 	}

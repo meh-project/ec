@@ -5,9 +5,12 @@
 fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 {
 	structTok = p.advance()
+	savedExplicitAlign = p.lastExplicitAlign
 	p.lastAttrPacked = false
+	p.lastExplicitAlign = 0
 	p.skipAttributes()
 	packedBefore = p.lastAttrPacked
+	alignBefore = p.lastExplicitAlign
 	tag = ""
 	if p.peek().kind == lexer.TokIdent
 	{
@@ -46,6 +49,7 @@ fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 	}
 	if !p.eat(lexer.TokLBrace)
 	{
+		p.lastExplicitAlign = savedExplicitAlign
 		ret t
 	}
 	t.fields = new([]ast.Field)
@@ -57,8 +61,10 @@ fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 		}
 		startPos = p.pos
 		fBase, _, _, _ = p.parseDeclSpecs()
+		fieldSpecAlign = p.lastExplicitAlign
 		for
 		{
+			p.lastExplicitAlign = 0
 			fType, fName = p.parseDeclarator(fBase)
 			bw:int64 = 0
 			if p.eat(lexer.TokColon)
@@ -73,8 +79,15 @@ fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 					bw = bwVal
 				}
 			}
+			p.skipAttributes()
+			fieldAlign = fieldSpecAlign
+			if p.lastExplicitAlign > fieldAlign
+			{
+				fieldAlign = p.lastExplicitAlign
+			}
 			fld = new ast.Field(fName, fType)
 			fld.bitWidth = bw
+			fld.explicitAlign = fieldAlign
 			append(t.fields, fld)
 			if !p.eat(lexer.TokComma)
 			{
@@ -91,6 +104,7 @@ fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 	p.expect(lexer.TokRBrace, "'}'")
 	p.lastAttrPacked = false
 	p.lastAttrTransparentUnion = false
+	p.lastExplicitAlign = 0
 	p.skipAttributes()
 	if packedBefore or p.lastAttrPacked
 	{
@@ -100,11 +114,20 @@ fn parseStructOrUnionImpl(p:parser, isUnion:bool) ast.Type
 	{
 		t.isTransparentUnion = true
 	}
+	if alignBefore > t.explicitAlign
+	{
+		t.explicitAlign = alignBefore
+	}
+	if p.lastExplicitAlign > t.explicitAlign
+	{
+		t.explicitAlign = p.lastExplicitAlign
+	}
 	if structTok.packAlign > 0
 	{
 		t.packAlign = structTok.packAlign
 	}
 	ast.LayoutStruct(t)
+	p.lastExplicitAlign = savedExplicitAlign
 	ret t
 }
 
@@ -112,18 +135,24 @@ fn parseEnumImpl(p:parser) ast.Type
 {
 	p.advance()
 	p.skipAttributes()
+	tag = ""
 	if p.peek().kind == lexer.TokIdent
 	{
-		p.advance()
+		tag = p.advance().text
 	}
+	hasExplicitUnderlying = false
 	underlying = ast.IntType(false)
 	if p.eat(lexer.TokColon)
 	{
 		underlying = p.parseTypeName()
+		hasExplicitUnderlying = true
 	}
 	if p.eat(lexer.TokLBrace)
 	{
 		nextVal:int64 = 0
+		hasNeg = false
+		minVal:int64 = 0
+		maxVal:int64 = 0
 		for p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
 		{
 			nameTok = p.expect(lexer.TokIdent, "enumerator name")
@@ -135,6 +164,18 @@ fn parseEnumImpl(p:parser) ast.Type
 			{
 				p.enumConsts[nameTok.text] = nextVal
 			}
+			if nextVal < 0
+			{
+				hasNeg = true
+			}
+			if nextVal < minVal
+			{
+				minVal = nextVal
+			}
+			if nextVal > maxVal
+			{
+				maxVal = nextVal
+			}
 			nextVal += 1
 			if !p.eat(lexer.TokComma)
 			{
@@ -142,6 +183,43 @@ fn parseEnumImpl(p:parser) ast.Type
 			}
 		}
 		p.expect(lexer.TokRBrace, "'}'")
+		if !hasExplicitUnderlying
+		{
+			if !hasNeg
+			{
+				if maxVal > 4294967295
+				{
+					underlying = ast.LongType(true)
+				}
+				else
+				{
+					underlying = ast.IntType(true)
+				}
+			}
+			else
+			{
+				if minVal < -2147483648 or maxVal > 2147483647
+				{
+					underlying = ast.LongType(false)
+				}
+				else
+				{
+					underlying = ast.IntType(false)
+				}
+			}
+		}
+		if len(tag) > 0
+		{
+			p.defineTag("enum:" + tag, underlying)
+		}
+	}
+	else if !hasExplicitUnderlying and len(tag) > 0
+	{
+		prev, ok = p.lookupTag("enum:" + tag)
+		if ok and prev != nil
+		{
+			underlying = prev
+		}
 	}
 	ret underlying
 }

@@ -52,7 +52,7 @@ fn expandIfCondition(pp:engine, expr:string) string
 					}
 				}
 				_, exists = pp.macros[mName]
-				if exists or mName == "__LINE__" or mName == "__FILE__" or mName == "__has_include"
+				if exists or mName == "__LINE__" or mName == "__FILE__" or mName == "__COUNTER__" or mName == "__has_include" or mName == "__has_attribute"
 				{
 					out += "1"
 				}
@@ -60,6 +60,13 @@ fn expandIfCondition(pp:engine, expr:string) string
 				{
 					out += "0"
 				}
+				continue
+			}
+			if word == "__has_attribute"
+			{
+				val = evalHasAttribute(expr, i)
+				i = advancePastParen(expr, i)
+				out += val
 				continue
 			}
 			if word == "__has_include"
@@ -124,11 +131,50 @@ fn expandIfCondition(pp:engine, expr:string) string
 		i += 1
 	}
 	expanded = stripBluePaint(expandLine(pp, out, new(map[string]bool)))
-	if strings.Contains(expanded, "__has_include")
+	if strings.Contains(expanded, "__has_include") or strings.Contains(expanded, "__has_attribute")
 	{
 		ret resolveHasIncludePass(pp, expanded)
 	}
 	ret expanded
+}
+
+fn evalHasAttribute(expr:string, pos:int64) string
+{
+	n = len(expr)
+	i = pos
+	for i < n and (expr[i] == 32 or expr[i] == 9) { i += 1 }
+	if i >= n or expr[i] != 40 { ret "0" }
+	i += 1
+	for i < n and (expr[i] == 32 or expr[i] == 9) { i += 1 }
+	aStart = i
+	for i < n and isIdentChar(int64(expr[i])) { i += 1 }
+	aName = strings.Substring(expr, aStart, i - aStart)
+	if len(aName) >= 4 and strings.Substring(aName, 0, 2) == "__" and strings.Substring(aName, len(aName) - 2, 2) == "__"
+	{
+		aName = strings.Substring(aName, 2, len(aName) - 4)
+	}
+	if aName == "cleanup" or aName == "packed" or aName == "aligned" or aName == "transparent_union" or aName == "weak" or aName == "alias" or aName == "gnu_inline" or aName == "unused" or aName == "used" or aName == "deprecated" or aName == "format" or aName == "format_arg" or aName == "noreturn" or aName == "fallthrough" or aName == "always_inline" or aName == "noinline" or aName == "visibility" or aName == "constructor" or aName == "destructor" or aName == "section" or aName == "warn_unused_result" or aName == "nonnull" or aName == "returns_nonnull" or aName == "malloc" or aName == "alloc_size" or aName == "const" or aName == "pure" or aName == "cold" or aName == "hot" or aName == "may_alias" or aName == "sentinel" or aName == "no_instrument_function"
+	{
+		ret "1"
+	}
+	ret "0"
+}
+
+fn advancePastParen(expr:string, pos:int64) int64
+{
+	n = len(expr)
+	i = pos
+	for i < n and (expr[i] == 32 or expr[i] == 9) { i += 1 }
+	if i >= n or expr[i] != 40 { ret pos }
+	i += 1
+	depth:int64 = 1
+	for i < n and depth > 0
+	{
+		if expr[i] == 40 { depth += 1 }
+		else if expr[i] == 41 { depth -= 1 }
+		i += 1
+	}
+	ret i
 }
 
 fn resolveHasIncludePass(pp:engine, expr:string) string
@@ -147,6 +193,13 @@ fn resolveHasIncludePass(pp:engine, expr:string) string
 				i += 1
 			}
 			word = strings.Substring(expr, start, i - start)
+			if word == "__has_attribute"
+			{
+				val = evalHasAttribute(expr, i)
+				i = advancePastParen(expr, i)
+				out += val
+				continue
+			}
 			if word == "__has_include"
 			{
 				for i < n and (expr[i] == 32 or expr[i] == 9)
@@ -213,7 +266,7 @@ fn resolveHasIncludePass(pp:engine, expr:string) string
 
 fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 {
-	out = ""
+	chunks = new([]string)
 	i:int64 = 0
 	n = len(text)
 	for i < n
@@ -239,7 +292,7 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 				}
 				i += 1
 			}
-			out += strings.Substring(text, start, i - start)
+			append(chunks, strings.Substring(text, start, i - start))
 			continue
 		}
 		if ch == 1
@@ -251,7 +304,7 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			{
 				i += 1
 			}
-			out += strings.Substring(text, start, i - start)
+			append(chunks, strings.Substring(text, start, i - start))
 			continue
 		}
 		if isIdentStartChar(ch)
@@ -264,25 +317,31 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			word = strings.Substring(text, start, i - start)
 			if word == "__FILE__"
 			{
-				out += "\"" + escapeString(pp.curFile) + "\""
+				append(chunks, "\"" + escapeString(pp.curFile) + "\"")
 				continue
 			}
 			if word == "__LINE__"
 			{
-				out += pp.curLine.str()
+				append(chunks, pp.curLine.str())
+				continue
+			}
+			if word == "__COUNTER__"
+			{
+				append(chunks, pp.counter.str())
+				pp.counter += 1
 				continue
 			}
 			m, found = pp.macros[word]
 			if !found
 			{
-				out += word
+				append(chunks, word)
 				continue
 			}
 			if hide[word]
 			{
 				bp = bytes(1)
 				bp[0] = 1
-				out += str(bp, 0, 1) + word
+				append(chunks, str(bp, 0, 1) + word)
 				continue
 			}
 			if !m.isFunc
@@ -309,14 +368,14 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 						if okArgs
 						{
 							i = afterParen
-							substituted = substituteFuncMacro(pp, m2, args, nextHide)
-							nextHide2 = copyHide(nextHide, trimmed)
-							out += expandLine(pp, substituted, nextHide2)
+							substituted = substituteFuncMacro(pp, m2, args, hide)
+							nextHide2 = copyHide(hide, trimmed)
+							append(chunks, expandLine(pp, substituted, nextHide2))
 							continue
 						}
 					}
 				}
-				out += exp
+				append(chunks, exp)
 				continue
 			}
 			// Function-like macro requires '(' (after optional whitespace)
@@ -327,13 +386,13 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			}
 			if j >= n or text[j] != 40
 			{
-				out += word
+				append(chunks, word)
 				continue
 			}
 			args, afterParen, ok = parseMacroArgs(text, j + 1)
 			if !ok
 			{
-				out += word
+				append(chunks, word)
 				continue
 			}
 			if len(pp.lastExpandedMacro) == 0
@@ -367,17 +426,27 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 					break
 				}
 				i = afterParen2
-				sub2 = substituteFuncMacro(pp, m2, args2, nextHide)
-				nextHide = copyHide(nextHide, trimmed)
+				sub2 = substituteFuncMacro(pp, m2, args2, hide)
+				nextHide = copyHide(hide, trimmed)
 				exp = expandLine(pp, sub2, nextHide)
 			}
-			out += exp
+			append(chunks, exp)
 			continue
 		}
-		out += strings.Substring(text, i, 1)
+		start = i
 		i += 1
+		for i < n
+		{
+			c2 = int64(text[i])
+			if c2 == 34 or c2 == 39 or c2 == 1 or isIdentStartChar(c2)
+			{
+				break
+			}
+			i += 1
+		}
+		append(chunks, strings.Substring(text, start, i - start))
 	}
-	ret out
+	ret strings.Join(chunks, "")
 }
 
 fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]bool) string
@@ -417,6 +486,7 @@ fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]boo
 	out = ""
 	i:int64 = 0
 	n = len(body)
+	lastWasEmptyParam:bool = false
 	for i < n
 	{
 		ch = int64(body[i])
@@ -440,12 +510,17 @@ fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]boo
 				i += 1
 			}
 			out += strings.Substring(body, start, i - start)
+			lastWasEmptyParam = false
 			continue
 		}
 		if ch == 35 and i + 1 < n and body[i + 1] == 35
 		{
-			// Token paste ##: trim trailing spaces from out and leading spaces after ##
-			out = trimRightSpaces(out)
+			// Token paste ##: trim trailing spaces from out (unless left operand was empty placemarker) and leading spaces after ##
+			if !lastWasEmptyParam
+			{
+				out = trimRightSpaces(out)
+			}
+			lastWasEmptyParam = false
 			i += 2
 			for i < n and (body[i] == 32 or body[i] == 9)
 			{
@@ -476,7 +551,12 @@ fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]boo
 					}
 					else
 					{
-						out += stripBluePaint(rv)
+						sv = stripBluePaint(rv)
+						out += sv
+						if len(sv) == 0
+						{
+							lastWasEmptyParam = true
+						}
 					}
 				}
 				else
@@ -531,11 +611,14 @@ fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]boo
 				rv, isParam = rawMap[w]
 				if isParam
 				{
-					out += stripBluePaint(rv)
+					sv = stripBluePaint(rv)
+					out += sv
+					lastWasEmptyParam = len(sv) == 0
 				}
 				else
 				{
 					out += w
+					lastWasEmptyParam = false
 				}
 			}
 			else
@@ -549,10 +632,15 @@ fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]boo
 				{
 					out += w
 				}
+				lastWasEmptyParam = false
 			}
 			continue
 		}
 		out += strings.Substring(body, i, 1)
+		if ch != 32 and ch != 9
+		{
+			lastWasEmptyParam = false
+		}
 		i += 1
 	}
 	ret out

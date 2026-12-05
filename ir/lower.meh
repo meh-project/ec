@@ -1,26 +1,44 @@
 @mod ir
 @inc ast
 
+class cleanupEntry
+{
+	localIndex:int64
+	fnName:string
+
+	fn init(localIndex:int64, fnName:string)
+	{
+		self.localIndex = localIndex
+		self.fnName = fnName
+	}
+}
+
 class loopLabels
 {
 	breakLabel:int64
 	continueLabel:int64
+	cleanupDepth:int64
 
 	fn init(breakLabel:int64, continueLabel:int64)
 	{
 		self.breakLabel = breakLabel
 		self.continueLabel = continueLabel
+		self.cleanupDepth = 0
 	}
 }
 
 class switchCase
 {
 	val:int64
+	hiVal:int64
+	hasRange:bool
 	labelId:int64
 
 	fn init(val:int64, labelId:int64)
 	{
 		self.val = val
+		self.hiVal = val
+		self.hasRange = false
 		self.labelId = labelId
 	}
 }
@@ -49,6 +67,8 @@ class lowerer
 	loops:[]loopLabels
 	switches:[]switchCtx
 	gotoLabels:map[string]int64
+	cleanupScopes:[][]cleanupEntry
+	tlsGlobals:map[string]bool
 
 	fn init(mod:Module)
 	{
@@ -56,6 +76,71 @@ class lowerer
 		self.loops = new([]loopLabels)
 		self.switches = new([]switchCtx)
 		self.gotoLabels = new(map[string]int64)
+		self.cleanupScopes = new([][]cleanupEntry)
+		self.tlsGlobals = new(map[string]bool)
+	}
+
+	fn pushCleanupScope()
+	{
+		append(self.cleanupScopes, new([]cleanupEntry))
+	}
+
+	fn emitCleanupScopeEntries(entries:[]cleanupEntry)
+	{
+		for i = len(entries) - 1; i >= 0; i -= 1
+		{
+			e = entries[i]
+			addr = self.fnCur.newVreg()
+			ai = new Inst(OpAddrLocal)
+			ai.dst = addr
+			ai.localIndex = e.localIndex
+			self.fnCur.emit(ai)
+			ci = new Inst(OpCall)
+			ci.callee = e.fnName
+			append(ci.args, addr)
+			append(ci.argSizes, 8)
+			append(ci.argIsFloat, false)
+			self.fnCur.emit(ci)
+		}
+	}
+
+	fn popCleanupScope()
+	{
+		if len(self.cleanupScopes) == 0
+		{
+			ret
+		}
+		top = self.cleanupScopes[len(self.cleanupScopes) - 1]
+		self.cleanupScopes = self.cleanupScopes[:len(self.cleanupScopes) - 1]
+		self.emitCleanupScopeEntries(top)
+	}
+
+	fn emitCleanupsDownTo(targetDepth:int64)
+	{
+		for i = len(self.cleanupScopes) - 1; i >= targetDepth; i -= 1
+		{
+			self.emitCleanupScopeEntries(self.cleanupScopes[i])
+		}
+	}
+
+	fn registerVarCleanups(s:ast.Stmt)
+	{
+		if s == nil or s.kind != ast.StmtVarDecl or len(self.cleanupScopes) == 0
+		{
+			ret
+		}
+		if len(s.stmts) > 0
+		{
+			for child = s.stmts
+			{
+				self.registerVarCleanups(child)
+			}
+			ret
+		}
+		if !s.isStatic and len(s.cleanupFn) > 0 and s.localIndex >= 0
+		{
+			append(self.cleanupScopes[len(self.cleanupScopes) - 1], new cleanupEntry(s.localIndex, s.cleanupFn))
+		}
 	}
 
 	fn getGotoLabel(name:string) int64
@@ -293,6 +378,8 @@ class lowerer
 			retIsFloat = fnDecl.retType.isFloat()
 		}
 		f = new Function(fnDecl.name, fnDecl.isStatic, retSize, retIsFloat)
+		f.isConstructor = fnDecl.isConstructor
+		f.isDestructor = fnDecl.isDestructor
 		f.paramCount = len(fnDecl.params)
 		for p = fnDecl.params
 		{
@@ -343,6 +430,15 @@ class lowerer
 		{
 			if e.isGlobalRef
 			{
+				if self.tlsGlobals[e.name]
+				{
+					ci = new Inst(OpCall)
+					ci.dst = self.fnCur.newVreg()
+					ci.callee = "__ec_tls_addr_" + e.name
+					ci.size = 8
+					self.fnCur.emit(ci)
+					ret ci.dst
+				}
 				v = self.fnCur.newVreg()
 				inst = new Inst(OpAddrGlobal)
 				inst.dst = v
@@ -608,8 +704,13 @@ fn Lower(tu:ast.TranslationUnit) Module
 			defined[fnDecl.name] = true
 		}
 	}
+	tlsGlobals = new(map[string]bool)
 	for g = tu.globals
 	{
+		if g.isThreadLocal
+		{
+			tlsGlobals[g.name] = true
+		}
 		if g.isWeak
 		{
 			weakSyms[g.name] = true
@@ -622,6 +723,8 @@ fn Lower(tu:ast.TranslationUnit) Module
 		}
 	}
 	globalIdx = new(map[string]int64)
+	tlsDefs = new(map[string]GlobalVar)
+	tlsDefNames = new([]string)
 	for g = tu.globals
 	{
 		if (g.isExtern and !g.hasInit) or len(g.aliasTarget) > 0
@@ -714,6 +817,23 @@ fn Lower(tu:ast.TranslationUnit) Module
 				gv.initData = encodeLE(g.initIntVal, g.type.size)
 			}
 		}
+		if tlsGlobals[g.name]
+		{
+			prevTls, hasPrevTls = tlsDefs[g.name]
+			if hasPrevTls
+			{
+				if gv.hasInit or gv.size > prevTls.size
+				{
+					tlsDefs[g.name] = gv
+				}
+			}
+			else
+			{
+				tlsDefs[g.name] = gv
+				append(tlsDefNames, g.name)
+			}
+			continue
+		}
 		prevIdx, hasPrev = globalIdx[g.name]
 		if hasPrev
 		{
@@ -728,7 +848,30 @@ fn Lower(tu:ast.TranslationUnit) Module
 			append(mod.globals, gv)
 		}
 	}
+	for gName = tlsDefNames
+	{
+		gv = tlsDefs[gName]
+		stateName = "__ec_tls_state_" + gName
+		keyName = "__ec_tls_key_" + gName
+		defined[stateName] = true
+		defined[keyName] = true
+		append(mod.globals, new GlobalVar(stateName, 8, 8, true))
+		append(mod.globals, new GlobalVar(keyName, 8, 8, true))
+		initSym = ""
+		if gv.hasInit and len(gv.initData) > 0
+		{
+			initSym = "__ec_tls_init_" + gName
+			gv.name = initSym
+			gv.isStatic = true
+			defined[initSym] = true
+			append(mod.globals, gv)
+		}
+		helperName = "__ec_tls_addr_" + gName
+		defined[helperName] = true
+		emitTLSAddrFunc(mod, helperName, stateName, keyName, gv.size, gv.isStatic, initSym)
+	}
 	l = new lowerer(mod)
+	l.tlsGlobals = tlsGlobals
 	// Per C99 6.7.4p6, a non-static inline definition provides an external definition
 	// if any file-scope declaration of the same function in this TU omits 'inline' or specifies 'extern'.
 	hasExternDecl = new(map[string]bool)
@@ -874,4 +1017,294 @@ fn Lower(tu:ast.TranslationUnit) Module
 		}
 	}
 	ret mod
+}
+
+fn emitTLSAddrFunc(mod:Module, helperName:string, stateName:string, keyName:string, sz:int64, isStatic:bool, initSym:string)
+{
+	f = new Function(helperName, isStatic, 8, false)
+	lblInitKey = f.newLabel()
+	lblCreateKey = f.newLabel()
+	lblSpin = f.newLabel()
+	lblKeyReady = f.newLabel()
+	lblAlloc = f.newLabel()
+	lblRet = f.newLabel()
+
+	stateAddr = f.newVreg()
+	ag1 = new Inst(OpAddrGlobal)
+	ag1.dst = stateAddr
+	ag1.globalName = stateName
+	ag1.size = 8
+	f.emit(ag1)
+
+	keyAddr = f.newVreg()
+	ag2 = new Inst(OpAddrGlobal)
+	ag2.dst = keyAddr
+	ag2.globalName = keyName
+	ag2.size = 8
+	f.emit(ag2)
+
+	c2 = f.newVreg()
+	ic2 = new Inst(OpConst)
+	ic2.dst = c2
+	ic2.imm = 2
+	ic2.size = 8
+	f.emit(ic2)
+
+	st1 = f.newVreg()
+	ld1 = new Inst(OpAtomicLoad)
+	ld1.dst = st1
+	ld1.src1 = stateAddr
+	ld1.size = 8
+	ld1.isUnsigned = true
+	f.emit(ld1)
+
+	eq1 = f.newVreg()
+	cmp1 = new Inst(OpCmpEq)
+	cmp1.dst = eq1
+	cmp1.src1 = st1
+	cmp1.src2 = c2
+	cmp1.size = 8
+	cmp1.isUnsigned = true
+	f.emit(cmp1)
+
+	br1 = new Inst(OpCondBr)
+	br1.src1 = eq1
+	br1.labelId = lblKeyReady
+	br1.falseLabel = lblInitKey
+	f.emit(br1)
+
+	lInit = new Inst(OpLabel)
+	lInit.labelId = lblInitKey
+	f.emit(lInit)
+
+	c0 = f.newVreg()
+	ic0 = new Inst(OpConst)
+	ic0.dst = c0
+	ic0.imm = 0
+	ic0.size = 8
+	f.emit(ic0)
+
+	c1 = f.newVreg()
+	ic1 = new Inst(OpConst)
+	ic1.dst = c1
+	ic1.imm = 1
+	ic1.size = 8
+	f.emit(ic1)
+
+	cas = new Inst(OpAtomicCAS)
+	cas.dst = f.newVreg()
+	cas.src1 = stateAddr
+	cas.src2 = c0
+	append(cas.args, c1)
+	cas.size = 8
+	cas.isUnsigned = true
+	f.emit(cas)
+
+	won = f.newVreg()
+	cmpWon = new Inst(OpCmpEq)
+	cmpWon.dst = won
+	cmpWon.src1 = cas.dst
+	cmpWon.src2 = c0
+	cmpWon.size = 8
+	cmpWon.isUnsigned = true
+	f.emit(cmpWon)
+
+	brWon = new Inst(OpCondBr)
+	brWon.src1 = won
+	brWon.labelId = lblCreateKey
+	brWon.falseLabel = lblSpin
+	f.emit(brWon)
+
+	lCreate = new Inst(OpLabel)
+	lCreate.labelId = lblCreateKey
+	f.emit(lCreate)
+
+	freeAddr = f.newVreg()
+	agFree = new Inst(OpAddrGlobal)
+	agFree.dst = freeAddr
+	agFree.globalName = "free"
+	agFree.size = 8
+	f.emit(agFree)
+
+	callCreate = new Inst(OpCall)
+	callCreate.dst = f.newVreg()
+	callCreate.callee = "pthread_key_create"
+	callCreate.size = 4
+	append(callCreate.args, keyAddr)
+	append(callCreate.argIsFloat, false)
+	append(callCreate.argSizes, 8)
+	append(callCreate.args, freeAddr)
+	append(callCreate.argIsFloat, false)
+	append(callCreate.argSizes, 8)
+	f.emit(callCreate)
+
+	stDone = new Inst(OpAtomicStore)
+	stDone.src1 = stateAddr
+	stDone.src2 = c2
+	stDone.size = 8
+	f.emit(stDone)
+
+	brReady1 = new Inst(OpBr)
+	brReady1.labelId = lblKeyReady
+	f.emit(brReady1)
+
+	lSpin = new Inst(OpLabel)
+	lSpin.labelId = lblSpin
+	f.emit(lSpin)
+
+	st2 = f.newVreg()
+	ld2 = new Inst(OpAtomicLoad)
+	ld2.dst = st2
+	ld2.src1 = stateAddr
+	ld2.size = 8
+	ld2.isUnsigned = true
+	f.emit(ld2)
+
+	eq2 = f.newVreg()
+	cmp2 = new Inst(OpCmpEq)
+	cmp2.dst = eq2
+	cmp2.src1 = st2
+	cmp2.src2 = c2
+	cmp2.size = 8
+	cmp2.isUnsigned = true
+	f.emit(cmp2)
+
+	brSpin = new Inst(OpCondBr)
+	brSpin.src1 = eq2
+	brSpin.labelId = lblKeyReady
+	brSpin.falseLabel = lblSpin
+	f.emit(brSpin)
+
+	lReady = new Inst(OpLabel)
+	lReady.labelId = lblKeyReady
+	f.emit(lReady)
+
+	keyVal = f.newVreg()
+	ldKey = new Inst(OpLoadMem)
+	ldKey.dst = keyVal
+	ldKey.src1 = keyAddr
+	ldKey.size = 8
+	ldKey.isUnsigned = true
+	f.emit(ldKey)
+
+	pVal = f.newVreg()
+	callGet = new Inst(OpCall)
+	callGet.dst = pVal
+	callGet.callee = "pthread_getspecific"
+	callGet.size = 8
+	append(callGet.args, keyVal)
+	append(callGet.argIsFloat, false)
+	append(callGet.argSizes, 8)
+	f.emit(callGet)
+
+	cNull = f.newVreg()
+	icNull = new Inst(OpConst)
+	icNull.dst = cNull
+	icNull.imm = 0
+	icNull.size = 8
+	f.emit(icNull)
+
+	isNull = f.newVreg()
+	cmpNull = new Inst(OpCmpEq)
+	cmpNull.dst = isNull
+	cmpNull.src1 = pVal
+	cmpNull.src2 = cNull
+	cmpNull.size = 8
+	cmpNull.isUnsigned = true
+	f.emit(cmpNull)
+
+	brAlloc = new Inst(OpCondBr)
+	brAlloc.src1 = isNull
+	brAlloc.labelId = lblAlloc
+	brAlloc.falseLabel = lblRet
+	f.emit(brAlloc)
+
+	lAlloc = new Inst(OpLabel)
+	lAlloc.labelId = lblAlloc
+	f.emit(lAlloc)
+
+	allocSz = sz
+	if allocSz < 1
+	{
+		allocSz = 1
+	}
+	cOne = f.newVreg()
+	icOne = new Inst(OpConst)
+	icOne.dst = cOne
+	icOne.imm = 1
+	icOne.size = 8
+	f.emit(icOne)
+
+	cSz = f.newVreg()
+	icSz = new Inst(OpConst)
+	icSz.dst = cSz
+	icSz.imm = uint64(allocSz)
+	icSz.size = 8
+	f.emit(icSz)
+
+	pNew = f.newVreg()
+	callCalloc = new Inst(OpCall)
+	callCalloc.dst = pNew
+	callCalloc.callee = "calloc"
+	callCalloc.size = 8
+	append(callCalloc.args, cOne)
+	append(callCalloc.argIsFloat, false)
+	append(callCalloc.argSizes, 8)
+	append(callCalloc.args, cSz)
+	append(callCalloc.argIsFloat, false)
+	append(callCalloc.argSizes, 8)
+	f.emit(callCalloc)
+
+	if len(initSym) > 0
+	{
+		initAddr = f.newVreg()
+		agInit = new Inst(OpAddrGlobal)
+		agInit.dst = initAddr
+		agInit.globalName = initSym
+		agInit.size = 8
+		f.emit(agInit)
+
+		callMemcpy = new Inst(OpCall)
+		callMemcpy.dst = f.newVreg()
+		callMemcpy.callee = "memcpy"
+		callMemcpy.size = 8
+		append(callMemcpy.args, pNew)
+		append(callMemcpy.argIsFloat, false)
+		append(callMemcpy.argSizes, 8)
+		append(callMemcpy.args, initAddr)
+		append(callMemcpy.argIsFloat, false)
+		append(callMemcpy.argSizes, 8)
+		append(callMemcpy.args, cSz)
+		append(callMemcpy.argIsFloat, false)
+		append(callMemcpy.argSizes, 8)
+		f.emit(callMemcpy)
+	}
+
+	callSet = new Inst(OpCall)
+	callSet.dst = f.newVreg()
+	callSet.callee = "pthread_setspecific"
+	callSet.size = 4
+	append(callSet.args, keyVal)
+	append(callSet.argIsFloat, false)
+	append(callSet.argSizes, 8)
+	append(callSet.args, pNew)
+	append(callSet.argIsFloat, false)
+	append(callSet.argSizes, 8)
+	f.emit(callSet)
+
+	retNew = new Inst(OpRet)
+	retNew.src1 = pNew
+	retNew.size = 8
+	f.emit(retNew)
+
+	lRet = new Inst(OpLabel)
+	lRet.labelId = lblRet
+	f.emit(lRet)
+
+	retOld = new Inst(OpRet)
+	retOld.src1 = pVal
+	retOld.size = 8
+	f.emit(retOld)
+
+	append(mod.functions, f)
 }

@@ -147,6 +147,10 @@ fn evalConstIntExprImpl(p:parser, e:ast.Expr) int64
 		}
 		if e.op == ast.BinShr
 		{
+			if isUnsignedConstExprParser(e.left)
+			{
+				ret int64(uint64(l) >> uint64(r))
+			}
 			ret l >> r
 		}
 		if e.op == ast.BinBitOr
@@ -172,6 +176,43 @@ fn evalConstIntExprImpl(p:parser, e:ast.Expr) int64
 	}
 	p.diags.addError(e.span, "expected integer constant expression")
 	ret 0
+}
+
+fn isUnsignedConstExprParser(e:ast.Expr) bool
+{
+	if e == nil
+	{
+		ret false
+	}
+	if e.kind == ast.ExprIntLit
+	{
+		ret e.isUnsigned
+	}
+	if e.kind == ast.ExprCast
+	{
+		ret e.type != nil and e.type.isInt() and e.type.isUnsigned
+	}
+	if e.kind == ast.ExprUnary
+	{
+		ret isUnsignedConstExprParser(e.left)
+	}
+	if e.kind == ast.ExprBinary
+	{
+		if e.op == ast.BinShl or e.op == ast.BinShr
+		{
+			ret isUnsignedConstExprParser(e.left)
+		}
+		if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
+		{
+			ret false
+		}
+		ret isUnsignedConstExprParser(e.left) or isUnsignedConstExprParser(e.right)
+	}
+	if e.kind == ast.ExprTernary
+	{
+		ret isUnsignedConstExprParser(e.left) or isUnsignedConstExprParser(e.right)
+	}
+	ret false
 }
 
 
@@ -314,6 +355,114 @@ fn parseStmtImpl(p:parser) ast.Stmt
 				}
 				ret new ast.Stmt(ast.StmtBlock, tok.span)
 			}
+			isArmAtomicAsm = tplRaw == "mrs %0, cntfrq_el0" or tplRaw == "ldp %[l], %[h], %[mem]" or tplRaw == "ldp %0, %1, %2" or tplRaw == "stp %[l], %[h], %[mem]" or strings.Contains(tplRaw, "ldxp %[l], %[h], %[mem]") or strings.Contains(tplRaw, "ldxp %[t1], %[t2], %[mem]") or strings.Contains(tplRaw, "ldaxp %[oldl], %[oldh], %[mem]")
+			if isArmAtomicAsm and p.eat(lexer.TokColon)
+			{
+				outs = new([]ast.Expr)
+				for p.peek().kind != lexer.TokColon and p.peek().kind != lexer.TokRParen and p.peek().kind != lexer.TokEOF
+				{
+					if p.eat(lexer.TokLBracket)
+					{
+						if p.peek().kind == lexer.TokIdent { p.advance() }
+						p.eat(lexer.TokRBracket)
+					}
+					if p.peek().kind == lexer.TokString { p.advance() }
+					if p.eat(lexer.TokLParen)
+					{
+						append(outs, p.parseExpr())
+						p.eat(lexer.TokRParen)
+					}
+					if !p.eat(lexer.TokComma) { break }
+				}
+				ins = new([]ast.Expr)
+				if p.eat(lexer.TokColon)
+				{
+					for p.peek().kind != lexer.TokColon and p.peek().kind != lexer.TokRParen and p.peek().kind != lexer.TokEOF
+					{
+						if p.eat(lexer.TokLBracket)
+						{
+							if p.peek().kind == lexer.TokIdent { p.advance() }
+							p.eat(lexer.TokRBracket)
+						}
+						if p.peek().kind == lexer.TokString { p.advance() }
+						if p.eat(lexer.TokLParen)
+						{
+							append(ins, p.parseExpr())
+							p.eat(lexer.TokRParen)
+						}
+						if !p.eat(lexer.TokComma) { break }
+					}
+				}
+				depth:int64 = 1
+				for depth > 0 and p.peek().kind != lexer.TokEOF
+				{
+					k = p.peek().kind
+					if k == lexer.TokLParen { depth += 1 }
+					else if k == lexer.TokRParen { depth -= 1 }
+					p.advance()
+				}
+				p.eat(lexer.TokSemi)
+				call = new ast.Expr(ast.ExprCall, tok.span)
+				fnId = new ast.Expr(ast.ExprIdent, tok.span)
+				if tplRaw == "mrs %0, cntfrq_el0" and len(outs) >= 1
+				{
+					fnId.name = "__ec_arm_mrs_cntfrq"
+					call.left = fnId
+					a0 = new ast.Expr(ast.ExprUnary, tok.span)
+					a0.op = ast.UnaryAddr
+					a0.left = outs[0]
+					append(call.args, a0)
+				}
+				else if (tplRaw == "ldp %[l], %[h], %[mem]" or tplRaw == "ldp %0, %1, %2") and len(outs) >= 2 and len(ins) >= 1
+				{
+					fnId.name = "__ec_arm_atomic16_ldp"
+					call.left = fnId
+					aMem = new ast.Expr(ast.ExprUnary, tok.span); aMem.op = ast.UnaryAddr; aMem.left = ins[0]
+					aL = new ast.Expr(ast.ExprUnary, tok.span); aL.op = ast.UnaryAddr; aL.left = outs[0]
+					aH = new ast.Expr(ast.ExprUnary, tok.span); aH.op = ast.UnaryAddr; aH.left = outs[1]
+					append(call.args, aMem); append(call.args, aL); append(call.args, aH)
+				}
+				else if tplRaw == "stp %[l], %[h], %[mem]" and len(outs) >= 1 and len(ins) >= 2
+				{
+					fnId.name = "__ec_arm_atomic16_stp"
+					call.left = fnId
+					aMem = new ast.Expr(ast.ExprUnary, tok.span); aMem.op = ast.UnaryAddr; aMem.left = outs[0]
+					append(call.args, aMem); append(call.args, ins[0]); append(call.args, ins[1])
+				}
+				else if strings.Contains(tplRaw, "ldxp %[l], %[h], %[mem]") and len(outs) >= 4
+				{
+					fnId.name = "__ec_arm_atomic16_ldxp_read"
+					call.left = fnId
+					aMem = new ast.Expr(ast.ExprUnary, tok.span); aMem.op = ast.UnaryAddr; aMem.left = outs[0]
+					aL = new ast.Expr(ast.ExprUnary, tok.span); aL.op = ast.UnaryAddr; aL.left = outs[2]
+					aH = new ast.Expr(ast.ExprUnary, tok.span); aH.op = ast.UnaryAddr; aH.left = outs[3]
+					append(call.args, aMem); append(call.args, aL); append(call.args, aH)
+				}
+				else if strings.Contains(tplRaw, "ldxp %[t1], %[t2], %[mem]") and len(outs) >= 1 and len(ins) >= 2
+				{
+					fnId.name = "__ec_arm_atomic16_ldxp_write"
+					call.left = fnId
+					aMem = new ast.Expr(ast.ExprUnary, tok.span); aMem.op = ast.UnaryAddr; aMem.left = outs[0]
+					append(call.args, aMem); append(call.args, ins[0]); append(call.args, ins[1])
+				}
+				else if strings.Contains(tplRaw, "ldaxp %[oldl], %[oldh], %[mem]") and len(outs) >= 4 and len(ins) >= 4
+				{
+					fnId.name = "__ec_arm_atomic16_cas"
+					call.left = fnId
+					aMem = new ast.Expr(ast.ExprUnary, tok.span); aMem.op = ast.UnaryAddr; aMem.left = outs[0]
+					aOldL = new ast.Expr(ast.ExprUnary, tok.span); aOldL.op = ast.UnaryAddr; aOldL.left = outs[2]
+					aOldH = new ast.Expr(ast.ExprUnary, tok.span); aOldH.op = ast.UnaryAddr; aOldH.left = outs[3]
+					append(call.args, aMem); append(call.args, aOldL); append(call.args, aOldH)
+					append(call.args, ins[0]); append(call.args, ins[1]); append(call.args, ins[2]); append(call.args, ins[3])
+				}
+				if len(fnId.name) > 0
+				{
+					es = new ast.Stmt(ast.StmtExpr, tok.span)
+					es.expr = call
+					ret es
+				}
+				ret new ast.Stmt(ast.StmtBlock, tok.span)
+			}
 			hasMemoryClobber = false
 			depth:int64 = 1
 			for depth > 0 and p.peek().kind != lexer.TokEOF
@@ -334,7 +483,7 @@ fn parseStmtImpl(p:parser) ast.Stmt
 				p.advance()
 			}
 			isAllowedAsm = false
-			if len(tplRaw) == 0 and hasMemoryClobber
+			if len(tplRaw) == 0
 			{
 				isAllowedAsm = true
 			}
@@ -350,6 +499,7 @@ fn parseStmtImpl(p:parser) ast.Stmt
 		p.eat(lexer.TokSemi)
 		ret new ast.Stmt(ast.StmtBlock, tok.span)
 	}
+	p.lastAttrCleanup = ""
 	p.skipAttributes()
 	tok = p.peek()
 	if tok.kind == lexer.TokStaticAssert
@@ -426,6 +576,8 @@ fn parseStmtImpl(p:parser) ast.Stmt
 		p.expect(lexer.TokLParen, "'('")
 		if p.peek().kind != lexer.TokSemi
 		{
+			p.lastAttrCleanup = ""
+			p.skipAttributes()
 			if p.isTypeStart(p.peek())
 			{
 				s.initStmt = p.parseVarDecl()
@@ -471,6 +623,12 @@ fn parseStmtImpl(p:parser) ast.Stmt
 		s = new ast.Stmt(ast.StmtCase, tok.span)
 		s.caseExpr = p.parseTernary()
 		s.caseVal = p.evalConstIntExpr(s.caseExpr)
+		if p.eat(lexer.TokEllipsis)
+		{
+			s.hasCaseRange = true
+			s.caseHiExpr = p.parseTernary()
+			s.caseHiVal = p.evalConstIntExpr(s.caseHiExpr)
+		}
 		p.expect(lexer.TokColon, "':'")
 		if p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokCase and p.peek().kind != lexer.TokDefault and p.peek().kind != lexer.TokEOF
 		{
@@ -538,6 +696,7 @@ fn parseVarDeclImpl(p:parser) ast.Stmt
 	baseType, isExtern, isStatic, isTypedef = p.parseDeclSpecs()
 	isAuto = p.lastIsAuto
 	isConstexpr = p.lastIsConstexpr
+	isThreadLocal = p.lastIsThreadLocal
 	explicitAlign = p.lastExplicitAlign
 	if p.eat(lexer.TokSemi)
 	{
@@ -624,6 +783,7 @@ fn parseVarDeclImpl(p:parser) ast.Stmt
 		{
 			g = new ast.GlobalDecl(vName, vType, sp)
 			g.isExtern = true
+			g.isThreadLocal = isThreadLocal
 			append(p.tu.globals, g)
 		}
 		for p.eat(lexer.TokComma)
@@ -633,6 +793,7 @@ fn parseVarDeclImpl(p:parser) ast.Stmt
 			{
 				g = new ast.GlobalDecl(nn, nt, sp)
 				g.isExtern = true
+				g.isThreadLocal = isThreadLocal
 				append(p.tu.globals, g)
 			}
 		}
@@ -643,13 +804,17 @@ fn parseVarDeclImpl(p:parser) ast.Stmt
 	for
 	{
 		p.shadowTypedef(vName)
+		p.skipAttributes()
 		s = new ast.Stmt(ast.StmtVarDecl, sp)
 		s.varName = vName
 		s.varType = vType
 		s.isAuto = isAuto
 		s.isConstexpr = isConstexpr
 		s.isStatic = isStatic
+		s.isThreadLocal = isThreadLocal
 		s.explicitAlign = explicitAlign
+		s.cleanupFn = p.lastAttrCleanup
+		p.lastAttrCleanup = ""
 		if p.eat(lexer.TokAssign)
 		{
 			s.initExpr = p.parseInitExpr()
@@ -659,6 +824,7 @@ fn parseVarDeclImpl(p:parser) ast.Stmt
 		{
 			break
 		}
+		p.lastAttrCleanup = ""
 		vType, vName = p.parseDeclarator(baseType)
 	}
 	p.expect(lexer.TokSemi, "';'")

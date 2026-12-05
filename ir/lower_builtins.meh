@@ -122,14 +122,177 @@ fn lowerPopcount(l:lowerer, arg:ast.Expr, bits:int64) int64
 
 fn lowerBitCount(l:lowerer, arg:ast.Expr, bits:int64, isClz:bool) int64
 {
-	sz:int64 = 4
 	targetT = ast.IntType(true)
 	if bits == 64
 	{
-		sz = 8
 		targetT = ast.LongType(true)
 	}
 	v = l.emitConvert(l.lowerExpr(arg), arg.type, targetT)
+	ret lowerBitCountVal(l, v, bits, isClz)
+}
+
+fn lowerClrsb(l:lowerer, arg:ast.Expr, bits:int64) int64
+{
+	sz:int64 = 4
+	targetT = ast.IntType(false)
+	if bits == 64
+	{
+		sz = 8
+		targetT = ast.LongType(false)
+	}
+	v = l.emitConvert(l.lowerExpr(arg), arg.type, targetT)
+	sign = emitBinOp(l, OpAShr, v, l.emitConst(uint64(bits - 1), sz), sz, false)
+	flipped = emitBinOp(l, OpXor, v, sign, sz, true)
+	shifted = emitBinOp(l, OpShl, flipped, l.emitConst(1, sz), sz, true)
+	y = emitBinOp(l, OpOr, shifted, l.emitConst(1, sz), sz, true)
+	ret lowerBitCountVal(l, y, bits, true)
+}
+
+fn lowerParity(l:lowerer, arg:ast.Expr, bits:int64) int64
+{
+	pc = lowerPopcount(l, arg, bits)
+	ret emitBinOp(l, OpAnd, pc, l.emitConst(1, 4), 4, false)
+}
+
+fn lowerArithOverflow(l:lowerer, bn:string, aExpr:ast.Expr, bExpr:ast.Expr, resPtrExpr:ast.Expr) int64
+{
+	aRaw = l.lowerExpr(aExpr)
+	bRaw = l.lowerExpr(bExpr)
+	resPtr = l.lowerExpr(resPtrExpr)
+	resT = ast.IntType(false)
+	if resPtrExpr.type != nil and resPtrExpr.type.elem != nil
+	{
+		resT = resPtrExpr.type.elem
+	}
+	sz = resT.size
+	if sz <= 0
+	{
+		sz = 4
+	}
+	isUns = resT.isUnsigned
+	if sz < 8
+	{
+		a64T = ast.LongType(aExpr.type != nil and aExpr.type.isUnsigned)
+		b64T = ast.LongType(bExpr.type != nil and bExpr.type.isUnsigned)
+		a64 = l.emitConvert(aRaw, aExpr.type, a64T)
+		b64 = l.emitConvert(bRaw, bExpr.type, b64T)
+		op = OpAdd
+		if bn == "__builtin_sub_overflow"
+		{
+			op = OpSub
+		}
+		else if bn == "__builtin_mul_overflow"
+		{
+			op = OpMul
+		}
+		r64 = emitBinOp(l, op, a64, b64, 8, isUns)
+		st = new Inst(OpStoreMem)
+		st.src1 = resPtr
+		st.src2 = r64
+		st.size = sz
+		l.fnCur.emit(st)
+		rTrunc = l.emitConvert(r64, resT, ast.LongType(isUns))
+		ret emitBinOp(l, OpCmpNe, rTrunc, r64, 8, true)
+	}
+	a64 = l.emitConvert(aRaw, aExpr.type, resT)
+	b64 = l.emitConvert(bRaw, bExpr.type, resT)
+	if bn == "__builtin_add_overflow"
+	{
+		r = emitBinOp(l, OpAdd, a64, b64, 8, isUns)
+		st = new Inst(OpStoreMem)
+		st.src1 = resPtr
+		st.src2 = r
+		st.size = 8
+		l.fnCur.emit(st)
+		if isUns
+		{
+			ret emitBinOp(l, OpCmpULt, r, a64, 8, true)
+		}
+		xa = emitBinOp(l, OpXor, r, a64, 8, true)
+		xb = emitBinOp(l, OpXor, r, b64, 8, true)
+		both = emitBinOp(l, OpAnd, xa, xb, 8, true)
+		ret emitBinOp(l, OpLShr, both, l.emitConst(63, 8), 8, true)
+	}
+	if bn == "__builtin_sub_overflow"
+	{
+		r = emitBinOp(l, OpSub, a64, b64, 8, isUns)
+		st = new Inst(OpStoreMem)
+		st.src1 = resPtr
+		st.src2 = r
+		st.size = 8
+		l.fnCur.emit(st)
+		if isUns
+		{
+			ret emitBinOp(l, OpCmpULt, a64, b64, 8, true)
+		}
+		xab = emitBinOp(l, OpXor, a64, b64, 8, true)
+		xar = emitBinOp(l, OpXor, a64, r, 8, true)
+		both = emitBinOp(l, OpAnd, xab, xar, 8, true)
+		ret emitBinOp(l, OpLShr, both, l.emitConst(63, 8), 8, true)
+	}
+	r = emitBinOp(l, OpMul, a64, b64, 8, isUns)
+	st = new Inst(OpStoreMem)
+	st.src1 = resPtr
+	st.src2 = r
+	st.size = 8
+	l.fnCur.emit(st)
+	ovfLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(ovfLoc, "__ovf_r", 4, false, false))
+	st0 = new Inst(OpStoreLocal)
+	st0.localIndex = ovfLoc
+	st0.src1 = l.emitConst(0, 4)
+	st0.size = 4
+	l.fnCur.emit(st0)
+	lblNonZero = l.fnCur.newLabel()
+	lblDiv = l.fnCur.newLabel()
+	lblSetOne = l.fnCur.newLabel()
+	lblDone = l.fnCur.newLabel()
+	aZero = emitBinOp(l, OpCmpEq, a64, l.emitConst(0, 8), 8, true)
+	l.emitCondBr(aZero, lblDone, lblNonZero)
+	l.emitLabel(lblNonZero)
+	if !isUns
+	{
+		isNeg1 = emitBinOp(l, OpCmpEq, a64, l.emitConst(uint64(0xffffffffffffffff), 8), 8, true)
+		isMin = emitBinOp(l, OpCmpEq, b64, l.emitConst(uint64(0x8000000000000000), 8), 8, true)
+		isTrap = emitBinOp(l, OpAnd, isNeg1, isMin, 4, true)
+		l.emitCondBr(isTrap, lblSetOne, lblDiv)
+		l.emitLabel(lblSetOne)
+		st1 = new Inst(OpStoreLocal)
+		st1.localIndex = ovfLoc
+		st1.src1 = l.emitConst(1, 4)
+		st1.size = 4
+		l.fnCur.emit(st1)
+		l.emitBr(lblDone)
+	}
+	l.emitLabel(lblDiv)
+	divOp = OpSDiv
+	if isUns
+	{
+		divOp = OpUDiv
+	}
+	q = emitBinOp(l, divOp, r, a64, 8, isUns)
+	ne = emitBinOp(l, OpCmpNe, q, b64, 8, true)
+	stN = new Inst(OpStoreLocal)
+	stN.localIndex = ovfLoc
+	stN.src1 = ne
+	stN.size = 4
+	l.fnCur.emit(stN)
+	l.emitLabel(lblDone)
+	ldO = new Inst(OpLoadLocal)
+	ldO.dst = l.fnCur.newVreg()
+	ldO.localIndex = ovfLoc
+	ldO.size = 4
+	l.fnCur.emit(ldO)
+	ret ldO.dst
+}
+
+fn lowerBitCountVal(l:lowerer, v:int64, bits:int64, isClz:bool) int64
+{
+	sz:int64 = 4
+	if bits == 64
+	{
+		sz = 8
+	}
 
 	valLoc = len(l.fnCur.locals)
 	append(l.fnCur.locals, new LocalSlot(valLoc, "__bc_v", 8, true, false))

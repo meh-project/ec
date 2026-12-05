@@ -187,6 +187,31 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		}
 		ret v
 	}
+	if e.kind == ast.ExprChooseExpr
+	{
+		if e.intVal != 0
+		{
+			ret l.lowerExpr(e.left)
+		}
+		ret l.lowerExpr(e.right)
+	}
+	if e.kind == ast.ExprStmtExpr
+	{
+		if e.stmtBlock != nil
+		{
+			nStmts = len(e.stmtBlock.stmts)
+			for i = 0; i < nStmts; i += 1
+			{
+				st = e.stmtBlock.stmts[i]
+				if i == nStmts - 1 and st.kind == ast.StmtExpr and st.expr != nil
+				{
+					ret l.lowerExpr(st.expr)
+				}
+				l.lowerStmt(st)
+			}
+		}
+		ret 0
+	}
 	if e.kind == ast.ExprCompoundLit
 	{
 		addr = l.lowerAddr(e)
@@ -563,6 +588,20 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprAssign
 	{
+		if e.op != 0 and e.left.type != nil and e.left.type.isStruct() and e.left.type.tagName == "__ec_v128" and (e.op == ast.BinBitOr or e.op == ast.BinBitAnd or e.op == ast.BinBitXor)
+		{
+			dstAddr = l.lowerAddr(e.left)
+			srcAddr = l.lowerAddr(e.right)
+			al, ah = loadInt128Parts(l, dstAddr)
+			bl, bh = loadInt128Parts(l, srcAddr)
+			irOp = OpOr
+			if e.op == ast.BinBitAnd { irOp = OpAnd }
+			else if e.op == ast.BinBitXor { irOp = OpXor }
+			rl = emitBinOp(l, irOp, al, bl, 8, true)
+			rh = emitBinOp(l, irOp, ah, bh, 8, true)
+			storeInt128ToAddr(l, dstAddr, rl, rh)
+			ret dstAddr
+		}
 		if e.left.type.isInt128()
 		{
 			dstAddr = l.lowerAddr(e.left)
@@ -750,6 +789,83 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprTernary
 	{
+		if e.left != nil and e.op == 1
+		{
+			if e.intVal != 0
+			{
+				if e.type.isVoid()
+				{
+					l.lowerExpr(e.left)
+					ret -1
+				}
+				v = l.lowerExpr(e.left)
+				if !e.type.isStruct() and !e.type.isInt128()
+				{
+					v = l.emitConvert(v, e.left.type, e.type)
+				}
+				ret v
+			}
+			if e.type.isVoid()
+			{
+				l.lowerExpr(e.right)
+				ret -1
+			}
+			v = l.lowerExpr(e.right)
+			if !e.type.isStruct() and !e.type.isInt128()
+			{
+				v = l.emitConvert(v, e.right.type, e.type)
+			}
+			ret v
+		}
+		if e.left == nil
+		{
+			slot = len(l.fnCur.locals)
+			append(l.fnCur.locals, new LocalSlot(slot, "__elvis_" + slot.str(), e.type.size, e.type.isUnsigned, e.type.isFloat()))
+			tLbl = l.fnCur.newLabel()
+			fLbl = l.fnCur.newLabel()
+			endLbl = l.fnCur.newLabel()
+			condRaw = l.lowerExpr(e.cond)
+			condV = condRaw
+			if e.cond.type != nil and e.cond.type.isFloat()
+			{
+				zV = l.fnCur.newVreg()
+				fc = new Inst(OpFConst)
+				fc.dst = zV
+				fc.imm = 0
+				fc.size = e.cond.type.size
+				fc.isFloat = true
+				l.fnCur.emit(fc)
+				condV = emitBinOp(l, OpFCmpNe, condRaw, zV, e.cond.type.size, false)
+			}
+			l.emitCondBr(condV, tLbl, fLbl)
+			l.emitLabel(tLbl)
+			tv = l.emitConvert(condRaw, e.cond.type, e.type)
+			st1 = new Inst(OpStoreLocal)
+			st1.localIndex = slot
+			st1.src1 = tv
+			st1.size = e.type.size
+			st1.isFloat = e.type.isFloat()
+			l.fnCur.emit(st1)
+			l.emitBr(endLbl)
+			l.emitLabel(fLbl)
+			fv = l.emitConvert(l.lowerExpr(e.right), e.right.type, e.type)
+			st2 = new Inst(OpStoreLocal)
+			st2.localIndex = slot
+			st2.src1 = fv
+			st2.size = e.type.size
+			st2.isFloat = e.type.isFloat()
+			l.fnCur.emit(st2)
+			l.emitBr(endLbl)
+			l.emitLabel(endLbl)
+			ld = new Inst(OpLoadLocal)
+			ld.dst = l.fnCur.newVreg()
+			ld.localIndex = slot
+			ld.size = e.type.size
+			ld.isUnsigned = e.type.isUnsigned
+			ld.isFloat = e.type.isFloat()
+			l.fnCur.emit(ld)
+			ret ld.dst
+		}
 		if e.type == nil or e.type.isVoid()
 		{
 			tLbl = l.fnCur.newLabel()
@@ -977,6 +1093,46 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				v = l.lowerExpr(e.args[0])
 				ret l.emitConvert(v, e.args[0].type, ast.LongType(false))
 			}
+			if bn == "__builtin_return_address"
+			{
+				fi = new Inst(OpFrameAddr)
+				fi.dst = l.fnCur.newVreg()
+				fi.size = 8
+				l.fnCur.emit(fi)
+				fp = fi.dst
+				level:int64 = 0
+				if len(e.args) >= 1 and e.args[0].kind == ast.ExprIntLit
+				{
+					level = int64(e.args[0].intVal)
+				}
+				for lv = 0; lv < level; lv += 1
+				{
+					ldFp = new Inst(OpLoadMem)
+					ldFp.dst = l.fnCur.newVreg()
+					ldFp.src1 = fp
+					ldFp.size = 8
+					l.fnCur.emit(ldFp)
+					fp = ldFp.dst
+				}
+				raOff = l.emitConst(8, 8)
+				raPtr = l.fnCur.newVreg()
+				addRa = new Inst(OpAdd)
+				addRa.dst = raPtr
+				addRa.src1 = fp
+				addRa.src2 = raOff
+				addRa.size = 8
+				l.fnCur.emit(addRa)
+				ldRa = new Inst(OpLoadMem)
+				ldRa.dst = l.fnCur.newVreg()
+				ldRa.src1 = raPtr
+				ldRa.size = 8
+				l.fnCur.emit(ldRa)
+				ret ldRa.dst
+			}
+			if (bn == "__builtin_extract_return_addr" or bn == "__builtin_frob_return_addr" or bn == "__builtin_assume_aligned") and len(e.args) >= 1
+			{
+				ret l.lowerExpr(e.args[0])
+			}
 			if (bn == "__builtin_bswap16" or bn == "_OSSwapInt16") and len(e.args) >= 1
 			{
 				ret lowerBswap(l, e.args[0], 16)
@@ -1008,7 +1164,56 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				}
 				ret lowerPopcount(l, e.args[0], bits)
 			}
-			if bn == "__ec_arm_aese" or bn == "__ec_arm_aesmc" or bn == "__ec_arm_pmull" or bn == "__ec_arm_pmull2" or bn == "__ec_x86_aesenc" or bn == "__ec_x86_aesenclast" or bn == "__ec_x86_aesdec" or bn == "__ec_x86_aesdeclast" or bn == "__ec_x86_aeskeygenassist" or bn == "__ec_x86_aesimc" or bn == "__ec_x86_pclmulqdq" or bn == "__ec_x86_cpuid" or bn == "__ec_x86_xgetbv"
+			if (bn == "__builtin_parity" or bn == "__builtin_parityl" or bn == "__builtin_parityll") and len(e.args) >= 1
+			{
+				bits:int64 = 32
+				if bn == "__builtin_parityl" or bn == "__builtin_parityll"
+				{
+					bits = 64
+				}
+				ret lowerParity(l, e.args[0], bits)
+			}
+			if (bn == "__builtin_clrsb" or bn == "__builtin_clrsbl" or bn == "__builtin_clrsbll") and len(e.args) >= 1
+			{
+				bits:int64 = 32
+				if bn == "__builtin_clrsbl" or bn == "__builtin_clrsbll"
+				{
+					bits = 64
+				}
+				ret lowerClrsb(l, e.args[0], bits)
+			}
+			if (bn == "__builtin_add_overflow" or bn == "__builtin_sub_overflow" or bn == "__builtin_mul_overflow") and len(e.args) >= 3
+			{
+				ret lowerArithOverflow(l, bn, e.args[0], e.args[1], e.args[2])
+			}
+			if (bn == "__builtin_isless" or bn == "__builtin_islessequal" or bn == "__builtin_isgreater" or bn == "__builtin_isgreaterequal" or bn == "__builtin_islessgreater" or bn == "__builtin_isunordered") and len(e.args) >= 2
+			{
+				ft = ast.DoubleType()
+				if e.args[0].type != nil and e.args[1].type != nil and e.args[0].type.isFloat() and e.args[1].type.isFloat() and e.args[0].type.size == 4 and e.args[1].type.size == 4
+				{
+					ft = ast.FloatType()
+				}
+				lv = l.emitConvert(l.lowerExpr(e.args[0]), e.args[0].type, ft)
+				rv = l.emitConvert(l.lowerExpr(e.args[1]), e.args[1].type, ft)
+				if bn == "__builtin_isunordered"
+				{
+					n1 = emitBinOp(l, OpFCmpNe, lv, lv, ft.size, false)
+					n2 = emitBinOp(l, OpFCmpNe, rv, rv, ft.size, false)
+					ret emitBinOp(l, OpOr, n1, n2, 4, true)
+				}
+				if bn == "__builtin_islessgreater"
+				{
+					lt = emitBinOp(l, OpFCmpLt, lv, rv, ft.size, false)
+					gt = emitBinOp(l, OpFCmpGt, lv, rv, ft.size, false)
+					ret emitBinOp(l, OpOr, lt, gt, 4, true)
+				}
+				fop = OpFCmpLt
+				if bn == "__builtin_islessequal" { fop = OpFCmpLe }
+				else if bn == "__builtin_isgreater" { fop = OpFCmpGt }
+				else if bn == "__builtin_isgreaterequal" { fop = OpFCmpGe }
+				ret emitBinOp(l, fop, lv, rv, ft.size, false)
+			}
+			if bn == "__ec_arm_aese" or bn == "__ec_arm_aesmc" or bn == "__ec_arm_aesd" or bn == "__ec_arm_aesimc" or bn == "__ec_arm_pmull" or bn == "__ec_arm_pmull2" or bn == "__ec_arm_mrs_cntfrq" or bn == "__ec_arm_atomic16_ldp" or bn == "__ec_arm_atomic16_stp" or bn == "__ec_arm_atomic16_ldxp_read" or bn == "__ec_arm_atomic16_ldxp_write" or bn == "__ec_arm_atomic16_cas" or bn == "__ec_x86_aesenc" or bn == "__ec_x86_aesenclast" or bn == "__ec_x86_aesdec" or bn == "__ec_x86_aesdeclast" or bn == "__ec_x86_aeskeygenassist" or bn == "__ec_x86_aesimc" or bn == "__ec_x86_pclmulqdq" or bn == "__ec_x86_cpuid" or bn == "__ec_x86_xgetbv"
 			{
 				hw = new Inst(OpHwCrypto)
 				hw.callee = bn
@@ -1328,6 +1533,26 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 	}
 	if e.kind == ast.ExprBinary
 	{
+		if e.type != nil and e.type.isStruct() and e.type.tagName == "__ec_v128" and (e.op == ast.BinBitOr or e.op == ast.BinBitAnd or e.op == ast.BinBitXor)
+		{
+			slot = len(l.fnCur.locals)
+			append(l.fnCur.locals, new LocalSlot(slot, "__v128_" + slot.str(), 16, true, false))
+			dstAddr = l.fnCur.newVreg()
+			la = new Inst(OpAddrLocal)
+			la.dst = dstAddr
+			la.localIndex = slot
+			la.size = 8
+			l.fnCur.emit(la)
+			al, ah = loadInt128Parts(l, l.lowerAddr(e.left))
+			bl, bh = loadInt128Parts(l, l.lowerAddr(e.right))
+			irOp = OpOr
+			if e.op == ast.BinBitAnd { irOp = OpAnd }
+			else if e.op == ast.BinBitXor { irOp = OpXor }
+			rl = emitBinOp(l, irOp, al, bl, 8, true)
+			rh = emitBinOp(l, irOp, ah, bh, 8, true)
+			storeInt128ToAddr(l, dstAddr, rl, rh)
+			ret dstAddr
+		}
 		if e.type != nil and e.type.isInt128() and e.op != ast.BinComma and e.op != ast.BinLogAnd and e.op != ast.BinLogOr
 		{
 			ret lowerInt128BinOp(l, e)
@@ -1503,7 +1728,7 @@ fn lowerBinaryOpImpl(l:lowerer, op:int64, lhs:int64, rhs:int64, lt:ast.Type, rt:
 		l.fnCur.emit(sInst)
 		ret dst
 	}
-	if op == ast.BinSub and lt.isPtr() and rt.isPtr()
+	if op == ast.BinSub and (lt.isPtr() or lt.kind == ast.TypeFunc) and (rt.isPtr() or rt.kind == ast.TypeFunc)
 	{
 		diff = l.fnCur.newVreg()
 		sInst = new Inst(OpSub)
@@ -1512,7 +1737,11 @@ fn lowerBinaryOpImpl(l:lowerer, op:int64, lhs:int64, rhs:int64, lt:ast.Type, rt:
 		sInst.src2 = rhs
 		sInst.size = 8
 		l.fnCur.emit(sInst)
-		elemSize = lt.elem.size
+		elemSize:int64 = 1
+		if lt.isPtr() and lt.elem != nil and lt.elem.size > 1
+		{
+			elemSize = lt.elem.size
+		}
 		if elemSize > 1
 		{
 			scale = l.emitConst(uint64(elemSize), 8)

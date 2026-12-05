@@ -45,6 +45,7 @@ class Options
 	showVersion:bool
 	dumpMachine:bool
 	dumpVersion:bool
+	dumpMacros:bool
 	inputs:[]string
 	includeDirs:[]string
 	systemDirs:[]string
@@ -71,9 +72,84 @@ class Options
 	}
 }
 
-// ParseOptions parses CLI arguments and applies EC_AS / EC_LD environment variable defaults.
-fn ParseOptions(args:[]string) Options, error
+// expandResponseFiles expands GCC/Clang-style @file response file arguments.
+fn expandResponseFiles(args:[]string) []string, error
 {
+	out = new([]string)
+	for arg = args
+	{
+		if strings.HasPrefix(arg, "@") and len(arg) > 1
+		{
+			rspPath = strings.Substring(arg, 1, len(arg) - 1)
+			raw, err = os.Readfile(rspPath)
+			if err != nil
+			{
+				ret nil, error("cannot read response file '" + rspPath + "': " + err.str())
+			}
+			s = raw.str()
+			n = len(s)
+			j:int64 = 0
+			for j < n
+			{
+				for j < n and (s[j] == 32 or s[j] == 9 or s[j] == 10 or s[j] == 13)
+				{
+					j += 1
+				}
+				if j >= n
+				{
+					break
+				}
+				tok = ""
+				for j < n and s[j] != 32 and s[j] != 9 and s[j] != 10 and s[j] != 13
+				{
+					if s[j] == 34 or s[j] == 39
+					{
+						q = s[j]
+						j += 1
+						for j < n and s[j] != q
+						{
+							if s[j] == 92 and j + 1 < n
+							{
+								j += 1
+							}
+							tok += strings.Substring(s, j, 1)
+							j += 1
+						}
+						if j < n
+						{
+							j += 1
+						}
+					}
+					else
+					{
+						if s[j] == 92 and j + 1 < n
+						{
+							j += 1
+						}
+						tok += strings.Substring(s, j, 1)
+						j += 1
+					}
+				}
+				if len(tok) > 0
+				{
+					append(out, tok)
+				}
+			}
+			continue
+		}
+		append(out, arg)
+	}
+	ret out, nil
+}
+
+// ParseOptions parses CLI arguments and applies EC_AS / EC_LD environment variable defaults.
+fn ParseOptions(rawArgs:[]string) Options, error
+{
+	args, rspErr = expandResponseFiles(rawArgs)
+	if rspErr != nil
+	{
+		ret nil, rspErr
+	}
 	opts = new Options
 	i:int64 = 0
 	for i < len(args)
@@ -154,6 +230,17 @@ fn ParseOptions(args:[]string) Options, error
 		if arg == "-E"
 		{
 			opts.mode = ModePreprocessOnly
+			i += 1
+			continue
+		}
+		if arg == "-P"
+		{
+			i += 1
+			continue
+		}
+		if arg == "-dM"
+		{
+			opts.dumpMacros = true
 			i += 1
 			continue
 		}
@@ -427,6 +514,22 @@ fn ParseOptions(args:[]string) Options, error
 			i += 1
 			continue
 		}
+		if arg == "-iquote"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing directory after '-iquote'")
+			}
+			append(opts.includeDirs, args[i + 1])
+			i += 2
+			continue
+		}
+		if strings.HasPrefix(arg, "-iquote") and len(arg) > 7
+		{
+			append(opts.includeDirs, strings.Substring(arg, 7, len(arg) - 7))
+			i += 1
+			continue
+		}
 		if arg == "-D"
 		{
 			if i + 1 >= len(args)
@@ -562,6 +665,12 @@ fn ParseOptions(args:[]string) Options, error
 				i += 1
 			}
 			break
+		}
+		if arg == "-"
+		{
+			append(opts.inputs, "-")
+			i += 1
+			continue
 		}
 		if strings.HasPrefix(arg, "-")
 		{

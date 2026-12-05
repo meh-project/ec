@@ -88,6 +88,44 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 			e.intVal = uint64(off)
 			e.op = 0
 		}
+		else if e.op == -6 and len(e.genericTypes) >= 2
+		{
+			t1 = c.resolveType(e.genericTypes[0])
+			t2 = c.resolveType(e.genericTypes[1])
+			if typesCompatibleP(t1, t2)
+			{
+				e.intVal = 1
+			}
+			else
+			{
+				e.intVal = 0
+			}
+			e.op = 0
+			e.type = ast.IntType(false)
+			ret e.type
+		}
+		else if e.op == -7
+		{
+			isConst = false
+			if e.left != nil
+			{
+				c.checkExpr(e.left)
+				_, ok = c.evalConstInt(e.left)
+				isConst = ok
+			}
+			if isConst
+			{
+				e.intVal = 1
+			}
+			else
+			{
+				e.intVal = 0
+			}
+			e.op = 0
+			e.left = nil
+			e.type = ast.IntType(false)
+			ret e.type
+		}
 		if e.isBoolLit
 		{
 			e.type = ast.BoolType()
@@ -142,6 +180,41 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 			c.checkExpr(elem)
 		}
 		e.type = ast.IntType(false)
+		ret e.type
+	}
+	if e.kind == ast.ExprChooseExpr
+	{
+		c.checkExpr(e.cond)
+		cv, _ = c.evalConstInt(e.cond)
+		if cv != 0
+		{
+			e.intVal = 1
+			e.type = c.checkExpr(e.left)
+		}
+		else
+		{
+			e.intVal = 0
+			e.type = c.checkExpr(e.right)
+		}
+		ret e.type
+	}
+	if e.kind == ast.ExprStmtExpr
+	{
+		if e.stmtBlock != nil
+		{
+			c.checkStmt(e.stmtBlock)
+			nStmts = len(e.stmtBlock.stmts)
+			if nStmts > 0
+			{
+				last = e.stmtBlock.stmts[nStmts - 1]
+				if last.kind == ast.StmtExpr and last.expr != nil and last.expr.type != nil
+				{
+					e.type = last.expr.type
+					ret e.type
+				}
+			}
+		}
+		e.type = ast.VoidType()
 		ret e.type
 	}
 	if e.kind == ast.ExprCompoundLit
@@ -409,7 +482,11 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		{
 			if isIntOnlyBinOp(e.op)
 			{
-				if !lt.isInt() or !rt.isInt()
+				if lt.isStruct() and rt.isStruct() and lt.tagName == "__ec_v128" and rt.tagName == "__ec_v128" and (e.op == ast.BinBitOr or e.op == ast.BinBitAnd or e.op == ast.BinBitXor)
+				{
+					// valid 128-bit SIMD vector bitwise compound assignment
+				}
+				else if !lt.isInt() or !rt.isInt()
 				{
 					c.diags.addError(e.span, "invalid operand types for compound assignment")
 				}
@@ -437,7 +514,11 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		{
 			c.diags.addError(e.cond.span, "ternary condition must have scalar type")
 		}
-		lt = c.checkExpr(e.left)
+		lt = ct
+		if e.left != nil
+		{
+			lt = c.checkExpr(e.left)
+		}
 		rt = c.checkExpr(e.right)
 		if lt.isArithmetic() and rt.isArithmetic()
 		{
@@ -450,6 +531,22 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		else
 		{
 			e.type = decayArray(lt)
+		}
+		if e.left != nil
+		{
+			cv, cok = c.evalConstInt(e.cond)
+			if cok
+			{
+				e.op = 1
+				if cv != 0
+				{
+					e.intVal = 1
+				}
+				else
+				{
+					e.intVal = 0
+				}
+			}
 		}
 		ret e.type
 	}
@@ -485,6 +582,15 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 				e.type = ast.LongType(false)
 				ret e.type
 			}
+			if bn == "__builtin_extract_return_addr" or bn == "__builtin_frob_return_addr" or bn == "__builtin_return_address" or bn == "__builtin_assume_aligned"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.type = ast.PtrType(ast.VoidType())
+				ret e.type
+			}
 			if bn == "__builtin_bswap16" or bn == "_OSSwapInt16"
 			{
 				for arg = e.args { c.checkExpr(arg) }
@@ -503,7 +609,25 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 				e.type = ast.LongType(true)
 				ret e.type
 			}
-			if bn == "__builtin_ctz" or bn == "__builtin_clz" or bn == "__builtin_ctzl" or bn == "__builtin_clzl" or bn == "__builtin_ctzll" or bn == "__builtin_clzll" or bn == "__builtin_popcount" or bn == "__builtin_popcountl" or bn == "__builtin_popcountll"
+			if bn == "__builtin_ctz" or bn == "__builtin_clz" or bn == "__builtin_ctzl" or bn == "__builtin_clzl" or bn == "__builtin_ctzll" or bn == "__builtin_clzll" or bn == "__builtin_popcount" or bn == "__builtin_popcountl" or bn == "__builtin_popcountll" or bn == "__builtin_parity" or bn == "__builtin_parityl" or bn == "__builtin_parityll" or bn == "__builtin_clrsb" or bn == "__builtin_clrsbl" or bn == "__builtin_clrsbll"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.type = ast.IntType(false)
+				ret e.type
+			}
+			if bn == "__builtin_add_overflow" or bn == "__builtin_sub_overflow" or bn == "__builtin_mul_overflow"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.type = ast.BoolType()
+				ret e.type
+			}
+			if bn == "__builtin_isless" or bn == "__builtin_islessequal" or bn == "__builtin_isgreater" or bn == "__builtin_isgreaterequal" or bn == "__builtin_islessgreater" or bn == "__builtin_isunordered"
 			{
 				for arg = e.args
 				{
@@ -622,7 +746,7 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 				e.type = ast.IntType(false)
 				ret e.type
 			}
-			if bn == "__clear_cache" or bn == "__builtin___clear_cache" or bn == "__atomic_thread_fence" or bn == "__atomic_signal_fence" or bn == "__sync_synchronize" or bn == "__atomic_store_n" or bn == "__atomic_load" or bn == "__atomic_store" or bn == "__atomic_exchange" or bn == "__sync_lock_release" or bn == "__builtin_unreachable" or bn == "__builtin_trap" or bn == "__builtin_prefetch" or bn == "__ec_arm_aese" or bn == "__ec_arm_aesmc" or bn == "__ec_arm_pmull" or bn == "__ec_arm_pmull2" or bn == "__ec_x86_aesenc" or bn == "__ec_x86_aesenclast" or bn == "__ec_x86_aesdec" or bn == "__ec_x86_aesdeclast" or bn == "__ec_x86_aeskeygenassist" or bn == "__ec_x86_aesimc" or bn == "__ec_x86_pclmulqdq" or bn == "__ec_x86_cpuid"
+			if bn == "__clear_cache" or bn == "__builtin___clear_cache" or bn == "__atomic_thread_fence" or bn == "__atomic_signal_fence" or bn == "__sync_synchronize" or bn == "__atomic_store_n" or bn == "__atomic_load" or bn == "__atomic_store" or bn == "__atomic_exchange" or bn == "__sync_lock_release" or bn == "__builtin_unreachable" or bn == "__builtin_trap" or bn == "__builtin_prefetch" or bn == "__ec_arm_aese" or bn == "__ec_arm_aesmc" or bn == "__ec_arm_aesd" or bn == "__ec_arm_aesimc" or bn == "__ec_arm_pmull" or bn == "__ec_arm_pmull2" or bn == "__ec_arm_mrs_cntfrq" or bn == "__ec_arm_atomic16_ldp" or bn == "__ec_arm_atomic16_stp" or bn == "__ec_arm_atomic16_ldxp_read" or bn == "__ec_arm_atomic16_ldxp_write" or bn == "__ec_arm_atomic16_cas" or bn == "__ec_x86_aesenc" or bn == "__ec_x86_aesenclast" or bn == "__ec_x86_aesdec" or bn == "__ec_x86_aesdeclast" or bn == "__ec_x86_aeskeygenassist" or bn == "__ec_x86_aesimc" or bn == "__ec_x86_pclmulqdq" or bn == "__ec_x86_cpuid"
 			{
 				for arg = e.args
 				{
@@ -752,7 +876,7 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 				e.type = lt
 				ret lt
 			}
-			if lt.isPtr() and rt.isPtr()
+			if (lt.isPtr() or lt.kind == ast.TypeFunc) and (rt.isPtr() or rt.kind == ast.TypeFunc)
 			{
 				e.type = ast.LongType(false)
 				ret e.type
@@ -760,6 +884,11 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		}
 		if isIntOnlyBinOp(e.op)
 		{
+			if lt.isStruct() and rt.isStruct() and lt.tagName == "__ec_v128" and rt.tagName == "__ec_v128" and (e.op == ast.BinBitOr or e.op == ast.BinBitAnd or e.op == ast.BinBitXor)
+			{
+				e.type = lt
+				ret e.type
+			}
 			if !lt.isInt() or !rt.isInt()
 			{
 				c.diags.addError(e.span, "integer operands required for binary operator")
@@ -809,4 +938,45 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 	}
 	e.type = ast.IntType(false)
 	ret e.type
+}
+
+fn typesCompatibleP(t1:ast.Type, t2:ast.Type) bool
+{
+	if t1 == nil or t2 == nil
+	{
+		ret t1 == t2
+	}
+	if t1.kind != t2.kind
+	{
+		ret false
+	}
+	if t1.isArray()
+	{
+		if t1.arrayLen > 0 and t2.arrayLen > 0 and t1.arrayLen != t2.arrayLen
+		{
+			ret false
+		}
+		ret typesCompatibleP(t1.elem, t2.elem)
+	}
+	if t1.isPtr()
+	{
+		if t1.elem != nil and t2.elem != nil and t1.elem.isConst != t2.elem.isConst
+		{
+			ret false
+		}
+		ret typesCompatibleP(t1.elem, t2.elem)
+	}
+	if t1.isStruct()
+	{
+		if t1.isUnion != t2.isUnion
+		{
+			ret false
+		}
+		if len(t1.tagName) > 0 and len(t2.tagName) > 0
+		{
+			ret t1.tagName == t2.tagName
+		}
+		ret t1 == t2
+	}
+	ret t1.size == t2.size and t1.isUnsigned == t2.isUnsigned
 }

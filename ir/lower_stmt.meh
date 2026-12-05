@@ -10,7 +10,10 @@ fn collectSwitchCasesImpl(l:lowerer, s:ast.Stmt, ctx:switchCtx)
 	if s.kind == ast.StmtCase
 	{
 		lbl = l.fnCur.newLabel()
-		append(ctx.cases, new switchCase(s.caseVal, lbl))
+		sc = new switchCase(s.caseVal, lbl)
+		sc.hasRange = s.hasCaseRange
+		sc.hiVal = s.caseHiVal
+		append(ctx.cases, sc)
 		l.collectSwitchCases(s.body, ctx)
 		ret
 	}
@@ -686,10 +689,16 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 	}
 	if s.kind == ast.StmtBlock
 	{
+		l.pushCleanupScope()
 		for child = s.stmts
 		{
 			l.lowerStmt(child)
+			if child != nil and child.kind == ast.StmtVarDecl
+			{
+				l.registerVarCleanups(child)
+			}
 		}
+		l.popCleanupScope()
 		ret
 	}
 	if s.kind == ast.StmtLabel
@@ -849,51 +858,59 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		inst.isFloat = l.fnCur.retIsFloat
 		if s.expr != nil
 		{
-			v = l.lowerExpr(s.expr)
-			if l.fnRetType != nil and l.fnRetType.isStruct() and l.fnRetType.size > 0 and l.fnRetType.size <= 8
+			if l.fnRetType != nil and l.fnRetType.isVoid()
 			{
-				ld = new Inst(OpLoadMem)
-				ld.dst = l.fnCur.newVreg()
-				ld.src1 = v
-				ld.size = l.fnRetType.size
-				ld.isUnsigned = true
-				l.fnCur.emit(ld)
-				v = ld.dst
-			}
-			else if l.fnRetType != nil and (l.fnRetType.isStruct() or l.fnRetType.isInt128()) and l.fnRetType.size > 8 and l.fnRetType.size <= 16
-			{
-				if l.fnRetType.isInt128() and (s.expr.type == nil or !s.expr.type.isInt128())
-				{
-					v = l.emitConvert(v, s.expr.type, l.fnRetType)
-				}
-				ld1 = new Inst(OpLoadMem)
-				ld1.dst = l.fnCur.newVreg()
-				ld1.src1 = v
-				ld1.size = 8
-				ld1.isUnsigned = true
-				l.fnCur.emit(ld1)
-				addr2 = addConstOffset(l, v, 8)
-				rem = l.fnRetType.size - 8
-				if rem != 1 and rem != 2 and rem != 4 and rem != 8
-				{
-					rem = 8
-				}
-				ld2 = new Inst(OpLoadMem)
-				ld2.dst = l.fnCur.newVreg()
-				ld2.src1 = addr2
-				ld2.size = rem
-				ld2.isUnsigned = true
-				l.fnCur.emit(ld2)
-				v = ld1.dst
-				inst.src2 = ld2.dst
+				l.lowerExpr(s.expr)
 			}
 			else
 			{
-				v = l.emitConvert(v, s.expr.type, l.fnRetType)
+				v = l.lowerExpr(s.expr)
+				if l.fnRetType != nil and l.fnRetType.isStruct() and l.fnRetType.size > 0 and l.fnRetType.size <= 8
+				{
+					ld = new Inst(OpLoadMem)
+					ld.dst = l.fnCur.newVreg()
+					ld.src1 = v
+					ld.size = l.fnRetType.size
+					ld.isUnsigned = true
+					l.fnCur.emit(ld)
+					v = ld.dst
+				}
+				else if l.fnRetType != nil and (l.fnRetType.isStruct() or l.fnRetType.isInt128()) and l.fnRetType.size > 8 and l.fnRetType.size <= 16
+				{
+					if l.fnRetType.isInt128() and (s.expr.type == nil or !s.expr.type.isInt128())
+					{
+						v = l.emitConvert(v, s.expr.type, l.fnRetType)
+					}
+					ld1 = new Inst(OpLoadMem)
+					ld1.dst = l.fnCur.newVreg()
+					ld1.src1 = v
+					ld1.size = 8
+					ld1.isUnsigned = true
+					l.fnCur.emit(ld1)
+					addr2 = addConstOffset(l, v, 8)
+					rem = l.fnRetType.size - 8
+					if rem != 1 and rem != 2 and rem != 4 and rem != 8
+					{
+						rem = 8
+					}
+					ld2 = new Inst(OpLoadMem)
+					ld2.dst = l.fnCur.newVreg()
+					ld2.src1 = addr2
+					ld2.size = rem
+					ld2.isUnsigned = true
+					l.fnCur.emit(ld2)
+					v = ld1.dst
+					inst.src2 = ld2.dst
+				}
+				else
+				{
+					v = l.emitConvert(v, s.expr.type, l.fnRetType)
+				}
+				inst.src1 = v
+				inst.size = l.fnCur.retSize
 			}
-			inst.src1 = v
-			inst.size = l.fnCur.retSize
 		}
+		l.emitCleanupsDownTo(0)
 		l.fnCur.emit(inst)
 		ret
 	}
@@ -942,7 +959,9 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		condLbl = l.fnCur.newLabel()
 		bodyLbl = l.fnCur.newLabel()
 		endLbl = l.fnCur.newLabel()
-		append(l.loops, new loopLabels(endLbl, condLbl))
+		ll = new loopLabels(endLbl, condLbl)
+		ll.cleanupDepth = len(l.cleanupScopes)
+		append(l.loops, ll)
 		l.emitBr(condLbl)
 		l.emitLabel(condLbl)
 		condV = l.emitCondAsInt(s.cond)
@@ -959,7 +978,9 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		bodyLbl = l.fnCur.newLabel()
 		condLbl = l.fnCur.newLabel()
 		endLbl = l.fnCur.newLabel()
-		append(l.loops, new loopLabels(endLbl, condLbl))
+		ll = new loopLabels(endLbl, condLbl)
+		ll.cleanupDepth = len(l.cleanupScopes)
+		append(l.loops, ll)
 		l.emitBr(bodyLbl)
 		l.emitLabel(bodyLbl)
 		l.lowerStmt(s.body)
@@ -973,15 +994,19 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 	}
 	if s.kind == ast.StmtFor
 	{
+		l.pushCleanupScope()
 		if s.initStmt != nil
 		{
 			l.lowerStmt(s.initStmt)
+			l.registerVarCleanups(s.initStmt)
 		}
 		condLbl = l.fnCur.newLabel()
 		bodyLbl = l.fnCur.newLabel()
 		postLbl = l.fnCur.newLabel()
 		endLbl = l.fnCur.newLabel()
-		append(l.loops, new loopLabels(endLbl, postLbl))
+		ll = new loopLabels(endLbl, postLbl)
+		ll.cleanupDepth = len(l.cleanupScopes)
+		append(l.loops, ll)
 		l.emitBr(condLbl)
 		l.emitLabel(condLbl)
 		if s.cond != nil
@@ -1004,6 +1029,7 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		l.emitBr(condLbl)
 		l.emitLabel(endLbl)
 		l.loops = l.loops[:len(l.loops) - 1]
+		l.popCleanupScope()
 		ret
 	}
 	if s.kind == ast.StmtSwitch
@@ -1017,8 +1043,28 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		{
 			swSize = 4
 		}
+		swUns = s.expr.type != nil and s.expr.type.isUnsigned
 		for c = ctx.cases
 		{
+			nextLbl = l.fnCur.newLabel()
+			if c.hasRange
+			{
+				loV = l.emitConst(uint64(c.val), swSize)
+				hiV = l.emitConst(uint64(c.hiVal), swSize)
+				geOp = OpCmpSGe
+				leOp = OpCmpSLe
+				if swUns
+				{
+					geOp = OpCmpUGe
+					leOp = OpCmpULe
+				}
+				ge = emitBinOp(l, geOp, swVal, loV, swSize, swUns)
+				le = emitBinOp(l, leOp, swVal, hiV, swSize, swUns)
+				inRange = emitBinOp(l, OpAnd, ge, le, 4, true)
+				l.emitCondBr(inRange, c.labelId, nextLbl)
+				l.emitLabel(nextLbl)
+				continue
+			}
 			cv = l.emitConst(uint64(c.val), swSize)
 			eq = l.fnCur.newVreg()
 			ci = new Inst(OpCmpEq)
@@ -1027,7 +1073,6 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 			ci.src2 = cv
 			ci.size = swSize
 			l.fnCur.emit(ci)
-			nextLbl = l.fnCur.newLabel()
 			l.emitCondBr(eq, c.labelId, nextLbl)
 			l.emitLabel(nextLbl)
 		}
@@ -1045,7 +1090,9 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		{
 			contLbl = l.loops[len(l.loops) - 1].continueLabel
 		}
-		append(l.loops, new loopLabels(endLbl, contLbl))
+		ll = new loopLabels(endLbl, contLbl)
+		ll.cleanupDepth = len(l.cleanupScopes)
+		append(l.loops, ll)
 		append(l.switches, ctx)
 		l.lowerStmt(s.body)
 		l.emitLabel(endLbl)
@@ -1090,7 +1137,9 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 	{
 		if len(l.loops) > 0
 		{
-			l.emitBr(l.loops[len(l.loops) - 1].breakLabel)
+			lp = l.loops[len(l.loops) - 1]
+			l.emitCleanupsDownTo(lp.cleanupDepth)
+			l.emitBr(lp.breakLabel)
 		}
 		ret
 	}
@@ -1098,7 +1147,9 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 	{
 		if len(l.loops) > 0 and l.loops[len(l.loops) - 1].continueLabel >= 0
 		{
-			l.emitBr(l.loops[len(l.loops) - 1].continueLabel)
+			lp = l.loops[len(l.loops) - 1]
+			l.emitCleanupsDownTo(lp.cleanupDepth)
+			l.emitBr(lp.continueLabel)
 		}
 		ret
 	}
