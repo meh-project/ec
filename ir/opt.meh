@@ -59,6 +59,10 @@ fn optimizeFunction(f:Function, optLevel:int64)
 		propagateAsmImmediates(f)
 		eliminateDeadCode(f)
 	}
+	if optLevel >= 2
+	{
+		promoteLocalsToVregs(f)
+	}
 	compactLocals(f)
 	compactVregs(f)
 }
@@ -1088,4 +1092,285 @@ fn compactLocals(f:Function)
 		}
 	}
 	f.locals = newLocs
+}
+
+fn replaceVregInInst(inst:Inst, oldV:int64, newV:int64)
+{
+	if inst.src1 == oldV
+	{
+		inst.src1 = newV
+	}
+	if inst.src2 == oldV
+	{
+		inst.src2 = newV
+	}
+	if inst.sretVreg == oldV
+	{
+		inst.sretVreg = newV
+	}
+	for ai = 0; ai < len(inst.args); ai += 1
+	{
+		if inst.args[ai] == oldV
+		{
+			inst.args[ai] = newV
+		}
+	}
+}
+
+fn countVregInInst(inst:Inst, target:int64) int64
+{
+	c:int64 = 0
+	if inst.src1 == target
+	{
+		c += 1
+	}
+	if inst.src2 == target
+	{
+		c += 1
+	}
+	if inst.sretVreg == target
+	{
+		c += 1
+	}
+	for a = inst.args
+	{
+		if a == target
+		{
+			c += 1
+		}
+	}
+	ret c
+}
+
+// promoteLocalsToVregs promotes up to 6 hot non-address-taken scalar integer
+// locals into dedicated virtual registers so cross-block register allocation
+// keeps them in callee-saved hardware registers instead of stack slots.
+fn promoteLocalsToVregs(f:Function)
+{
+	n = len(f.insts)
+	nLoc = len(f.locals)
+	if n == 0 or nLoc == 0
+	{
+		ret
+	}
+	// Skip functions calling setjmp-family helpers so longjmp cannot clobber
+	// register-resident locals.
+	for inst = f.insts
+	{
+		if inst.op == OpCall
+		{
+			c = inst.callee
+			if c == "setjmp" or c == "_setjmp" or c == "sigsetjmp" or c == "__sigsetjmp" or c == "lj_vm_cpcall"
+			{
+				ret
+			}
+		}
+	}
+
+	eligible = new([]bool)
+	accesses = new([]int64)
+	for li = 0; li < nLoc; li += 1
+	{
+		loc = f.locals[li]
+		ok = !loc.isFloat and loc.size > 0 and loc.size <= 8
+		append(eligible, ok)
+		append(accesses, 0)
+	}
+
+	for inst = f.insts
+	{
+		op = inst.op
+		li = inst.localIndex
+		if li < 0 or li >= nLoc
+		{
+			continue
+		}
+		if op == OpAddrLocal
+		{
+			eligible[li] = false
+		}
+		else if op == OpLoadLocal
+		{
+			loc = f.locals[li]
+			if inst.isFloat or inst.size != loc.size or inst.isUnsigned != loc.isUnsigned
+			{
+				eligible[li] = false
+			}
+			else
+			{
+				accesses[li] += 1
+			}
+		}
+		else if op == OpStoreLocal
+		{
+			loc = f.locals[li]
+			if inst.isFloat or inst.size != loc.size
+			{
+				eligible[li] = false
+			}
+			else
+			{
+				accesses[li] += 1
+			}
+		}
+	}
+
+	// Pick up to 6 hottest eligible locals with >= 2 accesses.
+	localToVreg = new([]int64)
+	for li = 0; li < nLoc; li += 1
+	{
+		append(localToVreg, -1)
+	}
+	promotedCount:int64 = 0
+	for k = 0; k < 6; k += 1
+	{
+		bestIdx:int64 = -1
+		bestAcc:int64 = 1
+		for li = 0; li < nLoc; li += 1
+		{
+			if eligible[li] and localToVreg[li] < 0 and accesses[li] > bestAcc
+			{
+				bestAcc = accesses[li]
+				bestIdx = li
+			}
+		}
+		if bestIdx < 0
+		{
+			break
+		}
+		localToVreg[bestIdx] = f.vregCount
+		f.vregCount += 1
+		promotedCount += 1
+	}
+	if promotedCount == 0
+	{
+		ret
+	}
+
+	// Count total defs and uses per vreg for safe copy-coalescing.
+	vc = f.vregCount
+	totalDefs = new([]int64)
+	totalUses = new([]int64)
+	for v = 0; v < vc; v += 1
+	{
+		append(totalDefs, 0)
+		append(totalUses, 0)
+	}
+	for inst = f.insts
+	{
+		if inst.dst >= 0 and inst.dst < vc { totalDefs[inst.dst] += 1 }
+		if inst.dst2 >= 0 and inst.dst2 < vc { totalDefs[inst.dst2] += 1 }
+		if inst.src1 >= 0 and inst.src1 < vc { totalUses[inst.src1] += 1 }
+		if inst.src2 >= 0 and inst.src2 < vc { totalUses[inst.src2] += 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { totalUses[inst.sretVreg] += 1 }
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { totalUses[a] += 1 }
+		}
+	}
+
+	out = new([]Inst)
+	// Load promoted parameters once on function entry.
+	for li = 0; li < f.paramCount and li < nLoc; li += 1
+	{
+		if localToVreg[li] >= 0
+		{
+			loc = f.locals[li]
+			ld = new Inst(OpLoadLocal)
+			ld.dst = localToVreg[li]
+			ld.localIndex = li
+			ld.size = loc.size
+			ld.isUnsigned = loc.isUnsigned
+			append(out, ld)
+		}
+	}
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < nLoc and localToVreg[inst.localIndex] >= 0
+		{
+			li = inst.localIndex
+			vL = localToVreg[li]
+			dst = inst.dst
+			// Coalesce if dst is single-def and all its uses lie in this basic block
+			// before any store to li (and not in OpInlineAsm).
+			if dst >= 0 and dst < vc and totalDefs[dst] == 1 and totalUses[dst] > 0
+			{
+				winUses:int64 = 0
+				hasAsmUse = false
+				endJ = n
+				for j = i + 1; j < n; j += 1
+				{
+					ji = f.insts[j]
+					jop = ji.op
+					if jop == OpInlineAsm and countVregInInst(ji, dst) > 0
+					{
+						hasAsmUse = true
+						break
+					}
+					winUses += countVregInInst(ji, dst)
+					if winUses == totalUses[dst]
+					{
+						endJ = j + 1
+						break
+					}
+					if (jop == OpStoreLocal and ji.localIndex == li) or jop == OpLabel or jop == OpBr or jop == OpCondBr or jop == OpRet or jop == OpIndirectBr
+					{
+						break
+					}
+				}
+				if !hasAsmUse and winUses == totalUses[dst]
+				{
+					for j = i + 1; j < endJ; j += 1
+					{
+						replaceVregInInst(f.insts[j], dst, vL)
+					}
+					continue
+				}
+			}
+			cp = new Inst(OpSignExt)
+			cp.dst = dst
+			cp.src1 = vL
+			cp.fromSize = 8
+			cp.size = 8
+			cp.line = inst.line
+			append(out, cp)
+			continue
+		}
+		if op == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < nLoc and localToVreg[inst.localIndex] >= 0
+		{
+			li = inst.localIndex
+			vL = localToVreg[li]
+			loc = f.locals[li]
+			src = inst.src1
+			// Coalesce if previous instruction directly produced single-use src for an 8-byte local.
+			if loc.size == 8 and src >= 0 and src < vc and totalDefs[src] == 1 and totalUses[src] == 1 and len(out) > 0
+			{
+				prev = out[len(out) - 1]
+				pop = prev.op
+				if prev.dst == src and prev.dst2 < 0 and pop != OpCall and pop != OpCallIndirect and pop != OpInlineAsm and pop != OpAtomicLoad and pop != OpAtomicRMW and pop != OpAtomicCAS and pop != OpLoadLocal
+				{
+					prev.dst = vL
+					continue
+				}
+			}
+			cp = new Inst(OpSignExt)
+			if loc.size < 8 and loc.isUnsigned
+			{
+				cp.op = OpZeroExt
+			}
+			cp.dst = vL
+			cp.src1 = src
+			cp.fromSize = loc.size
+			cp.size = 8
+			cp.isUnsigned = loc.isUnsigned
+			cp.line = inst.line
+			append(out, cp)
+			continue
+		}
+		append(out, inst)
+	}
+	f.insts = out
 }

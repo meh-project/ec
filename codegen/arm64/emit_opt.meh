@@ -258,13 +258,116 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function)
 			}
 		}
 
-		// Single-use immediate constant folding into next Add/Sub/Shift/Cmp (+CondBr).
+		// Fold local struct field access: OpAddrLocal + OpConst + OpAdd + OpLoadMem/OpStoreMem
+		// directly into a single [sp, #(localOffset + imm)] instruction.
+		if op == ir.OpAddrLocal and !em.hasAlloca and inst.dst >= 0 and inst.dst < f.vregCount and vregUses[inst.dst] == 1 and i + 3 < n
+		{
+			cInst = f.insts[i + 1]
+			aInst = f.insts[i + 2]
+			mInst = f.insts[i + 3]
+			if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst < f.vregCount and vregUses[cInst.dst] == 1 and aInst.op == ir.OpAdd and aInst.src1 == inst.dst and aInst.src2 == cInst.dst and aInst.dst >= 0 and aInst.dst < f.vregCount and vregUses[aInst.dst] == 1
+			{
+				if cInst.imm <= 32760
+				{
+					spOff = em.localOffsets[inst.localIndex] + int64(cInst.imm)
+					if mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst
+					{
+						if mInst.isFloat
+						{
+							em.emitLoadSlot(0, spOff, mInst.size, false, true)
+							em.emitStoreFloatSlot(0, em.vregOffsets[mInst.dst], mInst.size * 8)
+						}
+						else
+						{
+							rd = em.dstVregReg(mInst.dst, 9)
+							em.emitLoadSlot(rd, spOff, mInst.size, mInst.isUnsigned, false)
+							em.commitVreg(rd, mInst.dst)
+						}
+						i += 4
+						continue
+					}
+					if mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst
+					{
+						if mInst.isFloat
+						{
+							em.emitLoadFloatSlot(0, em.vregOffsets[mInst.src2], mInst.size * 8)
+							em.emitStoreSlot(0, spOff, mInst.size, true)
+						}
+						else
+						{
+							rv = em.loadVregReg(mInst.src2, 9)
+							em.emitStoreSlot(rv, spOff, mInst.size, false)
+						}
+						i += 4
+						continue
+					}
+				}
+			}
+		}
+
+		// Single-use immediate constant folding into next Add/Sub/Shift/Cmp (+CondBr)
+		// and [base, #offset] memory loads/stores.
 		if op == ir.OpConst and inst.dst >= 0 and inst.dst < f.vregCount and vregUses[inst.dst] == 1 and i + 1 < n
 		{
 			next = f.insts[i + 1]
 			nop = next.op
 			if next.src2 == inst.dst and next.src1 != inst.dst
 			{
+				// Fold OpConst(off) + OpAdd(base, off) + OpLoadMem/OpStoreMem -> LDR/STR [base, #off]
+				if nop == ir.OpAdd and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and vregUses[next.dst] == 1 and i + 2 < n
+				{
+					mInst = f.insts[i + 2]
+					if (mInst.op == ir.OpLoadMem and mInst.src1 == next.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == next.dst and mInst.src2 != next.dst)
+					{
+						step:int64 = 8
+						if mInst.size == 1 or mInst.size == 2 or mInst.size == 4
+						{
+							step = mInst.size
+						}
+						if inst.imm <= uint64(4095 * step) and (int64(inst.imm) % step) == 0
+						{
+							off = int64(inst.imm)
+							ra = em.loadVregReg(next.src1, 10)
+							if mInst.op == ir.OpLoadMem
+							{
+								if mInst.isFloat
+								{
+									em.emitLoadMemOff(0, ra, off, mInst.size, false, true)
+									em.emitStoreFloatSlot(0, em.vregOffsets[mInst.dst], mInst.size * 8)
+									i += 3
+									continue
+								}
+								// Also fold trailing redundant OpZeroExt after unsigned narrow load.
+								if mInst.isUnsigned and mInst.size < 8 and mInst.dst >= 0 and mInst.dst < f.vregCount and vregUses[mInst.dst] == 1 and i + 3 < n and f.insts[i + 3].op == ir.OpZeroExt and f.insts[i + 3].src1 == mInst.dst and f.insts[i + 3].fromSize >= mInst.size
+								{
+									zInst = f.insts[i + 3]
+									rd = em.dstVregReg(zInst.dst, 9)
+									em.emitLoadMemOff(rd, ra, off, mInst.size, true, false)
+									em.commitVreg(rd, zInst.dst)
+									i += 4
+									continue
+								}
+								rd = em.dstVregReg(mInst.dst, 9)
+								em.emitLoadMemOff(rd, ra, off, mInst.size, mInst.isUnsigned, false)
+								em.commitVreg(rd, mInst.dst)
+								i += 3
+								continue
+							}
+							if mInst.isFloat
+							{
+								em.emitLoadFloatSlot(0, em.vregOffsets[mInst.src2], mInst.size * 8)
+								em.emitStoreMemOff(0, ra, off, mInst.size, true)
+							}
+							else
+							{
+								rv = em.loadVregReg(mInst.src2, 9)
+								em.emitStoreMemOff(rv, ra, off, mInst.size, false)
+							}
+							i += 3
+							continue
+						}
+					}
+				}
 				if (nop == ir.OpAdd or nop == ir.OpSub) and inst.imm <= 4095
 				{
 					w = widthBits(next.size)
