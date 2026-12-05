@@ -259,6 +259,36 @@ func TestDifferentialAgainstSilicon(t *testing.T) {
 			asmBody:    "cmn x1, #5",
 			checkFlags: true,
 		},
+		{
+			name:    "movn64_lsl16",
+			insts:   []string{"movn x0, #5, lsl #16"},
+			asmBody: "movn x0, #5, lsl #16",
+		},
+		{
+			name:    "movz_movk64",
+			insts:   []string{"movz x0, #0x1234, lsl #16", "movk x0, #0x5678, lsl #48"},
+			asmBody: `movz x0, #0x1234, lsl #16\n\tmovk x0, #0x5678, lsl #48`,
+		},
+		{
+			name:    "orr_xzr_bitmask",
+			insts:   []string{"orr x0, xzr, #0x80000000"},
+			asmBody: "orr x0, xzr, #0x80000000",
+		},
+		{
+			name:    "neg32",
+			insts:   []string{"neg w0, w1"},
+			asmBody: "neg w0, w1",
+		},
+		{
+			name:    "sbfx_32_8_14",
+			insts:   []string{"sbfx w0, w1, #8, #14"},
+			asmBody: "sbfx w0, w1, #8, #14",
+		},
+		{
+			name:    "ubfx_32_30_1",
+			insts:   []string{"ubfx w0, w1, #30, #1"},
+			asmBody: "ubfx w0, w1, #30, #1",
+		},
 	}
 
 	// Build a single C harness that runs 64 boundary + PRNG vectors per opcode on real silicon.

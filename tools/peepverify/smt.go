@@ -441,6 +441,47 @@ func (s *State) step(line string) error {
 		}
 		s.writeReg(args[0], w, src)
 
+	case "movz", "movn":
+		w := regWidth(args[0])
+		imm, err := parseImm(args[1])
+		if err != nil {
+			return err
+		}
+		var shift uint64
+		if len(args) >= 4 && strings.EqualFold(args[2], "lsl") {
+			shift, err = parseImm(args[3])
+			if err != nil {
+				return err
+			}
+		}
+		val := (imm & 0xffff) << shift
+		if op == "movn" {
+			val = ^val
+		}
+		s.writeReg(args[0], w, bvLit(val, w))
+
+	case "movk":
+		w := regWidth(args[0])
+		cur, err := s.readOp(args[0], w)
+		if err != nil {
+			return err
+		}
+		imm, err := parseImm(args[1])
+		if err != nil {
+			return err
+		}
+		var shift uint64
+		if len(args) >= 4 && strings.EqualFold(args[2], "lsl") {
+			shift, err = parseImm(args[3])
+			if err != nil {
+				return err
+			}
+		}
+		mask := ^(uint64(0xffff) << shift)
+		ins := (imm & 0xffff) << shift
+		expr := fmt.Sprintf("(bvor (bvand %s %s) %s)", cur, bvLit(mask, w), bvLit(ins, w))
+		s.writeReg(args[0], w, s.b.defBV(s.prefix+"_movk", w, expr))
+
 	case "mvn":
 		w := regWidth(args[0])
 		src, err := s.applyModifier(args[1], w, args[2:])
