@@ -1,0 +1,700 @@
+@mod arm64cg
+@inc ir
+@inc strings
+
+// Graph-colouring hardware register allocator for ARM64 callee-saved GPRs
+// (x19..x28) across basic blocks using iterative backward liveness analysis
+// and Chaitin-Briggs simplify/select colouring.
+
+class regAllocResult
+{
+	vregReg:[]int64       // physical register (19..28) or -1 if spilled
+	usedRegs:[]int64      // distinct callee-saved registers actually assigned
+	spilledCount:int64    // number of vregs that remain on the stack
+
+	fn init(vregCount:int64)
+	{
+		self.vregReg = new([]int64)
+		for i = 0; i < vregCount; i += 1
+		{
+			append(self.vregReg, -1)
+		}
+		self.usedRegs = new([]int64)
+		self.spilledCount = vregCount
+	}
+}
+
+fn isSetjmpCallee(name:string) bool
+{
+	if name == "setjmp" or name == "_setjmp" or name == "sigsetjmp" or name == "__sigsetjmp" or name == "lj_vm_cpcall"
+	{
+		ret true
+	}
+	ret strings.Contains(name, "setjmp")
+}
+
+fn regallocCollectUses(inst:ir.Inst, out:[]int64)
+{
+	if inst.src1 >= 0
+	{
+		append(out, inst.src1)
+	}
+	if inst.src2 >= 0
+	{
+		append(out, inst.src2)
+	}
+	if inst.sretVreg >= 0
+	{
+		append(out, inst.sretVreg)
+	}
+	if inst.op == ir.OpInlineAsm
+	{
+		for ai = 0; ai < len(inst.asmArgs); ai += 1
+		{
+			aa = inst.asmArgs[ai]
+			if (!aa.isOutput or aa.isReadWrite or aa.isMem) and ai < len(inst.args) and inst.args[ai] >= 0
+			{
+				append(out, inst.args[ai])
+			}
+		}
+		ret
+	}
+	for a = inst.args
+	{
+		if a >= 0
+		{
+			append(out, a)
+		}
+	}
+}
+
+fn regallocCollectDefs(inst:ir.Inst, out:[]int64)
+{
+	if inst.dst >= 0
+	{
+		append(out, inst.dst)
+	}
+	if inst.dst2 >= 0
+	{
+		append(out, inst.dst2)
+	}
+	if inst.op == ir.OpInlineAsm
+	{
+		for ai = 0; ai < len(inst.asmArgs); ai += 1
+		{
+			aa = inst.asmArgs[ai]
+			if aa.isOutput and !aa.isMem and ai < len(inst.args) and inst.args[ai] >= 0
+			{
+				append(out, inst.args[ai])
+			}
+		}
+	}
+}
+
+fn markFloatVregs(f:ir.Function, isFloat:[]bool)
+{
+	for inst = f.insts
+	{
+		op = inst.op
+		if op == ir.OpFConst or op == ir.OpFAdd or op == ir.OpFSub or op == ir.OpFMul or op == ir.OpFDiv or op == ir.OpFNeg or op == ir.OpIntToFloat or op == ir.OpFloatToFloat
+		{
+			if inst.dst >= 0 and inst.dst < len(isFloat)
+			{
+				isFloat[inst.dst] = true
+			}
+		}
+		if op == ir.OpFAdd or op == ir.OpFSub or op == ir.OpFMul or op == ir.OpFDiv or op == ir.OpFNeg or op == ir.OpFloatToInt or op == ir.OpFloatToFloat or op == ir.OpFCmpEq or op == ir.OpFCmpNe or op == ir.OpFCmpLt or op == ir.OpFCmpLe or op == ir.OpFCmpGt or op == ir.OpFCmpGe
+		{
+			if inst.src1 >= 0 and inst.src1 < len(isFloat)
+			{
+				isFloat[inst.src1] = true
+			}
+			if inst.src2 >= 0 and inst.src2 < len(isFloat)
+			{
+				isFloat[inst.src2] = true
+			}
+		}
+		if inst.isFloat
+		{
+			if (op == ir.OpLoadLocal or op == ir.OpLoadMem or op == ir.OpCall or op == ir.OpCallIndirect) and inst.dst >= 0 and inst.dst < len(isFloat)
+			{
+				isFloat[inst.dst] = true
+			}
+			if (op == ir.OpStoreLocal or op == ir.OpRet) and inst.src1 >= 0 and inst.src1 < len(isFloat)
+			{
+				isFloat[inst.src1] = true
+			}
+			if op == ir.OpStoreMem and inst.src2 >= 0 and inst.src2 < len(isFloat)
+			{
+				isFloat[inst.src2] = true
+			}
+		}
+		if op == ir.OpCall or op == ir.OpCallIndirect
+		{
+			for ai = 0; ai < len(inst.args); ai += 1
+			{
+				if ai < len(inst.argIsFloat) and inst.argIsFloat[ai]
+				{
+					av = inst.args[ai]
+					if av >= 0 and av < len(isFloat)
+					{
+						isFloat[av] = true
+					}
+				}
+			}
+		}
+		if op == ir.OpInlineAsm
+		{
+			for av = inst.args
+			{
+				if av >= 0 and av < len(isFloat)
+				{
+					// Keep inline-asm vregs on stack slots so emit_asm has
+					// predictable register pressure and constraint handling.
+					isFloat[av] = true
+				}
+			}
+		}
+	}
+}
+
+fn checkAsmClobberedCalleeRegs(f:ir.Function, blocked:[]bool)
+{
+	for inst = f.insts
+	{
+		if inst.op != ir.OpInlineAsm
+		{
+			continue
+		}
+		for cl = inst.asmClobbers
+		{
+			for r = 19; r <= 28; r += 1
+			{
+				rs = r.str()
+				if cl == "x" + rs or cl == "w" + rs or cl == "r" + rs
+				{
+					blocked[r - 19] = true
+				}
+			}
+		}
+		if len(inst.asmTemplate) > 0
+		{
+			for r = 19; r <= 28; r += 1
+			{
+				rs = r.str()
+				if strings.Contains(inst.asmTemplate, "x" + rs) or strings.Contains(inst.asmTemplate, "w" + rs)
+				{
+					blocked[r - 19] = true
+				}
+			}
+		}
+	}
+}
+
+fn allocateARM64Regs(f:ir.Function) regAllocResult
+{
+	n = f.vregCount
+	res = new regAllocResult(n)
+	if n <= 0 or len(f.insts) == 0
+	{
+		ret res
+	}
+	// Cap graph size to keep compile time fast on giant generated functions.
+	if n > 256
+	{
+		ret res
+	}
+
+	// Functions calling setjmp/sigsetjmp must not keep live values in callee-saved
+	// registers across a potential longjmp.
+	for inst = f.insts
+	{
+		if inst.op == ir.OpCall and isSetjmpCallee(inst.callee)
+		{
+			ret res
+		}
+	}
+
+	blocked = new([]bool)
+	for i = 0; i < 10; i += 1
+	{
+		append(blocked, false)
+	}
+	checkAsmClobberedCalleeRegs(f, blocked)
+
+	availRegs = new([]int64)
+	for i = 0; i < 10; i += 1
+	{
+		if !blocked[i]
+		{
+			append(availRegs, 19 + i)
+		}
+	}
+	k = len(availRegs)
+	if k == 0
+	{
+		ret res
+	}
+
+	// Exclude float vregs and inline-asm vregs from GPR allocation.
+	excluded = new([]bool)
+	for i = 0; i < n; i += 1
+	{
+		append(excluded, false)
+	}
+	markFloatVregs(f, excluded)
+
+	// 1. Partition instructions into basic blocks.
+	numInsts = len(f.insts)
+	isLeader = new([]bool)
+	for i = 0; i < numInsts; i += 1
+	{
+		append(isLeader, false)
+	}
+	isLeader[0] = true
+	labelToInst = new(map[int64]int64)
+	addrLabels = new([]int64)
+	for i = 0; i < numInsts; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == ir.OpLabel
+		{
+			isLeader[i] = true
+			labelToInst[inst.labelId] = i
+		}
+		else if inst.op == ir.OpAddrLabel
+		{
+			append(addrLabels, inst.labelId)
+		}
+		if inst.op == ir.OpBr or inst.op == ir.OpCondBr or inst.op == ir.OpRet or inst.op == ir.OpIndirectBr or (inst.op == ir.OpInlineAsm and len(inst.asmLabels) > 0)
+		{
+			if i + 1 < numInsts
+			{
+				isLeader[i + 1] = true
+			}
+		}
+	}
+
+	bbStart = new([]int64)
+	bbEnd = new([]int64)
+	instToBB = new([]int64)
+	curBB:int64 = -1
+	for i = 0; i < numInsts; i += 1
+	{
+		if isLeader[i]
+		{
+			if curBB >= 0
+			{
+				append(bbEnd, i)
+			}
+			curBB += 1
+			append(bbStart, i)
+		}
+		append(instToBB, curBB)
+	}
+	if curBB >= 0
+	{
+		append(bbEnd, numInsts)
+	}
+	numBB = len(bbStart)
+
+	// Build successor lists per basic block.
+	succs = new([][]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		s = new([]int64)
+		last = f.insts[bbEnd[b] - 1]
+		if last.op == ir.OpBr
+		{
+			ti, ok = labelToInst[last.labelId]
+			if ok
+			{
+				append(s, instToBB[ti])
+			}
+		}
+		else if last.op == ir.OpCondBr
+		{
+			ti, ok1 = labelToInst[last.labelId]
+			if ok1
+			{
+				append(s, instToBB[ti])
+			}
+			fi, ok2 = labelToInst[last.falseLabel]
+			if ok2
+			{
+				append(s, instToBB[fi])
+			}
+		}
+		else if last.op == ir.OpIndirectBr
+		{
+			for al = addrLabels
+			{
+				ti, ok = labelToInst[al]
+				if ok
+				{
+					append(s, instToBB[ti])
+				}
+			}
+		}
+		else if last.op == ir.OpInlineAsm and len(last.asmLabels) > 0
+		{
+			if b + 1 < numBB
+			{
+				append(s, b + 1)
+			}
+			for al = last.asmLabels
+			{
+				ti, ok = labelToInst[al]
+				if ok
+				{
+					append(s, instToBB[ti])
+				}
+			}
+		}
+		else if last.op != ir.OpRet
+		{
+			if b + 1 < numBB
+			{
+				append(s, b + 1)
+			}
+		}
+		append(succs, s)
+	}
+
+	// 2. Compute per-block use/def bitsets and spill weights.
+	words = (n + 63) / 64
+	bbUse = new([][]uint64)
+	bbDef = new([][]uint64)
+	liveIn = new([][]uint64)
+	liveOut = new([][]uint64)
+	for b = 0; b < numBB; b += 1
+	{
+		u = new([]uint64)
+		d = new([]uint64)
+		li = new([]uint64)
+		lo = new([]uint64)
+		for w = 0; w < words; w += 1
+		{
+			append(u, uint64(0))
+			append(d, uint64(0))
+			append(li, uint64(0))
+			append(lo, uint64(0))
+		}
+		append(bbUse, u)
+		append(bbDef, d)
+		append(liveIn, li)
+		append(liveOut, lo)
+	}
+
+	weight = new([]int64)
+	for i = 0; i < n; i += 1
+	{
+		append(weight, 0)
+	}
+
+	// Detect basic blocks inside loops (target of any back-edge).
+	inLoop = new([]bool)
+	for b = 0; b < numBB; b += 1
+	{
+		append(inLoop, false)
+	}
+	for b = 0; b < numBB; b += 1
+	{
+		for sb = succs[b]
+		{
+			if sb <= b
+			{
+				for lb = sb; lb <= b; lb += 1
+				{
+					inLoop[lb] = true
+				}
+			}
+		}
+	}
+
+	tmpUses = new([]int64)
+	tmpDefs = new([]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		mult:int64 = 1
+		if inLoop[b]
+		{
+			mult = 10
+		}
+		for i = bbStart[b]; i < bbEnd[b]; i += 1
+		{
+			inst = f.insts[i]
+			tmpUses = tmpUses[:0]
+			tmpDefs = tmpDefs[:0]
+			regallocCollectUses(inst, tmpUses)
+			regallocCollectDefs(inst, tmpDefs)
+			for v = tmpUses
+			{
+				if v >= 0 and v < n and !excluded[v]
+				{
+					weight[v] += mult
+					w = v / 64
+					bit = uint64(1) << uint64(v % 64)
+					if (bbDef[b][w] & bit) == uint64(0)
+					{
+						bbUse[b][w] = bbUse[b][w] | bit
+					}
+				}
+			}
+			for v = tmpDefs
+			{
+				if v >= 0 and v < n and !excluded[v]
+				{
+					weight[v] += mult
+					w = v / 64
+					bit = uint64(1) << uint64(v % 64)
+					bbDef[b][w] = bbDef[b][w] | bit
+				}
+			}
+		}
+	}
+
+	// 3. Iterative backward dataflow liveness across basic blocks.
+	changed = true
+	for changed
+	{
+		changed = false
+		for b = numBB - 1; b >= 0; b -= 1
+		{
+			for w = 0; w < words; w += 1
+			{
+				newOut:uint64 = 0
+				for sb = succs[b]
+				{
+					newOut = newOut | liveIn[sb][w]
+				}
+				newIn = bbUse[b][w] | (newOut & (~bbDef[b][w]))
+				if newOut != liveOut[b][w] or newIn != liveIn[b][w]
+				{
+					liveOut[b][w] = newOut
+					liveIn[b][w] = newIn
+					changed = true
+				}
+			}
+		}
+	}
+
+	// 4. Build symmetric interference graph (adjacency bitsets).
+	adj = new([][]uint64)
+	for i = 0; i < n; i += 1
+	{
+		row = new([]uint64)
+		for w = 0; w < words; w += 1
+		{
+			append(row, uint64(0))
+		}
+		append(adj, row)
+	}
+
+	curLive = new([]uint64)
+	for w = 0; w < words; w += 1
+	{
+		append(curLive, uint64(0))
+	}
+
+	for b = 0; b < numBB; b += 1
+	{
+		for w = 0; w < words; w += 1
+		{
+			curLive[w] = liveOut[b][w]
+		}
+		for i = bbEnd[b] - 1; i >= bbStart[b]; i -= 1
+		{
+			inst = f.insts[i]
+			tmpDefs = tmpDefs[:0]
+			tmpUses = tmpUses[:0]
+			regallocCollectDefs(inst, tmpDefs)
+			regallocCollectUses(inst, tmpUses)
+
+			for d = tmpDefs
+			{
+				if d < 0 or d >= n or excluded[d]
+				{
+					continue
+				}
+				dw = d / 64
+				dbit = uint64(1) << uint64(d % 64)
+				// Every live vreg interferes with d.
+				for w = 0; w < words; w += 1
+				{
+					mask = curLive[w]
+					if w == dw
+					{
+						mask = mask & (~dbit)
+					}
+					if mask != uint64(0)
+					{
+						adj[d][w] = adj[d][w] | mask
+						for bitIdx = 0; bitIdx < 64; bitIdx += 1
+						{
+							if (mask & (uint64(1) << uint64(bitIdx))) != uint64(0)
+							{
+								u = w * 64 + bitIdx
+								if u < n
+								{
+									adj[u][dw] = adj[u][dw] | dbit
+								}
+							}
+						}
+					}
+				}
+				// Also interfere multiple simultaneous defs (e.g. dst and dst2).
+				for d2 = tmpDefs
+				{
+					if d2 >= 0 and d2 < n and d2 != d and !excluded[d2]
+					{
+						adj[d][d2 / 64] = adj[d][d2 / 64] | (uint64(1) << uint64(d2 % 64))
+						adj[d2][dw] = adj[d2][dw] | dbit
+					}
+				}
+				// d is no longer live above its definition.
+				curLive[dw] = curLive[dw] & (~dbit)
+			}
+
+			for u = tmpUses
+			{
+				if u >= 0 and u < n and !excluded[u]
+				{
+					curLive[u / 64] = curLive[u / 64] | (uint64(1) << uint64(u % 64))
+				}
+			}
+		}
+	}
+
+	// 5. Chaitin-Briggs simplify + optimistic spill selection.
+	active = new([]bool)
+	degree = new([]int64)
+	activeCount:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		if !excluded[i] and weight[i] > 0
+		{
+			append(active, true)
+			activeCount += 1
+		}
+		else
+		{
+			append(active, false)
+		}
+		deg:int64 = 0
+		for w = 0; w < words; w += 1
+		{
+			m = adj[i][w]
+			for m != uint64(0)
+			{
+				m = m & (m - uint64(1))
+				deg += 1
+			}
+		}
+		append(degree, deg)
+	}
+
+	stack = new([]int64)
+	for activeCount > 0
+	{
+		// Look for a trivially colourable node (degree < k).
+		pick:int64 = -1
+		for i = 0; i < n; i += 1
+		{
+			if active[i] and degree[i] < k
+			{
+				pick = i
+				break
+			}
+		}
+		if pick < 0
+		{
+			// Pick lowest-priority spill candidate (minimise weight / (degree + 1)).
+			bestScore:int64 = 9223372036854775807
+			for i = 0; i < n; i += 1
+			{
+				if active[i]
+				{
+					score = (weight[i] * 1024) / (degree[i] + 1)
+					if score < bestScore
+					{
+						bestScore = score
+						pick = i
+					}
+				}
+			}
+		}
+		active[pick] = false
+		activeCount -= 1
+		append(stack, pick)
+		for w = 0; w < words; w += 1
+		{
+			m = adj[pick][w]
+			for bitIdx = 0; bitIdx < 64 and m != uint64(0); bitIdx += 1
+			{
+				if (m & (uint64(1) << uint64(bitIdx))) != uint64(0)
+				{
+					m = m & (~(uint64(1) << uint64(bitIdx)))
+					u = w * 64 + bitIdx
+					if u < n and active[u]
+					{
+						degree[u] -= 1
+					}
+				}
+			}
+		}
+	}
+
+	// 6. Select phase: pop nodes and assign lowest available callee-saved GPR.
+	usedMask:uint64 = 0
+	for si = len(stack) - 1; si >= 0; si -= 1
+	{
+		v = stack[si]
+		taken:uint64 = 0
+		for w = 0; w < words; w += 1
+		{
+			m = adj[v][w]
+			for bitIdx = 0; bitIdx < 64 and m != uint64(0); bitIdx += 1
+			{
+				if (m & (uint64(1) << uint64(bitIdx))) != uint64(0)
+				{
+					m = m & (~(uint64(1) << uint64(bitIdx)))
+					u = w * 64 + bitIdx
+					if u < n and res.vregReg[u] >= 19
+					{
+						taken = taken | (uint64(1) << uint64(res.vregReg[u] - 19))
+					}
+				}
+			}
+		}
+		for r = availRegs
+		{
+			bit = uint64(1) << uint64(r - 19)
+			if (taken & bit) == uint64(0)
+			{
+				res.vregReg[v] = r
+				usedMask = usedMask | bit
+				break
+			}
+		}
+	}
+
+	// Record used callee-saved registers and count spilled vregs.
+	for r = availRegs
+	{
+		if (usedMask & (uint64(1) << uint64(r - 19))) != uint64(0)
+		{
+			append(res.usedRegs, r)
+		}
+	}
+	spilled:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		if res.vregReg[i] < 0
+		{
+			spilled += 1
+		}
+	}
+	res.spilledCount = spilled
+	ret res
+}

@@ -74,3 +74,30 @@ fn testEmitPOOKAAndLinkENCL(t:test.Tester)
 	t.expect(le == nil, "pooka.LinkChunked succeeds")
 	t.expect(len(encl) > 32 and encl[0] == 69 and encl[1] == 78 and encl[2] == 67 and encl[3] == 76, "ENCL magic present")
 }
+
+fn testGraphColouringRegAllocAcrossBlocks(t:test.Tester)
+{
+	diags = new diag.List
+	src = "int sum_range(int n) {\n" +
+		"  int acc = 0;\n" +
+		"  for (int i = 0; i < n; i++) {\n" +
+		"    if ((i & 1) == 0) { acc += i; } else { acc += i * 2; }\n" +
+		"  }\n" +
+		"  return acc;\n" +
+		"}\n"
+	toks = lexer.Tokenise("regalloc.c", src, diags)
+	tu = parser.Parse("regalloc.c", toks, diags)
+	sema.Check(tu, diags)
+	t.expect(!diags.hasErrors(), "regalloc test program passes sema")
+
+	mod = ir.Lower(tu)
+	ir.Optimize(mod, 2)
+	fn0 = mod.functions[0]
+	ra = allocateARM64Regs(fn0)
+	t.expect(len(ra.usedRegs) > 0, "graph-colouring allocator assigns callee-saved GPRs")
+	t.equal(ra.spilledCount, 0, "small multi-block loop fits in x19..x28 with zero spills")
+
+	prog = Emit(mod, target.Host())
+	obj, e = arm64obj.Encode(prog)
+	t.expect(e == nil and len(obj) > 64, "regalloc-compiled Mach-O encodes cleanly")
+}

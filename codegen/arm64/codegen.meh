@@ -56,6 +56,7 @@ class emitter
 	vaStartOffset:int64
 	localOffsets:[]int64
 	vregOffsets:[]int64
+	vregRegs:[]int64
 	epilogueLabel:string
 	condBrSeq:int64
 	textBytes:int64
@@ -91,6 +92,7 @@ class emitter
 		self.customSecIsBss = new(map[string]bool)
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
+		self.vregRegs = new([]int64)
 	}
 
 	fn emitInst(ins:arm64.Instruction)
@@ -349,6 +351,40 @@ class emitter
 		}
 		self.emitSlotAddr(17, spOffset)
 		self.emitLoadMem(dstReg, 17, size, true, false)
+	}
+
+	fn emitMovReg64(dstReg:int64, srcReg:int64)
+	{
+		if dstReg == srcReg
+		{
+			ret
+		}
+		ins = new arm64.Instruction
+		ins.opcode = arm64.ORRReg
+		ins.rd = arm64.GPR(dstReg, 64)
+		ins.rn = arm64.ZR(64)
+		ins.rm = arm64.GPR(srcReg, 64)
+		self.emitInst(ins)
+	}
+
+	fn emitLoadVreg(dstReg:int64, vreg:int64)
+	{
+		if vreg >= 0 and vreg < len(self.vregRegs) and self.vregRegs[vreg] >= 0
+		{
+			self.emitMovReg64(dstReg, self.vregRegs[vreg])
+			ret
+		}
+		self.emitLoadSlot64(dstReg, self.vregOffsets[vreg])
+	}
+
+	fn emitStoreVreg(srcReg:int64, vreg:int64)
+	{
+		if vreg >= 0 and vreg < len(self.vregRegs) and self.vregRegs[vreg] >= 0
+		{
+			self.emitMovReg64(self.vregRegs[vreg], srcReg)
+			ret
+		}
+		self.emitStoreSlot64(srcReg, self.vregOffsets[vreg])
 	}
 
 	fn emitLoadFloatSlot(dstReg:int64, spOffset:int64, bits:int64)
@@ -896,11 +932,20 @@ class emitter
 			append(self.localOffsets, cursor)
 			cursor += sz
 		}
+		ra = allocateARM64Regs(f)
+		self.vregRegs = ra.vregReg
 		self.vregOffsets = new([]int64)
 		for i = 0; i < f.vregCount; i += 1
 		{
-			append(self.vregOffsets, cursor)
-			cursor += 8
+			if self.vregRegs[i] >= 0
+			{
+				append(self.vregOffsets, -1)
+			}
+			else
+			{
+				append(self.vregOffsets, cursor)
+				cursor += 8
+			}
 		}
 		self.sretOffset = -1
 		if f.retSize > 16
@@ -908,6 +953,8 @@ class emitter
 			self.sretOffset = cursor
 			cursor += 8
 		}
+		calleeSaveBase = ((cursor + 7) / 8) * 8
+		cursor = calleeSaveBase + len(ra.usedRegs) * 8
 		fpSaveOffset = ((cursor + 15) / 16) * 16
 		self.fpSaveOffset = fpSaveOffset
 		self.frameSize = fpSaveOffset + 16
@@ -969,6 +1016,10 @@ class emitter
 			self.emitStoreSlot64(30, fpSaveOffset + 8)
 		}
 		self.emitAddImmSP(arm64.GPR(29, 64), arm64.SP(64), fpSaveOffset)
+		for ci = 0; ci < len(ra.usedRegs); ci += 1
+		{
+			self.emitStoreSlot64(ra.usedRegs[ci], calleeSaveBase + ci * 8)
+		}
 		self.hasAlloca = fnHasAlloca
 
 		if self.sretOffset >= 0
@@ -1078,6 +1129,10 @@ class emitter
 		{
 			self.emitAddImmSP(arm64.SP(64), arm64.GPR(29, 64), -fpSaveOffset)
 			self.hasAlloca = false
+		}
+		for ci = 0; ci < len(ra.usedRegs); ci += 1
+		{
+			self.emitLoadSlot64(ra.usedRegs[ci], calleeSaveBase + ci * 8)
 		}
 		if fpSaveOffset <= 504
 		{
