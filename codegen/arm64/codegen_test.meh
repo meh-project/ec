@@ -78,11 +78,17 @@ fn testEmitPOOKAAndLinkENCL(t:test.Tester)
 fn testGraphColouringRegAllocAcrossBlocks(t:test.Tester)
 {
 	diags = new diag.List
-	src = "int sum_range(int n) {\n" +
+	src = "int ext_step(int x);\n" +
+		"int sum_range(int n) {\n" +
 		"  int acc = 0;\n" +
 		"  for (int i = 0; i < n; i++) {\n" +
 		"    if ((i & 1) == 0) { acc += i; } else { acc += i * 2; }\n" +
 		"  }\n" +
+		"  return acc;\n" +
+		"}\n" +
+		"int sum_calls(int n) {\n" +
+		"  int acc = 0;\n" +
+		"  for (int i = 0; i < n; i++) { acc += ext_step(i); }\n" +
 		"  return acc;\n" +
 		"}\n"
 	toks = lexer.Tokenise("regalloc.c", src, diags)
@@ -93,9 +99,14 @@ fn testGraphColouringRegAllocAcrossBlocks(t:test.Tester)
 	mod = ir.Lower(tu)
 	ir.Optimize(mod, 2)
 	fn0 = mod.functions[0]
-	ra = allocateARM64Regs(fn0)
-	t.expect(len(ra.usedRegs) > 0, "graph-colouring allocator assigns callee-saved GPRs")
-	t.equal(ra.spilledCount, 0, "small multi-block loop fits in x19..x28 with zero spills")
+	ra0 = allocateARM64Regs(fn0)
+	t.equal(len(ra0.usedRegs), 0, "leaf loop fits in caller-saved x0..x8 without callee-saved saves")
+	t.equal(ra0.spilledCount, 0, "small multi-block leaf loop fits in registers with zero spills")
+
+	fn1 = mod.functions[1]
+	ra1 = allocateARM64Regs(fn1)
+	t.expect(len(ra1.usedRegs) > 0, "call-crossing loop assigns callee-saved GPRs")
+	t.equal(ra1.spilledCount, 0, "call-crossing loop fits in registers with zero spills")
 
 	prog = Emit(mod, target.Host())
 	obj, e = arm64obj.Encode(prog)

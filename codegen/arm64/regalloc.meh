@@ -8,7 +8,7 @@
 
 class regAllocResult
 {
-	vregReg:[]int64       // physical register (19..28) or -1 if spilled
+	vregReg:[]int64       // physical register (0..8 caller-saved, 19..28 callee-saved) or -1 if spilled
 	usedRegs:[]int64      // distinct callee-saved registers actually assigned
 	spilledCount:int64    // number of vregs that remain on the stack
 	hasLiveness:bool      // true when bbLiveOut/instToBB/bbEnd/excluded are populated
@@ -506,6 +506,11 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	{
 		append(curLive, uint64(0))
 	}
+	crossesCall = new([]bool)
+	for i = 0; i < n; i += 1
+	{
+		append(crossesCall, false)
+	}
 
 	for b = 0; b < numBB; b += 1
 	{
@@ -566,6 +571,55 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 				curLive[dw] = curLive[dw] & (~dbit)
 			}
 
+			// Mark vregs that cannot safely occupy caller-saved x0..x8.
+			if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect or inst.op == ir.OpInlineAsm
+			{
+				for w = 0; w < words; w += 1
+				{
+					m = curLive[w]
+					for bitIdx = 0; bitIdx < 64 and m != uint64(0); bitIdx += 1
+					{
+						if (m & (uint64(1) << uint64(bitIdx))) != uint64(0)
+						{
+							m = m & (~(uint64(1) << uint64(bitIdx)))
+							u = w * 64 + bitIdx
+							if u < n
+							{
+								crossesCall[u] = true
+							}
+						}
+					}
+				}
+				for u = tmpUses
+				{
+					if u >= 0 and u < n
+					{
+						crossesCall[u] = true
+					}
+				}
+				if inst.op == ir.OpInlineAsm or inst.dst2 >= 0
+				{
+					for d = tmpDefs
+					{
+						if d >= 0 and d < n
+						{
+							crossesCall[d] = true
+						}
+					}
+				}
+			}
+			else if inst.op == ir.OpRet and inst.src2 >= 0
+			{
+				if inst.src1 >= 0 and inst.src1 < n
+				{
+					crossesCall[inst.src1] = true
+				}
+				if inst.src2 >= 0 and inst.src2 < n
+				{
+					crossesCall[inst.src2] = true
+				}
+			}
+
 			for u = tmpUses
 			{
 				if u >= 0 and u < n and !excluded[u]
@@ -607,14 +661,22 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	stack = new([]int64)
 	for activeCount > 0
 	{
-		// Look for a trivially colourable node (degree < k).
+		// Look for a trivially colourable node (degree < nodeK).
 		pick:int64 = -1
 		for i = 0; i < n; i += 1
 		{
-			if active[i] and degree[i] < k
+			if active[i]
 			{
-				pick = i
-				break
+				nodeK = k
+				if !crossesCall[i]
+				{
+					nodeK = k + 9
+				}
+				if degree[i] < nodeK
+				{
+					pick = i
+					break
+				}
 			}
 		}
 		if pick < 0
@@ -655,7 +717,9 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 		}
 	}
 
-	// 6. Select phase: pop nodes and assign lowest available callee-saved GPR.
+	// 6. Select phase: pop nodes and assign lowest available GPR.
+	// Non-call-crossing vregs prefer caller-saved x0..x8 (no prologue/epilogue cost)
+	// before falling back to callee-saved x19..x28.
 	usedMask:uint64 = 0
 	for si = len(stack) - 1; si >= 0; si -= 1
 	{
@@ -670,21 +734,38 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 				{
 					m = m & (~(uint64(1) << uint64(bitIdx)))
 					u = w * 64 + bitIdx
-					if u < n and res.vregReg[u] >= 19
+					if u < n and res.vregReg[u] >= 0
 					{
-						taken = taken | (uint64(1) << uint64(res.vregReg[u] - 19))
+						taken = taken | (uint64(1) << uint64(res.vregReg[u]))
 					}
 				}
 			}
 		}
-		for r = availRegs
+		assigned = false
+		if !crossesCall[v]
 		{
-			bit = uint64(1) << uint64(r - 19)
-			if (taken & bit) == uint64(0)
+			for r = 0; r <= 8; r += 1
 			{
-				res.vregReg[v] = r
-				usedMask = usedMask | bit
-				break
+				bit = uint64(1) << uint64(r)
+				if (taken & bit) == uint64(0)
+				{
+					res.vregReg[v] = r
+					assigned = true
+					break
+				}
+			}
+		}
+		if !assigned
+		{
+			for r = availRegs
+			{
+				bit = uint64(1) << uint64(r)
+				if (taken & bit) == uint64(0)
+				{
+					res.vregReg[v] = r
+					usedMask = usedMask | bit
+					break
+				}
 			}
 		}
 	}
@@ -692,7 +773,7 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	// Record used callee-saved registers and count spilled vregs.
 	for r = availRegs
 	{
-		if (usedMask & (uint64(1) << uint64(r - 19))) != uint64(0)
+		if (usedMask & (uint64(1) << uint64(r))) != uint64(0)
 		{
 			append(res.usedRegs, r)
 		}
