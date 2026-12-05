@@ -4,6 +4,7 @@
 @inc elfobj
 @inc ir
 @inc macho
+@inc strings
 @inc target
 
 const condEQ:int64 = 0
@@ -41,6 +42,10 @@ class emitter
 	aliasesByTarget:map[string][]ir.SymbolAlias
 	mod:ir.Module
 	rawAsmSeq:int64
+	customSecs:map[string]arm64obj.OutputSection
+	customSecOrder:[]string
+	customSecIsCode:map[string]bool
+	customSecIsBss:map[string]bool
 
 	// Per-function frame state
 	frameSize:int64
@@ -78,6 +83,10 @@ class emitter
 		self.declaredSyms = new(map[string]bool)
 		self.externSet = new(map[string]bool)
 		self.aliasesByTarget = new(map[string][]ir.SymbolAlias)
+		self.customSecs = new(map[string]arm64obj.OutputSection)
+		self.customSecOrder = new([]string)
+		self.customSecIsCode = new(map[string]bool)
+		self.customSecIsBss = new(map[string]bool)
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
 	}
@@ -560,31 +569,64 @@ class emitter
 		}
 	}
 
+	fn getCustomSection(name:string, isCode:bool, isBss:bool) arm64obj.OutputSection
+	{
+		sec, ok = self.customSecs[name]
+		if ok
+		{
+			if isCode { self.customSecIsCode[name] = true }
+			if !isBss { self.customSecIsBss[name] = false }
+			ret sec
+		}
+		sec = new arm64obj.OutputSection("__CUSTOM", name)
+		if isCode
+		{
+			sec.flags = flagText
+			sec.alignment = 2
+		}
+		else
+		{
+			sec.flags = flagData
+			sec.alignment = 0
+		}
+		self.customSecs[name] = sec
+		append(self.customSecOrder, name)
+		self.customSecIsCode[name] = isCode
+		self.customSecIsBss[name] = isBss
+		ret sec
+	}
+
 	fn emitGlobals(mod:ir.Module)
 	{
 		for g = mod.globals
 		{
 			mangled = self.tgt.mangle(g.name)
 			alignExp = alignExponent(g.align)
+			useCustom = self.tgt.objectFormat == target.FormatELF and len(g.sectionName) > 0 and g.sectionName != ".data" and g.sectionName != ".bss"
 			if g.hasInit
 			{
-				if alignExp > self.dataSec.alignment
+				dstSec = self.dataSec
+				if useCustom
 				{
-					self.dataSec.alignment = alignExp
+					dstSec = self.getCustomSection(g.sectionName, false, false)
 				}
-				append(self.dataSec.items, arm64obj.Align(alignExp))
-				append(self.dataSec.items, arm64obj.Label(mangled))
+				if alignExp > dstSec.alignment
+				{
+					dstSec.alignment = alignExp
+				}
+				append(dstSec.items, arm64obj.Align(alignExp))
+				append(dstSec.items, arm64obj.Label(mangled))
 				als, hasAl = self.aliasesByTarget[g.name]
 				if hasAl
 				{
 					for al = als
 					{
-						append(self.dataSec.items, arm64obj.Label(self.tgt.mangle(al.name)))
+						append(dstSec.items, arm64obj.Label(self.tgt.mangle(al.name)))
 					}
 				}
 				if len(g.relocs) == 0
 				{
-					append(self.dataSec.items, arm64obj.Data(g.initData))
+					append(dstSec.items, arm64obj.Data(g.initData))
 				}
 				else
 				{
@@ -597,36 +639,42 @@ class emitter
 						}
 						if rel.offset > pos
 						{
-							append(self.dataSec.items, arm64obj.Data(g.initData[pos:rel.offset]))
+							append(dstSec.items, arm64obj.Data(g.initData[pos:rel.offset]))
 						}
 						targetSym = self.tgt.mangle(rel.symName)
 						if rel.isStr
 						{
 							targetSym = self.strLabel(rel.strIndex)
 						}
-						append(self.dataSec.items, arm64obj.Address(8, new arm64obj.Expression(targetSym, rel.addend)))
+						append(dstSec.items, arm64obj.Address(8, new arm64obj.Expression(targetSym, rel.addend)))
 						pos = rel.offset + 8
 					}
 					if pos < len(g.initData)
 					{
-						append(self.dataSec.items, arm64obj.Data(g.initData[pos:len(g.initData)]))
+						append(dstSec.items, arm64obj.Data(g.initData[pos:len(g.initData)]))
 					}
 				}
 			}
 			else
 			{
-				if alignExp > self.bssSec.alignment
+				dstSec = self.bssSec
+				if useCustom
 				{
-					self.bssSec.alignment = alignExp
+					isBssSec = strings.Contains(g.sectionName, "bss")
+					dstSec = self.getCustomSection(g.sectionName, false, isBssSec)
 				}
-				append(self.bssSec.items, arm64obj.Align(alignExp))
-				append(self.bssSec.items, arm64obj.Label(mangled))
+				if alignExp > dstSec.alignment
+				{
+					dstSec.alignment = alignExp
+				}
+				append(dstSec.items, arm64obj.Align(alignExp))
+				append(dstSec.items, arm64obj.Label(mangled))
 				als, hasAl = self.aliasesByTarget[g.name]
 				if hasAl
 				{
 					for al = als
 					{
-						append(self.bssSec.items, arm64obj.Label(self.tgt.mangle(al.name)))
+						append(dstSec.items, arm64obj.Label(self.tgt.mangle(al.name)))
 					}
 				}
 				sz = g.size
@@ -634,7 +682,7 @@ class emitter
 				{
 					sz = 1
 				}
-				append(self.bssSec.items, arm64obj.Reserve(sz))
+				append(dstSec.items, arm64obj.Reserve(sz))
 			}
 			if !g.isStatic and !g.hasInit
 			{
@@ -1049,7 +1097,17 @@ fn Emit(mod:ir.Module, tgt:target.Target) arm64obj.Program
 	}
 	for i, f = mod.functions
 	{
-		em.emitFunction(i, f)
+		if tgt.objectFormat == target.FormatELF and len(f.sectionName) > 0 and f.sectionName != ".text"
+		{
+			savedText = em.text
+			em.text = em.getCustomSection(f.sectionName, true, false)
+			em.emitFunction(i, f)
+			em.text = savedText
+		}
+		else
+		{
+			em.emitFunction(i, f)
+		}
 	}
 	append(em.prog.sections, em.text)
 	if len(em.cstr.items) > 0
@@ -1130,7 +1188,17 @@ fn EmitELF(mod:ir.Module, tgt:target.Target) arm64obj.ELFProgram
 	}
 	for i, f = mod.functions
 	{
-		em.emitFunction(i, f)
+		if tgt.objectFormat == target.FormatELF and len(f.sectionName) > 0 and f.sectionName != ".text"
+		{
+			savedText = em.text
+			em.text = em.getCustomSection(f.sectionName, true, false)
+			em.emitFunction(i, f)
+			em.text = savedText
+		}
+		else
+		{
+			em.emitFunction(i, f)
+		}
 	}
 
 	prog = new arm64obj.ELFProgram
@@ -1171,6 +1239,41 @@ fn EmitELF(mod:ir.Module, tgt:target.Target) arm64obj.ELFProgram
 		bssSec.alignment = em.bssSec.alignment
 		bssSec.items = em.bssSec.items
 		append(prog.sections, bssSec)
+	}
+	for secName = em.customSecOrder
+	{
+		csec = em.customSecs[secName]
+		if len(csec.items) == 0
+		{
+			continue
+		}
+		outSec = new arm64obj.ELFOutputSection(secName)
+		if em.customSecIsCode[secName]
+		{
+			outSec.type = elfobj.Progbits
+			outSec.flags = elfobj.Alloc | elfobj.Exec
+			outSec.alignment = 2
+		}
+		else if em.customSecIsBss[secName]
+		{
+			outSec.type = elfobj.Nobits
+			outSec.flags = elfobj.Alloc | elfobj.Write
+			outSec.alignment = csec.alignment
+		}
+		else if strings.HasPrefix(secName, ".rodata") or strings.HasPrefix(secName, ".init.rodata")
+		{
+			outSec.type = elfobj.Progbits
+			outSec.flags = elfobj.Alloc
+			outSec.alignment = csec.alignment
+		}
+		else
+		{
+			outSec.type = elfobj.Progbits
+			outSec.flags = elfobj.Alloc | elfobj.Write
+			outSec.alignment = csec.alignment
+		}
+		outSec.items = csec.items
+		append(prog.sections, outSec)
 	}
 
 	seenSym = new(map[string]bool)
