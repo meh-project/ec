@@ -251,6 +251,8 @@ class engine
 			{
 				self.defineObject("__APPLE__", "1")
 				self.defineObject("__MACH__", "1")
+				self.defineObject("__PIC__", "2")
+				self.defineObject("__pic__", "2")
 				self.defineObject("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "110000")
 				self.defineObject("TARGET_OS_MAC", "1")
 				self.defineObject("TARGET_OS_OSX", "1")
@@ -709,9 +711,9 @@ class engine
 			}
 			ret
 		}
-		if name == "include"
+		if name == "include" or name == "include_next"
 		{
-			self.handleInclude(file, sp, tail)
+			self.handleInclude(file, sp, tail, name == "include_next")
 			ret
 		}
 		if name == "embed"
@@ -815,7 +817,7 @@ class engine
 			ret
 		}
 		rel = strings.Substring(expanded, 1, endIdx - 1)
-		resolved, found, _ = self.resolveHeader(currentFile, rel, isAngled)
+		resolved, found, _ = self.resolveHeader(currentFile, rel, isAngled, false)
 		if !found
 		{
 			self.diags.addError(sp, "embedded file '" + rel + "' not found")
@@ -894,7 +896,7 @@ class engine
 		self.macros[name] = m
 	}
 
-	fn handleInclude(curFile:string, sp:diag.Span, tail:string)
+	fn handleInclude(curFile:string, sp:diag.Span, tail:string, isNext:bool)
 	{
 		spec = strings.Trim(tail)
 		if len(spec) > 0 and spec[0] != 34 and spec[0] != 60
@@ -940,7 +942,7 @@ class engine
 				ret
 			}
 		}
-		resolved, found, fromSys = self.resolveHeader(curFile, header, isSystem)
+		resolved, found, fromSys = self.resolveHeader(curFile, header, isSystem, isNext)
 		if !found
 		{
 			self.diags.addError(sp, "file not found: '" + header + "'")
@@ -966,8 +968,72 @@ class engine
 		self.emitLineMarker(sp.line + 1, curFile, 2, self.inSystemHeader)
 	}
 
-	fn resolveHeader(curFile:string, header:string, isSystem:bool) string, bool, bool
+	fn resolveHeader(curFile:string, header:string, isSystem:bool, isNext:bool) string, bool, bool
 	{
+		if isNext
+		{
+			curCanon, curErr = os.AbsPath(curFile)
+			if curErr != nil
+			{
+				curCanon = curFile
+			}
+			curDir, _ = os.SplitPath(curCanon)
+			dirs = new([]string)
+			dirIsSys = new([]bool)
+			for d = self.opts.includeDirs
+			{
+				append(dirs, d)
+				append(dirIsSys, false)
+			}
+			for d = self.opts.systemDirs
+			{
+				append(dirs, d)
+				append(dirIsSys, true)
+			}
+			startIdx:int64 = 0
+			for i = 0; i < len(dirs); i += 1
+			{
+				dCanon, dErr = os.AbsPath(dirs[i])
+				if dErr != nil
+				{
+					dCanon = dirs[i]
+				}
+				if dCanon == curDir
+				{
+					startIdx = i + 1
+					break
+				}
+				cand = os.PathJoin(dirs[i], header)
+				cCanon, cErr = os.AbsPath(cand)
+				if cErr != nil
+				{
+					cCanon = cand
+				}
+				if cCanon == curCanon
+				{
+					startIdx = i + 1
+					break
+				}
+			}
+			for i = startIdx; i < len(dirs); i += 1
+			{
+				cand = os.PathJoin(dirs[i], header)
+				if os.Exists(cand) and !os.Isdir(cand)
+				{
+					cCanon, cErr = os.AbsPath(cand)
+					if cErr != nil
+					{
+						cCanon = cand
+					}
+					if cCanon == curCanon
+					{
+						continue
+					}
+					ret cand, true, dirIsSys[i]
+				}
+			}
+			ret "", false, false
+		}
 		if !isSystem
 		{
 			dir, _ = os.SplitPath(curFile)

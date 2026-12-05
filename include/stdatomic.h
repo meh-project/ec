@@ -32,6 +32,25 @@ typedef _Atomic(size_t) atomic_size_t;
 typedef _Atomic(ptrdiff_t) atomic_ptrdiff_t;
 typedef _Atomic(intmax_t) atomic_intmax_t;
 typedef _Atomic(uintmax_t) atomic_uintmax_t;
+typedef _Atomic(wchar_t) atomic_wchar_t;
+#define _EC_ATOMIC_TYPEDEF(T) typedef _Atomic(T) atomic_##T
+_EC_ATOMIC_TYPEDEF(int_least8_t);
+_EC_ATOMIC_TYPEDEF(uint_least8_t);
+_EC_ATOMIC_TYPEDEF(int_least16_t);
+_EC_ATOMIC_TYPEDEF(uint_least16_t);
+_EC_ATOMIC_TYPEDEF(int_least32_t);
+_EC_ATOMIC_TYPEDEF(uint_least32_t);
+_EC_ATOMIC_TYPEDEF(int_least64_t);
+_EC_ATOMIC_TYPEDEF(uint_least64_t);
+_EC_ATOMIC_TYPEDEF(int_fast8_t);
+_EC_ATOMIC_TYPEDEF(uint_fast8_t);
+_EC_ATOMIC_TYPEDEF(int_fast16_t);
+_EC_ATOMIC_TYPEDEF(uint_fast16_t);
+_EC_ATOMIC_TYPEDEF(int_fast32_t);
+_EC_ATOMIC_TYPEDEF(uint_fast32_t);
+_EC_ATOMIC_TYPEDEF(int_fast64_t);
+_EC_ATOMIC_TYPEDEF(uint_fast64_t);
+#undef _EC_ATOMIC_TYPEDEF
 
 typedef struct atomic_flag {
 	_Atomic(unsigned char) _val;

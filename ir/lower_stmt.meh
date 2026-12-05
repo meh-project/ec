@@ -239,6 +239,93 @@ fn emitZeroMemImpl(l:lowerer, baseAddr:int64, size:int64)
 	}
 }
 
+fn isLocalBraceElidedTarget(t:ast.Type, item:ast.Expr) bool
+{
+	if t == nil or item == nil
+	{
+		ret false
+	}
+	if t.isArray()
+	{
+		ret item.kind != ast.ExprStringLit
+	}
+	if t.isStruct()
+	{
+		ret item.type == nil or !item.type.isStruct()
+	}
+	ret false
+}
+
+fn emitLocalBraceElided(l:lowerer, baseAddr:int64, t:ast.Type, args:[]ast.Expr, startIdx:int64) int64
+{
+	idx = startIdx
+	if t.isArray()
+	{
+		elemSize = t.elem.size
+		for ei = 0; ei < t.arrayLen and idx < len(args); ei += 1
+		{
+			item = args[idx]
+			if item.kind == ast.ExprDesignatedInit
+			{
+				break
+			}
+			dstAddr = addConstOffset(l, baseAddr, ei * elemSize)
+			if item.kind != ast.ExprInitList and isLocalBraceElidedTarget(t.elem, item)
+			{
+				idx = emitLocalBraceElided(l, dstAddr, t.elem, args, idx)
+			}
+			else
+			{
+				l.emitLocalInit(dstAddr, t.elem, item)
+				idx += 1
+			}
+		}
+		ret idx
+	}
+	if t.isStruct()
+	{
+		for fi = 0; fi < len(t.fields) and idx < len(args); fi += 1
+		{
+			fld = t.fields[fi]
+			if fld.name == "" and fld.bitWidth > 0
+			{
+				continue
+			}
+			item = args[idx]
+			if item.kind == ast.ExprDesignatedInit
+			{
+				break
+			}
+			dstAddr = addConstOffset(l, baseAddr, fld.offset)
+			if fld.bitWidth > 0
+			{
+				emitLocalBitfieldInit(l, dstAddr, fld.type, item, fld.bitWidth, fld.bitOffset)
+				idx += 1
+			}
+			else if item.kind != ast.ExprInitList and isLocalBraceElidedTarget(fld.type, item)
+			{
+				idx = emitLocalBraceElided(l, dstAddr, fld.type, args, idx)
+			}
+			else
+			{
+				l.emitLocalInit(dstAddr, fld.type, item)
+				idx += 1
+			}
+			if t.isUnion
+			{
+				break
+			}
+		}
+		ret idx
+	}
+	if idx < len(args)
+	{
+		l.emitLocalInit(baseAddr, t, args[idx])
+		idx += 1
+	}
+	ret idx
+}
+
 fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 {
 	if initExpr == nil or t == nil
@@ -334,11 +421,23 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 					if curIdx < t.arrayLen
 					{
 						dstAddr = addConstOffset(l, baseAddr, curIdx * elemSize)
-						l.emitLocalInit(dstAddr, t.elem, item)
+						if item.kind != ast.ExprInitList and isLocalBraceElidedTarget(t.elem, item)
+						{
+							nextI = emitLocalBraceElided(l, dstAddr, t.elem, initExpr.args, i)
+							i = nextI - 1
+						}
+						else
+						{
+							l.emitLocalInit(dstAddr, t.elem, item)
+						}
 					}
 					curIdx += 1
 				}
 			}
+		}
+		else if t.arrayLen > 0
+		{
+			l.emitLocalInit(baseAddr, t.elem, initExpr)
 		}
 		ret
 	}
@@ -390,11 +489,41 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 						}
 						else
 						{
-							l.emitLocalInit(dstAddr, fld.type, item)
+							if item.kind != ast.ExprInitList and isLocalBraceElidedTarget(fld.type, item)
+							{
+								nextI = emitLocalBraceElided(l, dstAddr, fld.type, initExpr.args, i)
+								i = nextI - 1
+							}
+							else
+							{
+								l.emitLocalInit(dstAddr, fld.type, item)
+							}
 						}
 					}
 					curIdx += 1
 				}
+			}
+			ret
+		}
+		if initExpr.type == nil or !initExpr.type.isStruct()
+		{
+			for fi = 0; fi < len(t.fields); fi += 1
+			{
+				fld = t.fields[fi]
+				if fld.name == "" and fld.bitWidth > 0
+				{
+					continue
+				}
+				dstAddr = addConstOffset(l, baseAddr, fld.offset)
+				if fld.bitWidth > 0
+				{
+					emitLocalBitfieldInit(l, dstAddr, fld.type, initExpr, fld.bitWidth, fld.bitOffset)
+				}
+				else
+				{
+					l.emitLocalInit(dstAddr, fld.type, initExpr)
+				}
+				break
 			}
 			ret
 		}
@@ -428,6 +557,125 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 	st.size = t.size
 	st.isFloat = t.isFloat()
 	l.fnCur.emit(st)
+}
+
+fn stmtHasLabel(s:ast.Stmt) bool
+{
+	if s == nil
+	{
+		ret false
+	}
+	if s.kind == ast.StmtLabel or s.kind == ast.StmtCase or s.kind == ast.StmtDefault
+	{
+		ret true
+	}
+	if s.kind == ast.StmtBlock
+	{
+		for sub = s.stmts
+		{
+			if stmtHasLabel(sub)
+			{
+				ret true
+			}
+		}
+		ret false
+	}
+	if s.kind == ast.StmtIf
+	{
+		ret stmtHasLabel(s.thenBranch) or stmtHasLabel(s.elseBranch)
+	}
+	if s.kind == ast.StmtWhile or s.kind == ast.StmtDoWhile or s.kind == ast.StmtFor or s.kind == ast.StmtSwitch
+	{
+		ret stmtHasLabel(s.body)
+	}
+	ret false
+}
+
+fn evalSimpleConstCond(e:ast.Expr) int64, bool
+{
+	if e == nil
+	{
+		ret 0, false
+	}
+	if e.kind == ast.ExprIntLit
+	{
+		ret int64(e.intVal), true
+	}
+	if e.kind == ast.ExprCast
+	{
+		if e.type != nil and (e.type.isInt() or e.type.isBool() or e.type.isPtr())
+		{
+			ret evalSimpleConstCond(e.left)
+		}
+		ret 0, false
+	}
+	if e.kind == ast.ExprUnary
+	{
+		v, ok = evalSimpleConstCond(e.left)
+		if !ok
+		{
+			ret 0, false
+		}
+		if e.op == ast.UnaryNot
+		{
+			if v == 0 { ret 1, true }
+			ret 0, true
+		}
+		if e.op == ast.UnaryPos { ret v, true }
+		if e.op == ast.UnaryNeg { ret -v, true }
+		if e.op == ast.UnaryBitNot { ret -1 ^ v, true }
+		ret 0, false
+	}
+	if e.kind == ast.ExprBinary
+	{
+		if e.op == ast.BinLogAnd
+		{
+			l, lok = evalSimpleConstCond(e.left)
+			if lok and l == 0
+			{
+				ret 0, true
+			}
+			r, rok = evalSimpleConstCond(e.right)
+			if lok and rok
+			{
+				if r != 0 { ret 1, true }
+				ret 0, true
+			}
+			ret 0, false
+		}
+		if e.op == ast.BinLogOr
+		{
+			l, lok = evalSimpleConstCond(e.left)
+			if lok and l != 0
+			{
+				ret 1, true
+			}
+			r, rok = evalSimpleConstCond(e.right)
+			if lok and rok
+			{
+				if r != 0 { ret 1, true }
+				ret 0, true
+			}
+			ret 0, false
+		}
+		l, lok = evalSimpleConstCond(e.left)
+		r, rok = evalSimpleConstCond(e.right)
+		if !lok or !rok
+		{
+			ret 0, false
+		}
+		if e.op == ast.BinEq { if l == r { ret 1, true } ret 0, true }
+		if e.op == ast.BinNe { if l != r { ret 1, true } ret 0, true }
+		if e.op == ast.BinLt { if l < r { ret 1, true } ret 0, true }
+		if e.op == ast.BinLe { if l <= r { ret 1, true } ret 0, true }
+		if e.op == ast.BinGt { if l > r { ret 1, true } ret 0, true }
+		if e.op == ast.BinGe { if l >= r { ret 1, true } ret 0, true }
+		if e.op == ast.BinBitAnd { ret l & r, true }
+		if e.op == ast.BinBitOr { ret l | r, true }
+		if e.op == ast.BinBitXor { ret l ^ r, true }
+		ret 0, false
+	}
+	ret 0, false
 }
 
 fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
@@ -651,6 +899,20 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 	}
 	if s.kind == ast.StmtIf
 	{
+		cv, isConst = evalSimpleConstCond(s.cond)
+		if isConst and cv == 0 and !stmtHasLabel(s.thenBranch)
+		{
+			if s.elseBranch != nil
+			{
+				l.lowerStmt(s.elseBranch)
+			}
+			ret
+		}
+		if isConst and cv != 0 and !stmtHasLabel(s.elseBranch)
+		{
+			l.lowerStmt(s.thenBranch)
+			ret
+		}
 		thenLbl = l.fnCur.newLabel()
 		elseLbl = l.fnCur.newLabel()
 		endLbl = l.fnCur.newLabel()

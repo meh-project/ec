@@ -206,16 +206,11 @@ fn parseBlockImpl(p:parser) ast.Stmt
 
 fn parseStmtImpl(p:parser) ast.Stmt
 {
-	p.skipAttributes()
+	for p.peek().kind == lexer.TokIdent and p.peek().text == "__extension__"
+	{
+		p.advance()
+	}
 	tok = p.peek()
-	if tok.kind == lexer.TokStaticAssert
-	{
-		ret p.parseStaticAssert()
-	}
-	if tok.kind == lexer.TokLBrace
-	{
-		ret p.parseBlock()
-	}
 	if tok.kind == lexer.TokIdent and (tok.text == "asm" or tok.text == "__asm" or tok.text == "__asm__")
 	{
 		p.advance()
@@ -225,11 +220,13 @@ fn parseStmtImpl(p:parser) ast.Stmt
 		}
 		if p.eat(lexer.TokLParen)
 		{
-			// Collect the template string(s) to detect cpuid inline assembly.
+			// Collect the template string(s) to detect cpuid or barrier inline assembly.
 			tpl = ""
+			tplRaw = ""
 			for p.peek().kind == lexer.TokString
 			{
 				tpl = tpl + p.peek().text
+				tplRaw = tplRaw + str(p.peek().strVal)
 				p.advance()
 			}
 			if strings.Contains(tpl, "cpuid") and p.eat(lexer.TokColon)
@@ -317,10 +314,15 @@ fn parseStmtImpl(p:parser) ast.Stmt
 				}
 				ret new ast.Stmt(ast.StmtBlock, tok.span)
 			}
+			hasMemoryClobber = false
 			depth:int64 = 1
 			for depth > 0 and p.peek().kind != lexer.TokEOF
 			{
 				k = p.peek().kind
+				if k == lexer.TokString and str(p.peek().strVal) == "memory"
+				{
+					hasMemoryClobber = true
+				}
 				if k == lexer.TokLParen
 				{
 					depth += 1
@@ -331,9 +333,32 @@ fn parseStmtImpl(p:parser) ast.Stmt
 				}
 				p.advance()
 			}
+			isAllowedAsm = false
+			if len(tplRaw) == 0 and hasMemoryClobber
+			{
+				isAllowedAsm = true
+			}
+			else if tplRaw == "nop" or tplRaw == "yield" or tplRaw == "pause" or tplRaw == "isb" or tplRaw == "dmb ish" or tplRaw == "dmb ishst" or tplRaw == "dmb ishld" or tplRaw == "dsb sy" or tplRaw == "dsb ish" or tplRaw == "mfence" or tplRaw == "lfence" or tplRaw == "sfence"
+			{
+				isAllowedAsm = true
+			}
+			if !isAllowedAsm
+			{
+				p.diags.addError(tok.span, "unsupported inline assembly")
+			}
 		}
 		p.eat(lexer.TokSemi)
 		ret new ast.Stmt(ast.StmtBlock, tok.span)
+	}
+	p.skipAttributes()
+	tok = p.peek()
+	if tok.kind == lexer.TokStaticAssert
+	{
+		ret p.parseStaticAssert()
+	}
+	if tok.kind == lexer.TokLBrace
+	{
+		ret p.parseBlock()
 	}
 	if tok.kind == lexer.TokIdent and p.peekAt(1).kind == lexer.TokColon
 	{
@@ -564,6 +589,13 @@ fn parseVarDeclImpl(p:parser) ast.Stmt
 	}
 	if isTypedef
 	{
+		if p.peek().kind == lexer.TokLParen
+		{
+			params, pNames, isVar = p.parseParamTypes()
+			vType = ast.FuncType(vType, params, isVar)
+			vType.paramNames = pNames
+			p.skipAttributes()
+		}
 		if len(vName) > 0
 		{
 			p.typedefs[vName] = vType
@@ -571,6 +603,13 @@ fn parseVarDeclImpl(p:parser) ast.Stmt
 		for p.eat(lexer.TokComma)
 		{
 			nt, nn = p.parseDeclarator(baseType)
+			if p.peek().kind == lexer.TokLParen
+			{
+				params, pNames, isVar = p.parseParamTypes()
+				nt = ast.FuncType(nt, params, isVar)
+				nt.paramNames = pNames
+				p.skipAttributes()
+			}
 			if len(nn) > 0
 			{
 				p.typedefs[nn] = nt
