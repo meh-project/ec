@@ -58,6 +58,7 @@ class emitter
 	vregOffsets:[]int64
 	epilogueLabel:string
 	condBrSeq:int64
+	textBytes:int64
 
 	fn init(tgt:target.Target)
 	{
@@ -95,6 +96,7 @@ class emitter
 	fn emitInst(ins:arm64.Instruction)
 	{
 		append(self.text.items, arm64obj.Instruction(ins, nil))
+		self.textBytes += 4
 	}
 
 	fn emitRawInst(w:uint32)
@@ -105,11 +107,13 @@ class emitter
 		append(b, byte((w >> 16) & 0xff))
 		append(b, byte((w >> 24) & 0xff))
 		append(self.text.items, arm64obj.Data(b))
+		self.textBytes += 4
 	}
 
 	fn emitInstRef(ins:arm64.Instruction, sym:string)
 	{
 		append(self.text.items, arm64obj.Instruction(ins, new arm64obj.Expression(sym, 0)))
+		self.textBytes += 4
 	}
 
 	fn emitLabel(name:string)
@@ -919,6 +923,17 @@ class emitter
 		self.hasAlloca = false
 
 		self.emitLabel(mangled)
+		f.codeStart = self.textBytes
+		f.debugLines = new([]ir.DebugLineEntry)
+		f.debugLocals = new([]ir.DebugLocal)
+		for li = 0; li < len(f.locals); li += 1
+		{
+			loc = f.locals[li]
+			if len(loc.name) > 0 and !strings.HasPrefix(loc.name, "__") and li < len(self.localOffsets)
+			{
+				append(f.debugLocals, new ir.DebugLocal(loc.name, loc.size, loc.isUnsigned, loc.isFloat, li < f.paramCount, self.localOffsets[li] - fpSaveOffset))
+			}
+		}
 		als, hasAl = self.aliasesByTarget[f.name]
 		if hasAl
 		{
@@ -1041,8 +1056,19 @@ class emitter
 		stackByteOff = ((stackByteOff + 7) / 8) * 8
 		self.vaStartOffset = self.frameSize + stackByteOff
 
+		lastDebugLine:int64 = 0
+		if f.declLine > 0
+		{
+			append(f.debugLines, new ir.DebugLineEntry(0, f.declLine))
+			lastDebugLine = f.declLine
+		}
 		for inst = f.insts
 		{
+			if inst.line > 0 and inst.line != lastDebugLine
+			{
+				append(f.debugLines, new ir.DebugLineEntry(self.textBytes - f.codeStart, inst.line))
+				lastDebugLine = inst.line
+			}
 			emitIRInst(self, fnIdx, inst)
 		}
 
@@ -1072,6 +1098,7 @@ class emitter
 		retIns.opcode = arm64.RET
 		retIns.rn = arm64.GPR(30, 64)
 		self.emitInst(retIns)
+		f.codeSize = self.textBytes - f.codeStart
 	}
 }
 
