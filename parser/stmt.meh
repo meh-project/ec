@@ -47,38 +47,199 @@ fn evalOffsetofExpr(p:parser, e:ast.Expr) int64, ast.Type, bool
 	ret 0, nil, false
 }
 
-fn evalConstIntExprImpl(p:parser, e:ast.Expr) int64
+fn parserTypesCompat(a:ast.Type, b:ast.Type) bool
+{
+	if a == nil or b == nil
+	{
+		ret false
+	}
+	if a.kind != b.kind
+	{
+		ret false
+	}
+	if a.kind == ast.TypeInt
+	{
+		ret a.size == b.size and a.isUnsigned == b.isUnsigned
+	}
+	if a.kind == ast.TypePtr
+	{
+		ret parserTypesCompat(a.elem, b.elem)
+	}
+	if a.kind == ast.TypeArray
+	{
+		if a.arrayLen != b.arrayLen and a.arrayLen > 0 and b.arrayLen > 0
+		{
+			ret false
+		}
+		ret parserTypesCompat(a.elem, b.elem)
+	}
+	if a.kind == ast.TypeStruct
+	{
+		ret a.tagName == b.tagName and a.isUnion == b.isUnion and a.size == b.size
+	}
+	ret a.size == b.size
+}
+
+fn tryEvalParserSizeofExpr(p:parser, sub:ast.Expr) int64, bool
+{
+	if sub == nil
+	{
+		ret 0, false
+	}
+	// Linux __is_constexpr(x): sizeof(*(8 ? ((void *)((long)(x) * 0l)) : (int *)8))
+	if sub.kind == ast.ExprUnary and sub.op == ast.UnaryDeref and sub.left != nil and sub.left.kind == ast.ExprTernary
+	{
+		t = sub.left
+		if t.left != nil and t.right != nil and t.left.kind == ast.ExprCast and t.right.kind == ast.ExprCast
+		{
+			lt = t.left.type
+			rt = t.right.type
+			if lt != nil and rt != nil and lt.isPtr() and rt.isPtr()
+			{
+				if lt.elem != nil and lt.elem.isVoid() and rt.elem != nil
+				{
+					lv, lok = tryEvalConstIntExpr(p, t.left.left)
+					if lok and lv == 0
+					{
+						if rt.elem.size > 0
+						{
+							ret rt.elem.size, true
+						}
+						ret 1, true
+					}
+					ret 1, true
+				}
+				if rt.elem != nil and rt.elem.isVoid() and lt.elem != nil
+				{
+					rv, rok = tryEvalConstIntExpr(p, t.right.left)
+					if rok and rv == 0
+					{
+						if lt.elem.size > 0
+						{
+							ret lt.elem.size, true
+						}
+						ret 1, true
+					}
+					ret 1, true
+				}
+			}
+		}
+	}
+	if sub.kind == ast.ExprCast and sub.type != nil
+	{
+		if sub.type.size > 0
+		{
+			ret sub.type.size, true
+		}
+		if sub.type.isVoid()
+		{
+			ret 1, true
+		}
+	}
+	if sub.kind == ast.ExprIntLit
+	{
+		if sub.isLong
+		{
+			ret 8, true
+		}
+		ret 4, true
+	}
+	if sub.kind == ast.ExprStringLit
+	{
+		unitSz = sub.wideKind
+		if unitSz <= 0
+		{
+			unitSz = 1
+		}
+		ret int64(len(sub.strVal) + unitSz), true
+	}
+	ret 0, false
+}
+
+fn tryEvalConstIntExpr(p:parser, e:ast.Expr) int64, bool
 {
 	if e == nil
 	{
-		ret 0
+		ret 0, false
 	}
 	if e.kind == ast.ExprIntLit
 	{
-		ret int64(e.intVal)
+		if e.op == -7
+		{
+			_, ok = tryEvalConstIntExpr(p, e.left)
+			if ok
+			{
+				ret 1, true
+			}
+			ret 0, true
+		}
+		if e.op == -6 and len(e.genericTypes) >= 2
+		{
+			if parserTypesCompat(e.genericTypes[0], e.genericTypes[1])
+			{
+				ret 1, true
+			}
+			ret 0, true
+		}
+		if e.op == -3 and e.type != nil
+		{
+			if e.type.isVoid()
+			{
+				ret 1, true
+			}
+			if e.type.size > 0
+			{
+				ret e.type.size, true
+			}
+			ret 0, false
+		}
+		if e.op == -4 and e.type != nil
+		{
+			if e.type.align > 0
+			{
+				ret e.type.align, true
+			}
+			ret 0, false
+		}
+		if e.op == -1 and e.left != nil
+		{
+			ret tryEvalParserSizeofExpr(p, e.left)
+		}
+		if e.op < 0
+		{
+			ret 0, false
+		}
+		ret int64(e.intVal), true
 	}
 	if e.kind == ast.ExprIdent
 	{
 		v, ok = p.enumConsts[e.name]
 		if ok
 		{
-			ret v
+			ret v, true
 		}
-		p.diags.addError(e.span, "expected integer constant expression")
-		ret 0
+		ret 0, false
 	}
-	if e.kind == ast.ExprTernary
+	if e.kind == ast.ExprChooseExpr or e.kind == ast.ExprTernary
 	{
-		cv = p.evalConstIntExpr(e.cond)
+		cv, cok = tryEvalConstIntExpr(p, e.cond)
+		if !cok
+		{
+			ret 0, false
+		}
 		if cv != 0
 		{
-			ret p.evalConstIntExpr(e.left)
+			if e.left == nil
+			{
+				ret cv, true
+			}
+			ret tryEvalConstIntExpr(p, e.left)
 		}
-		ret p.evalConstIntExpr(e.right)
+		ret tryEvalConstIntExpr(p, e.right)
 	}
 	if e.kind == ast.ExprCast
 	{
-		ret p.evalConstIntExpr(e.left)
+		ret tryEvalConstIntExpr(p, e.left)
 	}
 	if e.kind == ast.ExprUnary
 	{
@@ -87,92 +248,105 @@ fn evalConstIntExprImpl(p:parser, e:ast.Expr) int64
 			off, _, ok = evalOffsetofExpr(p, e.left)
 			if ok
 			{
-				ret off
+				ret off, true
 			}
 		}
-		v = p.evalConstIntExpr(e.left)
+		v, ok = tryEvalConstIntExpr(p, e.left)
+		if !ok
+		{
+			ret 0, false
+		}
 		if e.op == ast.UnaryNeg
 		{
-			ret -v
+			ret -v, true
 		}
 		if e.op == ast.UnaryBitNot
 		{
-			ret ~v
+			ret ~v, true
 		}
 		if e.op == ast.UnaryNot
 		{
 			if v == 0
 			{
-				ret 1
+				ret 1, true
 			}
-			ret 0
+			ret 0, true
 		}
-		ret v
+		ret v, true
 	}
 	if e.kind == ast.ExprBinary
 	{
-		l = p.evalConstIntExpr(e.left)
-		r = p.evalConstIntExpr(e.right)
-		if e.op == ast.BinAdd
+		if e.op == ast.BinLogAnd
 		{
-			ret l + r
+			l, lok = tryEvalConstIntExpr(p, e.left)
+			if !lok { ret 0, false }
+			if l == 0 { ret 0, true }
+			r, rok = tryEvalConstIntExpr(p, e.right)
+			if !rok { ret 0, false }
+			if r != 0 { ret 1, true }
+			ret 0, true
 		}
-		if e.op == ast.BinSub
+		if e.op == ast.BinLogOr
 		{
-			ret l - r
+			l, lok = tryEvalConstIntExpr(p, e.left)
+			if !lok { ret 0, false }
+			if l != 0 { ret 1, true }
+			r, rok = tryEvalConstIntExpr(p, e.right)
+			if !rok { ret 0, false }
+			if r != 0 { ret 1, true }
+			ret 0, true
 		}
-		if e.op == ast.BinMul
+		l, lok = tryEvalConstIntExpr(p, e.left)
+		r, rok = tryEvalConstIntExpr(p, e.right)
+		if !lok or !rok
 		{
-			ret l * r
+			ret 0, false
 		}
+		if e.op == ast.BinAdd { ret l + r, true }
+		if e.op == ast.BinSub { ret l - r, true }
+		if e.op == ast.BinMul { ret l * r, true }
 		if e.op == ast.BinDiv and r != 0
 		{
-			if l == (-9223372036854775807 - 1) and r == -1
-			{
-				ret 0
-			}
-			ret l / r
+			if l == (-9223372036854775807 - 1) and r == -1 { ret 0, true }
+			ret l / r, true
 		}
 		if e.op == ast.BinMod and r != 0
 		{
-			if l == (-9223372036854775807 - 1) and r == -1
-			{
-				ret 0
-			}
-			ret l % r
+			if l == (-9223372036854775807 - 1) and r == -1 { ret 0, true }
+			ret l % r, true
 		}
-		if e.op == ast.BinShl
-		{
-			ret l << r
-		}
+		if e.op == ast.BinShl { ret l << r, true }
 		if e.op == ast.BinShr
 		{
 			if isUnsignedConstExprParser(e.left)
 			{
-				ret int64(uint64(l) >> uint64(r))
+				ret int64(uint64(l) >> uint64(r)), true
 			}
-			ret l >> r
+			ret l >> r, true
 		}
-		if e.op == ast.BinBitOr
-		{
-			ret l | r
-		}
-		if e.op == ast.BinBitAnd
-		{
-			ret l & r
-		}
-		if e.op == ast.BinBitXor
-		{
-			ret l ^ r
-		}
-		if e.op == ast.BinEq { if l == r { ret 1 } ret 0 }
-		if e.op == ast.BinNe { if l != r { ret 1 } ret 0 }
-		if e.op == ast.BinLt { if l < r { ret 1 } ret 0 }
-		if e.op == ast.BinLe { if l <= r { ret 1 } ret 0 }
-		if e.op == ast.BinGt { if l > r { ret 1 } ret 0 }
-		if e.op == ast.BinGe { if l >= r { ret 1 } ret 0 }
-		if e.op == ast.BinLogAnd { if l != 0 and r != 0 { ret 1 } ret 0 }
-		if e.op == ast.BinLogOr { if l != 0 or r != 0 { ret 1 } ret 0 }
+		if e.op == ast.BinBitOr { ret l | r, true }
+		if e.op == ast.BinBitAnd { ret l & r, true }
+		if e.op == ast.BinBitXor { ret l ^ r, true }
+		if e.op == ast.BinEq { if l == r { ret 1, true } ret 0, true }
+		if e.op == ast.BinNe { if l != r { ret 1, true } ret 0, true }
+		if e.op == ast.BinLt { if l < r { ret 1, true } ret 0, true }
+		if e.op == ast.BinLe { if l <= r { ret 1, true } ret 0, true }
+		if e.op == ast.BinGt { if l > r { ret 1, true } ret 0, true }
+		if e.op == ast.BinGe { if l >= r { ret 1, true } ret 0, true }
+	}
+	ret 0, false
+}
+
+fn evalConstIntExprImpl(p:parser, e:ast.Expr) int64
+{
+	if e == nil
+	{
+		ret 0
+	}
+	v, ok = tryEvalConstIntExpr(p, e)
+	if ok
+	{
+		ret v
 	}
 	p.diags.addError(e.span, "expected integer constant expression")
 	ret 0
@@ -222,6 +396,20 @@ fn parseBlockImpl(p:parser) ast.Stmt
 	p.expect(lexer.TokLBrace, "'{'")
 	p.pushTagScope()
 	blk = new ast.Stmt(ast.StmtBlock, sp)
+	// GNU C local label declarations: __label__ l1, l2;
+	for p.peek().kind == lexer.TokIdent and p.peek().text == "__label__"
+	{
+		p.advance()
+		for p.peek().kind == lexer.TokIdent
+		{
+			p.declareLocalLabel(p.advance().text)
+			if !p.eat(lexer.TokComma)
+			{
+				break
+			}
+		}
+		p.expect(lexer.TokSemi, "';'")
+	}
 	for p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
 	{
 		errBefore = p.diags.errorCount
@@ -562,7 +750,7 @@ fn parseStmtImpl(p:parser) ast.Stmt
 							{
 								if p.peek().kind == lexer.TokIdent
 								{
-									append(asStmt.asmLabels, p.advance().text)
+									append(asStmt.asmLabels, p.resolveLocalLabel(p.advance().text))
 								}
 								if !p.eat(lexer.TokComma) { break }
 							}
@@ -605,7 +793,7 @@ fn parseStmtImpl(p:parser) ast.Stmt
 		p.advance()
 		p.advance()
 		s = new ast.Stmt(ast.StmtLabel, tok.span)
-		s.labelName = tok.text
+		s.labelName = p.resolveLocalLabel(tok.text)
 		if p.peek().kind != lexer.TokRBrace and p.peek().kind != lexer.TokEOF
 		{
 			s.body = p.parseStmt()
@@ -750,7 +938,7 @@ fn parseStmtImpl(p:parser) ast.Stmt
 		lbl = p.expect(lexer.TokIdent, "label name")
 		p.expect(lexer.TokSemi, "';'")
 		s = new ast.Stmt(ast.StmtGoto, tok.span)
-		s.labelName = lbl.text
+		s.labelName = p.resolveLocalLabel(lbl.text)
 		ret s
 	}
 	if tok.kind == lexer.TokBreak

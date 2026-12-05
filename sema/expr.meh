@@ -23,7 +23,14 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 			else
 			{
 				subT = c.resolveType(c.checkExpr(e.left))
-				e.intVal = uint64(subT.size)
+				if subT.isVoid()
+				{
+					e.intVal = 1
+				}
+				else
+				{
+					e.intVal = uint64(subT.size)
+				}
 			}
 			e.op = 0
 			e.left = nil
@@ -38,7 +45,14 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		else if e.op == -3 and e.type != nil
 		{
 			rt = c.resolveType(e.type)
-			e.intVal = uint64(rt.size)
+			if rt.isVoid()
+			{
+				e.intVal = 1
+			}
+			else
+			{
+				e.intVal = uint64(rt.size)
+			}
 			e.op = 0
 		}
 		else if e.op == -4 and e.type != nil
@@ -207,7 +221,11 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 			if nStmts > 0
 			{
 				last = e.stmtBlock.stmts[nStmts - 1]
-				if last.kind == ast.StmtExpr and last.expr != nil and last.expr.type != nil
+				for last != nil and last.kind == ast.StmtLabel
+				{
+					last = last.body
+				}
+				if last != nil and last.kind == ast.StmtExpr and last.expr != nil and last.expr.type != nil
 				{
 					e.type = last.expr.type
 					ret e.type
@@ -428,7 +446,7 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 				e.type = t.elem
 				ret e.type
 			}
-			if !t.isPtr() or t.elem.isVoid()
+			if !t.isPtr()
 			{
 				c.diags.addError(e.span, "cannot dereference type '" + t.format() + "'")
 				e.type = ast.IntType(false)
@@ -528,6 +546,57 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		{
 			e.type = rt
 		}
+		else if lt.isPtr() and rt.isPtr()
+		{
+			// C11 6.5.15p6: if one operand is a null pointer constant (e.g. (void*)0),
+			// the result has the other pointer's type; otherwise void* wins over T*.
+			lIsVoidPtr = lt.elem != nil and lt.elem.isVoid()
+			rIsVoidPtr = rt.elem != nil and rt.elem.isVoid()
+			if lIsVoidPtr and !rIsVoidPtr
+			{
+				isNullConst = false
+				if e.left != nil and e.left.kind == ast.ExprCast and e.left.left != nil
+				{
+					lv, lok = c.evalConstInt(e.left.left)
+					if lok and lv == 0
+					{
+						isNullConst = true
+					}
+				}
+				if isNullConst
+				{
+					e.type = rt
+				}
+				else
+				{
+					e.type = lt
+				}
+			}
+			else if rIsVoidPtr and !lIsVoidPtr
+			{
+				isNullConst = false
+				if e.right != nil and e.right.kind == ast.ExprCast and e.right.left != nil
+				{
+					rv, rok = c.evalConstInt(e.right.left)
+					if rok and rv == 0
+					{
+						isNullConst = true
+					}
+				}
+				if isNullConst
+				{
+					e.type = lt
+				}
+				else
+				{
+					e.type = rt
+				}
+			}
+			else
+			{
+				e.type = decayArray(lt)
+			}
+		}
 		else
 		{
 			e.type = decayArray(lt)
@@ -580,6 +649,15 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 					c.checkExpr(arg)
 				}
 				e.type = ast.LongType(false)
+				ret e.type
+			}
+			if bn == "__builtin_object_size" or bn == "__builtin_dynamic_object_size"
+			{
+				for arg = e.args
+				{
+					c.checkExpr(arg)
+				}
+				e.type = ast.LongType(true)
 				ret e.type
 			}
 			if bn == "__builtin_extract_return_addr" or bn == "__builtin_frob_return_addr" or bn == "__builtin_return_address" or bn == "__builtin_assume_aligned"
