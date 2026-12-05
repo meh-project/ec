@@ -739,6 +739,188 @@ fn parseMacroArgs(text:string, start:int64) []string, int64, bool
 	ret args, start, false
 }
 
+// stripAndSplitLines splices backslash-newlines, strips // and /* */ comments,
+// and splits into physical-line-aligned lines in a single pass.
+fn stripAndSplitLines(src:string) []string
+{
+	lines = new([]string)
+	cur = new([]byte)
+	n = len(src)
+	i:int64 = 0
+	pendingNewlines:int64 = 0
+	inBlockComment = false
+	inLineComment = false
+	inQuote:int64 = 0
+
+	for i < n
+	{
+		ch = src[i]
+		// Backslash-newline splicing applies everywhere (normal, quotes, comments).
+		if ch == 92
+		{
+			if i + 1 < n and src[i + 1] == 10
+			{
+				pendingNewlines += 1
+				i += 2
+				continue
+			}
+			if i + 2 < n and src[i + 1] == 13 and src[i + 2] == 10
+			{
+				pendingNewlines += 1
+				i += 3
+				continue
+			}
+		}
+
+		if inLineComment
+		{
+			if ch == 10
+			{
+				inLineComment = false
+				if len(cur) > 0 and cur[len(cur) - 1] == 13
+				{
+					cur = cur[:len(cur) - 1]
+				}
+				if len(cur) == 0
+				{
+					append(lines, "")
+				}
+				else
+				{
+					append(lines, str(cur))
+					cur = cur[:0]
+				}
+				for pendingNewlines > 0
+				{
+					append(lines, "")
+					pendingNewlines -= 1
+				}
+			}
+			i += 1
+			continue
+		}
+
+		if inBlockComment
+		{
+			if ch == 42 and i + 1 < n and src[i + 1] == 47
+			{
+				inBlockComment = false
+				i += 2
+				continue
+			}
+			if ch == 10
+			{
+				pendingNewlines += 1
+			}
+			i += 1
+			continue
+		}
+
+		if inQuote != 0
+		{
+			if ch == 10
+			{
+				inQuote = 0
+				if len(cur) > 0 and cur[len(cur) - 1] == 13
+				{
+					cur = cur[:len(cur) - 1]
+				}
+				append(lines, str(cur))
+				cur = cur[:0]
+				for pendingNewlines > 0
+				{
+					append(lines, "")
+					pendingNewlines -= 1
+				}
+				i += 1
+				continue
+			}
+			append(cur, ch)
+			if ch == 92 and i + 1 < n
+			{
+				i += 1
+				append(cur, src[i])
+				i += 1
+				continue
+			}
+			if int64(ch) == inQuote
+			{
+				inQuote = 0
+			}
+			i += 1
+			continue
+		}
+
+		if ch == 10
+		{
+			if len(cur) > 0 and cur[len(cur) - 1] == 13
+			{
+				cur = cur[:len(cur) - 1]
+			}
+			if len(cur) == 0
+			{
+				append(lines, "")
+			}
+			else
+			{
+				append(lines, str(cur))
+				cur = cur[:0]
+			}
+			for pendingNewlines > 0
+			{
+				append(lines, "")
+				pendingNewlines -= 1
+			}
+			i += 1
+			continue
+		}
+
+		if ch == 34 or ch == 39
+		{
+			inQuote = int64(ch)
+			append(cur, ch)
+			i += 1
+			continue
+		}
+
+		if ch == 47 and i + 1 < n
+		{
+			nxt = src[i + 1]
+			if nxt == 47
+			{
+				inLineComment = true
+				i += 2
+				continue
+			}
+			if nxt == 42
+			{
+				inBlockComment = true
+				append(cur, byte(32))
+				i += 2
+				continue
+			}
+		}
+
+		append(cur, ch)
+		i += 1
+	}
+
+	if len(cur) > 0
+	{
+		if cur[len(cur) - 1] == 13
+		{
+			cur = cur[:len(cur) - 1]
+		}
+		append(lines, str(cur))
+	}
+	for pendingNewlines > 0
+	{
+		append(lines, "")
+		pendingNewlines -= 1
+	}
+	ret lines
+}
+
 fn stripCommentsAndSplice(src:string) string
 {
 	// Phase 1: splice backslash-newline sequences while preserving physical line counts

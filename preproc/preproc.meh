@@ -112,6 +112,10 @@ class engine
 	diags:diag.List
 	macros:map[string]macro
 	onceFiles:map[string]bool
+	includeGuards:map[string]string
+	sysIncludeCache:map[string]string
+	sysIncludeIsSys:map[string]bool
+	canonCache:map[string]string
 	outLines:[]string
 	curFile:string
 	curLine:int64
@@ -127,6 +131,10 @@ class engine
 		self.diags = diags
 		self.macros = new(map[string]macro)
 		self.onceFiles = new(map[string]bool)
+		self.includeGuards = new(map[string]string)
+		self.sysIncludeCache = new(map[string]string)
+		self.sysIncludeIsSys = new(map[string]bool)
+		self.canonCache = new(map[string]string)
 		self.outLines = new([]string)
 		self.curFile = ""
 		self.curLine = 1
@@ -342,6 +350,22 @@ class engine
 		}
 	}
 
+	fn canonPath(p:string) string
+	{
+		c, ok = self.canonCache[p]
+		if ok
+		{
+			ret c
+		}
+		abs, e = os.AbsPath(p)
+		if e != nil
+		{
+			abs = p
+		}
+		self.canonCache[p] = abs
+		ret abs
+	}
+
 	fn processSource(file:string, raw:string, isSystem:bool)
 	{
 		if self.depth > maxIncludeDepth
@@ -365,9 +389,12 @@ class engine
 		}
 		self.depth += 1
 
-		cleaned = stripCommentsAndSplice(raw)
-		lines = splitLines(cleaned)
+		lines = stripAndSplitLines(raw)
 		stack = new condStack
+
+		guardValid = self.depth > 1
+		guardState:int64 = 0
+		guardCandidate = ""
 
 		idx:int64 = 0
 		pendingBlanks:int64 = 0
@@ -380,6 +407,34 @@ class engine
 			if strings.HasPrefix(trimmed, "#")
 			{
 				rest = trimLeftSpaces(strings.Substring(trimmed, 1, len(trimmed) - 1))
+				preDepth = len(stack.frames)
+				if guardValid
+				{
+					if guardState == 0
+					{
+						gname = extractIncludeGuard(rest)
+						if len(gname) > 0
+						{
+							guardCandidate = gname
+							guardState = 1
+						}
+						else
+						{
+							guardValid = false
+						}
+					}
+					else if guardState == 1 and preDepth == 1
+					{
+						if isDirWord(rest, "else") or isDirWord(rest, "elif")
+						{
+							guardValid = false
+						}
+					}
+					else if guardState == 2
+					{
+						guardValid = false
+					}
+				}
 				if stack.isActive()
 				{
 					if strings.HasPrefix(rest, "line")
@@ -404,6 +459,10 @@ class engine
 				}
 				prevOutLen = len(self.outLines)
 				self.handleDirective(file, self.curLine, rest, stack)
+				if guardValid and guardState == 1 and len(stack.frames) == 0
+				{
+					guardState = 2
+				}
 				if len(self.outLines) == prevOutLen
 				{
 					pendingBlanks += 1
@@ -420,6 +479,10 @@ class engine
 				pendingBlanks += 1
 				idx += 1
 				continue
+			}
+			if guardValid and (guardState == 0 or guardState == 2)
+			{
+				guardValid = false
 			}
 			startLine = self.curLine
 			extraLines:int64 = 0
@@ -534,6 +597,11 @@ class engine
 		if !stack.empty()
 		{
 			self.diags.addError(new diag.Span(file, self.curLine, 1), "unterminated conditional directive")
+		}
+		else if guardValid and guardState == 2 and len(guardCandidate) > 0
+		{
+			canon = self.canonPath(file)
+			self.includeGuards[canon] = guardCandidate
 		}
 		self.depth -= 1
 		self.curFile = savedFile
@@ -1174,20 +1242,46 @@ class engine
 				ret
 			}
 		}
-		resolved, found, fromSys = self.resolveHeader(curFile, header, isSystem, isNext)
+		resolved = ""
+		found = false
+		fromSys = false
+		if isSystem and !isNext
+		{
+			cached, ok = self.sysIncludeCache[header]
+			if ok
+			{
+				resolved = cached
+				found = true
+				fromSys = self.sysIncludeIsSys[header]
+			}
+		}
 		if !found
 		{
-			self.diags.addError(sp, "file not found: '" + header + "'")
-			ret
+			resolved, found, fromSys = self.resolveHeader(curFile, header, isSystem, isNext)
+			if !found
+			{
+				self.diags.addError(sp, "file not found: '" + header + "'")
+				ret
+			}
+			if isSystem and !isNext
+			{
+				self.sysIncludeCache[header] = resolved
+				self.sysIncludeIsSys[header] = fromSys
+			}
 		}
-		canon, e = os.AbsPath(resolved)
-		if e != nil
-		{
-			canon = resolved
-		}
+		canon = self.canonPath(resolved)
 		if self.onceFiles[canon]
 		{
 			ret
+		}
+		guard, hasGuard = self.includeGuards[canon]
+		if hasGuard
+		{
+			_, guardDef = self.macros[guard]
+			if guardDef
+			{
+				ret
+			}
 		}
 		src, readErr = os.Readfile(resolved)
 		if readErr != nil
@@ -1332,6 +1426,79 @@ fn escapeLineFile(s:string) string
 		append(buf, s[i])
 	}
 	ret str(buf)
+}
+
+fn isDirWord(rest:string, word:string) bool
+{
+	if !strings.HasPrefix(rest, word)
+	{
+		ret false
+	}
+	if len(rest) == len(word)
+	{
+		ret true
+	}
+	ch = int64(rest[len(word)])
+	ret !isIdentChar(ch)
+}
+
+fn isSingleIdent(s:string) bool
+{
+	if len(s) == 0 or !isIdentStartChar(int64(s[0]))
+	{
+		ret false
+	}
+	for i = 1; i < len(s); i += 1
+	{
+		if !isIdentChar(int64(s[i]))
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// extractIncludeGuard returns the macro name if rest is strictly
+// "ifndef IDENT", "if !defined(IDENT)", or "if !defined IDENT".
+fn extractIncludeGuard(rest:string) string
+{
+	if isDirWord(rest, "ifndef")
+	{
+		tail = strings.Trim(strings.Substring(rest, 6, len(rest) - 6))
+		if isSingleIdent(tail)
+		{
+			ret tail
+		}
+		ret ""
+	}
+	if isDirWord(rest, "if")
+	{
+		tail = strings.Trim(strings.Substring(rest, 2, len(rest) - 2))
+		if !strings.HasPrefix(tail, "!")
+		{
+			ret ""
+		}
+		tail = strings.Trim(strings.Substring(tail, 1, len(tail) - 1))
+		if !strings.HasPrefix(tail, "defined")
+		{
+			ret ""
+		}
+		tail = strings.Trim(strings.Substring(tail, 7, len(tail) - 7))
+		if len(tail) >= 2 and tail[0] == 40 and tail[len(tail) - 1] == 41
+		{
+			inner = strings.Trim(strings.Substring(tail, 1, len(tail) - 2))
+			if isSingleIdent(inner)
+			{
+				ret inner
+			}
+			ret ""
+		}
+		if isSingleIdent(tail)
+		{
+			ret tail
+		}
+	}
+	ret ""
 }
 
 fn joinLines(lines:[]string) string
