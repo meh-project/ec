@@ -255,8 +255,18 @@ fn parseStmtImpl(p:parser) ast.Stmt
 	if tok.kind == lexer.TokIdent and (tok.text == "asm" or tok.text == "__asm" or tok.text == "__asm__")
 	{
 		p.advance()
+		isAsmVol = false
+		isAsmGoto = false
 		for p.peek().kind == lexer.TokVolatile or (p.peek().kind == lexer.TokIdent and (p.peek().text == "__volatile" or p.peek().text == "__volatile__" or p.peek().text == "inline" or p.peek().text == "__inline" or p.peek().text == "__inline__")) or p.peek().kind == lexer.TokGoto
 		{
+			if p.peek().kind == lexer.TokVolatile or p.peek().text == "__volatile" or p.peek().text == "__volatile__"
+			{
+				isAsmVol = true
+			}
+			if p.peek().kind == lexer.TokGoto
+			{
+				isAsmGoto = true
+			}
 			p.advance()
 		}
 		if p.eat(lexer.TokLParen)
@@ -463,38 +473,118 @@ fn parseStmtImpl(p:parser) ast.Stmt
 				}
 				ret new ast.Stmt(ast.StmtBlock, tok.span)
 			}
-			hasMemoryClobber = false
+			asStmt = new ast.Stmt(ast.StmtAsm, tok.span)
+			asStmt.asmTemplate = tplRaw
+			asStmt.asmVolatile = isAsmVol
+			asStmt.asmGoto = isAsmGoto
+			if p.eat(lexer.TokColon)
+			{
+				// Outputs
+				for p.peek().kind != lexer.TokColon and p.peek().kind != lexer.TokRParen and p.peek().kind != lexer.TokEOF
+				{
+					symName = ""
+					if p.eat(lexer.TokLBracket)
+					{
+						if p.peek().kind == lexer.TokIdent
+						{
+							symName = p.advance().text
+						}
+						p.eat(lexer.TokRBracket)
+					}
+					cstr = ""
+					for p.peek().kind == lexer.TokString
+					{
+						cstr = cstr + str(p.advance().strVal)
+					}
+					opExpr:ast.Expr = nil
+					if p.eat(lexer.TokLParen)
+					{
+						opExpr = p.parseExpr()
+						p.eat(lexer.TokRParen)
+					}
+					if len(cstr) > 0 or opExpr != nil
+					{
+						append(asStmt.asmOutputs, new ast.AsmOperand(symName, cstr, opExpr))
+					}
+					if !p.eat(lexer.TokComma) { break }
+				}
+				// Inputs
+				if p.eat(lexer.TokColon)
+				{
+					for p.peek().kind != lexer.TokColon and p.peek().kind != lexer.TokRParen and p.peek().kind != lexer.TokEOF
+					{
+						symName = ""
+						if p.eat(lexer.TokLBracket)
+						{
+							if p.peek().kind == lexer.TokIdent
+							{
+								symName = p.advance().text
+							}
+							p.eat(lexer.TokRBracket)
+						}
+						cstr = ""
+						for p.peek().kind == lexer.TokString
+						{
+							cstr = cstr + str(p.advance().strVal)
+						}
+						opExpr:ast.Expr = nil
+						if p.eat(lexer.TokLParen)
+						{
+							opExpr = p.parseExpr()
+							p.eat(lexer.TokRParen)
+						}
+						if len(cstr) > 0 or opExpr != nil
+						{
+							append(asStmt.asmInputs, new ast.AsmOperand(symName, cstr, opExpr))
+						}
+						if !p.eat(lexer.TokComma) { break }
+					}
+					// Clobbers
+					if p.eat(lexer.TokColon)
+					{
+						for p.peek().kind != lexer.TokColon and p.peek().kind != lexer.TokRParen and p.peek().kind != lexer.TokEOF
+						{
+							clob = ""
+							for p.peek().kind == lexer.TokString
+							{
+								clob = clob + str(p.advance().strVal)
+							}
+							if len(clob) > 0
+							{
+								append(asStmt.asmClobbers, clob)
+							}
+							if !p.eat(lexer.TokComma) { break }
+						}
+						// Goto labels
+						if p.eat(lexer.TokColon)
+						{
+							for p.peek().kind != lexer.TokRParen and p.peek().kind != lexer.TokEOF
+							{
+								if p.peek().kind == lexer.TokIdent
+								{
+									append(asStmt.asmLabels, p.advance().text)
+								}
+								if !p.eat(lexer.TokComma) { break }
+							}
+						}
+					}
+				}
+			}
+			// Skip any stray tokens up to closing ')'
 			depth:int64 = 1
 			for depth > 0 and p.peek().kind != lexer.TokEOF
 			{
 				k = p.peek().kind
-				if k == lexer.TokString and str(p.peek().strVal) == "memory"
-				{
-					hasMemoryClobber = true
-				}
-				if k == lexer.TokLParen
-				{
-					depth += 1
-				}
-				else if k == lexer.TokRParen
-				{
-					depth -= 1
-				}
+				if k == lexer.TokLParen { depth += 1 }
+				else if k == lexer.TokRParen { depth -= 1 }
 				p.advance()
 			}
-			isAllowedAsm = false
-			if len(tplRaw) == 0
+			p.eat(lexer.TokSemi)
+			if len(tplRaw) == 0 and len(asStmt.asmOutputs) == 0 and len(asStmt.asmInputs) == 0
 			{
-				isAllowedAsm = true
+				ret new ast.Stmt(ast.StmtBlock, tok.span)
 			}
-			else if tplRaw == "nop" or tplRaw == "yield" or tplRaw == "pause" or tplRaw == "isb" or tplRaw == "dmb ish" or tplRaw == "dmb ishst" or tplRaw == "dmb ishld" or tplRaw == "dsb sy" or tplRaw == "dsb ish" or tplRaw == "mfence" or tplRaw == "lfence" or tplRaw == "sfence"
-			{
-				isAllowedAsm = true
-			}
-			if !isAllowedAsm
-			{
-				p.diags.addError(tok.span, "unsupported inline assembly")
-			}
+			ret asStmt
 		}
 		p.eat(lexer.TokSemi)
 		ret new ast.Stmt(ast.StmtBlock, tok.span)

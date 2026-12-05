@@ -1,0 +1,365 @@
+@mod arm64cg
+@inc arm64
+@inc ir
+@inc strings
+
+fn parseClobberReg(clob:string) int64
+{
+	c = strings.ToLower(strings.Trim(clob))
+	if len(c) < 2
+	{
+		ret -1
+	}
+	ch0 = int64(c[0])
+	if ch0 != 'x' and ch0 != 'w' and ch0 != 'r'
+	{
+		ret -1
+	}
+	rest = strings.Substring(c, 1, len(c) - 1)
+	v:int64 = 0
+	for i = 0; i < len(rest); i += 1
+	{
+		ch = int64(rest[i])
+		if ch < '0' or ch > '9'
+		{
+			ret -1
+		}
+		v = v * 10 + (ch - '0')
+	}
+	if v >= 0 and v <= 30
+	{
+		ret v
+	}
+	ret -1
+}
+
+fn parseTiedConstraint(c:string) int64
+{
+	if len(c) == 0
+	{
+		ret -1
+	}
+	for i = 0; i < len(c); i += 1
+	{
+		ch = int64(c[i])
+		if ch >= '0' and ch <= '9'
+		{
+			v:int64 = 0
+			for i < len(c) and int64(c[i]) >= '0' and int64(c[i]) <= '9'
+			{
+				v = v * 10 + (int64(c[i]) - '0')
+				i += 1
+			}
+			ret v
+		}
+	}
+	ret -1
+}
+
+fn emitArm64LoadMemSize(em:emitter, dstReg:int64, addrReg:int64, sz:int64)
+{
+	if sz == 1
+	{
+		// ldrb w<dst>, [x<addr>]
+		w = uint32(0x39400000) | (uint32(addrReg) << 5) | uint32(dstReg)
+		em.emitRawInst(w)
+		ret
+	}
+	if sz == 2
+	{
+		// ldrh w<dst>, [x<addr>]
+		w = uint32(0x79400000) | (uint32(addrReg) << 5) | uint32(dstReg)
+		em.emitRawInst(w)
+		ret
+	}
+	if sz == 4
+	{
+		// ldr w<dst>, [x<addr>]
+		w = uint32(0xb9400000) | (uint32(addrReg) << 5) | uint32(dstReg)
+		em.emitRawInst(w)
+		ret
+	}
+	// ldr x<dst>, [x<addr>]
+	w = uint32(0xf9400000) | (uint32(addrReg) << 5) | uint32(dstReg)
+	em.emitRawInst(w)
+}
+
+fn emitArm64StoreMemSize(em:emitter, srcReg:int64, addrReg:int64, sz:int64)
+{
+	if sz == 1
+	{
+		// strb w<src>, [x<addr>]
+		w = uint32(0x39000000) | (uint32(addrReg) << 5) | uint32(srcReg)
+		em.emitRawInst(w)
+		ret
+	}
+	if sz == 2
+	{
+		// strh w<src>, [x<addr>]
+		w = uint32(0x79000000) | (uint32(addrReg) << 5) | uint32(srcReg)
+		em.emitRawInst(w)
+		ret
+	}
+	if sz == 4
+	{
+		// str w<src>, [x<addr>]
+		w = uint32(0xb9000000) | (uint32(addrReg) << 5) | uint32(srcReg)
+		em.emitRawInst(w)
+		ret
+	}
+	// str x<src>, [x<addr>]
+	w = uint32(0xf9000000) | (uint32(addrReg) << 5) | uint32(srcReg)
+	em.emitRawInst(w)
+}
+
+fn formatAsmOperand(em:emitter, fnIdx:int64, inst:ir.Inst, opRegs:[]int64, opIdx:int64, mod:string) string
+{
+	nArgs = len(inst.asmArgs)
+	if opIdx >= nArgs and opIdx - nArgs < len(inst.asmLabels)
+	{
+		ret em.blkLabel(fnIdx, inst.asmLabels[opIdx - nArgs])
+	}
+	if opIdx < 0 or opIdx >= nArgs
+	{
+		ret ""
+	}
+	aa = inst.asmArgs[opIdx]
+	if aa.isImm
+	{
+		if len(aa.immSym) > 0
+		{
+			ret aa.immSym
+		}
+		if mod == "n"
+		{
+			ret (-aa.immVal).str()
+		}
+		if mod == "c" or mod == "a"
+		{
+			ret aa.immVal.str()
+		}
+		if strings.Contains(aa.constraint, "Z") and aa.immVal == 0
+		{
+			if mod == "w"
+			{
+				ret "wzr"
+			}
+			ret "xzr"
+		}
+		ret "#" + aa.immVal.str()
+	}
+	reg = opRegs[opIdx]
+	if reg < 0
+	{
+		reg = 0
+	}
+	if aa.isMem
+	{
+		ret "[x" + reg.str() + "]"
+	}
+	if mod == "w"
+	{
+		ret "w" + reg.str()
+	}
+	ret "x" + reg.str()
+}
+
+fn expandArm64AsmTemplate(em:emitter, fnIdx:int64, inst:ir.Inst, opRegs:[]int64, asmId:int64) string
+{
+	tpl = inst.asmTemplate
+	out = new([]string)
+	i:int64 = 0
+	n = len(tpl)
+	for i < n
+	{
+		ch = int64(tpl[i])
+		if ch != '%'
+		{
+			append(out, strings.Substring(tpl, i, 1))
+			i += 1
+			continue
+		}
+		if i + 1 >= n
+		{
+			append(out, "%")
+			i += 1
+			continue
+		}
+		nxt = int64(tpl[i + 1])
+		if nxt == '%'
+		{
+			append(out, "%")
+			i += 2
+			continue
+		}
+		if nxt == '='
+		{
+			append(out, asmId.str())
+			i += 2
+			continue
+		}
+		pos = i + 1
+		mod = ""
+		if (nxt >= 'a' and nxt <= 'z') or (nxt >= 'A' and nxt <= 'Z')
+		{
+			mod = strings.Substring(tpl, pos, 1)
+			pos += 1
+		}
+		if pos < n and int64(tpl[pos]) == '['
+		{
+			endB = pos + 1
+			for endB < n and int64(tpl[endB]) != ']'
+			{
+				endB += 1
+			}
+			sym = strings.Substring(tpl, pos + 1, endB - (pos + 1))
+			foundIdx:int64 = -1
+			for k = 0; k < len(inst.asmArgs); k += 1
+			{
+				if inst.asmArgs[k].symName == sym
+				{
+					foundIdx = k
+					break
+				}
+			}
+			append(out, formatAsmOperand(em, fnIdx, inst, opRegs, foundIdx, mod))
+			if endB < n
+			{
+				i = endB + 1
+			}
+			else
+			{
+				i = n
+			}
+			continue
+		}
+		if pos < n and int64(tpl[pos]) >= '0' and int64(tpl[pos]) <= '9'
+		{
+			opIdx:int64 = 0
+			for pos < n and int64(tpl[pos]) >= '0' and int64(tpl[pos]) <= '9'
+			{
+				opIdx = opIdx * 10 + (int64(tpl[pos]) - '0')
+				pos += 1
+			}
+			append(out, formatAsmOperand(em, fnIdx, inst, opRegs, opIdx, mod))
+			i = pos
+			continue
+		}
+		append(out, "%")
+		i += 1
+	}
+	ret strings.Join(out, "")
+}
+
+fn emitArm64InlineAsm(em:emitter, fnIdx:int64, inst:ir.Inst)
+{
+	usedReg = new(map[int64]bool)
+	for clob = inst.asmClobbers
+	{
+		cr = parseClobberReg(clob)
+		if cr >= 0
+		{
+			usedReg[cr] = true
+		}
+	}
+	nArgs = len(inst.asmArgs)
+	opRegs = new([]int64)
+	for i = 0; i < nArgs; i += 1
+	{
+		append(opRegs, -1)
+	}
+	// First pass: assign registers for outputs and non-tied inputs
+	for i = 0; i < nArgs; i += 1
+	{
+		aa = inst.asmArgs[i]
+		if aa.isImm
+		{
+			continue
+		}
+		if !aa.isOutput
+		{
+			tied = parseTiedConstraint(aa.constraint)
+			if tied >= 0 and tied < nArgs and opRegs[tied] >= 0
+			{
+				opRegs[i] = opRegs[tied]
+				continue
+			}
+		}
+		chosen:int64 = -1
+		for r:int64 = 0; r <= 14; r += 1
+		{
+			if !usedReg[r]
+			{
+				chosen = r
+				usedReg[r] = true
+				break
+			}
+		}
+		if chosen < 0
+		{
+			chosen = i % 15
+		}
+		opRegs[i] = chosen
+	}
+
+	// Pre-asm loads: load memory addresses, read-write output values, and input values
+	for i = 0; i < nArgs; i += 1
+	{
+		aa = inst.asmArgs[i]
+		if aa.isImm or i >= len(inst.args) or inst.args[i] < 0
+		{
+			continue
+		}
+		reg = opRegs[i]
+		if reg < 0
+		{
+			continue
+		}
+		vreg = inst.args[i]
+		if aa.isMem
+		{
+			em.emitLoadSlot64(reg, em.vregOffsets[vreg])
+		}
+		else if aa.isOutput
+		{
+			if aa.isReadWrite
+			{
+				em.emitLoadSlot64(15, em.vregOffsets[vreg])
+				emitArm64LoadMemSize(em, reg, 15, aa.size)
+			}
+		}
+		else
+		{
+			em.emitLoadSlot64(reg, em.vregOffsets[vreg])
+		}
+	}
+
+	// Expand template and emit marker label for FormatARM64ELFAssembly
+	asmId = em.rawAsmSeq
+	em.rawAsmSeq += 1
+	expanded = expandArm64AsmTemplate(em, fnIdx, inst, opRegs, asmId)
+	marker = "__ec_raw_asm_" + asmId.str()
+	em.emitLabel(marker)
+	if em.mod != nil
+	{
+		em.mod.rawAsms[marker] = expanded
+	}
+
+	// Post-asm stores: store register outputs back to their lvalue addresses
+	for i = 0; i < nArgs; i += 1
+	{
+		aa = inst.asmArgs[i]
+		if !aa.isOutput or aa.isMem or aa.isImm or i >= len(inst.args) or inst.args[i] < 0
+		{
+			continue
+		}
+		reg = opRegs[i]
+		if reg < 0
+		{
+			continue
+		}
+		vreg = inst.args[i]
+		em.emitLoadSlot64(15, em.vregOffsets[vreg])
+		emitArm64StoreMemSize(em, reg, 15, aa.size)
+	}
+}

@@ -119,6 +119,7 @@ fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 	}
 	if opts.noStdInc
 	{
+		po.noLineMarkers = opts.noLineMarkers
 		ret po
 	}
 	if tgt.os == target.OSDarwin
@@ -158,6 +159,7 @@ fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 	{
 		append(po.systemDirs, bundled)
 	}
+	po.noLineMarkers = opts.noLineMarkers
 	ret po
 }
 
@@ -166,7 +168,7 @@ fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List)
 	readPath = path
 	if path == "-"
 	{
-		readPath = "/dev/stdin"
+		readPath = "/dev/fd/0"
 	}
 	src, e = os.Readfile(readPath)
 	if e != nil
@@ -179,6 +181,15 @@ fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List)
 		{
 			ret "", error("ec: read '" + path + "': " + e.str())
 		}
+	}
+	if len(opts.forceIncludes) > 0
+	{
+		prefix = ""
+		for inc = opts.forceIncludes
+		{
+			prefix = prefix + "#include \"" + inc + "\"\n"
+		}
+		src = prefix + "# 1 \"" + path + "\"\n" + src
 	}
 	po = buildPreprocOptions(opts, tgt)
 	out = preproc.Run(path, src, po, diags)
@@ -256,10 +267,12 @@ fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj
 
 fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, error
 {
-	if strings.HasSuffix(path, ".s") or strings.HasSuffix(path, ".S")
+	isAsmWithCpp = strings.HasSuffix(path, ".S") or opts.inputLang == "assembler-with-cpp"
+	isAsmRaw = strings.HasSuffix(path, ".s") or opts.inputLang == "assembler"
+	if isAsmWithCpp or isAsmRaw
 	{
 		asmText = ""
-		if strings.HasSuffix(path, ".S")
+		if isAsmWithCpp
 		{
 			diags = new diag.List
 			pre, pe = preprocessFile(path, opts, tgt, diags)
@@ -334,6 +347,15 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 				eprintln("ec: emit (arm64obj -> ELF): " + path)
 			}
 			arm64Prog = arm64cg.EmitELF(irMod, tgt)
+			if len(irMod.rawAsms) > 0
+			{
+				asmText, fe = backend.FormatARM64ELFAssembly(arm64Prog, irMod.rawAsms, irMod.topLevelAsms)
+				if fe != nil
+				{
+					ret nil, fe
+				}
+				ret backend.AssembleELFAssembly(path, asmText, tgt.triple, opts.assembler, opts.verbose)
+			}
 			if opts.debugInfo
 			{
 				backend.AttachARM64ELFDWARF(arm64Prog, path, "ec " + Version, collectFuncNames(irMod))
@@ -423,6 +445,25 @@ fn Run(args:[]string) error
 		println(Version)
 		ret nil
 	}
+	if len(opts.printFileName) > 0
+	{
+		if opts.printFileName == "include"
+		{
+			inc = findBundledIncludeDir(opts.exePath)
+			if len(inc) > 0
+			{
+				println(inc)
+				ret nil
+			}
+		}
+		println(opts.printFileName)
+		ret nil
+	}
+	if opts.printAsVersion
+	{
+		println("GNU assembler (EC integrated) 2.40.0")
+		ret nil
+	}
 	tgt, e = ResolveTarget(opts)
 	if e != nil
 	{
@@ -495,7 +536,14 @@ fn Run(args:[]string) error
 				else
 				{
 					armProg = arm64cg.EmitELF(irMod, tgt)
-					asmText, err = backend.FormatPOOKAAssembly(armProg)
+					if tgt.objectFormat == target.FormatELF
+					{
+						asmText, err = backend.FormatARM64ELFAssembly(armProg, irMod.rawAsms, irMod.topLevelAsms)
+					}
+					else
+					{
+						asmText, err = backend.FormatPOOKAAssembly(armProg)
+					}
 				}
 				if err != nil
 				{
@@ -524,6 +572,10 @@ fn Run(args:[]string) error
 			if err != nil
 			{
 				ret error("ec: write '" + outPath + "': " + err.str())
+			}
+			if len(opts.depFile) > 0
+			{
+				_ = os.Writefile(opts.depFile, outPath + ": " + input + "\n")
 			}
 		}
 		ret nil
@@ -562,6 +614,10 @@ fn Run(args:[]string) error
 			if err != nil
 			{
 				ret err
+			}
+			if len(opts.depFile) > 0
+			{
+				_ = os.Writefile(opts.depFile, outPath + ": " + input + "\n")
 			}
 		}
 		ret nil

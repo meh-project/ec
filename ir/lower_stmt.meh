@@ -1,5 +1,6 @@
 @mod ir
 @inc ast
+@inc strings
 
 fn collectSwitchCasesImpl(l:lowerer, s:ast.Stmt, ctx:switchCtx)
 {
@@ -726,6 +727,11 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		l.fnCur.emit(br)
 		ret
 	}
+	if s.kind == ast.StmtAsm
+	{
+		lowerAsmStmt(l, s)
+		ret
+	}
 	if s.kind == ast.StmtStaticAssert
 	{
 		ret
@@ -1153,4 +1159,116 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 		}
 		ret
 	}
+}
+
+fn extractAsmImmSym(e:ast.Expr) string
+{
+	if e == nil
+	{
+		ret ""
+	}
+	if e.kind == ast.ExprCast
+	{
+		ret extractAsmImmSym(e.left)
+	}
+	if e.kind == ast.ExprUnary and e.op == ast.UnaryAddr
+	{
+		ret extractAsmImmSym(e.left)
+	}
+	if e.kind == ast.ExprIdent and e.localIndex < 0 and len(e.name) > 0
+	{
+		ret e.name
+	}
+	ret ""
+}
+
+fn lowerAsmStmt(l:lowerer, s:ast.Stmt)
+{
+	inst = new Inst(OpInlineAsm)
+	inst.asmTemplate = s.asmTemplate
+	for clob = s.asmClobbers
+	{
+		append(inst.asmClobbers, clob)
+	}
+	for lbl = s.asmLabels
+	{
+		append(inst.asmLabels, l.getGotoLabel(lbl))
+	}
+	for op = s.asmOutputs
+	{
+		sz:int64 = 8
+		if op.expr != nil and op.expr.type != nil and op.expr.type.size > 0
+		{
+			sz = op.expr.type.size
+		}
+		aa = new AsmArg(op.symName, op.constraint, sz)
+		aa.isOutput = true
+		aa.isReadWrite = strings.Contains(op.constraint, "+")
+		hasReg = strings.Contains(op.constraint, "r") or strings.Contains(op.constraint, "x") or strings.Contains(op.constraint, "w")
+		hasMem = strings.Contains(op.constraint, "m") or strings.Contains(op.constraint, "Q") or strings.Contains(op.constraint, "o") or strings.Contains(op.constraint, "V")
+		aa.isMem = hasMem and !hasReg
+		addrV:int64 = -1
+		if op.expr != nil
+		{
+			addrV = l.lowerAddr(op.expr)
+		}
+		append(inst.asmArgs, aa)
+		append(inst.args, addrV)
+	}
+	for op = s.asmInputs
+	{
+		sz:int64 = 8
+		if op.expr != nil and op.expr.type != nil and op.expr.type.size > 0
+		{
+			sz = op.expr.type.size
+		}
+		aa = new AsmArg(op.symName, op.constraint, sz)
+		aa.isOutput = false
+		hasReg = strings.Contains(op.constraint, "r") or strings.Contains(op.constraint, "x") or strings.Contains(op.constraint, "w")
+		hasMem = strings.Contains(op.constraint, "m") or strings.Contains(op.constraint, "Q") or strings.Contains(op.constraint, "o") or strings.Contains(op.constraint, "V")
+		hasImm = strings.Contains(op.constraint, "i") or strings.Contains(op.constraint, "n") or strings.Contains(op.constraint, "I") or strings.Contains(op.constraint, "J") or strings.Contains(op.constraint, "K") or strings.Contains(op.constraint, "L") or strings.Contains(op.constraint, "S") or strings.Contains(op.constraint, "N")
+		hasZero = strings.Contains(op.constraint, "Z")
+		if op.hasImmVal and (hasImm or (hasZero and op.immVal == 0))
+		{
+			aa.isImm = true
+			aa.hasImmVal = true
+			aa.immVal = op.immVal
+			append(inst.asmArgs, aa)
+			append(inst.args, -1)
+			continue
+		}
+		if hasImm and !hasReg and op.expr != nil
+		{
+			sym = extractAsmImmSym(op.expr)
+			if len(sym) > 0
+			{
+				aa.isImm = true
+				aa.immSym = sym
+				append(inst.asmArgs, aa)
+				append(inst.args, -1)
+				continue
+			}
+		}
+		if hasMem and !hasReg
+		{
+			aa.isMem = true
+			addrV:int64 = -1
+			if op.expr != nil
+			{
+				addrV = l.lowerAddr(op.expr)
+			}
+			append(inst.asmArgs, aa)
+			append(inst.args, addrV)
+			continue
+		}
+		valV:int64 = -1
+		if op.expr != nil
+		{
+			valV = l.lowerExpr(op.expr)
+		}
+		append(inst.asmArgs, aa)
+		append(inst.args, valV)
+	}
+	l.mod.hasInlineAsm = true
+	l.fnCur.emit(inst)
 }
