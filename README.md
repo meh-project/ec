@@ -1,6 +1,8 @@
 # ec — Ennui C
 
-`ec` is a C compiler written in Meh, targeting Ennui (Cortex-A76 / AArch64) as well as macOS, FreeBSD, Linux, and Windows. It reuses Meh's standard library for object formats (`object/pooka`, `formats/iff`, Mach-O, ELF, COFF/PE, ENCL/ENBU), instruction encoding (`arm64`/`arm64obj`, `amd64`/`amd64obj`), assembly (`nativeasm`), and linking (`macholink`, `elfobj`, `pelink`, `object/pooka`), while allowing external assembler and linker overrides.
+`ec` is a C compiler written in Meh, targeting Ennui (Cortex-A76 / AArch64) as well as macOS, FreeBSD, Linux, and Windows. It reuses Meh's standard library for object formats (`object/pooka`, `formats/iff`, Mach-O, ELF, COFF/PE, ENCL/ENBU), instruction encoding (`asm/arm64`, `asm/arm64obj`, `asm/amd64`, `asm/amd64obj`), assembly (`asm/nativeasm`), and linking (`link/macholink`, `object/elfobj`, `link/pelink`, `object/pooka`), while allowing external assembler and linker overrides.
+
+In addition to its own unit tests, `ec` is validated against a suite of unmodified real-world C codebases — including zlib, libpng, libwebp, SQLite, Lua, LuaJIT, QuickJS, Redis, CPython, musl, libsodium, PostgreSQL, FFmpeg, Git, QEMU, and Linux 6.12 LTS (`ARCH=arm64`, which boots cleanly to `/sbin/init` on `ec`-compiled `qemu-system-aarch64`).
 
 ## Build
 
@@ -30,15 +32,18 @@ Tool override precedence: `--as`/`--ld` > `EC_AS`/`EC_LD` > embedded Meh stdlib 
 
 ## Test
 
+Unit tests:
+
 ```sh
-mehc test preproc
-mehc test lexer
-mehc test sema
-mehc test ir
-mehc test backend
-mehc test driver
-mehc test codegen/arm64
-mehc test codegen/amd64
+mehc test .
+```
+
+Third-party integration suite (sources are fetched on demand and excluded from Git):
+
+```sh
+./test-suite/download.sh          # or: ./test-suite/download.sh zlib sqlite lua
+./test-suite/build-all.sh         # uses ./ec if present, otherwise ec on PATH
+./test-suite/build-all.sh zlib sqlite lua
 ```
 
 ## Install & Package
