@@ -205,12 +205,6 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	{
 		ret res
 	}
-	// Cap graph size to keep compile time fast on giant generated functions.
-	if n > 512
-	{
-		ret res
-	}
-
 	// Functions calling setjmp/sigsetjmp must not keep live values in callee-saved
 	// registers across a potential longjmp.
 	for inst = f.insts
@@ -249,6 +243,13 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 		append(excluded, false)
 	}
 	markFloatVregs(f, excluded)
+
+	// Use fast O(N) two-phase linear scan on giant functions where an O(N^2)
+	// interference matrix would be slow.
+	if n > 512
+	{
+		ret allocateARM64RegsLinear(f, res, availRegs, excluded)
+	}
 
 	// 1. Partition instructions into basic blocks.
 	numInsts = len(f.insts)
@@ -507,9 +508,11 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 		append(curLive, uint64(0))
 	}
 	crossesCall = new([]bool)
+	moveHints = new([][]int64)
 	for i = 0; i < n; i += 1
 	{
 		append(crossesCall, false)
+		append(moveHints, new([]int64))
 	}
 
 	for b = 0; b < numBB; b += 1
@@ -521,6 +524,11 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 		for i = bbEnd[b] - 1; i >= bbStart[b]; i -= 1
 		{
 			inst = f.insts[i]
+			if (inst.op == ir.OpSignExt or inst.op == ir.OpZeroExt) and inst.fromSize >= 8 and inst.dst >= 0 and inst.dst < n and inst.src1 >= 0 and inst.src1 < n and inst.dst != inst.src1 and !excluded[inst.dst] and !excluded[inst.src1]
+			{
+				append(moveHints[inst.dst], inst.src1)
+				append(moveHints[inst.src1], inst.dst)
+			}
 			tmpDefs = tmpDefs[:0]
 			tmpUses = tmpUses[:0]
 			regallocCollectDefs(inst, tmpDefs)
@@ -742,7 +750,26 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 			}
 		}
 		assigned = false
-		if !crossesCall[v]
+		// Biased colouring: prefer a move-hint partner's register to eliminate copies.
+		for h = moveHints[v]
+		{
+			hr = res.vregReg[h]
+			if hr >= 0 and (hr >= 19 or !crossesCall[v])
+			{
+				bit = uint64(1) << uint64(hr)
+				if (taken & bit) == uint64(0)
+				{
+					res.vregReg[v] = hr
+					if hr >= 19
+					{
+						usedMask = usedMask | bit
+					}
+					assigned = true
+					break
+				}
+			}
+		}
+		if !assigned and !crossesCall[v]
 		{
 			for r = 0; r <= 8; r += 1
 			{
@@ -792,5 +819,446 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	res.instToBB = instToBB
 	res.bbEnd = bbEnd
 	res.excluded = excluded
+	ret res
+}
+
+fn callPosInRange(callPos:[]int64, start:int64, end:int64) bool
+{
+	lo:int64 = 0
+	hi = len(callPos)
+	for lo < hi
+	{
+		mid = lo + (hi - lo) / 2
+		if callPos[mid] <= start
+		{
+			lo = mid + 1
+		}
+		else
+		{
+			hi = mid
+		}
+	}
+	if lo < len(callPos) and callPos[lo] < end
+	{
+		ret true
+	}
+	ret false
+}
+
+fn insertHotInterval(starts:[]int64, ends:[]int64, s:int64, e:int64) []int64, []int64
+{
+	append(starts, s)
+	append(ends, e)
+	idx = len(starts) - 1
+	for idx > 0 and starts[idx - 1] > starts[idx]
+	{
+		ts = starts[idx - 1]
+		starts[idx - 1] = starts[idx]
+		starts[idx] = ts
+		te = ends[idx - 1]
+		ends[idx - 1] = ends[idx]
+		ends[idx] = te
+		idx -= 1
+	}
+	ret starts, ends
+}
+
+fn intervalOverlapsList(starts:[]int64, ends:[]int64, s:int64, e:int64) bool
+{
+	for i = 0; i < len(starts); i += 1
+	{
+		if !(e < starts[i] or s > ends[i])
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// allocateARM64RegsLinear is a fast O(N) two-phase linear-scan allocator for
+// giant functions (vregCount > 512) where an O(N^2) interference graph is too
+// expensive. Phase A prioritises the hottest vregs (promoted locals and loop
+// variables); Phase B packs remaining short-lived vregs in first-appearance order.
+fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64, excluded:[]bool) regAllocResult
+{
+	n = f.vregCount
+	numInsts = len(f.insts)
+	firstPos = new([]int64)
+	lastPos = new([]int64)
+	firstDef = new([]int64)
+	firstUse = new([]int64)
+	defCount = new([]int64)
+	weight = new([]int64)
+	crossesCall = new([]bool)
+	for i = 0; i < n; i += 1
+	{
+		append(firstPos, -1)
+		append(lastPos, -1)
+		append(firstDef, numInsts)
+		append(firstUse, numInsts)
+		append(defCount, 0)
+		append(weight, 0)
+		append(crossesCall, false)
+	}
+
+	order = new([]int64)
+	labelPos = new(map[int64]int64)
+	addrLabelPos = new([]int64)
+	callPos = new([]int64)
+	maxIndirectBr:int64 = -1
+	tmpUses = new([]int64)
+	tmpDefs = new([]int64)
+
+	for i = 0; i < numInsts; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == ir.OpLabel
+		{
+			labelPos[inst.labelId] = i
+			if len(inst.globalName) > 0
+			{
+				append(addrLabelPos, i)
+			}
+		}
+		else if op == ir.OpIndirectBr
+		{
+			maxIndirectBr = i
+		}
+
+		tmpUses = tmpUses[:0]
+		tmpDefs = tmpDefs[:0]
+		regallocCollectUses(inst, tmpUses)
+		regallocCollectDefs(inst, tmpDefs)
+
+		for u = tmpUses
+		{
+			if u >= 0 and u < n and !excluded[u]
+			{
+				weight[u] += 1
+				if firstPos[u] < 0
+				{
+					firstPos[u] = i
+					lastPos[u] = i
+					append(order, u)
+				}
+				else if i > lastPos[u]
+				{
+					lastPos[u] = i
+				}
+				if i < firstUse[u]
+				{
+					firstUse[u] = i
+				}
+			}
+		}
+		for d = tmpDefs
+		{
+			if d >= 0 and d < n and !excluded[d]
+			{
+				weight[d] += 1
+				defCount[d] += 1
+				if firstPos[d] < 0
+				{
+					firstPos[d] = i
+					lastPos[d] = i
+					append(order, d)
+				}
+				else if i > lastPos[d]
+				{
+					lastPos[d] = i
+				}
+				if i < firstDef[d]
+				{
+					firstDef[d] = i
+				}
+			}
+		}
+
+		if op == ir.OpCall or op == ir.OpCallIndirect or op == ir.OpInlineAsm
+		{
+			append(callPos, i)
+			for u = tmpUses
+			{
+				if u >= 0 and u < n
+				{
+					crossesCall[u] = true
+				}
+			}
+			if op == ir.OpInlineAsm or inst.dst2 >= 0
+			{
+				for d = tmpDefs
+				{
+					if d >= 0 and d < n
+					{
+						crossesCall[d] = true
+					}
+				}
+			}
+		}
+		else if op == ir.OpRet and inst.src2 >= 0
+		{
+			if inst.src1 >= 0 and inst.src1 < n
+			{
+				crossesCall[inst.src1] = true
+			}
+			if inst.src2 >= 0 and inst.src2 < n
+			{
+				crossesCall[inst.src2] = true
+			}
+		}
+	}
+
+	// Collect back-edges from branches and inline asm goto targets.
+	backStarts = new([]int64)
+	backEnds = new([]int64)
+	for i = 0; i < numInsts; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == ir.OpBr
+		{
+			lp, ok = labelPos[inst.labelId]
+			if ok and lp <= i
+			{
+				append(backStarts, lp)
+				append(backEnds, i)
+			}
+		}
+		else if op == ir.OpCondBr
+		{
+			lp1, ok1 = labelPos[inst.labelId]
+			if ok1 and lp1 <= i
+			{
+				append(backStarts, lp1)
+				append(backEnds, i)
+			}
+			lp2, ok2 = labelPos[inst.falseLabel]
+			if ok2 and lp2 <= i
+			{
+				append(backStarts, lp2)
+				append(backEnds, i)
+			}
+		}
+		else if op == ir.OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for albl = inst.asmLabels
+			{
+				lp, ok = labelPos[albl]
+				if ok and lp <= i
+				{
+					append(backStarts, lp)
+					append(backEnds, i)
+				}
+			}
+		}
+	}
+
+	// Compute conservative indirect-branch span if computed gotos exist.
+	minAddrLbl:int64 = maxIndirectBr + 1
+	maxAddrLbl:int64 = -1
+	if maxIndirectBr >= 0 and len(addrLabelPos) > 0
+	{
+		for lp = addrLabelPos
+		{
+			if lp <= maxIndirectBr
+			{
+				if lp < minAddrLbl
+				{
+					minAddrLbl = lp
+				}
+				if lp > maxAddrLbl
+				{
+					maxAddrLbl = lp
+				}
+			}
+		}
+	}
+
+	// Extend live intervals across loops and indirect branches (2 passes for nesting).
+	for pass = 0; pass < 2; pass += 1
+	{
+		for bi = 0; bi < len(backStarts); bi += 1
+		{
+			ls = backStarts[bi]
+			le = backEnds[bi]
+			for v = order
+			{
+				if firstPos[v] < ls and lastPos[v] >= ls and lastPos[v] < le
+				{
+					lastPos[v] = le
+				}
+				if (defCount[v] > 1 or firstUse[v] < firstDef[v]) and firstPos[v] <= le and lastPos[v] >= ls
+				{
+					if ls < firstPos[v]
+					{
+						firstPos[v] = ls
+					}
+					if le > lastPos[v]
+					{
+						lastPos[v] = le
+					}
+				}
+			}
+		}
+		if maxAddrLbl >= 0
+		{
+			for v = order
+			{
+				if firstPos[v] < maxAddrLbl and lastPos[v] >= minAddrLbl and lastPos[v] < maxIndirectBr
+				{
+					lastPos[v] = maxIndirectBr
+				}
+				if (defCount[v] > 1 or firstUse[v] < firstDef[v]) and firstPos[v] <= maxIndirectBr and lastPos[v] >= minAddrLbl
+				{
+					if minAddrLbl < firstPos[v]
+					{
+						firstPos[v] = minAddrLbl
+					}
+					if maxIndirectBr > lastPos[v]
+					{
+						lastPos[v] = maxIndirectBr
+					}
+				}
+			}
+		}
+	}
+
+	// Mark vregs whose live interval strictly spans any call or inline asm.
+	if len(callPos) > 0
+	{
+		for v = order
+		{
+			if !crossesCall[v] and callPosInRange(callPos, firstPos[v], lastPos[v])
+			{
+				crossesCall[v] = true
+			}
+		}
+	}
+
+	hotStart = new([][]int64)
+	hotEnd = new([][]int64)
+	lastEnd = new([]int64)
+	for r = 0; r < 29; r += 1
+	{
+		append(hotStart, new([]int64))
+		append(hotEnd, new([]int64))
+		append(lastEnd, -1)
+	}
+
+	usedMask:uint64 = 0
+
+	// Phase A: prioritise the top 32 hottest vregs.
+	pickedHot = new([]bool)
+	for i = 0; i < n; i += 1
+	{
+		append(pickedHot, false)
+	}
+	for k = 0; k < 32; k += 1
+	{
+		bestV:int64 = -1
+		bestW:int64 = 1
+		for v = order
+		{
+			if !pickedHot[v] and weight[v] > bestW
+			{
+				bestW = weight[v]
+				bestV = v
+			}
+		}
+		if bestV < 0
+		{
+			break
+		}
+		pickedHot[bestV] = true
+		s = firstPos[bestV]
+		e = lastPos[bestV]
+		assigned = false
+		if !crossesCall[bestV]
+		{
+			for r = 0; r <= 8; r += 1
+			{
+				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				{
+					res.vregReg[bestV] = r
+					hs, he = insertHotInterval(hotStart[r], hotEnd[r], s, e)
+					hotStart[r] = hs
+					hotEnd[r] = he
+					assigned = true
+					break
+				}
+			}
+		}
+		if !assigned
+		{
+			for r = availRegs
+			{
+				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				{
+					res.vregReg[bestV] = r
+					hs, he = insertHotInterval(hotStart[r], hotEnd[r], s, e)
+					hotStart[r] = hs
+					hotEnd[r] = he
+					usedMask = usedMask | (uint64(1) << uint64(r))
+					break
+				}
+			}
+		}
+	}
+
+	// Phase B: fast linear scan for all remaining vregs.
+	for v = order
+	{
+		if res.vregReg[v] >= 0 or weight[v] == 0
+		{
+			continue
+		}
+		s = firstPos[v]
+		e = lastPos[v]
+		assigned = false
+		if !crossesCall[v]
+		{
+			for r = 0; r <= 8; r += 1
+			{
+				if lastEnd[r] < s and !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				{
+					res.vregReg[v] = r
+					lastEnd[r] = e
+					assigned = true
+					break
+				}
+			}
+		}
+		if !assigned
+		{
+			for r = availRegs
+			{
+				if lastEnd[r] < s and !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				{
+					res.vregReg[v] = r
+					lastEnd[r] = e
+					usedMask = usedMask | (uint64(1) << uint64(r))
+					break
+				}
+			}
+		}
+	}
+
+	for r = availRegs
+	{
+		if (usedMask & (uint64(1) << uint64(r))) != uint64(0)
+		{
+			append(res.usedRegs, r)
+		}
+	}
+	spilled:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		if res.vregReg[i] < 0
+		{
+			spilled += 1
+		}
+	}
+	res.spilledCount = spilled
 	ret res
 }

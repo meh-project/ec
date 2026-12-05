@@ -292,6 +292,55 @@ fn nextLabelMatches(insts:[]ir.Inst, nextIdx:int64, lbl:int64) bool
 	ret false
 }
 
+fn isValidRegMemSize(size:int64, isFloat:bool) bool
+{
+	if isFloat
+	{
+		ret size == 4 or size == 8
+	}
+	ret size == 1 or size == 2 or size == 4 or size == 8
+}
+
+// emitFoldedRegMem emits a register-offset load or store for f.insts[mIdx] and
+// returns the number of IR instructions consumed starting at mIdx (1, or 2 when
+// a trailing redundant OpZeroExt is also folded).
+fn emitFoldedRegMem(em:emitter, f:ir.Function, ra:regAllocResult, vregUses:[]int64, mIdx:int64, baseV:int64, idxV:int64, option:int64, scaled:bool) int64
+{
+	mInst = f.insts[mIdx]
+	rbase = em.loadVregReg(baseV, 10)
+	ridx = em.loadVregReg(idxV, 11)
+	if mInst.op == ir.OpLoadMem
+	{
+		if mInst.isFloat
+		{
+			em.emitLoadMemReg(0, rbase, ridx, option, scaled, mInst.size, false, true)
+			em.emitStoreFloatSlot(0, em.vregOffsets[mInst.dst], mInst.size * 8)
+			ret 1
+		}
+		if mInst.isUnsigned and mInst.size < 8 and mInst.dst >= 0 and mInst.dst < f.vregCount and mIdx + 1 < len(f.insts) and f.insts[mIdx + 1].op == ir.OpZeroExt and f.insts[mIdx + 1].src1 == mInst.dst and f.insts[mIdx + 1].fromSize >= mInst.size and isDeadAfter(f.insts, ra, mIdx + 1, mInst.dst, vregUses)
+		{
+			zInst = f.insts[mIdx + 1]
+			rd = em.dstVregReg(zInst.dst, 9)
+			em.emitLoadMemReg(rd, rbase, ridx, option, scaled, mInst.size, true, false)
+			em.commitVreg(rd, zInst.dst)
+			ret 2
+		}
+		rd = em.dstVregReg(mInst.dst, 9)
+		em.emitLoadMemReg(rd, rbase, ridx, option, scaled, mInst.size, mInst.isUnsigned, false)
+		em.commitVreg(rd, mInst.dst)
+		ret 1
+	}
+	if mInst.isFloat
+	{
+		em.emitLoadFloatSlot(0, em.vregOffsets[mInst.src2], mInst.size * 8)
+		em.emitStoreMemReg(0, rbase, ridx, option, scaled, mInst.size, true)
+		ret 1
+	}
+	rv = em.loadVregReg(mInst.src2, 9)
+	em.emitStoreMemReg(rv, rbase, ridx, option, scaled, mInst.size, false)
+	ret 1
+}
+
 fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 {
 	n = len(f.insts)
@@ -445,6 +494,72 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			}
 		}
 
+		// Fold extended 32-bit index addressing:
+		//   OpSignExt/OpZeroExt(idx, 4->8) + [OpConst(k) + OpShl] + OpAdd(base, ...) + OpLoadMem/OpStoreMem
+		// into a single ARM64 LDR*/STR* [base, widx, sxtw/uxtw {#k}].
+		if (op == ir.OpSignExt or op == ir.OpZeroExt) and inst.fromSize == 4 and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and inst.src1 >= 0 and inst.src1 < f.vregCount
+		{
+			extOpt:int64 = 6
+			if op == ir.OpZeroExt
+			{
+				extOpt = 2
+			}
+			// Scaled 32-bit index: ext + const(k) + shl + add + load/store
+			if i + 4 < n
+			{
+				cInst = f.insts[i + 1]
+				shInst = f.insts[i + 2]
+				aInst = f.insts[i + 3]
+				mInst = f.insts[i + 4]
+				if cInst.op == ir.OpConst and cInst.imm >= uint64(1) and cInst.imm <= uint64(3) and cInst.dst >= 0 and cInst.dst < f.vregCount and cInst.dst != inst.dst and cInst.dst != inst.src1 and shInst.op == ir.OpShl and shInst.size == 8 and shInst.src1 == inst.dst and shInst.src2 == cInst.dst and shInst.dst >= 0 and shInst.dst < f.vregCount and shInst.dst != inst.src1 and aInst.op == ir.OpAdd and aInst.size == 8 and aInst.dst >= 0 and aInst.dst < f.vregCount and (aInst.src1 == shInst.dst or aInst.src2 == shInst.dst) and aInst.src1 != aInst.src2
+				{
+					baseV = aInst.src1
+					if baseV == shInst.dst
+					{
+						baseV = aInst.src2
+					}
+					if baseV >= 0 and baseV < f.vregCount and baseV != inst.dst and baseV != cInst.dst and baseV != shInst.dst and isValidRegMemSize(mInst.size, mInst.isFloat) and mInst.size == (int64(1) << int64(cInst.imm)) and ((mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst)) and isDeadAfter(f.insts, ra, i + 2, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, cInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 3, shInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, aInst.dst, vregUses)
+					{
+						used = emitFoldedRegMem(em, f, ra, vregUses, i + 4, baseV, inst.src1, extOpt, true)
+						i += 4 + used
+						continue
+					}
+				}
+			}
+			// Unscaled 32-bit index: ext + add + load/store
+			if i + 2 < n
+			{
+				aInst = f.insts[i + 1]
+				mInst = f.insts[i + 2]
+				if aInst.op == ir.OpAdd and aInst.size == 8 and aInst.dst >= 0 and aInst.dst < f.vregCount and (aInst.src1 == inst.dst or aInst.src2 == inst.dst) and aInst.src1 != aInst.src2
+				{
+					baseV = aInst.src1
+					if baseV == inst.dst
+					{
+						baseV = aInst.src2
+					}
+					if baseV >= 0 and baseV < f.vregCount and isValidRegMemSize(mInst.size, mInst.isFloat) and ((mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst)) and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, aInst.dst, vregUses)
+					{
+						used = emitFoldedRegMem(em, f, ra, vregUses, i + 2, baseV, inst.src1, extOpt, false)
+						i += 2 + used
+						continue
+					}
+				}
+			}
+		}
+
+		// Fold unscaled 64-bit register-offset load/store: OpAdd(base, idx) + OpLoadMem/OpStoreMem
+		if op == ir.OpAdd and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and inst.src1 >= 0 and inst.src2 >= 0 and i + 1 < n and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+		{
+			mInst = f.insts[i + 1]
+			if isValidRegMemSize(mInst.size, mInst.isFloat) and ((mInst.op == ir.OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
+			{
+				used = emitFoldedRegMem(em, f, ra, vregUses, i + 1, inst.src1, inst.src2, 3, false)
+				i += 1 + used
+				continue
+			}
+		}
+
 		// Single-use immediate constant folding into next Add/Sub/Shift/And/Cmp (+CondBr)
 		// and [base, #offset] memory loads/stores.
 		if op == ir.OpConst and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
@@ -539,6 +654,26 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 				}
 				if constOnRight and (nop == ir.OpShl or nop == ir.OpLShr or nop == ir.OpAShr)
 				{
+					// Fold scaled 64-bit index: OpConst(k) + OpShl(idx, k) + OpAdd(base, shifted) + OpLoadMem/OpStoreMem
+					if nop == ir.OpShl and next.size == 8 and inst.imm >= uint64(1) and inst.imm <= uint64(3) and next.dst >= 0 and next.dst < f.vregCount and otherSrc >= 0 and otherSrc < f.vregCount and i + 3 < n and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
+					{
+						aInst = f.insts[i + 2]
+						mInst = f.insts[i + 3]
+						if aInst.op == ir.OpAdd and aInst.size == 8 and aInst.dst >= 0 and aInst.dst < f.vregCount and (aInst.src1 == next.dst or aInst.src2 == next.dst) and aInst.src1 != aInst.src2
+						{
+							baseV = aInst.src1
+							if baseV == next.dst
+							{
+								baseV = aInst.src2
+							}
+							if baseV >= 0 and baseV < f.vregCount and baseV != inst.dst and baseV != next.dst and isValidRegMemSize(mInst.size, mInst.isFloat) and mInst.size == (int64(1) << int64(inst.imm)) and ((mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst)) and isDeadAfter(f.insts, ra, i + 3, aInst.dst, vregUses)
+							{
+								used = emitFoldedRegMem(em, f, ra, vregUses, i + 3, baseV, otherSrc, 3, true)
+								i += 3 + used
+								continue
+							}
+						}
+					}
 					w = widthBits(next.size)
 					k = int64(inst.imm)
 					if k >= 1 and k < w

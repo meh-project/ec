@@ -32,6 +32,10 @@ fn optimizeFunction(f:Function, optLevel:int64)
 		{
 			changed = true
 		}
+		if threadBranches(f)
+		{
+			changed = true
+		}
 		if eliminateUnreachable(f)
 		{
 			changed = true
@@ -161,6 +165,26 @@ fn makeConstInst(dst:int64, val:uint64, size:int64) Inst
 	c.imm = maskToSize(val, size)
 	c.size = size
 	ret c
+}
+
+fn pow2Shift(val:uint64, size:int64) int64
+{
+	if val < uint64(2) or (val & (val - uint64(1))) != uint64(0)
+	{
+		ret 0
+	}
+	k:int64 = 0
+	v = val
+	for v > uint64(1)
+	{
+		v = v >> uint64(1)
+		k += 1
+	}
+	if k >= 1 and k < size * 8
+	{
+		ret k
+	}
+	ret 0
 }
 
 fn foldAndSimplify(f:Function) bool
@@ -377,6 +401,28 @@ fn foldAndSimplify(f:Function) bool
 					changed = true
 					continue
 				}
+				if op == OpMul and (inst.size == 4 or inst.size == 8)
+				{
+					sh = pow2Shift(rv, inst.size)
+					if sh > 0
+					{
+						sv = f.vregCount
+						f.vregCount += 1
+						sc = makeConstInst(sv, uint64(sh), inst.size)
+						sc.line = inst.line
+						isConst[sv] = true
+						constVal[sv] = uint64(sh)
+						append(out, sc)
+						inst.op = OpShl
+						inst.src2 = sv
+						isConst[inst.dst] = false
+						zextWidth[inst.dst] = 0
+						isBool01[inst.dst] = false
+						append(out, inst)
+						changed = true
+						continue
+					}
+				}
 			}
 			if lc
 			{
@@ -401,6 +447,29 @@ fn foldAndSimplify(f:Function) bool
 					append(out, c)
 					changed = true
 					continue
+				}
+				if op == OpMul and (inst.size == 4 or inst.size == 8)
+				{
+					sh = pow2Shift(lv, inst.size)
+					if sh > 0
+					{
+						sv = f.vregCount
+						f.vregCount += 1
+						sc = makeConstInst(sv, uint64(sh), inst.size)
+						sc.line = inst.line
+						isConst[sv] = true
+						constVal[sv] = uint64(sh)
+						append(out, sc)
+						inst.op = OpShl
+						inst.src1 = inst.src2
+						inst.src2 = sv
+						isConst[inst.dst] = false
+						zextWidth[inst.dst] = 0
+						isBool01[inst.dst] = false
+						append(out, inst)
+						changed = true
+						continue
+					}
 				}
 			}
 		}
@@ -585,6 +654,87 @@ fn promoteLocals(f:Function) bool
 		append(out, inst)
 	}
 	f.insts = out
+	ret changed
+}
+
+fn resolveLabel(lbl:int64, redirect:map[int64]int64) int64
+{
+	cur = lbl
+	for steps = 0; steps < 32; steps += 1
+	{
+		nxt, ok = redirect[cur]
+		if !ok or nxt == cur
+		{
+			ret cur
+		}
+		cur = nxt
+	}
+	ret cur
+}
+
+// threadBranches redirects branches targeting empty trampoline blocks (OpLabel
+// immediately followed by OpBr or another OpLabel) directly to their final target.
+fn threadBranches(f:Function) bool
+{
+	n = len(f.insts)
+	if n < 2
+	{
+		ret false
+	}
+	redirect = new(map[int64]int64)
+	for i = 0; i + 1 < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel
+		{
+			nxt = f.insts[i + 1]
+			if (nxt.op == OpBr or nxt.op == OpLabel) and nxt.labelId != inst.labelId
+			{
+				redirect[inst.labelId] = nxt.labelId
+			}
+		}
+	}
+	if len(redirect) == 0
+	{
+		ret false
+	}
+	changed = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr
+		{
+			t = resolveLabel(inst.labelId, redirect)
+			if t != inst.labelId
+			{
+				inst.labelId = t
+				changed = true
+			}
+		}
+		else if inst.op == OpCondBr
+		{
+			t1 = resolveLabel(inst.labelId, redirect)
+			t2 = resolveLabel(inst.falseLabel, redirect)
+			if t1 != inst.labelId
+			{
+				inst.labelId = t1
+				changed = true
+			}
+			if t2 != inst.falseLabel
+			{
+				inst.falseLabel = t2
+				changed = true
+			}
+			if inst.labelId == inst.falseLabel
+			{
+				br = new Inst(OpBr)
+				br.labelId = inst.labelId
+				br.line = inst.line
+				f.insts[i] = br
+				changed = true
+			}
+		}
+	}
 	ret changed
 }
 
