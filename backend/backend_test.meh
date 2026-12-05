@@ -1,4 +1,7 @@
 @mod backend
+@inc asm/arm64obj
+@inc object/elfobj
+@inc object/pooka
 @inc test
 
 fn padRight(s:string, width:int64) string
@@ -88,4 +91,49 @@ fn testBuildDWARFSections(t:test.Tester)
 	t.equal(lineLen, len(full.line) - 4, "DWARF debug_line unit_length matches payload")
 	lineVer = int64(full.line[4]) | (int64(full.line[5]) << 8)
 	t.equal(lineVer, 4, "DWARF debug_line version is 4")
+}
+
+fn testEncodePOOKAWithDebug(t:test.Tester)
+{
+	prog = new arm64obj.ELFProgram
+	text = new arm64obj.ELFOutputSection(".text")
+	text.type = elfobj.Progbits
+	text.flags = elfobj.Alloc | elfobj.Exec
+	text.alignment = 2
+	append(text.items, arm64obj.Label("_start"))
+	// Single ARM64 RET instruction (0xd65f03c0 little-endian)
+	append(text.items, arm64obj.Data([byte(0xc0), byte(0x03), byte(0x5f), byte(0xd6)]))
+	append(prog.sections, text)
+	sym = new elfobj.Symbol
+	sym.name = "_start"
+	sym.binding = elfobj.Global
+	sym.type = elfobj.Function
+	append(prog.symbols, new arm64obj.ELFDeclaration(sym, true))
+
+	df = new DWARFFunc("_start", 1, true)
+	df.codeStart = 0
+	df.codeSize = 4
+	append(df.lines, new DWARFLineEntry(0, 1))
+	raw, err = EncodePOOKAObjectWithDebug(prog, "start.c", "ec 0.20.0", [df])
+	t.expect(err == nil, "EncodePOOKAObjectWithDebug succeeds")
+
+	obj, decErr = pooka.Decode(raw)
+	t.expect(decErr == nil, "decoded POOKA with debug metadata")
+	hasProd = false
+	hasDabr = false
+	hasDinf = false
+	hasDlin = false
+	for m = obj.metadata
+	{
+		if m.kind == "PROD" { hasProd = true }
+		if m.kind == "DABR" and len(m.data) > 0 { hasDabr = true }
+		if m.kind == "DINF" and len(m.data) > 0 { hasDinf = true }
+		if m.kind == "DLIN" and len(m.data) > 0 { hasDlin = true }
+	}
+	t.expect(hasProd and hasDabr and hasDinf and hasDlin, "POOKA carries PROD, DABR, DINF, DLIN chunks")
+
+	encl, linkErr = pooka.LinkChunked([obj], "_start", 3, "ec-ennui")
+	t.expect(linkErr == nil and len(encl) > 32, "debug POOKA links cleanly into ENCL rev 3")
+	enbuData, bErr = PackageENBU("app", "_start", encl)
+	t.expect(bErr == nil and len(enbuData) > len(encl), "ENCL packages cleanly into ENBU")
 }

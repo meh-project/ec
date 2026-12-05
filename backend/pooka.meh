@@ -10,12 +10,21 @@
 // and attaches an IFF META producer chunk.
 fn EncodePOOKAObject(prog:arm64obj.ELFProgram, producer:string) []byte, error
 {
+	ret EncodePOOKAObjectWithDebug(prog, "", producer, nil)
+}
+
+// EncodePOOKAObjectWithDebug encodes an ARM64 ELFProgram into a POOKA
+// relocatable object, attaching a PROD metadata chunk and, when debugFuncs is
+// non-nil, DWARF v4 DABR (.debug_abbrev), DINF (.debug_info), and DLIN
+// (.debug_line) metadata chunks.
+fn EncodePOOKAObjectWithDebug(prog:arm64obj.ELFProgram, sourcePath:string, producer:string, debugFuncs:[]DWARFFunc) []byte, error
+{
 	raw, err = arm64obj.EncodePOOKA(prog)
 	if err != nil
 	{
 		ret nil, error("ec: POOKA encode failed: " + err.str())
 	}
-	if len(producer) == 0
+	if len(producer) == 0 and debugFuncs == nil
 	{
 		ret raw, nil
 	}
@@ -24,10 +33,31 @@ fn EncodePOOKAObject(prog:arm64obj.ELFProgram, producer:string) []byte, error
 	{
 		ret nil, error("ec: POOKA decode failed: " + decErr.str())
 	}
-	meta = new pooka.Chunk
-	meta.kind = "PROD"
-	meta.data = strbytes(producer)
-	append(obj.metadata, meta)
+	if len(producer) > 0
+	{
+		meta = new pooka.Chunk
+		meta.kind = "PROD"
+		meta.data = strbytes(producer)
+		append(obj.metadata, meta)
+	}
+	if debugFuncs != nil
+	{
+		secs = BuildDWARFSectionsFull(sourcePath, producer, true, debugFuncs)
+		dabr = new pooka.Chunk
+		dabr.kind = "DABR"
+		dabr.data = secs.abbrev
+		append(obj.metadata, dabr)
+
+		dinf = new pooka.Chunk
+		dinf.kind = "DINF"
+		dinf.data = secs.info
+		append(obj.metadata, dinf)
+
+		dlin = new pooka.Chunk
+		dlin.kind = "DLIN"
+		dlin.data = secs.line
+		append(obj.metadata, dlin)
+	}
 	out, encErr = pooka.Encode(obj)
 	if encErr != nil
 	{
