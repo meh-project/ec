@@ -367,11 +367,53 @@ class emitter
 		self.emitInst(ins)
 	}
 
-	fn emitLoadVreg(dstReg:int64, vreg:int64)
+	fn vregReg(vreg:int64) int64
 	{
 		if vreg >= 0 and vreg < len(self.vregRegs) and self.vregRegs[vreg] >= 0
 		{
-			self.emitMovReg64(dstReg, self.vregRegs[vreg])
+			ret self.vregRegs[vreg]
+		}
+		ret -1
+	}
+
+	fn loadVregReg(vreg:int64, scratchReg:int64) int64
+	{
+		r = self.vregReg(vreg)
+		if r >= 0
+		{
+			ret r
+		}
+		self.emitLoadSlot64(scratchReg, self.vregOffsets[vreg])
+		ret scratchReg
+	}
+
+	fn dstVregReg(vreg:int64, scratchReg:int64) int64
+	{
+		r = self.vregReg(vreg)
+		if r >= 0
+		{
+			ret r
+		}
+		ret scratchReg
+	}
+
+	fn commitVreg(reg:int64, vreg:int64)
+	{
+		r = self.vregReg(vreg)
+		if r >= 0
+		{
+			self.emitMovReg64(r, reg)
+			ret
+		}
+		self.emitStoreSlot64(reg, self.vregOffsets[vreg])
+	}
+
+	fn emitLoadVreg(dstReg:int64, vreg:int64)
+	{
+		r = self.vregReg(vreg)
+		if r >= 0
+		{
+			self.emitMovReg64(dstReg, r)
 			ret
 		}
 		self.emitLoadSlot64(dstReg, self.vregOffsets[vreg])
@@ -379,9 +421,10 @@ class emitter
 
 	fn emitStoreVreg(srcReg:int64, vreg:int64)
 	{
-		if vreg >= 0 and vreg < len(self.vregRegs) and self.vregRegs[vreg] >= 0
+		r = self.vregReg(vreg)
+		if r >= 0
 		{
-			self.emitMovReg64(self.vregRegs[vreg], srcReg)
+			self.emitMovReg64(r, srcReg)
 			ret
 		}
 		self.emitStoreSlot64(srcReg, self.vregOffsets[vreg])
@@ -537,10 +580,140 @@ class emitter
 		self.emitInst(ins)
 	}
 
+	fn emitLoadSlot(dstReg:int64, spOffset:int64, size:int64, isUnsigned:bool, isFloat:bool)
+	{
+		step:int64 = 8
+		if size == 1 or size == 2 or size == 4
+		{
+			step = size
+		}
+		if !self.hasAlloca and spOffset >= 0 and (spOffset % step) == 0 and spOffset <= 4095 * step
+		{
+			ins = new arm64.Instruction
+			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			if isFloat
+			{
+				fbits:int64 = 64
+				if size == 4
+				{
+					fbits = 32
+				}
+				ins.opcode = arm64.LDR
+				ins.rd = arm64.SIMD(dstReg, fbits)
+				self.emitInst(ins)
+				ret
+			}
+			if size == 1
+			{
+				if isUnsigned
+				{
+					ins.opcode = arm64.LDRB
+					ins.rd = arm64.GPR(dstReg, 32)
+				}
+				else
+				{
+					ins.opcode = arm64.LDRSB
+					ins.rd = arm64.GPR(dstReg, 64)
+				}
+			}
+			else if size == 2
+			{
+				if isUnsigned
+				{
+					ins.opcode = arm64.LDRH
+					ins.rd = arm64.GPR(dstReg, 32)
+				}
+				else
+				{
+					ins.opcode = arm64.LDRSH
+					ins.rd = arm64.GPR(dstReg, 64)
+				}
+			}
+			else if size == 4
+			{
+				if isUnsigned
+				{
+					ins.opcode = arm64.LDR
+					ins.rd = arm64.GPR(dstReg, 32)
+				}
+				else
+				{
+					ins.opcode = arm64.LDRSW
+					ins.rd = arm64.GPR(dstReg, 64)
+				}
+			}
+			else
+			{
+				ins.opcode = arm64.LDR
+				ins.rd = arm64.GPR(dstReg, 64)
+			}
+			self.emitInst(ins)
+			ret
+		}
+		self.emitSlotAddr(17, spOffset)
+		self.emitLoadMem(dstReg, 17, size, isUnsigned, isFloat)
+	}
+
+	fn emitStoreSlot(valReg:int64, spOffset:int64, size:int64, isFloat:bool)
+	{
+		step:int64 = 8
+		if size == 1 or size == 2 or size == 4
+		{
+			step = size
+		}
+		if !self.hasAlloca and spOffset >= 0 and (spOffset % step) == 0 and spOffset <= 4095 * step
+		{
+			ins = new arm64.Instruction
+			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			if isFloat
+			{
+				fbits:int64 = 64
+				if size == 4
+				{
+					fbits = 32
+				}
+				ins.opcode = arm64.STR
+				ins.rd = arm64.SIMD(valReg, fbits)
+				self.emitInst(ins)
+				ret
+			}
+			if size == 1
+			{
+				ins.opcode = arm64.STRB
+				ins.rd = arm64.GPR(valReg, 32)
+			}
+			else if size == 2
+			{
+				ins.opcode = arm64.STRH
+				ins.rd = arm64.GPR(valReg, 32)
+			}
+			else if size == 4
+			{
+				ins.opcode = arm64.STR
+				ins.rd = arm64.GPR(valReg, 32)
+			}
+			else
+			{
+				ins.opcode = arm64.STR
+				ins.rd = arm64.GPR(valReg, 64)
+			}
+			self.emitInst(ins)
+			ret
+		}
+		self.emitSlotAddr(17, spOffset)
+		self.emitStoreMem(valReg, 17, size, isFloat)
+	}
+
 	fn emitExtend(reg:int64, fromSize:int64, isUnsigned:bool)
+	{
+		self.emitExtendReg(reg, reg, fromSize, isUnsigned)
+	}
+
+	fn emitExtendReg(dstReg:int64, srcReg:int64, fromSize:int64, isUnsigned:bool)
 	{
 		if fromSize >= 8
 		{
+			self.emitMovReg64(dstReg, srcReg)
 			ret
 		}
 		ins = new arm64.Instruction
@@ -552,8 +725,8 @@ class emitter
 		{
 			ins.opcode = arm64.SBFM
 		}
-		ins.rd = arm64.GPR(reg, 64)
-		ins.rn = arm64.GPR(reg, 64)
+		ins.rd = arm64.GPR(dstReg, 64)
+		ins.rn = arm64.GPR(srcReg, 64)
 		ins.shift = 0
 		if fromSize == 1
 		{
@@ -1016,9 +1189,23 @@ class emitter
 			self.emitStoreSlot64(30, fpSaveOffset + 8)
 		}
 		self.emitAddImmSP(arm64.GPR(29, 64), arm64.SP(64), fpSaveOffset)
-		for ci = 0; ci < len(ra.usedRegs); ci += 1
+		ci:int64 = 0
+		for ci < len(ra.usedRegs)
 		{
-			self.emitStoreSlot64(ra.usedRegs[ci], calleeSaveBase + ci * 8)
+			off = calleeSaveBase + ci * 8
+			if ci + 1 < len(ra.usedRegs) and off <= 504 and (off % 8) == 0
+			{
+				stp = new arm64.Instruction
+				stp.opcode = arm64.STP
+				stp.rd = arm64.GPR(ra.usedRegs[ci], 64)
+				stp.rt2 = arm64.GPR(ra.usedRegs[ci + 1], 64)
+				stp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
+				self.emitInst(stp)
+				ci += 2
+				continue
+			}
+			self.emitStoreSlot64(ra.usedRegs[ci], off)
+			ci += 1
 		}
 		self.hasAlloca = fnHasAlloca
 
@@ -1107,21 +1294,7 @@ class emitter
 		stackByteOff = ((stackByteOff + 7) / 8) * 8
 		self.vaStartOffset = self.frameSize + stackByteOff
 
-		lastDebugLine:int64 = 0
-		if f.declLine > 0
-		{
-			append(f.debugLines, new ir.DebugLineEntry(0, f.declLine))
-			lastDebugLine = f.declLine
-		}
-		for inst = f.insts
-		{
-			if inst.line > 0 and inst.line != lastDebugLine
-			{
-				append(f.debugLines, new ir.DebugLineEntry(self.textBytes - f.codeStart, inst.line))
-				lastDebugLine = inst.line
-			}
-			emitIRInst(self, fnIdx, inst)
-		}
+		emitFunctionBody(self, fnIdx, f)
 
 		// Epilogue
 		self.emitLabel(self.epilogueLabel)
@@ -1130,9 +1303,23 @@ class emitter
 			self.emitAddImmSP(arm64.SP(64), arm64.GPR(29, 64), -fpSaveOffset)
 			self.hasAlloca = false
 		}
-		for ci = 0; ci < len(ra.usedRegs); ci += 1
+		ci = 0
+		for ci < len(ra.usedRegs)
 		{
-			self.emitLoadSlot64(ra.usedRegs[ci], calleeSaveBase + ci * 8)
+			off = calleeSaveBase + ci * 8
+			if ci + 1 < len(ra.usedRegs) and off <= 504 and (off % 8) == 0
+			{
+				ldp = new arm64.Instruction
+				ldp.opcode = arm64.LDP
+				ldp.rd = arm64.GPR(ra.usedRegs[ci], 64)
+				ldp.rt2 = arm64.GPR(ra.usedRegs[ci + 1], 64)
+				ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
+				self.emitInst(ldp)
+				ci += 2
+				continue
+			}
+			self.emitLoadSlot64(ra.usedRegs[ci], off)
+			ci += 1
 		}
 		if fpSaveOffset <= 504
 		{
