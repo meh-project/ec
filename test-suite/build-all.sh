@@ -4,6 +4,8 @@ set -euo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/common.sh"
 
 ALL_BUILDERS=(
+	objc-interop
+	cocoa-c
 	zlib
 	png-webp
 	sqlite
