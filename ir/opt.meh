@@ -11,14 +11,15 @@ fn Optimize(mod:Module, optLevel:int64)
 	{
 		optimizeFunction(f, optLevel)
 	}
+	pruneDeadStaticInlines(mod)
 }
 
 fn optimizeFunction(f:Function, optLevel:int64)
 {
-	rounds:int64 = 1
+	rounds:int64 = 2
 	if optLevel >= 2
 	{
-		rounds = 2
+		rounds = 6
 	}
 	for r = 0; r < rounds; r += 1
 	{
@@ -146,6 +147,30 @@ fn makeConstInst(dst:int64, val:uint64, size:int64) Inst
 fn foldAndSimplify(f:Function) bool
 {
 	changed = false
+	// Pre-scan for cross-block single-def constant local slots (critical after inlining).
+	preConst = new(map[int64]uint64)
+	preIsConst = new(map[int64]bool)
+	localAddrTaken = new(map[int64]bool)
+	localStoreCnt = new(map[int64]int64)
+	localStoreSrc = new(map[int64]int64)
+	for inst = f.insts
+	{
+		if inst.op == OpConst and inst.dst >= 0
+		{
+			preIsConst[inst.dst] = true
+			preConst[inst.dst] = maskToSize(inst.imm, inst.size)
+		}
+		else if inst.op == OpAddrLocal and inst.localIndex >= 0
+		{
+			localAddrTaken[inst.localIndex] = true
+		}
+		else if inst.op == OpStoreLocal and inst.localIndex >= 0
+		{
+			localStoreCnt[inst.localIndex] = localStoreCnt[inst.localIndex] + 1
+			localStoreSrc[inst.localIndex] = inst.src1
+		}
+	}
+
 	isConst = new(map[int64]bool)
 	constVal = new(map[int64]uint64)
 	alias = new(map[int64]int64)
@@ -162,6 +187,24 @@ fn foldAndSimplify(f:Function) bool
 			constVal[inst.dst] = maskToSize(inst.imm, inst.size)
 			append(out, inst)
 			continue
+		}
+
+		if op == OpLoadLocal and !inst.isFloat and inst.dst >= 0 and inst.localIndex >= f.paramCount and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] == 1
+		{
+			ssrc = localStoreSrc[inst.localIndex]
+			if preIsConst[ssrc]
+			{
+				cv = preConst[ssrc]
+				cInst = new Inst(OpConst)
+				cInst.dst = inst.dst
+				cInst.imm = maskToSize(cv, inst.size)
+				cInst.size = inst.size
+				isConst[inst.dst] = true
+				constVal[inst.dst] = cInst.imm
+				append(out, cInst)
+				changed = true
+				continue
+			}
 		}
 
 		// Fold constant conditional branches into unconditional branches.
@@ -461,58 +504,144 @@ fn promoteLocals(f:Function) bool
 	ret changed
 }
 
-// eliminateUnreachable removes unreferenced labels, dead instructions after terminators, and redundant fall-through jumps.
+// eliminateUnreachable removes unreachable basic blocks via CFG BFS from entry,
+// removes redundant fall-through jumps, and strips unreferenced labels.
 fn eliminateUnreachable(f:Function) bool
 {
 	changed = false
-	// First strip labels with no incoming branch so dead blocks after folded branches are removed in one pass.
-	usedLabels = new(map[int64]bool)
-	for inst = f.insts
+	nInsts = len(f.insts)
+	if nInsts == 0
 	{
-		if inst.op == OpBr
+		ret false
+	}
+
+	// Partition instructions into basic blocks.
+	blkStart = new([]int64)
+	blkEnd = new([]int64)
+	labelToBlk = new(map[int64]int64)
+	curStart:int64 = 0
+	for i = 0; i < nInsts; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel and i > curStart
 		{
-			usedLabels[inst.labelId] = true
+			append(blkStart, curStart)
+			append(blkEnd, i)
+			curStart = i
 		}
-		else if inst.op == OpCondBr
+		if inst.op == OpLabel
 		{
-			usedLabels[inst.labelId] = true
-			usedLabels[inst.falseLabel] = true
+			labelToBlk[inst.labelId] = len(blkStart)
 		}
-		else if inst.op == OpLabel and inst.globalName != ""
+		if inst.op == OpBr or inst.op == OpCondBr or inst.op == OpRet or inst.op == OpIndirectBr
 		{
-			usedLabels[inst.labelId] = true
+			append(blkStart, curStart)
+			append(blkEnd, i + 1)
+			curStart = i + 1
 		}
 	}
-	pass0 = new([]Inst)
+	if curStart < nInsts
+	{
+		append(blkStart, curStart)
+		append(blkEnd, nInsts)
+	}
+
+	// Collect labels whose addresses are taken (computed goto &&label).
+	addrTakenLabels = new(map[string]bool)
 	for inst = f.insts
 	{
-		if inst.op == OpLabel and !usedLabels[inst.labelId]
+		if inst.op == OpAddrLabel and len(inst.globalName) > 0
 		{
-			changed = true
-			continue
+			addrTakenLabels[inst.globalName] = true
 		}
-		append(pass0, inst)
+	}
+
+	nBlks = len(blkStart)
+	blkReach = new(map[int64]bool)
+	queue = new([]int64)
+	if nBlks > 0
+	{
+		blkReach[0] = true
+		append(queue, 0)
+	}
+	// Any block with an address-taken label (computed goto) is also a CFG root.
+	for b = 0; b < nBlks; b += 1
+	{
+		first = f.insts[blkStart[b]]
+		if first.op == OpLabel and first.globalName != "" and addrTakenLabels[first.globalName] and !blkReach[b]
+		{
+			blkReach[b] = true
+			append(queue, b)
+		}
+	}
+	for qi = 0; qi < len(queue); qi += 1
+	{
+		b = queue[qi]
+		s = blkStart[b]
+		e = blkEnd[b]
+		// Check inline asm goto targets inside this block.
+		for k = s; k < e; k += 1
+		{
+			ki = f.insts[k]
+			if ki.op == OpInlineAsm and len(ki.asmLabels) > 0
+			{
+				for albl = ki.asmLabels
+				{
+					tb, tok = labelToBlk[albl]
+					if tok and !blkReach[tb]
+					{
+						blkReach[tb] = true
+						append(queue, tb)
+					}
+				}
+			}
+		}
+		last = f.insts[e - 1]
+		if last.op == OpBr
+		{
+			tb, tok = labelToBlk[last.labelId]
+			if tok and !blkReach[tb]
+			{
+				blkReach[tb] = true
+				append(queue, tb)
+			}
+		}
+		else if last.op == OpCondBr
+		{
+			tb1, tok1 = labelToBlk[last.labelId]
+			if tok1 and !blkReach[tb1]
+			{
+				blkReach[tb1] = true
+				append(queue, tb1)
+			}
+			tb2, tok2 = labelToBlk[last.falseLabel]
+			if tok2 and !blkReach[tb2]
+			{
+				blkReach[tb2] = true
+				append(queue, tb2)
+			}
+		}
+		else if last.op != OpRet and last.op != OpIndirectBr
+		{
+			if b + 1 < nBlks and !blkReach[b + 1]
+			{
+				blkReach[b + 1] = true
+				append(queue, b + 1)
+			}
+		}
 	}
 
 	pass1 = new([]Inst)
-	reachable = true
-	for inst = pass0
+	for b = 0; b < nBlks; b += 1
 	{
-		if inst.op == OpLabel
-		{
-			reachable = true
-			append(pass1, inst)
-			continue
-		}
-		if !reachable
+		if !blkReach[b]
 		{
 			changed = true
 			continue
 		}
-		append(pass1, inst)
-		if inst.op == OpBr or inst.op == OpCondBr or inst.op == OpRet or inst.op == OpIndirectBr
+		for k = blkStart[b]; k < blkEnd[b]; k += 1
 		{
-			reachable = false
+			append(pass1, f.insts[k])
 		}
 	}
 
@@ -542,9 +671,16 @@ fn eliminateUnreachable(f:Function) bool
 			usedLabels2[inst.labelId] = true
 			usedLabels2[inst.falseLabel] = true
 		}
-		else if inst.op == OpLabel and inst.globalName != ""
+		else if inst.op == OpLabel and inst.globalName != "" and addrTakenLabels[inst.globalName]
 		{
 			usedLabels2[inst.labelId] = true
+		}
+		else if inst.op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for albl = inst.asmLabels
+			{
+				usedLabels2[albl] = true
+			}
 		}
 	}
 	pass3 = new([]Inst)

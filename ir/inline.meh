@@ -32,13 +32,18 @@ fn funcHasImmAsmParam(f:Function) bool
 	ret false
 }
 
-fn canInlineFunc(callee:Function) bool
+fn canInlineFunc(caller:Function, callee:Function) bool
 {
 	if callee == nil
 	{
 		ret false
 	}
-	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee)
+	if len(callee.sectionName) > 0 and callee.sectionName != caller.sectionName
+	{
+		ret false
+	}
+	isSmallStaticInline = callee.isStatic and callee.isInline and len(callee.insts) <= 80 and len(caller.insts) < 2000
+	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee) and !isSmallStaticInline
 	{
 		ret false
 	}
@@ -177,7 +182,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64) bool
 			if inst.op == OpCall and len(inst.callee) > 0 and inst.callee != caller.name
 			{
 				callee, ok = fnByName[inst.callee]
-				if ok and canInlineFunc(callee) and len(inst.args) >= callee.paramCount
+				if ok and canInlineFunc(caller, callee) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
@@ -357,10 +362,23 @@ fn pruneDeadStaticInlines(mod:Module)
 	for f = mod.functions
 	{
 		fnByName[f.name] = f
-		if !(f.isStatic and f.isInline)
+		isPrunableStatic = f.isStatic and len(f.sectionName) == 0 and !f.isConstructor and !f.isDestructor
+		if !isPrunableStatic
 		{
 			live[f.name] = true
 			append(worklist, f.name)
+		}
+		else if len(mod.topLevelAsms) > 0
+		{
+			for ta = mod.topLevelAsms
+			{
+				if strings.Contains(ta, f.name)
+				{
+					live[f.name] = true
+					append(worklist, f.name)
+					break
+				}
+			}
 		}
 	}
 	for gv = mod.globals
