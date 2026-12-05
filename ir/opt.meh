@@ -59,6 +59,7 @@ fn optimizeFunction(f:Function, optLevel:int64)
 		propagateAsmImmediates(f)
 		eliminateDeadCode(f)
 	}
+	compactLocals(f)
 	compactVregs(f)
 }
 
@@ -957,9 +958,57 @@ fn extendForLoop(loopStart:int64, loopEnd:int64, firstPos:map[int64]int64, lastP
 {
 	for v = order
 	{
-		if firstPos[v] <= loopEnd and lastPos[v] >= loopStart and lastPos[v] < loopEnd
+		if firstPos[v] < loopStart and lastPos[v] >= loopStart and lastPos[v] < loopEnd
 		{
 			lastPos[v] = loopEnd
 		}
 	}
+}
+
+// compactLocals removes dead non-parameter local slots (e.g. promoted inlined
+// parameters) so they do not inflate stack frames.
+fn compactLocals(f:Function)
+{
+	nLoc = len(f.locals)
+	if nLoc <= f.paramCount
+	{
+		ret
+	}
+	used = new(map[int64]bool)
+	for i = 0; i < f.paramCount; i += 1
+	{
+		used[i] = true
+	}
+	for inst = f.insts
+	{
+		if (inst.op == OpLoadLocal or inst.op == OpStoreLocal or inst.op == OpAddrLocal) and inst.localIndex >= 0
+		{
+			used[inst.localIndex] = true
+		}
+	}
+	if len(used) == nLoc
+	{
+		ret
+	}
+	remap = new(map[int64]int64)
+	newLocs = new([]LocalSlot)
+	for i = 0; i < nLoc; i += 1
+	{
+		if used[i]
+		{
+			newIdx = len(newLocs)
+			remap[i] = newIdx
+			loc = f.locals[i]
+			loc.index = newIdx
+			append(newLocs, loc)
+		}
+	}
+	for inst = f.insts
+	{
+		if (inst.op == OpLoadLocal or inst.op == OpStoreLocal or inst.op == OpAddrLocal) and inst.localIndex >= 0
+		{
+			inst.localIndex = remap[inst.localIndex]
+		}
+	}
+	f.locals = newLocs
 }
