@@ -283,6 +283,147 @@ fn lowBitMaskWidth(mask:uint64) int64
 	ret k
 }
 
+// isCopy64 reports whether inst is a plain 64-bit vreg-to-vreg copy.
+fn isCopy64(inst:ir.Inst) bool
+{
+	ret (inst.op == ir.OpZeroExt or inst.op == ir.OpSignExt) and inst.fromSize == 8
+}
+
+// mulPow2Plus1Shift returns k (1..6) if imm == (1 << k) + 1 (3, 5, 9, 17, 33, 65), or 0 otherwise.
+fn mulPow2Plus1Shift(imm:uint64) int64
+{
+	if imm == uint64(3)
+	{
+		ret 1
+	}
+	if imm == uint64(5)
+	{
+		ret 2
+	}
+	if imm == uint64(9)
+	{
+		ret 3
+	}
+	if imm == uint64(17)
+	{
+		ret 4
+	}
+	if imm == uint64(33)
+	{
+		ret 5
+	}
+	if imm == uint64(65)
+	{
+		ret 6
+	}
+	ret 0
+}
+
+// producesZeroExt32 reports whether inst writes a 32-bit W-register (or <=32-bit
+// constant) whose upper 32 bits are guaranteed zero on ARM64.
+fn producesZeroExt32(inst:ir.Inst) bool
+{
+	op = inst.op
+	if op == ir.OpConst
+	{
+		ret inst.imm <= uint64(0xffffffff)
+	}
+	if op == ir.OpLogNot or (op >= ir.OpCmpEq and op <= ir.OpCmpUGe) or (op >= ir.OpFCmpEq and op <= ir.OpFCmpGe)
+	{
+		ret true
+	}
+	if inst.size == 4 and !inst.isFloat
+	{
+		if (op >= ir.OpAdd and op <= ir.OpLShr) or op == ir.OpNeg or op == ir.OpBitNot
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// trailingZeroExt32Dst returns the destination vreg of a redundant trailing
+// OpZeroExt(4->8) at nextIdx when prodSize == 4 and prodDst is dead after nextIdx,
+// or -1 otherwise.
+fn trailingZeroExt32Dst(f:ir.Function, ra:regAllocResult, vregUses:[]int64, nextIdx:int64, prodDst:int64, prodSize:int64) int64
+{
+	if prodSize != 4 or prodDst < 0 or prodDst >= f.vregCount or nextIdx >= len(f.insts)
+	{
+		ret -1
+	}
+	z = f.insts[nextIdx]
+	if z.op == ir.OpZeroExt and z.src1 == prodDst and z.fromSize == 4 and z.size == 8 and isDeadAfter(f.insts, ra, nextIdx, prodDst, vregUses)
+	{
+		ret z.dst
+	}
+	ret -1
+}
+
+// tryEmitPrePostMem emits a pre-indexed ([base, #simm9]!) or post-indexed
+// ([base], #simm9) load or store for f.insts[mIdx]. Returns 0 if emitting would
+// violate ARM64 writeback aliasing rules (Rt == Xn), 1 if mIdx was consumed, or
+// 2 if a trailing redundant OpZeroExt/OpSignExt was also folded.
+fn tryEmitPrePostMem(em:emitter, f:ir.Function, ra:regAllocResult, vregUses:[]int64, mIdx:int64, rbase:int64, simm9:int64, isPre:bool) int64
+{
+	mInst = f.insts[mIdx]
+	if mInst.op == ir.OpLoadMem
+	{
+		if mInst.isFloat
+		{
+			em.emitLoadMemIdx(0, rbase, simm9, isPre, mInst.size, false, true)
+			em.emitStoreFloatSlot(0, em.vregOffsets[mInst.dst], mInst.size * 8)
+			ret 1
+		}
+		finalDst = mInst.dst
+		extra:int64 = 0
+		if mInst.size < 8 and mInst.dst >= 0 and mInst.dst < f.vregCount and mIdx + 1 < len(f.insts)
+		{
+			zInst = f.insts[mIdx + 1]
+			if mInst.isUnsigned and zInst.op == ir.OpZeroExt and zInst.src1 == mInst.dst and zInst.fromSize >= mInst.size and isDeadAfter(f.insts, ra, mIdx + 1, mInst.dst, vregUses)
+			{
+				finalDst = zInst.dst
+				extra = 1
+			}
+			else if !mInst.isUnsigned and zInst.op == ir.OpSignExt and zInst.src1 == mInst.dst and zInst.fromSize >= mInst.size and isDeadAfter(f.insts, ra, mIdx + 1, mInst.dst, vregUses)
+			{
+				finalDst = zInst.dst
+				extra = 1
+			}
+		}
+		scratch:int64 = 9
+		if rbase == 9
+		{
+			scratch = 10
+		}
+		rd = em.dstVregReg(finalDst, scratch)
+		if rd == rbase
+		{
+			ret 0
+		}
+		em.emitLoadMemIdx(rd, rbase, simm9, isPre, mInst.size, mInst.isUnsigned, false)
+		em.commitVreg(rd, finalDst)
+		ret 1 + extra
+	}
+	if mInst.isFloat
+	{
+		em.emitLoadFloatSlot(0, em.vregOffsets[mInst.src2], mInst.size * 8)
+		em.emitStoreMemIdx(0, rbase, simm9, isPre, mInst.size, true)
+		ret 1
+	}
+	if em.vregReg(mInst.src2) == rbase
+	{
+		ret 0
+	}
+	scratch:int64 = 9
+	if rbase == 9
+	{
+		scratch = 10
+	}
+	rv = em.loadVregReg(mInst.src2, scratch)
+	em.emitStoreMemIdx(rv, rbase, simm9, isPre, mInst.size, false)
+	ret 1
+}
+
 fn nextLabelMatches(insts:[]ir.Inst, nextIdx:int64, lbl:int64) bool
 {
 	if nextIdx < len(insts) and insts[nextIdx].op == ir.OpLabel and insts[nextIdx].labelId == lbl
@@ -323,6 +464,14 @@ fn emitFoldedRegMem(em:emitter, f:ir.Function, ra:regAllocResult, vregUses:[]int
 			rd = em.dstVregReg(zInst.dst, 9)
 			em.emitLoadMemReg(rd, rbase, ridx, option, scaled, mInst.size, true, false)
 			em.commitVreg(rd, zInst.dst)
+			ret 2
+		}
+		if !mInst.isUnsigned and mInst.size < 8 and mInst.dst >= 0 and mInst.dst < f.vregCount and mIdx + 1 < len(f.insts) and f.insts[mIdx + 1].op == ir.OpSignExt and f.insts[mIdx + 1].src1 == mInst.dst and f.insts[mIdx + 1].fromSize >= mInst.size and isDeadAfter(f.insts, ra, mIdx + 1, mInst.dst, vregUses)
+		{
+			sInst = f.insts[mIdx + 1]
+			rd = em.dstVregReg(sInst.dst, 9)
+			em.emitLoadMemReg(rd, rbase, ridx, option, scaled, mInst.size, false, false)
+			em.commitVreg(rd, sInst.dst)
 			ret 2
 		}
 		rd = em.dstVregReg(mInst.dst, 9)
@@ -424,26 +573,66 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			continue
 		}
 
-		// Redundant zero-extension after unsigned narrow load (LDRB/LDRH/LDR W
-		// already zero-extend to 64 bits on ARM64).
-		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.isUnsigned and inst.size < 8 and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
+		// Redundant zero/sign-extension after narrow load (LDRB/LDRH/LDR W already
+		// zero-extend to 64 bits; LDRSB/LDRSH/LDRSW already sign-extend to 64 bits).
+		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.size < 8 and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
 		{
 			next = f.insts[i + 1]
-			if next.op == ir.OpZeroExt and next.src1 == inst.dst and next.fromSize >= inst.size and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+			if ((inst.isUnsigned and next.op == ir.OpZeroExt) or (!inst.isUnsigned and next.op == ir.OpSignExt)) and next.src1 == inst.dst and next.fromSize >= inst.size and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
 			{
 				rd = em.dstVregReg(next.dst, 9)
 				if op == ir.OpLoadLocal
 				{
-					em.emitLoadSlot(rd, em.localOffsets[inst.localIndex], inst.size, true, false)
+					em.emitLoadSlot(rd, em.localOffsets[inst.localIndex], inst.size, inst.isUnsigned, false)
 				}
 				else
 				{
 					raddr = em.loadVregReg(inst.src1, 10)
-					em.emitLoadMem(rd, raddr, inst.size, true, false)
+					em.emitLoadMem(rd, raddr, inst.size, inst.isUnsigned, false)
 				}
 				em.commitVreg(rd, next.dst)
 				i += 2
 				continue
+			}
+		}
+
+		// Post-indexed load/store:
+		//   copy64(base -> old) + OpConst(k) + OpAdd/OpSub(old/base, k -> base) + OpLoadMem/OpStoreMem(old)
+		// into a single ARM64 LDR*/STR* Rt, [Xbase], #simm9.
+		if isCopy64(inst) and inst.dst >= 0 and inst.dst < f.vregCount and inst.src1 >= 0 and inst.src1 < f.vregCount and inst.dst != inst.src1 and i + 3 < n
+		{
+			oldV = inst.dst
+			baseV = inst.src1
+			rbase = em.vregReg(baseV)
+			if rbase >= 0
+			{
+				cInst = f.insts[i + 1]
+				aInst = f.insts[i + 2]
+				mInst = f.insts[i + 3]
+				if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst < f.vregCount and cInst.dst != oldV and cInst.dst != baseV and aInst.size == 8 and aInst.dst == baseV and isValidRegMemSize(mInst.size, mInst.isFloat) and ((mInst.op == ir.OpLoadMem and mInst.src1 == oldV) or (mInst.op == ir.OpStoreMem and mInst.src1 == oldV and mInst.src2 != oldV and mInst.src2 != baseV)) and isDeadAfter(f.insts, ra, i + 2, cInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 3, oldV, vregUses)
+				{
+					postOk = false
+					simm9:int64 = 0
+					if aInst.op == ir.OpAdd and cInst.imm <= uint64(255) and (((aInst.src1 == oldV or aInst.src1 == baseV) and aInst.src2 == cInst.dst) or ((aInst.src2 == oldV or aInst.src2 == baseV) and aInst.src1 == cInst.dst))
+					{
+						postOk = true
+						simm9 = int64(cInst.imm)
+					}
+					else if aInst.op == ir.OpSub and cInst.imm <= uint64(256) and (aInst.src1 == oldV or aInst.src1 == baseV) and aInst.src2 == cInst.dst
+					{
+						postOk = true
+						simm9 = -int64(cInst.imm)
+					}
+					if postOk
+					{
+						used = tryEmitPrePostMem(em, f, ra, vregUses, i + 3, rbase, simm9, false)
+						if used > 0
+						{
+							i += 3 + used
+							continue
+						}
+					}
+				}
 			}
 		}
 
@@ -567,13 +756,39 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			next = f.insts[i + 1]
 			nop = next.op
 			constOnRight = next.src2 == inst.dst and next.src1 != inst.dst
-			constOnLeft = next.src1 == inst.dst and next.src2 != inst.dst and (nop == ir.OpAdd or nop == ir.OpAnd or nop == ir.OpCmpEq or nop == ir.OpCmpNe)
+			constOnLeft = next.src1 == inst.dst and next.src2 != inst.dst and (nop == ir.OpAdd or nop == ir.OpMul or nop == ir.OpAnd or nop == ir.OpCmpEq or nop == ir.OpCmpNe)
 			if constOnRight or constOnLeft
 			{
 				otherSrc = next.src1
 				if constOnLeft
 				{
 					otherSrc = next.src2
+				}
+				// Fold pre-indexed load/store:
+				//   OpConst(k) + OpAdd/OpSub(base, k -> tmp) + OpCopy(tmp -> base) + OpLoadMem/OpStoreMem(tmp/base)
+				// into a single ARM64 LDR*/STR* Rt, [Xbase, #simm9]!.
+				if (nop == ir.OpAdd or (nop == ir.OpSub and constOnRight)) and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and otherSrc >= 0 and otherSrc < f.vregCount and i + 3 < n
+				{
+					rbase = em.vregReg(otherSrc)
+					if rbase >= 0 and ((nop == ir.OpAdd and inst.imm <= uint64(255)) or (nop == ir.OpSub and inst.imm <= uint64(256)))
+					{
+						cpInst = f.insts[i + 2]
+						mInst = f.insts[i + 3]
+						if isCopy64(cpInst) and cpInst.src1 == next.dst and cpInst.dst == otherSrc and isValidRegMemSize(mInst.size, mInst.isFloat) and ((mInst.op == ir.OpLoadMem and (mInst.src1 == next.dst or mInst.src1 == otherSrc)) or (mInst.op == ir.OpStoreMem and (mInst.src1 == next.dst or mInst.src1 == otherSrc) and mInst.src2 != next.dst and mInst.src2 != otherSrc)) and isDeadAfter(f.insts, ra, i + 3, next.dst, vregUses)
+						{
+							simm9 = int64(inst.imm)
+							if nop == ir.OpSub
+							{
+								simm9 = -simm9
+							}
+							used = tryEmitPrePostMem(em, f, ra, vregUses, i + 3, rbase, simm9, true)
+							if used > 0
+							{
+								i += 3 + used
+								continue
+							}
+						}
+					}
 				}
 				// Fold OpConst(off) + OpAdd(base, off) + OpLoadMem/OpStoreMem -> LDR/STR [base, #off]
 				if nop == ir.OpAdd and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and i + 2 < n and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
@@ -599,15 +814,18 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 									i += 3
 									continue
 								}
-								// Also fold trailing redundant OpZeroExt after unsigned narrow load.
-								if mInst.isUnsigned and mInst.size < 8 and mInst.dst >= 0 and mInst.dst < f.vregCount and i + 3 < n and f.insts[i + 3].op == ir.OpZeroExt and f.insts[i + 3].src1 == mInst.dst and f.insts[i + 3].fromSize >= mInst.size and isDeadAfter(f.insts, ra, i + 3, mInst.dst, vregUses)
+								// Also fold trailing redundant OpZeroExt/OpSignExt after narrow load.
+								if mInst.size < 8 and mInst.dst >= 0 and mInst.dst < f.vregCount and i + 3 < n
 								{
 									zInst = f.insts[i + 3]
-									rd = em.dstVregReg(zInst.dst, 9)
-									em.emitLoadMemOff(rd, raddr, off, mInst.size, true, false)
-									em.commitVreg(rd, zInst.dst)
-									i += 4
-									continue
+									if ((mInst.isUnsigned and zInst.op == ir.OpZeroExt) or (!mInst.isUnsigned and zInst.op == ir.OpSignExt)) and zInst.src1 == mInst.dst and zInst.fromSize >= mInst.size and isDeadAfter(f.insts, ra, i + 3, mInst.dst, vregUses)
+									{
+										rd = em.dstVregReg(zInst.dst, 9)
+										em.emitLoadMemOff(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
+										em.commitVreg(rd, zInst.dst)
+										i += 4
+										continue
+									}
 								}
 								rd = em.dstVregReg(mInst.dst, 9)
 								em.emitLoadMemOff(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
@@ -634,7 +852,15 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 				{
 					w = widthBits(next.size)
 					r1 = em.loadVregReg(otherSrc, 9)
-					rd = em.dstVregReg(next.dst, 9)
+					finalDst = next.dst
+					step:int64 = 2
+					zDst = trailingZeroExt32Dst(f, ra, vregUses, i + 2, next.dst, next.size)
+					if zDst >= 0
+					{
+						finalDst = zDst
+						step = 3
+					}
+					rd = em.dstVregReg(finalDst, 9)
 					ins = new arm64.Instruction
 					if nop == ir.OpAdd
 					{
@@ -648,9 +874,32 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 					ins.rn = arm64.GPR(r1, w)
 					ins.immediate = int64(inst.imm)
 					em.emitInst(ins)
-					em.commitVreg(rd, next.dst)
-					i += 2
+					em.commitVreg(rd, finalDst)
+					i += step
 					continue
+				}
+				// Strength-reduce multiply by (2^k + 1) -> single ADD rd, rn, rn, LSL #k.
+				if nop == ir.OpMul
+				{
+					mk = mulPow2Plus1Shift(inst.imm)
+					if mk >= 1
+					{
+						w = widthBits(next.size)
+						r1 = em.loadVregReg(otherSrc, 9)
+						finalDst = next.dst
+						step:int64 = 2
+						zDst = trailingZeroExt32Dst(f, ra, vregUses, i + 2, next.dst, next.size)
+						if zDst >= 0
+						{
+							finalDst = zDst
+							step = 3
+						}
+						rd = em.dstVregReg(finalDst, 9)
+						em.emitShiftedRegALU(ir.OpAdd, rd, r1, r1, 0, mk, w)
+						em.commitVreg(rd, finalDst)
+						i += step
+						continue
+					}
 				}
 				if constOnRight and (nop == ir.OpShl or nop == ir.OpLShr or nop == ir.OpAShr)
 				{
@@ -678,8 +927,101 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 					k = int64(inst.imm)
 					if k >= 1 and k < w
 					{
+						// Fold OpConst(k) + OpLShr(x, k) + OpConst((1<<bits)-1) + OpAnd -> single UBFX rd, rn, #k, #bits.
+						if nop == ir.OpLShr and next.dst >= 0 and next.dst < f.vregCount and i + 3 < n
+						{
+							c2 = f.insts[i + 2]
+							andInst = f.insts[i + 3]
+							if c2.op == ir.OpConst and c2.dst >= 0 and c2.dst < f.vregCount and c2.dst != next.dst and c2.dst != otherSrc and andInst.op == ir.OpAnd and andInst.size == next.size and ((andInst.src1 == next.dst and andInst.src2 == c2.dst) or (andInst.src2 == next.dst and andInst.src1 == c2.dst)) and isDeadAfter(f.insts, ra, i + 3, next.dst, vregUses) and isDeadAfter(f.insts, ra, i + 3, c2.dst, vregUses)
+							{
+								bits = lowBitMaskWidth(c2.imm)
+								if bits >= 1 and k + bits <= w
+								{
+									r1 = em.loadVregReg(otherSrc, 9)
+									finalDst = andInst.dst
+									step:int64 = 4
+									zDst = trailingZeroExt32Dst(f, ra, vregUses, i + 4, andInst.dst, andInst.size)
+									if zDst >= 0
+									{
+										finalDst = zDst
+										step = 5
+									}
+									rd = em.dstVregReg(finalDst, 9)
+									ins = new arm64.Instruction
+									ins.opcode = arm64.UBFM
+									ins.rd = arm64.GPR(rd, w)
+									ins.rn = arm64.GPR(r1, w)
+									ins.shift = k
+									ins.bit = k + bits - 1
+									em.emitInst(ins)
+									em.commitVreg(rd, finalDst)
+									i += step
+									continue
+								}
+							}
+						}
+						// Fold OpConst(k) + OpShl/OpLShr/OpAShr(y, k) + OpAdd/OpSub/OpAnd/OpOr/OpXor -> single shifted-register ALU.
+						if next.dst >= 0 and next.dst < f.vregCount and i + 2 < n and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
+						{
+							aInst = f.insts[i + 2]
+							aop = aInst.op
+							if aInst.size == next.size and (aop == ir.OpAdd or aop == ir.OpSub or aop == ir.OpAnd or aop == ir.OpOr or aop == ir.OpXor)
+							{
+								rnV:int64 = -1
+								if aop == ir.OpSub
+								{
+									if aInst.src2 == next.dst and aInst.src1 != next.dst
+									{
+										rnV = aInst.src1
+									}
+								}
+								else if aInst.src1 == next.dst and aInst.src2 != next.dst
+								{
+									rnV = aInst.src2
+								}
+								else if aInst.src2 == next.dst and aInst.src1 != next.dst
+								{
+									rnV = aInst.src1
+								}
+								if rnV >= 0 and rnV < f.vregCount
+								{
+									shiftType:int64 = 0
+									if nop == ir.OpLShr
+									{
+										shiftType = 1
+									}
+									else if nop == ir.OpAShr
+									{
+										shiftType = 2
+									}
+									rn = em.loadVregReg(rnV, 9)
+									rm = em.loadVregReg(otherSrc, 10)
+									finalDst = aInst.dst
+									step:int64 = 3
+									zDst = trailingZeroExt32Dst(f, ra, vregUses, i + 3, aInst.dst, aInst.size)
+									if zDst >= 0
+									{
+										finalDst = zDst
+										step = 4
+									}
+									rd = em.dstVregReg(finalDst, 9)
+									em.emitShiftedRegALU(aop, rd, rn, rm, shiftType, k, w)
+									em.commitVreg(rd, finalDst)
+									i += step
+									continue
+								}
+							}
+						}
 						r1 = em.loadVregReg(otherSrc, 9)
-						rd = em.dstVregReg(next.dst, 9)
+						finalDst = next.dst
+						step:int64 = 2
+						zDst = trailingZeroExt32Dst(f, ra, vregUses, i + 2, next.dst, next.size)
+						if zDst >= 0
+						{
+							finalDst = zDst
+							step = 3
+						}
+						rd = em.dstVregReg(finalDst, 9)
 						ins = new arm64.Instruction
 						if nop == ir.OpAShr
 						{
@@ -702,8 +1044,8 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						ins.rd = arm64.GPR(rd, w)
 						ins.rn = arm64.GPR(r1, w)
 						em.emitInst(ins)
-						em.commitVreg(rd, next.dst)
-						i += 2
+						em.commitVreg(rd, finalDst)
+						i += step
 						continue
 					}
 				}
@@ -715,7 +1057,15 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 					if bits >= 1 and (bits < w or (w == 32 and bits == 32))
 					{
 						r1 = em.loadVregReg(otherSrc, 9)
-						rd = em.dstVregReg(next.dst, 9)
+						finalDst = next.dst
+						step:int64 = 2
+						zDst = trailingZeroExt32Dst(f, ra, vregUses, i + 2, next.dst, next.size)
+						if zDst >= 0
+						{
+							finalDst = zDst
+							step = 3
+						}
+						rd = em.dstVregReg(finalDst, 9)
 						ins = new arm64.Instruction
 						ins.opcode = arm64.UBFM
 						uw = w
@@ -728,8 +1078,8 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						ins.shift = 0
 						ins.bit = bits - 1
 						em.emitInst(ins)
-						em.commitVreg(rd, next.dst)
-						i += 2
+						em.commitVreg(rd, finalDst)
+						i += step
 						continue
 					}
 				}
@@ -833,6 +1183,21 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			emitZeroBranch(em, fnIdx, rc, 64, inst.labelId, inst.falseLabel, nextLabelMatches(f.insts, i + 1, inst.labelId), nextLabelMatches(f.insts, i + 1, inst.falseLabel), shortBranches)
 			i += 1
 			continue
+		}
+
+		// Redundant OpZeroExt(4->8) after any 32-bit W-register producing op or <=32-bit constant.
+		if producesZeroExt32(inst) and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
+		{
+			next = f.insts[i + 1]
+			if next.op == ir.OpZeroExt and next.src1 == inst.dst and next.fromSize == 4 and next.size == 8 and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+			{
+				savedDst = inst.dst
+				inst.dst = next.dst
+				emitIRInst(em, fnIdx, inst)
+				inst.dst = savedDst
+				i += 2
+				continue
+			}
 		}
 
 		emitIRInst(em, fnIdx, inst)

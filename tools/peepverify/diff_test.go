@@ -189,6 +189,16 @@ func TestDifferentialAgainstSilicon(t *testing.T) {
 			asmBody: `cmp x1, x2\n\tcsinc x0, x3, x2, hi`,
 		},
 		{
+			name:    "orr_lsl16",
+			insts:   []string{"orr x0, x1, x2, lsl #16"},
+			asmBody: "orr x0, x1, x2, lsl #16",
+		},
+		{
+			name:    "sub_asr3_32",
+			insts:   []string{"sub w0, w1, w2, asr #3"},
+			asmBody: "sub w0, w1, w2, asr #3",
+		},
+		{
 			name:    "cmp_csneg_le",
 			insts:   []string{"cmp x1, x2", "csneg x0, x3, x1, le"},
 			asmBody: `cmp x1, x2\n\tcsneg x0, x3, x1, le`,

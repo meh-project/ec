@@ -284,31 +284,73 @@ func (s *State) applyModifier(baseTok string, width int, modArgs []string) (stri
 	}
 }
 
-// parseMemAddr parses an ARM64 bracketed memory operand like:
+// memAddrResult holds the effective address and optional writeback update
+// for pre-indexed ([base, #imm]!) and post-indexed ([base], #imm) operands.
+type memAddrResult struct {
+	addr   string
+	wbBase string // non-empty if base register is written back
+	wbVal  string // new 64-bit value for wbBase
+}
+
+// parseMemAddr parses an ARM64 memory operand:
 //
-//	[x1], [x1, #16], [x1, x2], [x1, x2, lsl #3], [x1, w2, sxtw #2].
-func (s *State) parseMemAddr(bracketed string) (string, error) {
-	inner := strings.TrimSpace(bracketed)
+//	[x1], [x1, #16], [x1, x2], [x1, x2, lsl #3], [x1, w2, sxtw #2],
+//	[x1, #1]! (pre-indexed), [x1], #1 (post-indexed).
+func (s *State) parseMemAddr(memOp string, postImm string) (memAddrResult, error) {
+	inner := strings.TrimSpace(memOp)
+	preIndex := false
+	if strings.HasSuffix(inner, "]!") {
+		preIndex = true
+		inner = strings.TrimSuffix(inner, "!")
+	}
 	if !strings.HasPrefix(inner, "[") || !strings.HasSuffix(inner, "]") {
-		return "", fmt.Errorf("expected bracketed memory operand, got %q", bracketed)
+		return memAddrResult{}, fmt.Errorf("expected bracketed memory operand, got %q", memOp)
 	}
 	inner = strings.TrimSpace(inner[1 : len(inner)-1])
 	parts := strings.Split(inner, ",")
 	base := strings.TrimSpace(parts[0])
 	baseExpr := s.readReg64(base)
+
+	if postImm != "" {
+		if preIndex || len(parts) != 1 {
+			return memAddrResult{}, fmt.Errorf("invalid post-indexed operand %q, %q", memOp, postImm)
+		}
+		imm, err := parseImm(postImm)
+		if err != nil {
+			return memAddrResult{}, err
+		}
+		wbVal := baseExpr
+		if imm != 0 {
+			wbVal = s.b.defBV(s.prefix+"_wb", 64, fmt.Sprintf("(bvadd %s %s)", baseExpr, bvLit(imm, 64)))
+		}
+		return memAddrResult{addr: baseExpr, wbBase: base, wbVal: wbVal}, nil
+	}
+
 	if len(parts) == 1 {
-		return baseExpr, nil
+		if preIndex {
+			return memAddrResult{}, fmt.Errorf("pre-indexed operand requires immediate offset: %q", memOp)
+		}
+		return memAddrResult{addr: baseExpr}, nil
 	}
 	idxTok := strings.TrimSpace(parts[1])
 	if strings.HasPrefix(idxTok, "#") {
 		imm, err := parseImm(idxTok)
 		if err != nil {
-			return "", err
+			return memAddrResult{}, err
 		}
-		if imm == 0 {
-			return baseExpr, nil
+		addr := baseExpr
+		if imm != 0 {
+			addr = s.b.defBV(s.prefix+"_addr", 64, fmt.Sprintf("(bvadd %s %s)", baseExpr, bvLit(imm, 64)))
 		}
-		return s.b.defBV(s.prefix+"_addr", 64, fmt.Sprintf("(bvadd %s %s)", baseExpr, bvLit(imm, 64))), nil
+		res := memAddrResult{addr: addr}
+		if preIndex {
+			res.wbBase = base
+			res.wbVal = addr
+		}
+		return res, nil
+	}
+	if preIndex {
+		return memAddrResult{}, fmt.Errorf("pre-indexed operand does not support register index: %q", memOp)
 	}
 	var modArgs []string
 	if len(parts) >= 3 {
@@ -316,9 +358,9 @@ func (s *State) parseMemAddr(bracketed string) (string, error) {
 	}
 	idxExpr, err := s.applyModifier(idxTok, 64, modArgs)
 	if err != nil {
-		return "", err
+		return memAddrResult{}, err
 	}
-	return s.b.defBV(s.prefix+"_addr", 64, fmt.Sprintf("(bvadd %s %s)", baseExpr, idxExpr)), nil
+	return memAddrResult{addr: s.b.defBV(s.prefix+"_addr", 64, fmt.Sprintf("(bvadd %s %s)", baseExpr, idxExpr))}, nil
 }
 
 func (s *State) loadBytesLE(addr string, n int) string {
@@ -357,17 +399,25 @@ func splitInst(line string) (string, []string) {
 	if line == "" {
 		return "", nil
 	}
-	// Preserve bracketed memory operand as a single argument.
+	// Preserve bracketed memory operand (including optional trailing '!') as a single argument,
+	// and preserve any trailing post-index immediate as an extra argument.
 	lb := strings.IndexByte(line, '[')
 	if lb >= 0 {
 		rb := strings.LastIndexByte(line, ']')
 		if rb > lb {
 			head := strings.Fields(strings.ReplaceAll(line[:lb], ",", " "))
-			memOp := strings.TrimSpace(line[lb : rb+1])
+			end := rb + 1
+			if end < len(line) && line[end] == '!' {
+				end++
+			}
+			memOp := strings.TrimSpace(line[lb:end])
+			tail := strings.Fields(strings.ReplaceAll(line[end:], ",", " "))
 			if len(head) == 0 {
 				return "", nil
 			}
-			return strings.ToLower(head[0]), append(head[1:], memOp)
+			out := append(head[1:], memOp)
+			out = append(out, tail...)
+			return strings.ToLower(head[0]), out
 		}
 	}
 	fields := strings.Fields(strings.ReplaceAll(line, ",", " "))
@@ -666,9 +716,16 @@ func (s *State) step(line string) error {
 
 	case "ldr", "ldrb", "ldrh", "ldrsw", "ldrsb", "ldrsh":
 		w := regWidth(args[0])
-		addr, err := s.parseMemAddr(args[1])
+		postImm := ""
+		if len(args) >= 3 {
+			postImm = args[2]
+		}
+		ma, err := s.parseMemAddr(args[1], postImm)
 		if err != nil {
 			return err
+		}
+		if ma.wbBase != "" && canonReg(args[0]) == canonReg(ma.wbBase) {
+			return fmt.Errorf("ARM64 constrained unpredictable: %s target %s aliases writeback base %s", op, args[0], ma.wbBase)
 		}
 		nBytes := w / 8
 		signExt := false
@@ -687,7 +744,7 @@ func (s *State) step(line string) error {
 			nBytes = 4
 			signExt = true
 		}
-		raw := s.loadBytesLE(addr, nBytes)
+		raw := s.loadBytesLE(ma.addr, nBytes)
 		val := raw
 		if pad := w - nBytes*8; pad > 0 {
 			if signExt {
@@ -697,12 +754,22 @@ func (s *State) step(line string) error {
 			}
 		}
 		s.writeReg(args[0], w, val)
+		if ma.wbBase != "" {
+			s.writeReg(ma.wbBase, 64, ma.wbVal)
+		}
 
 	case "str", "strb", "strh":
 		w := regWidth(args[0])
-		addr, err := s.parseMemAddr(args[1])
+		postImm := ""
+		if len(args) >= 3 {
+			postImm = args[2]
+		}
+		ma, err := s.parseMemAddr(args[1], postImm)
 		if err != nil {
 			return err
+		}
+		if ma.wbBase != "" && canonReg(args[0]) == canonReg(ma.wbBase) {
+			return fmt.Errorf("ARM64 constrained unpredictable: %s source %s aliases writeback base %s", op, args[0], ma.wbBase)
 		}
 		nBytes := w / 8
 		if op == "strb" {
@@ -714,7 +781,10 @@ func (s *State) step(line string) error {
 		if err != nil {
 			return err
 		}
-		s.storeBytesLE(addr, val, nBytes)
+		s.storeBytesLE(ma.addr, val, nBytes)
+		if ma.wbBase != "" {
+			s.writeReg(ma.wbBase, 64, ma.wbVal)
+		}
 
 	default:
 		return fmt.Errorf("unsupported opcode %q", op)
