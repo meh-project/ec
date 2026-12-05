@@ -266,7 +266,8 @@ fn resolveHasIncludePass(pp:engine, expr:string) string
 
 fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 {
-	chunks = new([]string)
+	chunks:[]string = nil
+	verbatimStart:int64 = 0
 	i:int64 = 0
 	n = len(text)
 	for i < n
@@ -276,7 +277,6 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 		if ch == 34 or ch == 39
 		{
 			quote = ch
-			start = i
 			i += 1
 			for i < n
 			{
@@ -292,19 +292,16 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 				}
 				i += 1
 			}
-			append(chunks, strings.Substring(text, start, i - start))
 			continue
 		}
 		if ch == 1
 		{
 			// Blue-painted identifier: preserve sentinel and skip macro expansion during rescan.
-			start = i
 			i += 1
 			for i < n and isIdentChar(int64(text[i]))
 			{
 				i += 1
 			}
-			append(chunks, strings.Substring(text, start, i - start))
 			continue
 		}
 		if isIdentStartChar(ch)
@@ -317,35 +314,48 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			word = strings.Substring(text, start, i - start)
 			if word == "__FILE__"
 			{
+				if chunks == nil { chunks = new([]string) }
+				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
 				append(chunks, "\"" + escapeString(pp.curFile) + "\"")
+				verbatimStart = i
 				continue
 			}
 			if word == "__LINE__"
 			{
+				if chunks == nil { chunks = new([]string) }
+				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
 				append(chunks, pp.curLine.str())
+				verbatimStart = i
 				continue
 			}
 			if word == "__COUNTER__"
 			{
+				if chunks == nil { chunks = new([]string) }
+				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
 				append(chunks, pp.counter.str())
 				pp.counter += 1
+				verbatimStart = i
 				continue
 			}
 			m, found = pp.macros[word]
 			if !found
 			{
-				append(chunks, word)
 				continue
 			}
 			if hide[word]
 			{
+				if chunks == nil { chunks = new([]string) }
+				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
 				bp = bytes(1)
 				bp[0] = 1
 				append(chunks, str(bp, 0, 1) + word)
+				verbatimStart = i
 				continue
 			}
 			if !m.isFunc
 			{
+				if chunks == nil { chunks = new([]string) }
+				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
 				if len(pp.lastExpandedMacro) == 0
 				{
 					pp.lastExpandedMacro = word
@@ -371,11 +381,13 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 							substituted = substituteFuncMacro(pp, m2, args, hide)
 							nextHide2 = copyHide(hide, trimmed)
 							append(chunks, expandLine(pp, substituted, nextHide2))
+							verbatimStart = i
 							continue
 						}
 					}
 				}
 				append(chunks, exp)
+				verbatimStart = i
 				continue
 			}
 			// Function-like macro requires '(' (after optional whitespace)
@@ -386,15 +398,15 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			}
 			if j >= n or text[j] != 40
 			{
-				append(chunks, word)
 				continue
 			}
 			args, afterParen, ok = parseMacroArgs(text, j + 1)
 			if !ok
 			{
-				append(chunks, word)
 				continue
 			}
+			if chunks == nil { chunks = new([]string) }
+			if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
 			if len(pp.lastExpandedMacro) == 0
 			{
 				pp.lastExpandedMacro = word
@@ -431,9 +443,9 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 				exp = expandLine(pp, sub2, nextHide)
 			}
 			append(chunks, exp)
+			verbatimStart = i
 			continue
 		}
-		start = i
 		i += 1
 		for i < n
 		{
@@ -444,7 +456,14 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			}
 			i += 1
 		}
-		append(chunks, strings.Substring(text, start, i - start))
+	}
+	if chunks == nil
+	{
+		ret text
+	}
+	if verbatimStart < n
+	{
+		append(chunks, strings.Substring(text, verbatimStart, n - verbatimStart))
 	}
 	ret strings.Join(chunks, "")
 }

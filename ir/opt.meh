@@ -820,7 +820,8 @@ fn eliminateDeadCode(f:Function) bool
 fn compactVregs(f:Function)
 {
 	n = len(f.insts)
-	if n == 0 or f.vregCount <= 1
+	vc = f.vregCount
+	if n == 0 or vc <= 1
 	{
 		ret
 	}
@@ -834,8 +835,13 @@ fn compactVregs(f:Function)
 		}
 	}
 
-	firstPos = new(map[int64]int64)
-	lastPos = new(map[int64]int64)
+	firstPos = new([]int64)
+	lastPos = new([]int64)
+	for v = 0; v < vc; v += 1
+	{
+		append(firstPos, -1)
+		append(lastPos, -1)
+	}
 	order = new([]int64)
 	for i = 0; i < n; i += 1
 	{
@@ -852,11 +858,13 @@ fn compactVregs(f:Function)
 	}
 
 	// Collect OpAddrLabel targets (and globally named OpLabels from static
-	// dispatch tables) for OpIndirectBr back-edge liveness extension.
+	// dispatch tables) and the latest OpIndirectBr position.
 	addrLabelPositions = new([]int64)
+	maxIndirectBr:int64 = -1
 	for i = 0; i < n; i += 1
 	{
-		if f.insts[i].op == OpAddrLabel
+		op = f.insts[i].op
+		if op == OpAddrLabel
 		{
 			lp, ok = labelPos[f.insts[i].labelId]
 			if ok
@@ -864,9 +872,13 @@ fn compactVregs(f:Function)
 				append(addrLabelPositions, lp)
 			}
 		}
-		else if f.insts[i].op == OpLabel and len(f.insts[i].globalName) > 0
+		else if op == OpLabel and len(f.insts[i].globalName) > 0
 		{
 			append(addrLabelPositions, i)
+		}
+		else if op == OpIndirectBr
+		{
+			maxIndirectBr = i
 		}
 	}
 
@@ -906,13 +918,34 @@ fn compactVregs(f:Function)
 				}
 			}
 		}
-		else if inst.op == OpIndirectBr
+	}
+	// Handle all OpIndirectBr back-edges once using the latest indirect branch
+	// and the earliest/latest reachable address-taken label positions.
+	if maxIndirectBr >= 0 and len(addrLabelPositions) > 0
+	{
+		minAddrLbl:int64 = maxIndirectBr + 1
+		maxAddrLbl:int64 = -1
+		for lp = addrLabelPositions
 		{
-			for lp = addrLabelPositions
+			if lp <= maxIndirectBr
 			{
-				if lp <= i
+				if lp < minAddrLbl
 				{
-					extendForLoop(lp, i, firstPos, lastPos, order)
+					minAddrLbl = lp
+				}
+				if lp > maxAddrLbl
+				{
+					maxAddrLbl = lp
+				}
+			}
+		}
+		if maxAddrLbl >= 0
+		{
+			for v = order
+			{
+				if firstPos[v] < maxAddrLbl and lastPos[v] >= minAddrLbl and lastPos[v] < maxIndirectBr
+				{
+					lastPos[v] = maxIndirectBr
 				}
 			}
 		}
@@ -920,7 +953,11 @@ fn compactVregs(f:Function)
 
 	// Greedy linear-scan slot assignment in order of first appearance.
 	slotEnd = new([]int64)
-	remap = new(map[int64]int64)
+	remap = new([]int64)
+	for v = 0; v < vc; v += 1
+	{
+		append(remap, -1)
+	}
 	for v = order
 	{
 		s = firstPos[v]
@@ -976,14 +1013,13 @@ fn compactVregs(f:Function)
 	f.vregCount = len(slotEnd)
 }
 
-fn recordVregPos(v:int64, pos:int64, firstPos:map[int64]int64, lastPos:map[int64]int64, order:[]int64)
+fn recordVregPos(v:int64, pos:int64, firstPos:[]int64, lastPos:[]int64, order:[]int64)
 {
-	if v < 0
+	if v < 0 or v >= len(firstPos)
 	{
 		ret
 	}
-	_, seen = firstPos[v]
-	if !seen
+	if firstPos[v] < 0
 	{
 		firstPos[v] = pos
 		lastPos[v] = pos
@@ -995,7 +1031,7 @@ fn recordVregPos(v:int64, pos:int64, firstPos:map[int64]int64, lastPos:map[int64
 	}
 }
 
-fn extendForLoop(loopStart:int64, loopEnd:int64, firstPos:map[int64]int64, lastPos:map[int64]int64, order:[]int64)
+fn extendForLoop(loopStart:int64, loopEnd:int64, firstPos:[]int64, lastPos:[]int64, order:[]int64)
 {
 	for v = order
 	{
