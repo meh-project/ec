@@ -215,6 +215,8 @@ fn foldAndSimplify(f:Function) bool
 	isConst = new(map[int64]bool)
 	constVal = new(map[int64]uint64)
 	alias = new(map[int64]int64)
+	zextWidth = new(map[int64]int64)
+	isBool01 = new(map[int64]bool)
 	out = new([]Inst)
 
 	for inst = f.insts
@@ -301,6 +303,26 @@ fn foldAndSimplify(f:Function) bool
 			continue
 		}
 
+		// Eliminate redundant OpZeroExt when source is already zero-extended to <= fromSize bytes.
+		if op == OpZeroExt and inst.dst >= 0 and inst.src1 >= 0
+		{
+			zw = zextWidth[inst.src1]
+			if zw > 0 and zw <= inst.fromSize
+			{
+				alias[inst.dst] = inst.src1
+				changed = true
+				continue
+			}
+		}
+
+		// Eliminate redundant OpSignExt on 0/1 boolean results.
+		if op == OpSignExt and inst.dst >= 0 and inst.src1 >= 0 and isBool01[inst.src1] and inst.fromSize >= 1
+		{
+			alias[inst.dst] = inst.src1
+			changed = true
+			continue
+		}
+
 		// Fold binary integer and comparison operations on constants.
 		if op >= OpAdd and op <= OpCmpUGe
 		{
@@ -329,6 +351,12 @@ fn foldAndSimplify(f:Function) bool
 			{
 				rv = maskToSize(constVal[inst.src2], inst.size)
 				if (op == OpAdd or op == OpSub or op == OpOr or op == OpXor or op == OpShl or op == OpAShr or op == OpLShr) and rv == uint64(0)
+				{
+					alias[inst.dst] = inst.src1
+					changed = true
+					continue
+				}
+				if op == OpCmpNe and rv == uint64(0) and isBool01[inst.src1]
 				{
 					alias[inst.dst] = inst.src1
 					changed = true
@@ -380,6 +408,21 @@ fn foldAndSimplify(f:Function) bool
 		if inst.dst >= 0
 		{
 			isConst[inst.dst] = false
+			zextWidth[inst.dst] = 0
+			isBool01[inst.dst] = false
+			if (op == OpLoadMem or op == OpLoadLocal) and !inst.isFloat and inst.isUnsigned and inst.size >= 1 and inst.size <= 4
+			{
+				zextWidth[inst.dst] = inst.size
+			}
+			else if op == OpZeroExt and inst.fromSize >= 1 and inst.fromSize <= 4
+			{
+				zextWidth[inst.dst] = inst.fromSize
+			}
+			else if (op >= OpCmpEq and op <= OpCmpUGe) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpLogNot
+			{
+				zextWidth[inst.dst] = 1
+				isBool01[inst.dst] = true
+			}
 		}
 		append(out, inst)
 	}
