@@ -52,3 +52,96 @@ fn testOptimizeFoldPromoteDCEAndCompact(t:test.Tester)
 	t.expect(found42, "constant expression (3+4)*6 folded to 42")
 	t.expect(!foundCondBr, "constant branch if (1) folded away")
 }
+
+fn testOptLoadMemPreservedByDCE(t:test.Tester)
+{
+	src = "void touch(volatile unsigned int *mmio) {\n" +
+		"  (void)*mmio;\n" +
+		"}\n"
+
+	mod = compileIR(src)
+	t.equal(len(mod.functions), 1, "one function lowered")
+	Optimize(mod, 2)
+
+	foundLoad = false
+	for inst = mod.functions[0].insts
+	{
+		if inst.op == OpLoadMem
+		{
+			foundLoad = true
+		}
+	}
+	t.expect(foundLoad, "discarded OpLoadMem preserved by DCE")
+}
+
+fn testOptInlineUnsignedNarrowReturn(t:test.Tester)
+{
+	src = "static inline unsigned char byte_of(unsigned int x) { return (unsigned char)(x & 0xffu); }\n" +
+		"int caller(unsigned int x) { return (int)byte_of(x); }\n"
+
+	mod = compileIR(src)
+	Optimize(mod, 2)
+
+	// Find caller and ensure no OpSignExt is emitted on the inlined unsigned char return.
+	foundCaller = false
+	foundCall = false
+	foundSignExt = false
+	for f = mod.functions
+	{
+		if f.name == "caller"
+		{
+			foundCaller = true
+			for inst = f.insts
+			{
+				if inst.op == OpCall
+				{
+					foundCall = true
+				}
+				if inst.op == OpSignExt
+				{
+					foundSignExt = true
+				}
+			}
+		}
+	}
+	t.expect(foundCaller, "caller function present")
+	t.expect(!foundCall, "static inline helper inlined into caller")
+	t.expect(!foundSignExt, "inlined unsigned char return does not sign-extend")
+}
+
+fn testOptLoopCompactionAndDeadLocals(t:test.Tester)
+{
+	src = "int sum_loop(int n, int *arr) {\n" +
+		"  int unused = 123;\n" +
+		"  int total = 0;\n" +
+		"  for (int i = 0; i < n; i++) {\n" +
+		"    int t1 = arr[i];\n" +
+		"    int t2 = t1 + 1;\n" +
+		"    total += t2;\n" +
+		"  }\n" +
+		"  return total;\n" +
+		"}\n"
+
+	mod = compileIR(src)
+	fn0 = mod.functions[0]
+	beforeLocals = len(fn0.locals)
+	beforeVregs = fn0.vregCount
+
+	Optimize(mod, 2)
+
+	t.expect(len(fn0.locals) < beforeLocals, "compactLocals removes unused local slots")
+	t.expect(fn0.vregCount < beforeVregs, "compactVregs shrinks loop-local vregs")
+}
+
+fn testOptStmtExprMemberLowerAddr(t:test.Tester)
+{
+	src = "struct Pair { int a; int b; };\n" +
+		"int read_b(struct Pair *p) {\n" +
+		"  return ({ *p; }).b;\n" +
+		"}\n"
+
+	mod = compileIR(src)
+	t.equal(len(mod.functions), 1, "stmt-expr struct member lowered")
+	Optimize(mod, 2)
+	t.expect(len(mod.functions[0].insts) > 0, "optimised function has instructions")
+}
