@@ -148,12 +148,13 @@ fn makeConstInst(dst:int64, val:uint64, size:int64) Inst
 fn foldAndSimplify(f:Function) bool
 {
 	changed = false
-	// Pre-scan for cross-block single-def constant local slots (critical after inlining).
+	// Pre-scan for cross-block uniform-constant local slots (all stores write the same constant).
 	preConst = new(map[int64]uint64)
 	preIsConst = new(map[int64]bool)
 	localAddrTaken = new(map[int64]bool)
 	localStoreCnt = new(map[int64]int64)
-	localStoreSrc = new(map[int64]int64)
+	localConstVal = new(map[int64]uint64)
+	localConstBad = new(map[int64]bool)
 	for inst = f.insts
 	{
 		if inst.op == OpConst and inst.dst >= 0
@@ -167,8 +168,25 @@ fn foldAndSimplify(f:Function) bool
 		}
 		else if inst.op == OpStoreLocal and inst.localIndex >= 0
 		{
-			localStoreCnt[inst.localIndex] = localStoreCnt[inst.localIndex] + 1
-			localStoreSrc[inst.localIndex] = inst.src1
+			idx = inst.localIndex
+			cnt = localStoreCnt[idx]
+			localStoreCnt[idx] = cnt + 1
+			if preIsConst[inst.src1]
+			{
+				sv = preConst[inst.src1]
+				if cnt == 0
+				{
+					localConstVal[idx] = sv
+				}
+				else if localConstVal[idx] != sv
+				{
+					localConstBad[idx] = true
+				}
+			}
+			else
+			{
+				localConstBad[idx] = true
+			}
 		}
 	}
 
@@ -190,22 +208,18 @@ fn foldAndSimplify(f:Function) bool
 			continue
 		}
 
-		if op == OpLoadLocal and !inst.isFloat and inst.dst >= 0 and inst.localIndex >= f.paramCount and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] == 1
+		if op == OpLoadLocal and !inst.isFloat and inst.dst >= 0 and inst.localIndex >= f.paramCount and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0 and !localConstBad[inst.localIndex]
 		{
-			ssrc = localStoreSrc[inst.localIndex]
-			if preIsConst[ssrc]
-			{
-				cv = preConst[ssrc]
-				cInst = new Inst(OpConst)
-				cInst.dst = inst.dst
-				cInst.imm = maskToSize(cv, inst.size)
-				cInst.size = inst.size
-				isConst[inst.dst] = true
-				constVal[inst.dst] = cInst.imm
-				append(out, cInst)
-				changed = true
-				continue
-			}
+			cv = localConstVal[inst.localIndex]
+			cInst = new Inst(OpConst)
+			cInst.dst = inst.dst
+			cInst.imm = maskToSize(cv, inst.size)
+			cInst.size = inst.size
+			isConst[inst.dst] = true
+			constVal[inst.dst] = cInst.imm
+			append(out, cInst)
+			changed = true
+			continue
 		}
 
 		// Fold constant conditional branches into unconditional branches.

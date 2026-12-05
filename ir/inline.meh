@@ -356,8 +356,11 @@ fn propagateAsmImmediates(f:Function)
 fn pruneDeadStaticInlines(mod:Module)
 {
 	fnByName = new(map[string]Function)
-	live = new(map[string]bool)
-	worklist = new([]string)
+	gvByName = new(map[string]GlobalVar)
+	liveFn = new(map[string]bool)
+	liveGv = new(map[string]bool)
+	fnWork = new([]string)
+	gvWork = new([]string)
 
 	for f = mod.functions
 	{
@@ -365,8 +368,8 @@ fn pruneDeadStaticInlines(mod:Module)
 		isPrunableStatic = f.isStatic and len(f.sectionName) == 0 and !f.isConstructor and !f.isDestructor
 		if !isPrunableStatic
 		{
-			live[f.name] = true
-			append(worklist, f.name)
+			liveFn[f.name] = true
+			append(fnWork, f.name)
 		}
 		else if len(mod.topLevelAsms) > 0
 		{
@@ -374,8 +377,8 @@ fn pruneDeadStaticInlines(mod:Module)
 			{
 				if strings.Contains(ta, f.name)
 				{
-					live[f.name] = true
-					append(worklist, f.name)
+					liveFn[f.name] = true
+					append(fnWork, f.name)
 					break
 				}
 			}
@@ -383,73 +386,130 @@ fn pruneDeadStaticInlines(mod:Module)
 	}
 	for gv = mod.globals
 	{
-		for r = gv.relocs
+		gvByName[gv.name] = gv
+		isPrunableGv = gv.isStatic and len(gv.sectionName) == 0
+		if !isPrunableGv
 		{
-			if !r.isStr and len(r.symName) > 0 and !live[r.symName]
+			liveGv[gv.name] = true
+			append(gvWork, gv.name)
+		}
+		else if len(mod.topLevelAsms) > 0
+		{
+			for ta = mod.topLevelAsms
 			{
-				_, isFn = fnByName[r.symName]
-				if isFn
+				if strings.Contains(ta, gv.name)
 				{
-					live[r.symName] = true
-					append(worklist, r.symName)
+					liveGv[gv.name] = true
+					append(gvWork, gv.name)
+					break
 				}
 			}
 		}
 	}
 	for al = mod.aliases
 	{
-		if len(al.target) > 0 and !live[al.target]
+		if len(al.target) > 0
 		{
 			_, isFn = fnByName[al.target]
-			if isFn
+			if isFn and !liveFn[al.target]
 			{
-				live[al.target] = true
-				append(worklist, al.target)
+				liveFn[al.target] = true
+				append(fnWork, al.target)
+			}
+			_, isGv = gvByName[al.target]
+			if isGv and !liveGv[al.target]
+			{
+				liveGv[al.target] = true
+				append(gvWork, al.target)
 			}
 		}
 	}
 
-	wi:int64 = 0
-	for wi < len(worklist)
+	fi:int64 = 0
+	gi:int64 = 0
+	for fi < len(fnWork) or gi < len(gvWork)
 	{
-		name = worklist[wi]
-		wi += 1
-		f, ok = fnByName[name]
-		if !ok
+		for gi < len(gvWork)
 		{
-			continue
-		}
-		for inst = f.insts
-		{
-			ref = ""
-			if inst.op == OpCall
+			gname = gvWork[gi]
+			gi += 1
+			gv, ok = gvByName[gname]
+			if !ok
 			{
-				ref = inst.callee
+				continue
 			}
-			else if inst.op == OpAddrGlobal
+			for r = gv.relocs
 			{
-				ref = inst.globalName
-			}
-			if len(ref) > 0 and !live[ref]
-			{
-				_, isFn = fnByName[ref]
-				if isFn
+				if !r.isStr and len(r.symName) > 0
 				{
-					live[ref] = true
-					append(worklist, ref)
+					_, isFn = fnByName[r.symName]
+					if isFn and !liveFn[r.symName]
+					{
+						liveFn[r.symName] = true
+						append(fnWork, r.symName)
+					}
+					_, isGv = gvByName[r.symName]
+					if isGv and !liveGv[r.symName]
+					{
+						liveGv[r.symName] = true
+						append(gvWork, r.symName)
+					}
 				}
 			}
-			if inst.op == OpInlineAsm
+		}
+		for fi < len(fnWork)
+		{
+			name = fnWork[fi]
+			fi += 1
+			f, ok = fnByName[name]
+			if !ok
 			{
-				for aa = inst.asmArgs
+				continue
+			}
+			for inst = f.insts
+			{
+				ref = ""
+				if inst.op == OpCall
 				{
-					if len(aa.immSym) > 0 and !live[aa.immSym]
+					ref = inst.callee
+				}
+				else if inst.op == OpAddrGlobal
+				{
+					ref = inst.globalName
+				}
+				if len(ref) > 0
+				{
+					_, isFn = fnByName[ref]
+					if isFn and !liveFn[ref]
 					{
-						_, isFn = fnByName[aa.immSym]
-						if isFn
+						liveFn[ref] = true
+						append(fnWork, ref)
+					}
+					_, isGv = gvByName[ref]
+					if isGv and !liveGv[ref]
+					{
+						liveGv[ref] = true
+						append(gvWork, ref)
+					}
+				}
+				if inst.op == OpInlineAsm
+				{
+					for aa = inst.asmArgs
+					{
+						if len(aa.immSym) > 0
 						{
-							live[aa.immSym] = true
-							append(worklist, aa.immSym)
+							_, isFn = fnByName[aa.immSym]
+							if isFn and !liveFn[aa.immSym]
+							{
+								liveFn[aa.immSym] = true
+								append(fnWork, aa.immSym)
+							}
+							_, isGv = gvByName[aa.immSym]
+							if isGv and !liveGv[aa.immSym]
+							{
+								liveGv[aa.immSym] = true
+								append(gvWork, aa.immSym)
+							}
 						}
 					}
 				}
@@ -460,12 +520,22 @@ fn pruneDeadStaticInlines(mod:Module)
 	kept = new([]Function)
 	for f = mod.functions
 	{
-		if live[f.name]
+		if liveFn[f.name]
 		{
 			append(kept, f)
 		}
 	}
 	mod.functions = kept
+
+	keptGv = new([]GlobalVar)
+	for gv = mod.globals
+	{
+		if liveGv[gv.name]
+		{
+			append(keptGv, gv)
+		}
+	}
+	mod.globals = keptGv
 }
 
 fn inlineAndPrune(mod:Module)
