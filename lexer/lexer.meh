@@ -18,6 +18,9 @@ class scanner
 	cachedSpan:diag.Span
 	cachedSpanLine:int64
 	cachedSpanFile:string
+	kwMap:map[string]int64
+	identIntern:map[string]string
+	scratch:[]byte
 
 	fn init(file:string, src:string, diags:diag.List)
 	{
@@ -34,6 +37,23 @@ class scanner
 		self.cachedSpan = nil
 		self.cachedSpanLine = -1
 		self.cachedSpanFile = ""
+		self.kwMap = buildKeywordMap()
+		self.identIntern = new(map[string]string)
+		self.scratch = bytes(0)
+	}
+
+	fn sliceSrc(start:int64, end:int64) string
+	{
+		if end <= start
+		{
+			ret ""
+		}
+		self.scratch = self.scratch[:0]
+		for i = start; i < end; i += 1
+		{
+			append(self.scratch, self.src[i])
+		}
+		ret str(self.scratch)
 	}
 
 	fn eof() bool
@@ -113,7 +133,7 @@ class scanner
 			{
 				self.advance()
 			}
-			pragmaLine = sliceStr(self.src, lineStart, self.pos)
+			pragmaLine = self.sliceSrc(lineStart, self.pos)
 			if !self.eof() and self.peek() == 10
 			{
 				self.advance()
@@ -657,7 +677,7 @@ class scanner
 					self.advance()
 				}
 				bits = encodeHexFloat64(sig, decExp + extraBits, sticky)
-				text = sliceStr(self.src, start, self.pos)
+				text = self.sliceSrc(start, self.pos)
 				tok = new Token(TokFloatLit, text, sp)
 				tok.intVal = bits
 				tok.isFloat32 = isF32
@@ -888,7 +908,7 @@ class scanner
 		{
 			isLong = true
 		}
-		text = sliceStr(self.src, start, self.pos)
+		text = self.sliceSrc(start, self.pos)
 		tok = new Token(TokInt, text, sp)
 		tok.intVal = val
 		tok.isUnsigned = isUnsigned
@@ -912,7 +932,7 @@ class scanner
 			{
 				self.advance()
 			}
-			text = sliceStr(self.src, start, self.pos)
+			text = self.sliceSrc(start, self.pos)
 			if (text == "L" or text == "u" or text == "U" or text == "u8") and !self.eof()
 			{
 				if self.peek() == 39
@@ -944,7 +964,25 @@ class scanner
 					ret st
 				}
 			}
-			ret new Token(keywordKind(text), text, sp)
+			kind = TokIdent
+			if ch >= 95
+			{
+				kw, isKw = self.kwMap[text]
+				if isKw
+				{
+					kind = kw
+				}
+			}
+			interned, hasIntern = self.identIntern[text]
+			if hasIntern
+			{
+				text = interned
+			}
+			else
+			{
+				self.identIntern[text] = text
+			}
+			ret new Token(kind, text, sp)
 		}
 		if isDigit(ch) or (ch == 46 and isDigit(self.peekAt(1)))
 		{
@@ -1300,7 +1338,7 @@ fn parseSimplePackInt(s:string) int64
 
 fn sliceStr(s:string, start:int64, end:int64) string
 {
-	buf = new([]byte)
+	buf = bytes(0)
 	for i = start; i < end; i += 1
 	{
 		append(buf, s[i])
