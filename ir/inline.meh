@@ -6,10 +6,36 @@ fn constraintWantsImm(c:string) bool
 	for i = 0; i < len(c); i += 1
 	{
 		ch = int64(c[i])
-		if ch == 'i' or ch == 'I' or ch == 'n' or ch == 'N' or ch == 'K' or ch == 'L' or ch == 'M' or ch == 'J'
+		if ch == 'i' or ch == 'I' or ch == 'n' or ch == 'N' or ch == 'K' or ch == 'L' or ch == 'M' or ch == 'J' or ch == 'S'
 		{
 			ret true
 		}
+	}
+	ret false
+}
+
+fn asmImmFitsConstraint(c:string, immVal:int64) bool
+{
+	if !constraintWantsImm(c)
+	{
+		ret false
+	}
+	hasReg = strings.Contains(c, "r") or strings.Contains(c, "x") or strings.Contains(c, "w")
+	if !hasReg
+	{
+		ret true
+	}
+	if strings.Contains(c, "i") or strings.Contains(c, "n")
+	{
+		ret true
+	}
+	if strings.Contains(c, "I") and immVal >= 0 and immVal <= 4095
+	{
+		ret true
+	}
+	if strings.Contains(c, "J") and immVal >= -4095 and immVal <= -1
+	{
+		ret true
 	}
 	ret false
 }
@@ -207,7 +233,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64) bool
 					if inst.dst >= 0 and callee.retSize > 0
 					{
 						retSlot = len(caller.locals)
-						append(caller.locals, new LocalSlot(retSlot, "__inl_ret_" + uniqueTag, callee.retSize, false, callee.retIsFloat))
+						append(caller.locals, new LocalSlot(retSlot, "__inl_ret_" + uniqueTag, callee.retSize, callee.retIsUnsigned, callee.retIsFloat))
 					}
 					for pi = 0; pi < callee.paramCount; pi += 1
 					{
@@ -250,6 +276,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64) bool
 						ldRet.dst = inst.dst
 						ldRet.localIndex = retSlot
 						ldRet.size = callee.retSize
+						ldRet.isUnsigned = callee.retIsUnsigned
 						ldRet.isFloat = callee.retIsFloat
 						append(newInsts, ldRet)
 					}
@@ -306,10 +333,17 @@ fn propagateAsmImmediates(f:Function)
 				cv, ok = consts[inst.src1]
 				if ok
 				{
-					consts[inst.dst] = cv
+					if inst.op == OpSignExt
+					{
+						consts[inst.dst] = signExtendVal(uint64(cv), inst.fromSize)
+					}
+					else
+					{
+						consts[inst.dst] = int64(maskToSize(uint64(cv), inst.fromSize))
+					}
 				}
 			}
-			else if inst.op == OpLoadLocal and inst.dst >= 0 and inst.localIndex >= 0
+			else if inst.op == OpLoadLocal and inst.dst >= 0 and inst.localIndex >= f.paramCount
 			{
 				if !addrTaken[inst.localIndex] and storeCount[inst.localIndex] == 1
 				{
@@ -339,17 +373,12 @@ fn propagateAsmImmediates(f:Function)
 					if k < len(inst.args) and inst.args[k] >= 0
 					{
 						cv, ok = consts[inst.args[k]]
-						if ok
+						if ok and asmImmFitsConstraint(aa.constraint, cv)
 						{
-							hasReg = strings.Contains(aa.constraint, "r") or strings.Contains(aa.constraint, "x") or strings.Contains(aa.constraint, "w")
-							fits = !hasReg or strings.Contains(aa.constraint, "i") or strings.Contains(aa.constraint, "n") or (strings.Contains(aa.constraint, "I") and cv >= 0 and cv <= 4095) or (strings.Contains(aa.constraint, "J") and cv >= -4095 and cv <= -1)
-							if fits
-							{
-								aa.isImm = true
-								aa.hasImmVal = true
-								aa.immVal = cv
-								inst.args[k] = -1
-							}
+							aa.isImm = true
+							aa.hasImmVal = true
+							aa.immVal = cv
+							inst.args[k] = -1
 						}
 					}
 				}
@@ -514,6 +543,25 @@ fn pruneDeadStaticInlines(mod:Module)
 							{
 								liveGv[aa.immSym] = true
 								append(gvWork, aa.immSym)
+							}
+						}
+					}
+					if len(inst.asmTemplate) > 0
+					{
+						for sf = mod.functions
+						{
+							if !liveFn[sf.name] and strings.Contains(inst.asmTemplate, sf.name)
+							{
+								liveFn[sf.name] = true
+								append(fnWork, sf.name)
+							}
+						}
+						for sgv = mod.globals
+						{
+							if !liveGv[sgv.name] and strings.Contains(inst.asmTemplate, sgv.name)
+							{
+								liveGv[sgv.name] = true
+								append(gvWork, sgv.name)
 							}
 						}
 					}
