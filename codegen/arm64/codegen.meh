@@ -57,6 +57,7 @@ class emitter
 	localOffsets:[]int64
 	vregOffsets:[]int64
 	vregRegs:[]int64
+	vregFloatRegs:[]int64
 	epilogueLabel:string
 	condBrSeq:int64
 	textBytes:int64
@@ -96,6 +97,7 @@ class emitter
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
 		self.vregRegs = new([]int64)
+		self.vregFloatRegs = new([]int64)
 	}
 
 	fn emitInst(ins:arm64.Instruction)
@@ -703,6 +705,61 @@ class emitter
 			ret
 		}
 		self.emitStoreSlot64(srcReg, self.vregOffsets[vreg])
+	}
+
+	fn emitFMovReg(dstReg:int64, srcReg:int64, bits:int64)
+	{
+		if dstReg == srcReg
+		{
+			ret
+		}
+		if bits == 32
+		{
+			self.emitRawInst(uint32(0x1e204000) | (uint32(srcReg & 31) << 5) | uint32(dstReg & 31))
+		}
+		else
+		{
+			self.emitRawInst(uint32(0x1e604000) | (uint32(srcReg & 31) << 5) | uint32(dstReg & 31))
+		}
+	}
+
+	fn loadFloatVregReg(vreg:int64, scratch:int64, bits:int64) int64
+	{
+		if vreg >= 0 and vreg < len(self.vregFloatRegs) and self.vregFloatRegs[vreg] >= 0
+		{
+			ret self.vregFloatRegs[vreg]
+		}
+		self.emitLoadFloatSlot(scratch, self.vregOffsets[vreg], bits)
+		ret scratch
+	}
+
+	fn dstFloatVregReg(vreg:int64, scratch:int64) int64
+	{
+		if vreg >= 0 and vreg < len(self.vregFloatRegs) and self.vregFloatRegs[vreg] >= 0
+		{
+			ret self.vregFloatRegs[vreg]
+		}
+		ret scratch
+	}
+
+	fn commitFloatVreg(reg:int64, vreg:int64, bits:int64)
+	{
+		if vreg >= 0 and vreg < len(self.vregFloatRegs) and self.vregFloatRegs[vreg] >= 0
+		{
+			self.emitFMovReg(self.vregFloatRegs[vreg], reg, bits)
+			ret
+		}
+		self.emitStoreFloatSlot(reg, self.vregOffsets[vreg], bits)
+	}
+
+	fn emitLoadFloatVreg(dstReg:int64, vreg:int64, bits:int64)
+	{
+		if vreg >= 0 and vreg < len(self.vregFloatRegs) and self.vregFloatRegs[vreg] >= 0
+		{
+			self.emitFMovReg(dstReg, self.vregFloatRegs[vreg], bits)
+			ret
+		}
+		self.emitLoadFloatSlot(dstReg, self.vregOffsets[vreg], bits)
 	}
 
 	fn emitLoadFloatSlot(dstReg:int64, spOffset:int64, bits:int64)
@@ -1709,12 +1766,13 @@ class emitter
 		}
 		ra = allocateARM64Regs(f)
 		self.vregRegs = ra.vregReg
+		self.vregFloatRegs = ra.vregFloatReg
 		self.vregOffsets = new([]int64)
 		spillBase = cursor
 		cursor += ra.numSpillSlots * 8
 		for i = 0; i < f.vregCount; i += 1
 		{
-			if self.vregRegs[i] >= 0
+			if self.vregRegs[i] >= 0 or self.vregFloatRegs[i] >= 0
 			{
 				append(self.vregOffsets, -1)
 			}
@@ -1736,6 +1794,8 @@ class emitter
 		}
 		calleeSaveBase = ((cursor + 7) / 8) * 8
 		cursor = calleeSaveBase + len(ra.usedRegs) * 8
+		floatSaveBase = ((cursor + 7) / 8) * 8
+		cursor = floatSaveBase + len(ra.usedFloatRegs) * 8
 		fpSaveOffset = ((cursor + 15) / 16) * 16
 		self.fpSaveOffset = fpSaveOffset
 		self.frameSize = fpSaveOffset + 16
@@ -1818,6 +1878,10 @@ class emitter
 			}
 			self.emitStoreSlot64(ra.usedRegs[ci], off)
 			ci += 1
+		}
+		for fi = 0; fi < len(ra.usedFloatRegs); fi += 1
+		{
+			self.emitStoreFloatSlot(ra.usedFloatRegs[fi], floatSaveBase + fi * 8, 64)
 		}
 		self.hasAlloca = fnHasAlloca
 
@@ -1932,6 +1996,10 @@ class emitter
 			}
 			self.emitLoadSlot64(ra.usedRegs[ci], off)
 			ci += 1
+		}
+		for fi = 0; fi < len(ra.usedFloatRegs); fi += 1
+		{
+			self.emitLoadFloatSlot(ra.usedFloatRegs[fi], floatSaveBase + fi * 8, 64)
 		}
 		if fpSaveOffset <= 504
 		{

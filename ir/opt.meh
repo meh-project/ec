@@ -1629,7 +1629,7 @@ fn promoteLocalsToVregs(f:Function)
 	for li = 0; li < nLoc; li += 1
 	{
 		loc = f.locals[li]
-		ok = !loc.isFloat and loc.size > 0 and loc.size <= 8
+		ok = (!loc.isFloat and loc.size > 0 and loc.size <= 8) or (loc.isFloat and (loc.size == 4 or loc.size == 8))
 		append(eligible, ok)
 		append(accesses, 0)
 	}
@@ -1649,7 +1649,7 @@ fn promoteLocalsToVregs(f:Function)
 		else if op == OpLoadLocal
 		{
 			loc = f.locals[li]
-			if inst.isFloat or inst.size != loc.size or inst.isUnsigned != loc.isUnsigned
+			if inst.isFloat != loc.isFloat or inst.size != loc.size or (!loc.isFloat and inst.isUnsigned != loc.isUnsigned)
 			{
 				eligible[li] = false
 			}
@@ -1661,7 +1661,7 @@ fn promoteLocalsToVregs(f:Function)
 		else if op == OpStoreLocal
 		{
 			loc = f.locals[li]
-			if inst.isFloat or inst.size != loc.size
+			if inst.isFloat != loc.isFloat or inst.size != loc.size
 			{
 				eligible[li] = false
 			}
@@ -1727,6 +1727,7 @@ fn promoteLocalsToVregs(f:Function)
 			ld.localIndex = li
 			ld.size = loc.size
 			ld.isUnsigned = loc.isUnsigned
+			ld.isFloat = loc.isFloat
 			append(out, ld)
 		}
 	}
@@ -1776,6 +1777,19 @@ fn promoteLocalsToVregs(f:Function)
 					continue
 				}
 			}
+			loc = f.locals[li]
+			if loc.isFloat
+			{
+				cp = new Inst(OpFloatToFloat)
+				cp.dst = dst
+				cp.src1 = vL
+				cp.fromSize = loc.size
+				cp.size = loc.size
+				cp.isFloat = true
+				cp.line = inst.line
+				append(out, cp)
+				continue
+			}
 			cp = new Inst(OpSignExt)
 			cp.dst = dst
 			cp.src1 = vL
@@ -1791,8 +1805,8 @@ fn promoteLocalsToVregs(f:Function)
 			vL = localToVreg[li]
 			loc = f.locals[li]
 			src = inst.src1
-			// Coalesce if previous instruction directly produced single-use src for an 8-byte local.
-			if loc.size == 8 and src >= 0 and src < vc and totalDefs[src] == 1 and totalUses[src] == 1 and len(out) > 0
+			// Coalesce if previous instruction directly produced single-use src.
+			if (loc.size == 8 or (loc.isFloat and loc.size == 4)) and src >= 0 and src < vc and totalDefs[src] == 1 and totalUses[src] == 1 and len(out) > 0
 			{
 				prev = out[len(out) - 1]
 				pop = prev.op
@@ -1801,6 +1815,18 @@ fn promoteLocalsToVregs(f:Function)
 					prev.dst = vL
 					continue
 				}
+			}
+			if loc.isFloat
+			{
+				cp = new Inst(OpFloatToFloat)
+				cp.dst = vL
+				cp.src1 = src
+				cp.fromSize = loc.size
+				cp.size = loc.size
+				cp.isFloat = true
+				cp.line = inst.line
+				append(out, cp)
+				continue
 			}
 			cp = new Inst(OpSignExt)
 			if loc.size < 8 and loc.isUnsigned

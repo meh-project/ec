@@ -10,6 +10,8 @@ class regAllocResult
 {
 	vregReg:[]int64       // physical register (0..8 caller-saved, 19..28 callee-saved) or -1 if spilled
 	usedRegs:[]int64      // distinct callee-saved registers actually assigned
+	vregFloatReg:[]int64  // physical SIMD/FP register (18..31 caller-saved, 8..15 callee-saved) or -1
+	usedFloatRegs:[]int64 // distinct callee-saved FP registers (8..15) actually assigned
 	spilledCount:int64    // number of vregs that remain on the stack
 	hasLiveness:bool      // true when bbLiveOut/instToBB/bbEnd/excluded are populated
 	bbLiveOut:[][]uint64
@@ -22,13 +24,16 @@ class regAllocResult
 	fn init(vregCount:int64)
 	{
 		self.vregReg = new([]int64)
+		self.vregFloatReg = new([]int64)
 		self.spillSlot = new([]int64)
 		for i = 0; i < vregCount; i += 1
 		{
 			append(self.vregReg, -1)
+			append(self.vregFloatReg, -1)
 			append(self.spillSlot, -1)
 		}
 		self.usedRegs = new([]int64)
+		self.usedFloatRegs = new([]int64)
 		self.spilledCount = vregCount
 		self.numSpillSlots = 0
 		self.hasLiveness = false
@@ -552,6 +557,10 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	}
 
 	// Use fast O(N log K) interval-list linear scan with exact CFG liveness and
+	// Allocate hardware FP registers (d18..d31 caller-saved, d8..d15 callee-saved)
+	// for pure-float vregs using the CFG built above.
+	allocateARM64FloatRegs(f, res, bbStart, bbEnd, succs, isIndirectBrBB, addrLabelBBs)
+
 	// spill-slot colouring on giant functions where an O(N^2) interference matrix
 	// would be too expensive.
 	if n > 512
@@ -1308,4 +1317,419 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 	res.bbEnd = bbEnd
 	res.excluded = excluded
 	ret res
+}
+
+// allocateARM64FloatRegs performs exact-CFG-liveness linear-scan register allocation
+// for pure-float (4/8-byte) vregs into caller-saved d18..d31 and callee-saved d8..d15.
+fn allocateARM64FloatRegs(f:ir.Function, res:regAllocResult, bbStart:[]int64, bbEnd:[]int64, succs:[][]int64, isIndirectBB:[]bool, addrLabelBBs:[]int64)
+{
+	n = f.vregCount
+	numInsts = len(f.insts)
+	if n <= 0 or numInsts == 0
+	{
+		ret
+	}
+	hasFloat = new([]bool)
+	hasNonFloat = new([]bool)
+	for i = 0; i < n; i += 1
+	{
+		append(hasFloat, false)
+		append(hasNonFloat, false)
+	}
+	hasAnyFloat = false
+	for inst = f.insts
+	{
+		op = inst.op
+		if op == ir.OpInlineAsm
+		{
+			// Skip FP allocation in functions with inline asm to avoid clobber surprises.
+			ret
+		}
+		if op == ir.OpFConst
+		{
+			if inst.dst >= 0 and inst.dst < n { hasFloat[inst.dst] = true; hasAnyFloat = true }
+			continue
+		}
+		if op == ir.OpFAdd or op == ir.OpFSub or op == ir.OpFMul or op == ir.OpFDiv
+		{
+			if inst.dst >= 0 and inst.dst < n { hasFloat[inst.dst] = true; hasAnyFloat = true }
+			if inst.src1 >= 0 and inst.src1 < n { hasFloat[inst.src1] = true; hasAnyFloat = true }
+			if inst.src2 >= 0 and inst.src2 < n { hasFloat[inst.src2] = true; hasAnyFloat = true }
+			continue
+		}
+		if op == ir.OpFNeg or op == ir.OpFloatToFloat
+		{
+			if inst.dst >= 0 and inst.dst < n { hasFloat[inst.dst] = true; hasAnyFloat = true }
+			if inst.src1 >= 0 and inst.src1 < n { hasFloat[inst.src1] = true; hasAnyFloat = true }
+			continue
+		}
+		if op == ir.OpIntToFloat
+		{
+			if inst.dst >= 0 and inst.dst < n { hasFloat[inst.dst] = true; hasAnyFloat = true }
+			if inst.src1 >= 0 and inst.src1 < n { hasNonFloat[inst.src1] = true }
+			continue
+		}
+		if op == ir.OpFloatToInt
+		{
+			if inst.src1 >= 0 and inst.src1 < n { hasFloat[inst.src1] = true; hasAnyFloat = true }
+			if inst.dst >= 0 and inst.dst < n { hasNonFloat[inst.dst] = true }
+			continue
+		}
+		if op >= ir.OpFCmpEq and op <= ir.OpFCmpGe
+		{
+			if inst.src1 >= 0 and inst.src1 < n { hasFloat[inst.src1] = true; hasAnyFloat = true }
+			if inst.src2 >= 0 and inst.src2 < n { hasFloat[inst.src2] = true; hasAnyFloat = true }
+			if inst.dst >= 0 and inst.dst < n { hasNonFloat[inst.dst] = true }
+			continue
+		}
+		if op == ir.OpLoadLocal
+		{
+			if inst.dst >= 0 and inst.dst < n
+			{
+				if inst.isFloat and (inst.size == 4 or inst.size == 8) { hasFloat[inst.dst] = true; hasAnyFloat = true }
+				else { hasNonFloat[inst.dst] = true }
+			}
+			continue
+		}
+		if op == ir.OpStoreLocal
+		{
+			if inst.src1 >= 0 and inst.src1 < n
+			{
+				if inst.isFloat and (inst.size == 4 or inst.size == 8) { hasFloat[inst.src1] = true; hasAnyFloat = true }
+				else { hasNonFloat[inst.src1] = true }
+			}
+			continue
+		}
+		if op == ir.OpLoadMem
+		{
+			if inst.src1 >= 0 and inst.src1 < n { hasNonFloat[inst.src1] = true }
+			if inst.dst >= 0 and inst.dst < n
+			{
+				if inst.isFloat and (inst.size == 4 or inst.size == 8) { hasFloat[inst.dst] = true; hasAnyFloat = true }
+				else { hasNonFloat[inst.dst] = true }
+			}
+			continue
+		}
+		if op == ir.OpStoreMem
+		{
+			if inst.src1 >= 0 and inst.src1 < n { hasNonFloat[inst.src1] = true }
+			if inst.src2 >= 0 and inst.src2 < n
+			{
+				if inst.isFloat and (inst.size == 4 or inst.size == 8) { hasFloat[inst.src2] = true; hasAnyFloat = true }
+				else { hasNonFloat[inst.src2] = true }
+			}
+			continue
+		}
+		if op == ir.OpRet
+		{
+			if inst.src1 >= 0 and inst.src1 < n
+			{
+				if inst.isFloat and (inst.size == 4 or inst.size == 8) { hasFloat[inst.src1] = true; hasAnyFloat = true }
+				else { hasNonFloat[inst.src1] = true }
+			}
+			if inst.src2 >= 0 and inst.src2 < n { hasNonFloat[inst.src2] = true }
+			continue
+		}
+		if op == ir.OpCall or op == ir.OpCallIndirect
+		{
+			if inst.src1 >= 0 and inst.src1 < n { hasNonFloat[inst.src1] = true }
+			if inst.sretVreg >= 0 and inst.sretVreg < n { hasNonFloat[inst.sretVreg] = true }
+			if inst.dst >= 0 and inst.dst < n
+			{
+				if inst.isFloat and (inst.size == 4 or inst.size == 8) { hasFloat[inst.dst] = true; hasAnyFloat = true }
+				else { hasNonFloat[inst.dst] = true }
+			}
+			if inst.dst2 >= 0 and inst.dst2 < n { hasNonFloat[inst.dst2] = true }
+			for ai = 0; ai < len(inst.args); ai += 1
+			{
+				av = inst.args[ai]
+				if av >= 0 and av < n
+				{
+					isFArg = ai < len(inst.argIsFloat) and inst.argIsFloat[ai]
+					szOk = ai >= len(inst.argSizes) or inst.argSizes[ai] == 4 or inst.argSizes[ai] == 8
+					if isFArg and szOk { hasFloat[av] = true; hasAnyFloat = true }
+					else { hasNonFloat[av] = true }
+				}
+			}
+			continue
+		}
+		// Any other instruction uses integer/pointer vregs only.
+		if inst.dst >= 0 and inst.dst < n { hasNonFloat[inst.dst] = true }
+		if inst.dst2 >= 0 and inst.dst2 < n { hasNonFloat[inst.dst2] = true }
+		if inst.src1 >= 0 and inst.src1 < n { hasNonFloat[inst.src1] = true }
+		if inst.src2 >= 0 and inst.src2 < n { hasNonFloat[inst.src2] = true }
+		if inst.sretVreg >= 0 and inst.sretVreg < n { hasNonFloat[inst.sretVreg] = true }
+		for av = inst.args
+		{
+			if av >= 0 and av < n { hasNonFloat[av] = true }
+		}
+	}
+	if !hasAnyFloat
+	{
+		ret
+	}
+
+	// Map pure-float vregs to compact indices 0..numF-1.
+	vregToF = new([]int64)
+	fToVreg = new([]int64)
+	for v = 0; v < n; v += 1
+	{
+		if hasFloat[v] and !hasNonFloat[v]
+		{
+			append(vregToF, len(fToVreg))
+			append(fToVreg, v)
+		}
+		else
+		{
+			append(vregToF, -1)
+		}
+	}
+	numF = len(fToVreg)
+	if numF == 0
+	{
+		ret
+	}
+
+	numBB = len(bbStart)
+	fWords = (numF + 63) / 64
+	fUse = new([][]uint64)
+	fDef = new([][]uint64)
+	fIn = new([][]uint64)
+	fOut = new([][]uint64)
+	for b = 0; b < numBB; b += 1
+	{
+		u = new([]uint64)
+		d = new([]uint64)
+		li = new([]uint64)
+		lo = new([]uint64)
+		for w = 0; w < fWords; w += 1
+		{
+			append(u, uint64(0))
+			append(d, uint64(0))
+			append(li, uint64(0))
+			append(lo, uint64(0))
+		}
+		append(fUse, u)
+		append(fDef, d)
+		append(fIn, li)
+		append(fOut, lo)
+	}
+
+	callPos = new([]int64)
+	tmpUses = new([]int64)
+	tmpDefs = new([]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		for i = bbStart[b]; i < bbEnd[b]; i += 1
+		{
+			inst = f.insts[i]
+			if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect
+			{
+				append(callPos, i)
+			}
+			tmpUses = tmpUses[:0]
+			tmpDefs = tmpDefs[:0]
+			regallocCollectUses(inst, tmpUses)
+			regallocCollectDefs(inst, tmpDefs)
+			for v = tmpUses
+			{
+				if v >= 0 and v < n and vregToF[v] >= 0
+				{
+					fi = vregToF[v]
+					w = fi / 64
+					bit = uint64(1) << uint64(fi % 64)
+					if (fDef[b][w] & bit) == uint64(0)
+					{
+						fUse[b][w] = fUse[b][w] | bit
+					}
+				}
+			}
+			for v = tmpDefs
+			{
+				if v >= 0 and v < n and vregToF[v] >= 0
+				{
+					fi = vregToF[v]
+					w = fi / 64
+					bit = uint64(1) << uint64(fi % 64)
+					fDef[b][w] = fDef[b][w] | bit
+				}
+			}
+		}
+	}
+
+	hasInd = len(addrLabelBBs) > 0
+	indIn = new([]uint64)
+	if hasInd
+	{
+		for w = 0; w < fWords; w += 1 { append(indIn, uint64(0)) }
+	}
+	changed = true
+	for changed
+	{
+		changed = false
+		if hasInd
+		{
+			for w = 0; w < fWords; w += 1
+			{
+				u:uint64 = 0
+				for abb = addrLabelBBs { u = u | fIn[abb][w] }
+				indIn[w] = u
+			}
+		}
+		for b = numBB - 1; b >= 0; b -= 1
+		{
+			for w = 0; w < fWords; w += 1
+			{
+				newOut:uint64 = 0
+				if isIndirectBB[b]
+				{
+					newOut = indIn[w]
+				}
+				else
+				{
+					for sb = succs[b] { newOut = newOut | fIn[sb][w] }
+				}
+				newIn = fUse[b][w] | (newOut & (~fDef[b][w]))
+				if newOut != fOut[b][w] or newIn != fIn[b][w]
+				{
+					fOut[b][w] = newOut
+					fIn[b][w] = newIn
+					changed = true
+				}
+			}
+		}
+	}
+
+	firstPos = new([]int64)
+	lastPos = new([]int64)
+	for fi = 0; fi < numF; fi += 1
+	{
+		append(firstPos, -1)
+		append(lastPos, -1)
+	}
+	for b = 0; b < numBB; b += 1
+	{
+		bs = bbStart[b]
+		be = bbEnd[b] - 1
+		for w = 0; w < fWords; w += 1
+		{
+			bitsIn = fIn[b][w]
+			for bitsIn != uint64(0)
+			{
+				tz = ctz64(bitsIn)
+				fi = w * 64 + tz
+				if fi < numF { extendInterval(firstPos, lastPos, fi, bs) }
+				bitsIn = bitsIn & (bitsIn - uint64(1))
+			}
+			bitsOut = fOut[b][w]
+			for bitsOut != uint64(0)
+			{
+				tz = ctz64(bitsOut)
+				fi = w * 64 + tz
+				if fi < numF { extendInterval(firstPos, lastPos, fi, be) }
+				bitsOut = bitsOut & (bitsOut - uint64(1))
+			}
+		}
+		for i = bs; i <= be; i += 1
+		{
+			inst = f.insts[i]
+			tmpUses = tmpUses[:0]
+			tmpDefs = tmpDefs[:0]
+			regallocCollectUses(inst, tmpUses)
+			regallocCollectDefs(inst, tmpDefs)
+			for v = tmpUses
+			{
+				if v >= 0 and v < n and vregToF[v] >= 0
+				{
+					extendInterval(firstPos, lastPos, vregToF[v], i)
+				}
+			}
+			for v = tmpDefs
+			{
+				if v >= 0 and v < n and vregToF[v] >= 0
+				{
+					extendInterval(firstPos, lastPos, vregToF[v], i)
+				}
+			}
+		}
+	}
+
+	// Bucket-sort float intervals by start position.
+	buckets = new([][]int64)
+	for p = 0; p < numInsts; p += 1
+	{
+		append(buckets, nil)
+	}
+	for fi = 0; fi < numF; fi += 1
+	{
+		s = firstPos[fi]
+		if s >= 0 and s < numInsts
+		{
+			if buckets[s] == nil { buckets[s] = new([]int64) }
+			append(buckets[s], fi)
+		}
+	}
+
+	// 22 hardware FP registers: 18..31 (caller-saved) and 8..15 (callee-saved).
+	regStarts = new([][]int64)
+	regEnds = new([][]int64)
+	for r = 0; r < 32; r += 1
+	{
+		append(regStarts, new([]int64))
+		append(regEnds, new([]int64))
+	}
+	usedCalleeMask:uint64 = 0
+
+	for p = 0; p < numInsts; p += 1
+	{
+		bkt = buckets[p]
+		if bkt == nil { continue }
+		for fi = bkt
+		{
+			s = firstPos[fi]
+			e = lastPos[fi]
+			crosses = callPosInRange(callPos, s, e)
+			chosen:int64 = -1
+			if !crosses
+			{
+				for r = 18; r <= 31; r += 1
+				{
+					if !intervalOverlapsList(regStarts[r], regEnds[r], s, e)
+					{
+						chosen = r
+						break
+					}
+				}
+			}
+			if chosen < 0
+			{
+				for r = 8; r <= 15; r += 1
+				{
+					if !intervalOverlapsList(regStarts[r], regEnds[r], s, e)
+					{
+						chosen = r
+						break
+					}
+				}
+			}
+			if chosen >= 0
+			{
+				res.vregFloatReg[fToVreg[fi]] = chosen
+				ns, ne = insertHotInterval(regStarts[chosen], regEnds[chosen], s, e)
+				regStarts[chosen] = ns
+				regEnds[chosen] = ne
+				if chosen >= 8 and chosen <= 15
+				{
+					usedCalleeMask = usedCalleeMask | (uint64(1) << uint64(chosen))
+				}
+			}
+		}
+	}
+	for r = 8; r <= 15; r += 1
+	{
+		if (usedCalleeMask & (uint64(1) << uint64(r))) != uint64(0)
+		{
+			append(res.usedFloatRegs, r)
+		}
+	}
 }

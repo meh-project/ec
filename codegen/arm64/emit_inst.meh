@@ -19,17 +19,26 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		em.emitMovImm64(9, inst.imm)
 		if inst.size == 4
 		{
+			rd = em.dstFloatVregReg(inst.dst, 0)
 			mv = new arm64.Instruction
 			mv.opcode = arm64.FMOVReg
-			mv.rd = arm64.SIMD(0, 64)
+			mv.rd = arm64.SIMD(rd, 64)
 			mv.rn = arm64.GPR(9, 64)
 			em.emitInst(mv)
 			cvt = new arm64.Instruction
 			cvt.opcode = arm64.FCVT
-			cvt.rd = arm64.SIMD(0, 32)
-			cvt.rn = arm64.SIMD(0, 64)
+			cvt.rd = arm64.SIMD(rd, 32)
+			cvt.rn = arm64.SIMD(rd, 64)
 			em.emitInst(cvt)
-			em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], 32)
+			em.commitFloatVreg(rd, inst.dst, 32)
+		}
+		else if inst.dst >= 0 and inst.dst < len(em.vregFloatRegs) and em.vregFloatRegs[inst.dst] >= 0
+		{
+			mv = new arm64.Instruction
+			mv.opcode = arm64.FMOVReg
+			mv.rd = arm64.SIMD(em.vregFloatRegs[inst.dst], 64)
+			mv.rn = arm64.GPR(9, 64)
+			em.emitInst(mv)
 		}
 		else
 		{
@@ -263,8 +272,9 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	{
 		if inst.isFloat
 		{
-			em.emitLoadSlot(0, em.localOffsets[inst.localIndex], inst.size, false, true)
-			em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], inst.size * 8)
+			rd = em.dstFloatVregReg(inst.dst, 0)
+			em.emitLoadSlot(rd, em.localOffsets[inst.localIndex], inst.size, false, true)
+			em.commitFloatVreg(rd, inst.dst, inst.size * 8)
 		}
 		else
 		{
@@ -278,8 +288,8 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	{
 		if inst.isFloat
 		{
-			em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], inst.size * 8)
-			em.emitStoreSlot(0, em.localOffsets[inst.localIndex], inst.size, true)
+			rv = em.loadFloatVregReg(inst.src1, 0, inst.size * 8)
+			em.emitStoreSlot(rv, em.localOffsets[inst.localIndex], inst.size, true)
 		}
 		else
 		{
@@ -293,8 +303,9 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		ra = em.loadVregReg(inst.src1, 10)
 		if inst.isFloat
 		{
-			em.emitLoadMem(0, ra, inst.size, false, true)
-			em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], inst.size * 8)
+			rd = em.dstFloatVregReg(inst.dst, 0)
+			em.emitLoadMem(rd, ra, inst.size, false, true)
+			em.commitFloatVreg(rd, inst.dst, inst.size * 8)
 		}
 		else
 		{
@@ -309,8 +320,8 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		ra = em.loadVregReg(inst.src1, 10)
 		if inst.isFloat
 		{
-			em.emitLoadFloatSlot(0, em.vregOffsets[inst.src2], inst.size * 8)
-			em.emitStoreMem(0, ra, inst.size, true)
+			rv = em.loadFloatVregReg(inst.src2, 0, inst.size * 8)
+			em.emitStoreMem(rv, ra, inst.size, true)
 		}
 		else
 		{
@@ -361,15 +372,21 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			fbits = 32
 		}
-		ins.rd = arm64.SIMD(0, fbits)
+		rd = em.dstFloatVregReg(inst.dst, 0)
+		ins.rd = arm64.SIMD(rd, fbits)
 		ins.rn = arm64.GPR(9, 64)
 		em.emitInst(ins)
-		em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], fbits)
+		em.commitFloatVreg(rd, inst.dst, fbits)
 		ret
 	}
 	if op == ir.OpFloatToInt
 	{
-		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], inst.fromSize * 8)
+		fbits:int64 = 64
+		if inst.fromSize == 4
+		{
+			fbits = 32
+		}
+		r1 = em.loadFloatVregReg(inst.src1, 0, fbits)
 		ins = new arm64.Instruction
 		if inst.isUnsigned
 		{
@@ -379,15 +396,11 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			ins.opcode = arm64.FCVTZS
 		}
-		ins.rd = arm64.GPR(9, 64)
-		fbits:int64 = 64
-		if inst.fromSize == 4
-		{
-			fbits = 32
-		}
-		ins.rn = arm64.SIMD(0, fbits)
+		rd = em.dstVregReg(inst.dst, 9)
+		ins.rd = arm64.GPR(rd, 64)
+		ins.rn = arm64.SIMD(r1, fbits)
 		em.emitInst(ins)
-		em.emitStoreVreg(9, inst.dst)
+		em.commitVreg(rd, inst.dst)
 		ret
 	}
 	if op == ir.OpFloatToFloat
@@ -402,16 +415,21 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			toBits = 32
 		}
-		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], fromBits)
+		r1 = em.loadFloatVregReg(inst.src1, 0, fromBits)
+		rd = em.dstFloatVregReg(inst.dst, 0)
 		if fromBits != toBits
 		{
 			cvt = new arm64.Instruction
 			cvt.opcode = arm64.FCVT
-			cvt.rd = arm64.SIMD(0, toBits)
-			cvt.rn = arm64.SIMD(0, fromBits)
+			cvt.rd = arm64.SIMD(rd, toBits)
+			cvt.rn = arm64.SIMD(r1, fromBits)
 			em.emitInst(cvt)
+			em.commitFloatVreg(rd, inst.dst, toBits)
 		}
-		em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], toBits)
+		else
+		{
+			em.commitFloatVreg(r1, inst.dst, toBits)
+		}
 		ret
 	}
 	if op == ir.OpFNeg
@@ -421,13 +439,14 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			bits = 32
 		}
-		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], bits)
+		r1 = em.loadFloatVregReg(inst.src1, 0, bits)
+		rd = em.dstFloatVregReg(inst.dst, 0)
 		ins = new arm64.Instruction
 		ins.opcode = arm64.FNEG
-		ins.rd = arm64.SIMD(0, bits)
-		ins.rn = arm64.SIMD(0, bits)
+		ins.rd = arm64.SIMD(rd, bits)
+		ins.rn = arm64.SIMD(r1, bits)
 		em.emitInst(ins)
-		em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], bits)
+		em.commitFloatVreg(rd, inst.dst, bits)
 		ret
 	}
 	if op >= ir.OpFAdd and op <= ir.OpFDiv
@@ -437,12 +456,13 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			bits = 32
 		}
-		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], bits)
-		em.emitLoadFloatSlot(1, em.vregOffsets[inst.src2], bits)
+		r1 = em.loadFloatVregReg(inst.src1, 0, bits)
+		r2 = em.loadFloatVregReg(inst.src2, 1, bits)
+		rd = em.dstFloatVregReg(inst.dst, 0)
 		ins = new arm64.Instruction
-		ins.rd = arm64.SIMD(0, bits)
-		ins.rn = arm64.SIMD(0, bits)
-		ins.rm = arm64.SIMD(1, bits)
+		ins.rd = arm64.SIMD(rd, bits)
+		ins.rn = arm64.SIMD(r1, bits)
+		ins.rm = arm64.SIMD(r2, bits)
 		if op == ir.OpFAdd
 		{
 			ins.opcode = arm64.FADD
@@ -460,7 +480,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 			ins.opcode = arm64.FDIV
 		}
 		em.emitInst(ins)
-		em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], bits)
+		em.commitFloatVreg(rd, inst.dst, bits)
 		ret
 	}
 	if op >= ir.OpFCmpEq and op <= ir.OpFCmpGe
@@ -470,12 +490,12 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			bits = 32
 		}
-		em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], bits)
-		em.emitLoadFloatSlot(1, em.vregOffsets[inst.src2], bits)
+		r1 = em.loadFloatVregReg(inst.src1, 0, bits)
+		r2 = em.loadFloatVregReg(inst.src2, 1, bits)
 		cmp = new arm64.Instruction
 		cmp.opcode = arm64.FCMP
-		cmp.rn = arm64.SIMD(0, bits)
-		cmp.rm = arm64.SIMD(1, bits)
+		cmp.rn = arm64.SIMD(r1, bits)
+		cmp.rm = arm64.SIMD(r2, bits)
 		em.emitInst(cmp)
 		cond = mapFloatCond(op)
 		rd = em.dstVregReg(inst.dst, 9)
@@ -701,7 +721,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			if inst.isFloat
 			{
-				em.emitLoadFloatSlot(0, em.vregOffsets[inst.src1], inst.size * 8)
+				em.emitLoadFloatVreg(0, inst.src1, inst.size * 8)
 			}
 			else
 			{
@@ -776,8 +796,8 @@ fn emitCall(em:emitter, inst:ir.Inst)
 			{
 				slotSz = em.stackArgSlotSize(inst.argSizes[i], true)
 				stackByteOff = ((stackByteOff + slotSz - 1) / slotSz) * slotSz
-				em.emitLoadVreg(9, inst.args[i])
-				em.emitStoreStackArg(9, stackByteOff, slotSz)
+				rv = em.loadFloatVregReg(inst.args[i], 0, inst.argSizes[i] * 8)
+				em.emitStoreFloatSlot(rv, stackByteOff, inst.argSizes[i] * 8)
 				stackByteOff += slotSz
 			}
 			fpCount += 1
@@ -799,8 +819,16 @@ fn emitCall(em:emitter, inst:ir.Inst)
 	stackByteOff = ((stackByteOff + 7) / 8) * 8
 	for i = fixedLimit; i < len(inst.args); i += 1
 	{
-		em.emitLoadVreg(9, inst.args[i])
-		em.emitStoreStackArg(9, stackByteOff, 8)
+		if inst.argIsFloat[i]
+		{
+			rv = em.loadFloatVregReg(inst.args[i], 0, inst.argSizes[i] * 8)
+			em.emitStoreFloatSlot(rv, stackByteOff, inst.argSizes[i] * 8)
+		}
+		else
+		{
+			em.emitLoadVreg(9, inst.args[i])
+			em.emitStoreStackArg(9, stackByteOff, 8)
+		}
 		stackByteOff += 8
 	}
 
@@ -821,7 +849,7 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		{
 			if fpReg < 8
 			{
-				em.emitLoadFloatSlot(fpReg, em.vregOffsets[inst.args[i]], inst.argSizes[i] * 8)
+				em.emitLoadFloatVreg(fpReg, inst.args[i], inst.argSizes[i] * 8)
 				fpReg += 1
 			}
 		}
@@ -858,7 +886,7 @@ fn emitCall(em:emitter, inst:ir.Inst)
 	{
 		if inst.isFloat
 		{
-			em.emitStoreFloatSlot(0, em.vregOffsets[inst.dst], inst.size * 8)
+			em.commitFloatVreg(0, inst.dst, inst.size * 8)
 		}
 		else
 		{
