@@ -753,6 +753,54 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				i += 2
 				continue
 			}
+
+			// Rule 14: Redundant SXTW after SXTW (directly or across a 64-bit MOV):
+			//   sxtw xR, wS ; sxtw xD, wR -> sxtw xR, wS [; mov xD, xR]
+			//   sxtw xR, wS ; mov xT, xR ; sxtw xD, wT -> sxtw xR, wS ; mov xT, xR [; mov xD, xT]
+			if a.opcode == arm64.SBFM and mcIsGPR(a.rd) and a.rd.width == 64 and a.shift == 0 and a.bit == 31
+			{
+				if b.opcode == arm64.SBFM and mcIsGPR(b.rd) and b.rd.width == 64 and mcIsGPR(b.rn) and b.shift == 0 and b.bit == 31 and mcSameRegAnyWidth(a.rd, b.rn)
+				{
+					append(out, it)
+					if b.rd.number != a.rd.number
+					{
+						mv = new arm64.Instruction
+						mv.opcode = arm64.ORRReg
+						mv.rd = b.rd
+						mv.rn = arm64.ZR(64)
+						mv.rm = arm64.GPR(a.rd.number, 64)
+						ni = new mcItem(mcKindInst, it2.origOff)
+						ni.ins = mv
+						append(out, ni)
+					}
+					changed = true
+					i += 2
+					continue
+				}
+				if i + 2 < n and mcIsMovReg(b) and b.rd.width == 64 and mcSameReg(a.rd, b.rm) and mcIsPlainInst(items[i + 2])
+				{
+					c = items[i + 2].ins
+					if c.opcode == arm64.SBFM and mcIsGPR(c.rd) and c.rd.width == 64 and mcIsGPR(c.rn) and c.shift == 0 and c.bit == 31 and mcSameRegAnyWidth(b.rd, c.rn)
+					{
+						append(out, it)
+						append(out, it2)
+						if c.rd.number != b.rd.number
+						{
+							mv = new arm64.Instruction
+							mv.opcode = arm64.ORRReg
+							mv.rd = c.rd
+							mv.rn = arm64.ZR(64)
+							mv.rm = arm64.GPR(b.rd.number, 64)
+							ni = new mcItem(mcKindInst, items[i + 2].origOff)
+							ni.ins = mv
+							append(out, ni)
+						}
+						changed = true
+						i += 3
+						continue
+					}
+				}
+			}
 		}
 
 		append(out, it)
