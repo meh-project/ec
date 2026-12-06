@@ -1942,6 +1942,9 @@ fn cseIntraBlock(f:Function) bool
 	bbAddrBase = new(map[int64]int64)
 	bbAddrOff = new(map[int64]int64)
 	availLoad = new(map[string]int64)
+	availLoadBase = new(map[string]int64)
+	availLoadOff = new(map[string]int64)
+	availLoadSz = new(map[string]int64)
 	availPure = new(map[string]int64)
 
 	out = new([]Inst)
@@ -1958,6 +1961,9 @@ fn cseIntraBlock(f:Function) bool
 			bbAddrBase = new(map[int64]int64)
 			bbAddrOff = new(map[int64]int64)
 			availLoad = new(map[string]int64)
+			availLoadBase = new(map[string]int64)
+			availLoadOff = new(map[string]int64)
+			availLoadSz = new(map[string]int64)
 			availPure = new(map[string]int64)
 			append(out, inst)
 			continue
@@ -1971,9 +1977,54 @@ fn cseIntraBlock(f:Function) bool
 			continue
 		}
 
-		if optIsMemBarrier(op)
+		if op == OpStoreMem
+		{
+			stBase = inst.src1
+			stOff:int64 = 0
+			sab, hasSAB = bbAddrBase[inst.src1]
+			if hasSAB
+			{
+				stBase = sab
+				stOff = bbAddrOff[inst.src1]
+			}
+			if stBase >= 0 and stBase < f.vregCount and defCount[stBase] == 1 and len(availLoad) > 0
+			{
+				nextLoad = new(map[string]int64)
+				nextBase = new(map[string]int64)
+				nextOff = new(map[string]int64)
+				nextSz = new(map[string]int64)
+				for k, v = availLoad
+				{
+					lb = availLoadBase[k]
+					lo = availLoadOff[k]
+					ls = availLoadSz[k]
+					if lb == stBase and (lo + ls <= stOff or stOff + inst.size <= lo)
+					{
+						nextLoad[k] = v
+						nextBase[k] = lb
+						nextOff[k] = lo
+						nextSz[k] = ls
+					}
+				}
+				availLoad = nextLoad
+				availLoadBase = nextBase
+				availLoadOff = nextOff
+				availLoadSz = nextSz
+			}
+			else
+			{
+				availLoad = new(map[string]int64)
+				availLoadBase = new(map[string]int64)
+				availLoadOff = new(map[string]int64)
+				availLoadSz = new(map[string]int64)
+			}
+		}
+		else if optIsMemBarrier(op)
 		{
 			availLoad = new(map[string]int64)
+			availLoadBase = new(map[string]int64)
+			availLoadOff = new(map[string]int64)
+			availLoadSz = new(map[string]int64)
 		}
 
 		if op == OpLoadMem and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
@@ -2007,6 +2058,9 @@ fn cseIntraBlock(f:Function) bool
 					continue
 				}
 				availLoad[key] = inst.dst
+				availLoadBase[key] = baseV
+				availLoadOff[key] = off
+				availLoadSz[key] = inst.size
 			}
 		}
 		else if (op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpSignExt or op == OpZeroExt) and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount and defCount[inst.src1] == 1 and (inst.src2 < 0 or (inst.src2 < f.vregCount and defCount[inst.src2] == 1))
@@ -2201,6 +2255,9 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 	}
 
 	hoistBefore = new(map[int64][]Inst)
+	preHdrOfHdr = new(map[int64]int64)
+	hdrLoopStart = new(map[int64]int64)
+	hdrLoopEnd = new(map[int64]int64)
 	removeIdx = new(map[int64]bool)
 	hoistAlias = new(map[int64]int64)
 	claimed = new([]bool)
@@ -2217,19 +2274,21 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 		{
 			continue
 		}
-		// Require fallthrough preheader right before hdrIdx.
-		prevOp = f.insts[hdrIdx - 1].op
-		if prevOp == OpBr or prevOp == OpCondBr or prevOp == OpRet or prevOp == OpSwitch or prevOp == OpIndirectBr
-		{
-			continue
-		}
-		// Collect all labels inside [hdrIdx..loopEnd] and ensure no outside jump enters them.
+		hdrLabel = f.insts[hdrIdx].labelId
+		// Collect strictly inner labels inside (hdrIdx..loopEnd], verify no opaque memory barriers,
+		// and record any simple (baseV + constOff) OpStoreMem for disjoint-offset proofs.
 		innerLabels = new(map[int64]bool)
-		readOnly = true
+		hasOpaqueBarrier = false
 		loopDefs = new(map[int64]bool)
 		headerEnd = loopEnd
 		seenHeaderBranch = false
 		overlap = false
+		storeBases = new([]int64)
+		storeOffs = new([]int64)
+		storeSizes = new([]int64)
+		scanConst = new(map[int64]uint64)
+		scanAddrBase = new(map[int64]int64)
+		scanAddrOff = new(map[int64]int64)
 		for i = hdrIdx; i <= loopEnd; i += 1
 		{
 			if claimed[i]
@@ -2239,18 +2298,75 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 			}
 			inst = f.insts[i]
 			op = inst.op
-			if op == OpLabel
+			if op == OpLabel and i > hdrIdx
 			{
 				innerLabels[inst.labelId] = true
+			}
+			if optIsBlockBoundary(op)
+			{
+				scanConst = new(map[int64]uint64)
+				scanAddrBase = new(map[int64]int64)
+				scanAddrOff = new(map[int64]int64)
 			}
 			if !seenHeaderBranch and i > hdrIdx and (op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet)
 			{
 				headerEnd = i
 				seenHeaderBranch = true
 			}
-			if optIsMemBarrier(op)
+			if op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
 			{
-				readOnly = false
+				scanConst[inst.dst] = inst.imm
+			}
+			else if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src2 >= 0
+			{
+				c2, hasC2 = scanConst[inst.src2]
+				if hasC2 and inst.src1 < f.vregCount and defCount[inst.src1] == 1
+				{
+					scanAddrBase[inst.dst] = inst.src1
+					if op == OpAdd
+					{
+						scanAddrOff[inst.dst] = int64(c2)
+					}
+					else
+					{
+						scanAddrOff[inst.dst] = -int64(c2)
+					}
+				}
+				else if op == OpAdd
+				{
+					c1, hasC1 = scanConst[inst.src1]
+					if hasC1 and inst.src2 < f.vregCount and defCount[inst.src2] == 1
+					{
+						scanAddrBase[inst.dst] = inst.src2
+						scanAddrOff[inst.dst] = int64(c1)
+					}
+				}
+			}
+			if op == OpStoreMem
+			{
+				stBase = inst.src1
+				stOff:int64 = 0
+				sab, hasSAB = scanAddrBase[inst.src1]
+				if hasSAB
+				{
+					stBase = sab
+					stOff = scanAddrOff[inst.src1]
+				}
+				if stBase >= 0 and stBase < f.vregCount and defCount[stBase] == 1
+				{
+					append(storeBases, stBase)
+					append(storeOffs, stOff)
+					append(storeSizes, inst.size)
+				}
+				else
+				{
+					hasOpaqueBarrier = true
+					break
+				}
+			}
+			else if optIsMemBarrier(op)
+			{
+				hasOpaqueBarrier = true
 				break
 			}
 			if inst.dst >= 0
@@ -2262,7 +2378,7 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 				loopDefs[inst.dst2] = true
 			}
 		}
-		if overlap or !readOnly
+		if overlap or hasOpaqueBarrier
 		{
 			continue
 		}
@@ -2375,6 +2491,20 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 				{
 					continue
 				}
+				// Disjoint-offset alias proof against every OpStoreMem in the loop.
+				aliased = false
+				for si = 0; si < len(storeBases); si += 1
+				{
+					if storeBases[si] != baseV or !(off + inst.size <= storeOffs[si] or storeOffs[si] + storeSizes[si] <= off)
+					{
+						aliased = true
+						break
+					}
+				}
+				if aliased
+				{
+					continue
+				}
 				// Trap-safety: either in the loop header BB or already dereferenced in entry BB.
 				derefKey = baseV.str() + ":" + off.str()
 				if i >= headerEnd and !entryDerefs[derefKey]
@@ -2451,7 +2581,20 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 		}
 		if len(hoisted) > 0
 		{
-			hoistBefore[hdrIdx] = hoisted
+			preHdrLbl = f.labelCount
+			f.labelCount += 1
+			lblInst = new Inst(OpLabel)
+			lblInst.labelId = preHdrLbl
+			withPre = new([]Inst)
+			append(withPre, lblInst)
+			for hi = hoisted
+			{
+				append(withPre, hi)
+			}
+			hoistBefore[hdrIdx] = withPre
+			preHdrOfHdr[hdrLabel] = preHdrLbl
+			hdrLoopStart[hdrLabel] = hdrIdx
+			hdrLoopEnd[hdrLabel] = loopEnd
 			for i = hdrIdx; i <= loopEnd; i += 1
 			{
 				claimed[i] = true
@@ -2462,6 +2605,45 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 	if !changed
 	{
 		ret false
+	}
+
+	// Redirect outside branches targeting a hoisted loop header to its new preheader label.
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr or inst.op == OpCondBr
+		{
+			pl1, ok1 = preHdrOfHdr[inst.labelId]
+			if ok1 and (i < hdrLoopStart[inst.labelId] or i > hdrLoopEnd[inst.labelId])
+			{
+				inst.labelId = pl1
+			}
+			if inst.op == OpCondBr
+			{
+				pl2, ok2 = preHdrOfHdr[inst.falseLabel]
+				if ok2 and (i < hdrLoopStart[inst.falseLabel] or i > hdrLoopEnd[inst.falseLabel])
+				{
+					inst.falseLabel = pl2
+				}
+			}
+		}
+		else if inst.op == OpSwitch
+		{
+			pld, okd = preHdrOfHdr[inst.labelId]
+			if okd and (i < hdrLoopStart[inst.labelId] or i > hdrLoopEnd[inst.labelId])
+			{
+				inst.labelId = pld
+			}
+			for si = 0; si < len(inst.switchLabels); si += 1
+			{
+				sl = inst.switchLabels[si]
+				pls, oks = preHdrOfHdr[sl]
+				if oks and (i < hdrLoopStart[sl] or i > hdrLoopEnd[sl])
+				{
+					inst.switchLabels[si] = pls
+				}
+			}
+		}
 	}
 
 	out = new([]Inst)
