@@ -1,0 +1,442 @@
+@mod arm64cg
+@inc asm/arm64
+@inc asm/arm64obj
+@inc ir
+
+const mcKindInst:int64 = 0
+const mcKindRaw:int64 = 1
+const mcKindLabel:int64 = 2
+
+class mcItem
+{
+	kind:int64
+	ins:arm64.Instruction
+	expr:arm64obj.Expression
+	raw:[]byte
+	label:string
+	origOff:int64
+
+	fn init(kind:int64, origOff:int64)
+	{
+		self.kind = kind
+		self.origOff = origOff
+	}
+}
+
+fn mcIsPlainInst(it:mcItem) bool
+{
+	ret it != nil and it.kind == mcKindInst and it.ins != nil and it.expr == nil
+}
+
+fn mcRegKindGPR() int64
+{
+	ret int64(arm64.GPR(0, 64).kind)
+}
+
+fn mcRegKindSP() int64
+{
+	ret int64(arm64.SP(64).kind)
+}
+
+fn mcRegKindZR() int64
+{
+	ret int64(arm64.ZR(64).kind)
+}
+
+fn mcRegKindSIMD() int64
+{
+	ret int64(arm64.SIMD(0, 64).kind)
+}
+
+fn mcIsGPR(r:arm64.Register) bool
+{
+	ret r != nil and int64(r.kind) == mcRegKindGPR()
+}
+
+fn mcIsSP(r:arm64.Register) bool
+{
+	ret r != nil and int64(r.kind) == mcRegKindSP()
+}
+
+fn mcIsZR(r:arm64.Register) bool
+{
+	ret r != nil and int64(r.kind) == mcRegKindZR()
+}
+
+fn mcIsSIMD(r:arm64.Register) bool
+{
+	ret r != nil and int64(r.kind) == mcRegKindSIMD()
+}
+
+fn mcIsGPRorZR(r:arm64.Register) bool
+{
+	ret r != nil and (int64(r.kind) == mcRegKindGPR() or int64(r.kind) == mcRegKindZR())
+}
+
+fn mcSameReg(a:arm64.Register, b:arm64.Register) bool
+{
+	if a == nil or b == nil
+	{
+		ret false
+	}
+	ret a.kind == b.kind and a.number == b.number and a.width == b.width
+}
+
+fn mcSameRegAnyWidth(a:arm64.Register, b:arm64.Register) bool
+{
+	if a == nil or b == nil
+	{
+		ret false
+	}
+	ret a.kind == b.kind and a.number == b.number
+}
+
+fn mcIsPlainMem(ins:arm64.Instruction, op:int64) bool
+{
+	if ins == nil or ins.opcode != op or ins.memory == nil or ins.rd == nil
+	{
+		ret false
+	}
+	if ins.memory.mode != arm64.UnsignedOffset or ins.memory.base == nil
+	{
+		ret false
+	}
+	w = ins.rd.width
+	ret w == 32 or w == 64
+}
+
+fn mcIsPlainPairMem(ins:arm64.Instruction, op:int64) bool
+{
+	if ins == nil or ins.opcode != op or ins.memory == nil or ins.rd == nil or ins.rt2 == nil
+	{
+		ret false
+	}
+	if ins.memory.mode != arm64.SignedOffset or ins.memory.base == nil
+	{
+		ret false
+	}
+	w = ins.rd.width
+	ret (w == 32 or w == 64) and ins.rt2.width == w
+}
+
+fn mcIsMovReg(ins:arm64.Instruction) bool
+{
+	if ins == nil or ins.opcode != arm64.ORRReg or ins.shift != 0
+	{
+		ret false
+	}
+	if !mcIsZR(ins.rn) or !mcIsGPR(ins.rd) or !mcIsGPRorZR(ins.rm)
+	{
+		ret false
+	}
+	ret ins.rd.width == ins.rm.width
+}
+
+fn mcMakeMovReg(dst:arm64.Register, src:arm64.Register) arm64.Instruction
+{
+	ins = new arm64.Instruction
+	ins.opcode = arm64.ORRReg
+	ins.rd = dst
+	ins.rn = arm64.ZR(dst.width)
+	ins.rm = src
+	ret ins
+}
+
+fn mcPairOffsetOK(off:int64, sz:int64) bool
+{
+	if sz != 4 and sz != 8
+	{
+		ret false
+	}
+	if (off % sz) != 0
+	{
+		ret false
+	}
+	minOff = -64 * sz
+	maxOff = 63 * sz
+	ret off >= minOff and off <= maxOff
+}
+
+// peepholeArm64Once performs one pass of local machine-instruction peepholes
+// over a function's buffered items, never crossing labels, raw data, or relocs.
+fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
+{
+	n = len(items)
+	out = new([]mcItem)
+	changed = false
+	i:int64 = 0
+	for i < n
+	{
+		it = items[i]
+
+		// Rule 9: Unconditional branch directly to the immediately following label.
+		if it.kind == mcKindInst and it.ins != nil and it.ins.opcode == arm64.B and it.expr != nil and i + 1 < n
+		{
+			nxt = items[i + 1]
+			if nxt.kind == mcKindLabel and nxt.label == it.expr.symbol and it.expr.addend == 0
+			{
+				changed = true
+				i += 1
+				continue
+			}
+		}
+
+		if !mcIsPlainInst(it)
+		{
+			append(out, it)
+			i += 1
+			continue
+		}
+		a = it.ins
+
+		// Rule 1: Drop 64-bit self-move (mov xN, xN). Never drop 32-bit mov wN, wN (zero-extends).
+		if mcIsMovReg(a) and a.rd.width == 64 and mcSameReg(a.rd, a.rm)
+		{
+			changed = true
+			i += 1
+			continue
+		}
+
+		if i + 1 < n and mcIsPlainInst(items[i + 1])
+		{
+			it2 = items[i + 1]
+			b = it2.ins
+
+			// Rule 2: Back-to-back move cancellation / duplicate move / overwritten move.
+			if mcIsMovReg(a) and mcIsMovReg(b)
+			{
+				// mov xA, xB ; mov xB, xA -> mov xA, xB (64-bit only so upper-32 zeroing is preserved)
+				if a.rd.width == 64 and b.rd.width == 64 and mcIsGPR(a.rm) and mcSameReg(a.rd, b.rm) and mcSameReg(a.rm, b.rd)
+				{
+					append(out, it)
+					changed = true
+					i += 2
+					continue
+				}
+				// Exact duplicate mov
+				if mcSameReg(a.rd, b.rd) and mcSameReg(a.rm, b.rm)
+				{
+					append(out, it)
+					changed = true
+					i += 2
+					continue
+				}
+				// Overwritten mov: mov rA, rB ; mov rA, rC (where rC != rA) -> mov rA, rC
+				if mcSameRegAnyWidth(a.rd, b.rd) and !mcSameRegAnyWidth(a.rd, b.rm)
+				{
+					append(out, it2)
+					changed = true
+					i += 2
+					continue
+				}
+			}
+
+			// Rule 3: SP-relative STR + LDR to the exact same slot and width.
+			if mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.LDR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and a.memory.offset == b.memory.offset and a.rd.width == b.rd.width
+			{
+				sameClass = (mcIsGPRorZR(a.rd) and mcIsGPR(b.rd)) or (mcIsSIMD(a.rd) and mcIsSIMD(b.rd))
+				if sameClass
+				{
+					// Same register: drop redundant LDR completely.
+					if mcSameReg(a.rd, b.rd) and !mcIsZR(a.rd)
+					{
+						append(out, it)
+						changed = true
+						i += 2
+						continue
+					}
+					// Different GPR (or ZR -> GPR): forward via MOV instead of memory load.
+					if mcIsGPRorZR(a.rd) and mcIsGPR(b.rd)
+					{
+						append(out, it)
+						mv = new mcItem(mcKindInst, it2.origOff)
+						mv.ins = mcMakeMovReg(b.rd, a.rd)
+						append(out, mv)
+						changed = true
+						i += 2
+						continue
+					}
+				}
+			}
+
+			// Rule 6: SP-relative STP + LDR from either half of the pair.
+			if mcIsPlainPairMem(a, arm64.STP) and mcIsPlainMem(b, arm64.LDR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and a.rd.width == b.rd.width
+			{
+				sz = a.rd.width / 8
+				srcReg:arm64.Register = nil
+				if b.memory.offset == a.memory.offset
+				{
+					srcReg = a.rd
+				}
+				else if b.memory.offset == a.memory.offset + sz
+				{
+					srcReg = a.rt2
+				}
+				if srcReg != nil
+				{
+					sameClass = (mcIsGPRorZR(srcReg) and mcIsGPR(b.rd)) or (mcIsSIMD(srcReg) and mcIsSIMD(b.rd))
+					if sameClass
+					{
+						if mcSameReg(srcReg, b.rd) and !mcIsZR(srcReg)
+						{
+							append(out, it)
+							changed = true
+							i += 2
+							continue
+						}
+						if mcIsGPRorZR(srcReg) and mcIsGPR(b.rd)
+						{
+							append(out, it)
+							mv = new mcItem(mcKindInst, it2.origOff)
+							mv.ins = mcMakeMovReg(b.rd, srcReg)
+							append(out, mv)
+							changed = true
+							i += 2
+							continue
+						}
+					}
+				}
+			}
+
+			// Rule 7: Duplicate SP-relative LDR from the same slot.
+			if mcIsPlainMem(a, arm64.LDR) and mcIsPlainMem(b, arm64.LDR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and a.memory.offset == b.memory.offset and a.rd.width == b.rd.width
+			{
+				sameClass = (mcIsGPR(a.rd) and mcIsGPR(b.rd)) or (mcIsSIMD(a.rd) and mcIsSIMD(b.rd))
+				if sameClass
+				{
+					if mcSameReg(a.rd, b.rd)
+					{
+						append(out, it)
+						changed = true
+						i += 2
+						continue
+					}
+					if mcIsGPR(a.rd) and mcIsGPR(b.rd)
+					{
+						append(out, it)
+						mv = new mcItem(mcKindInst, it2.origOff)
+						mv.ins = mcMakeMovReg(b.rd, a.rd)
+						append(out, mv)
+						changed = true
+						i += 2
+						continue
+					}
+				}
+			}
+
+			// Rule 8: Dead SP-relative STR immediately overwritten at the exact same slot.
+			if mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.STR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and a.memory.offset == b.memory.offset and a.rd.width == b.rd.width
+			{
+				append(out, it2)
+				changed = true
+				i += 2
+				continue
+			}
+
+			// Rule 4: Adjacent LDR + LDR -> LDP (64-bit / 32-bit GPR or SIMD).
+			if mcIsPlainMem(a, arm64.LDR) and mcIsPlainMem(b, arm64.LDR) and mcSameReg(a.memory.base, b.memory.base) and a.rd.width == b.rd.width
+			{
+				sameClass = (mcIsGPR(a.rd) and mcIsGPR(b.rd)) or (mcIsSIMD(a.rd) and mcIsSIMD(b.rd))
+				if sameClass and !mcSameReg(a.rd, b.rd)
+				{
+					sz = a.rd.width / 8
+					base = a.memory.base
+					off1 = a.memory.offset
+					off2 = b.memory.offset
+					// Forward pair: [base, off1] then [base, off1 + sz]
+					if off2 == off1 + sz and mcPairOffsetOK(off1, sz) and (mcIsSP(base) or !mcSameRegAnyWidth(a.rd, base))
+					{
+						ldp = new arm64.Instruction
+						ldp.opcode = arm64.LDP
+						ldp.rd = a.rd
+						ldp.rt2 = b.rd
+						ldp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off1)
+						paired = new mcItem(mcKindInst, it.origOff)
+						paired.ins = ldp
+						append(out, paired)
+						changed = true
+						i += 2
+						continue
+					}
+					// Reverse pair: [base, off2 + sz] then [base, off2]
+					if off1 == off2 + sz and mcPairOffsetOK(off2, sz) and (mcIsSP(base) or (!mcSameRegAnyWidth(a.rd, base) and !mcSameRegAnyWidth(b.rd, base)))
+					{
+						ldp = new arm64.Instruction
+						ldp.opcode = arm64.LDP
+						ldp.rd = b.rd
+						ldp.rt2 = a.rd
+						ldp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off2)
+						paired = new mcItem(mcKindInst, it.origOff)
+						paired.ins = ldp
+						append(out, paired)
+						changed = true
+						i += 2
+						continue
+					}
+				}
+			}
+
+			// Rule 5: Adjacent STR + STR -> STP (64-bit / 32-bit GPR/ZR or SIMD).
+			if mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.STR) and mcSameReg(a.memory.base, b.memory.base) and a.rd.width == b.rd.width
+			{
+				sameClass = (mcIsGPRorZR(a.rd) and mcIsGPRorZR(b.rd)) or (mcIsSIMD(a.rd) and mcIsSIMD(b.rd))
+				if sameClass
+				{
+					sz = a.rd.width / 8
+					base = a.memory.base
+					off1 = a.memory.offset
+					off2 = b.memory.offset
+					// Forward pair: [base, off1] then [base, off1 + sz]
+					if off2 == off1 + sz and mcPairOffsetOK(off1, sz)
+					{
+						stp = new arm64.Instruction
+						stp.opcode = arm64.STP
+						stp.rd = a.rd
+						stp.rt2 = b.rd
+						stp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off1)
+						paired = new mcItem(mcKindInst, it.origOff)
+						paired.ins = stp
+						append(out, paired)
+						changed = true
+						i += 2
+						continue
+					}
+					// Reverse pair on SP-relative stack slots only (never reorder arbitrary pointer stores).
+					if off1 == off2 + sz and mcIsSP(base) and mcPairOffsetOK(off2, sz)
+					{
+						stp = new arm64.Instruction
+						stp.opcode = arm64.STP
+						stp.rd = b.rd
+						stp.rt2 = a.rd
+						stp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off2)
+						paired = new mcItem(mcKindInst, it.origOff)
+						paired.ins = stp
+						append(out, paired)
+						changed = true
+						i += 2
+						continue
+					}
+				}
+			}
+		}
+
+		append(out, it)
+		i += 1
+	}
+	ret out, changed
+}
+
+fn peepholeArm64(items:[]mcItem) []mcItem
+{
+	cur = items
+	for pass:int64 = 0; pass < 3; pass += 1
+	{
+		next, changed = peepholeArm64Once(cur)
+		cur = next
+		if !changed
+		{
+			break
+		}
+	}
+	ret cur
+}

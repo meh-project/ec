@@ -60,6 +60,9 @@ class emitter
 	epilogueLabel:string
 	condBrSeq:int64
 	textBytes:int64
+	fnBuffering:bool
+	fnCodeStart:int64
+	fnItems:[]mcItem
 
 	fn init(tgt:target.Target)
 	{
@@ -97,6 +100,14 @@ class emitter
 
 	fn emitInst(ins:arm64.Instruction)
 	{
+		if self.fnBuffering
+		{
+			it = new mcItem(mcKindInst, self.textBytes - self.fnCodeStart)
+			it.ins = ins
+			append(self.fnItems, it)
+			self.textBytes += 4
+			ret
+		}
 		append(self.text.items, arm64obj.Instruction(ins, nil))
 		self.textBytes += 4
 	}
@@ -108,19 +119,111 @@ class emitter
 		append(b, byte((w >> 8) & 0xff))
 		append(b, byte((w >> 16) & 0xff))
 		append(b, byte((w >> 24) & 0xff))
+		if self.fnBuffering
+		{
+			it = new mcItem(mcKindRaw, self.textBytes - self.fnCodeStart)
+			it.raw = b
+			append(self.fnItems, it)
+			self.textBytes += 4
+			ret
+		}
 		append(self.text.items, arm64obj.Data(b))
+		self.textBytes += 4
+	}
+
+	fn emitInstExpr(ins:arm64.Instruction, expr:arm64obj.Expression)
+	{
+		if self.fnBuffering
+		{
+			it = new mcItem(mcKindInst, self.textBytes - self.fnCodeStart)
+			it.ins = ins
+			it.expr = expr
+			append(self.fnItems, it)
+			self.textBytes += 4
+			ret
+		}
+		append(self.text.items, arm64obj.Instruction(ins, expr))
 		self.textBytes += 4
 	}
 
 	fn emitInstRef(ins:arm64.Instruction, sym:string)
 	{
-		append(self.text.items, arm64obj.Instruction(ins, new arm64obj.Expression(sym, 0)))
-		self.textBytes += 4
+		self.emitInstExpr(ins, new arm64obj.Expression(sym, 0))
 	}
 
 	fn emitLabel(name:string)
 	{
+		if self.fnBuffering
+		{
+			it = new mcItem(mcKindLabel, self.textBytes - self.fnCodeStart)
+			it.label = name
+			append(self.fnItems, it)
+			ret
+		}
 		append(self.text.items, arm64obj.Label(name))
+	}
+
+	fn flushFnItems(f:ir.Function)
+	{
+		if !self.fnBuffering
+		{
+			ret
+		}
+		opt = peepholeArm64(self.fnItems)
+		hasDebug = len(f.debugLines) > 0
+		origOffs = new([]int64)
+		newOffs = new([]int64)
+		curOff:int64 = 0
+		for it = opt
+		{
+			if it.kind == mcKindLabel
+			{
+				append(self.text.items, arm64obj.Label(it.label))
+			}
+			else if it.kind == mcKindRaw
+			{
+				if hasDebug
+				{
+					append(origOffs, it.origOff)
+					append(newOffs, curOff)
+				}
+				append(self.text.items, arm64obj.Data(it.raw))
+				curOff += 4
+			}
+			else
+			{
+				if hasDebug
+				{
+					append(origOffs, it.origOff)
+					append(newOffs, curOff)
+				}
+				append(self.text.items, arm64obj.Instruction(it.ins, it.expr))
+				curOff += 4
+			}
+		}
+		if hasDebug
+		{
+			m = len(origOffs)
+			k:int64 = 0
+			for dl = f.debugLines
+			{
+				for k < m and origOffs[k] < dl.pcOffset
+				{
+					k += 1
+				}
+				if k < m
+				{
+					dl.pcOffset = newOffs[k]
+				}
+				else
+				{
+					dl.pcOffset = curOff
+				}
+			}
+		}
+		self.textBytes = self.fnCodeStart + curOff
+		self.fnBuffering = false
+		self.fnItems = nil
 	}
 
 	fn declareSectionSym(name:string, external:bool)
@@ -1572,6 +1675,10 @@ class emitter
 		}
 		self.hasAlloca = false
 
+		self.fnBuffering = true
+		self.fnCodeStart = self.textBytes
+		self.fnItems = new([]mcItem)
+
 		self.emitLabel(mangled)
 		f.codeStart = self.textBytes
 		f.debugLines = new([]ir.DebugLineEntry)
@@ -1770,6 +1877,7 @@ class emitter
 		retIns.opcode = arm64.RET
 		retIns.rn = arm64.GPR(30, 64)
 		self.emitInst(retIns)
+		self.flushFnItems(f)
 		f.codeSize = self.textBytes - f.codeStart
 		f.insts = nil
 	}

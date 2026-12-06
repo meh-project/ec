@@ -827,6 +827,61 @@ func (s *State) step(line string) error {
 			s.writeReg(ma.wbBase, 64, ma.wbVal)
 		}
 
+	case "ldp":
+		w := regWidth(args[0])
+		if regWidth(args[1]) != w {
+			return fmt.Errorf("ldp mismatched register widths %s, %s", args[0], args[1])
+		}
+		if canonReg(args[0]) == canonReg(args[1]) && canonReg(args[0]) != "xzr" {
+			return fmt.Errorf("ARM64 constrained unpredictable: ldp duplicate destination %s", args[0])
+		}
+		postImm := ""
+		if len(args) >= 4 {
+			postImm = args[3]
+		}
+		ma, err := s.parseMemAddr(args[2], postImm)
+		if err != nil {
+			return err
+		}
+		nBytes := w / 8
+		v1 := s.loadBytesLE(ma.addr, nBytes)
+		addr2 := s.b.defBV(s.prefix+"_ldp_addr2", 64, fmt.Sprintf("(bvadd %s %s)", ma.addr, bvLit(uint64(nBytes), 64)))
+		v2 := s.loadBytesLE(addr2, nBytes)
+		s.writeReg(args[0], w, v1)
+		s.writeReg(args[1], w, v2)
+		if ma.wbBase != "" {
+			s.writeReg(ma.wbBase, 64, ma.wbVal)
+		}
+
+	case "stp":
+		w := regWidth(args[0])
+		if regWidth(args[1]) != w {
+			return fmt.Errorf("stp mismatched register widths %s, %s", args[0], args[1])
+		}
+		postImm := ""
+		if len(args) >= 4 {
+			postImm = args[3]
+		}
+		ma, err := s.parseMemAddr(args[2], postImm)
+		if err != nil {
+			return err
+		}
+		nBytes := w / 8
+		v1, err := s.readOp(args[0], w)
+		if err != nil {
+			return err
+		}
+		v2, err := s.readOp(args[1], w)
+		if err != nil {
+			return err
+		}
+		s.storeBytesLE(ma.addr, v1, nBytes)
+		addr2 := s.b.defBV(s.prefix+"_stp_addr2", 64, fmt.Sprintf("(bvadd %s %s)", ma.addr, bvLit(uint64(nBytes), 64)))
+		s.storeBytesLE(addr2, v2, nBytes)
+		if ma.wbBase != "" {
+			s.writeReg(ma.wbBase, 64, ma.wbVal)
+		}
+
 	default:
 		return fmt.Errorf("unsupported opcode %q", op)
 	}
