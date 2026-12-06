@@ -93,6 +93,16 @@ fn mcSameRegAnyWidth(a:arm64.Register, b:arm64.Register) bool
 	ret a.kind == b.kind and a.number == b.number
 }
 
+fn mcWritesZeroExt32(ins:arm64.Instruction) bool
+{
+	if ins == nil or !mcIsGPR(ins.rd) or ins.rd.width != 32
+	{
+		ret false
+	}
+	op = ins.opcode
+	ret op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.ADDImm or op == arm64.ADDReg or op == arm64.SUBImm or op == arm64.SUBReg or op == arm64.ANDImm or op == arm64.ANDReg or op == arm64.ORRImm or op == arm64.ORRReg or op == arm64.EORImm or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV or op == arm64.UBFM or op == arm64.MADD or op == arm64.MSUB or op == arm64.UDIV or op == arm64.SDIV or op == arm64.CSINC or op == arm64.CSINV or op == arm64.CSNEG or op == arm64.CSEL or op == arm64.MOVZ
+}
+
 fn mcIsPlainMem(ins:arm64.Instruction, op:int64) bool
 {
 	if ins == nil or ins.opcode != op or ins.memory == nil or ins.rd == nil
@@ -718,6 +728,27 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				ni = new mcItem(mcKindInst, it2.origOff)
 				ni.ins = st
 				append(out, ni)
+				changed = true
+				i += 2
+				continue
+			}
+
+			// Rule 13: Redundant UBFX xD, xR, #0, #32 after a 32-bit zero-extending write to wR:
+			//   <32-bit write to wR> ; ubfx xD, xR, #0, #32 -> <32-bit write to wR> [; mov xD, xR]
+			if mcWritesZeroExt32(a) and b.opcode == arm64.UBFM and mcIsGPR(b.rd) and b.rd.width == 64 and mcIsGPR(b.rn) and b.shift == 0 and b.bit == 31 and mcSameRegAnyWidth(a.rd, b.rn)
+			{
+				append(out, it)
+				if b.rd.number != a.rd.number
+				{
+					mv = new arm64.Instruction
+					mv.opcode = arm64.ORRReg
+					mv.rd = b.rd
+					mv.rn = arm64.ZR(64)
+					mv.rm = arm64.GPR(a.rd.number, 64)
+					ni = new mcItem(mcKindInst, it2.origOff)
+					ni.ins = mv
+					append(out, ni)
+				}
 				changed = true
 				i += 2
 				continue
