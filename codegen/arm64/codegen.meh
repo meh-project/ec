@@ -58,6 +58,8 @@ class emitter
 	vregOffsets:[]int64
 	vregRegs:[]int64
 	vregFloatRegs:[]int64
+	skipEntryInst:[]bool
+	trivialEpilogue:bool
 	epilogueLabel:string
 	condBrSeq:int64
 	textBytes:int64
@@ -98,6 +100,7 @@ class emitter
 		self.vregOffsets = new([]int64)
 		self.vregRegs = new([]int64)
 		self.vregFloatRegs = new([]int64)
+		self.skipEntryInst = new([]bool)
 	}
 
 	fn emitInst(ins:arm64.Instruction)
@@ -1719,12 +1722,29 @@ class emitter
 		mangled = self.tgt.mangle(f.name)
 		self.epilogueLabel = "L_.ec.epilogue." + fnIdx.str()
 
-		// Compute outgoing stack argument area (both overflow fixed args and Darwin variadic args)
+		// Scan function instructions for stack args, local/vreg refs, and leaf eligibility
 		maxStackArgs:int64 = 0
+		localRefs = new([]int64)
+		for li = 0; li < len(f.locals); li += 1
+		{
+			append(localRefs, 0)
+		}
+		vregReads = new([]int64)
+		for vi = 0; vi < f.vregCount; vi += 1
+		{
+			append(vregReads, 0)
+		}
+		fnHasCall = false
+		fnHasAlloca = false
+		fnHasFrameAddr = false
+		fnHasInlineAsm = false
+		fnHasVaStart = false
 		for inst = f.insts
 		{
-			if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect
+			op = inst.op
+			if op == ir.OpCall or op == ir.OpCallIndirect
 			{
+				fnHasCall = true
 				stackNeeded:int64 = 0
 				if inst.isVariadic
 				{
@@ -1746,15 +1766,138 @@ class emitter
 					maxStackArgs = stackNeeded
 				}
 			}
+			else if op == ir.OpAlloca
+			{
+				fnHasAlloca = true
+			}
+			else if op == ir.OpFrameAddr
+			{
+				fnHasFrameAddr = true
+			}
+			else if op == ir.OpInlineAsm
+			{
+				fnHasInlineAsm = true
+			}
+			else if op == ir.OpVaStart
+			{
+				fnHasVaStart = true
+			}
+			if op == ir.OpLoadLocal or op == ir.OpStoreLocal or op == ir.OpAddrLocal
+			{
+				if inst.localIndex >= 0 and inst.localIndex < len(localRefs)
+				{
+					localRefs[inst.localIndex] += 1
+				}
+			}
+			if inst.src1 >= 0 and inst.src1 < len(vregReads)
+			{
+				vregReads[inst.src1] += 1
+			}
+			if inst.src2 >= 0 and inst.src2 < len(vregReads)
+			{
+				vregReads[inst.src2] += 1
+			}
+			for a = inst.args
+			{
+				if a >= 0 and a < len(vregReads)
+				{
+					vregReads[a] += 1
+				}
+			}
 		}
 		outArgArea = ((maxStackArgs * 8) + 15) / 16 * 16
 		self.outArgArea = outArgArea
 		cursor = outArgArea
 
-		// Allocate local slots (8-byte aligned; multi-byte for structs/arrays)
-		self.localOffsets = new([]int64)
-		for loc = f.locals
+		ra = allocateARM64Regs(f)
+		self.vregRegs = ra.vregReg
+		self.vregFloatRegs = ra.vregFloatReg
+
+		// Detect entry-prefix promoted parameter loads that can be moved directly from ABI regs/stack
+		directParamInst = new([]int64)
+		directParamDead = new([]bool)
+		for pi = 0; pi < f.paramCount; pi += 1
 		{
+			append(directParamInst, -1)
+			append(directParamDead, false)
+		}
+		gprDstUsed = new([]bool)
+		fprDstUsed = new([]bool)
+		for ri = 0; ri < 32; ri += 1
+		{
+			append(gprDstUsed, false)
+			append(fprDstUsed, false)
+		}
+		dstVregSeen = new(map[int64]bool)
+		prefixLen:int64 = 0
+		for k = 0; k < len(f.insts); k += 1
+		{
+			inst = f.insts[k]
+			if inst.op != ir.OpLoadLocal
+			{
+				break
+			}
+			prefixLen = k + 1
+			p = inst.localIndex
+			if p >= 0 and p < f.paramCount and localRefs[p] == 1 and f.paramSizes[p] <= 8 and inst.size == f.paramSizes[p] and inst.isFloat == f.paramIsFloat[p] and inst.dst >= 0 and inst.dst < f.vregCount and !dstVregSeen[inst.dst]
+			{
+				if vregReads[inst.dst] == 0
+				{
+					directParamInst[p] = k
+					directParamDead[p] = true
+					dstVregSeen[inst.dst] = true
+				}
+				else if inst.isFloat
+				{
+					dr = self.vregFloatRegs[inst.dst]
+					if dr < 0 or !fprDstUsed[dr]
+					{
+						if dr >= 0
+						{
+							fprDstUsed[dr] = true
+						}
+						directParamInst[p] = k
+						dstVregSeen[inst.dst] = true
+					}
+				}
+				else
+				{
+					dr = self.vregRegs[inst.dst]
+					if dr < 0 or !gprDstUsed[dr]
+					{
+						if dr >= 0
+						{
+							gprDstUsed[dr] = true
+						}
+						directParamInst[p] = k
+						dstVregSeen[inst.dst] = true
+					}
+				}
+			}
+		}
+		self.skipEntryInst = new([]bool)
+		for k = 0; k < prefixLen; k += 1
+		{
+			append(self.skipEntryInst, false)
+		}
+		for pi = 0; pi < f.paramCount; pi += 1
+		{
+			if directParamInst[pi] >= 0 and directParamInst[pi] < len(self.skipEntryInst)
+			{
+				self.skipEntryInst[directParamInst[pi]] = true
+			}
+		}
+
+		// Allocate local slots (skip dead locals and direct-moved entry params)
+		self.localOffsets = new([]int64)
+		for li = 0; li < len(f.locals); li += 1
+		{
+			if localRefs[li] == 0 or (li < f.paramCount and directParamInst[li] >= 0)
+			{
+				append(self.localOffsets, -1)
+				continue
+			}
+			loc = f.locals[li]
 			sz = loc.size
 			if sz < 8
 			{
@@ -1764,9 +1907,6 @@ class emitter
 			append(self.localOffsets, cursor)
 			cursor += sz
 		}
-		ra = allocateARM64Regs(f)
-		self.vregRegs = ra.vregReg
-		self.vregFloatRegs = ra.vregFloatReg
 		self.vregOffsets = new([]int64)
 		spillBase = cursor
 		cursor += ra.numSpillSlots * 8
@@ -1796,18 +1936,18 @@ class emitter
 		cursor = calleeSaveBase + len(ra.usedRegs) * 8
 		floatSaveBase = ((cursor + 7) / 8) * 8
 		cursor = floatSaveBase + len(ra.usedFloatRegs) * 8
+		omitFP = !fnHasCall and !fnHasAlloca and !fnHasFrameAddr and !fnHasInlineAsm and !fnHasVaStart
 		fpSaveOffset = ((cursor + 15) / 16) * 16
 		self.fpSaveOffset = fpSaveOffset
-		self.frameSize = fpSaveOffset + 16
-		fnHasAlloca = false
-		for inst = f.insts
+		if omitFP
 		{
-			if inst.op == ir.OpAlloca
-			{
-				fnHasAlloca = true
-				break
-			}
+			self.frameSize = fpSaveOffset
 		}
+		else
+		{
+			self.frameSize = fpSaveOffset + 16
+		}
+		self.trivialEpilogue = omitFP and self.frameSize == 0 and len(ra.usedRegs) == 0 and len(ra.usedFloatRegs) == 0
 		self.hasAlloca = false
 
 		self.fnBuffering = true
@@ -1821,7 +1961,7 @@ class emitter
 		for li = 0; li < len(f.locals); li += 1
 		{
 			loc = f.locals[li]
-			if len(loc.name) > 0 and !strings.HasPrefix(loc.name, "__") and li < len(self.localOffsets)
+			if len(loc.name) > 0 and !strings.HasPrefix(loc.name, "__") and li < len(self.localOffsets) and self.localOffsets[li] >= 0
 			{
 				append(f.debugLocals, new ir.DebugLocal(loc.name, loc.size, loc.isUnsigned, loc.isFloat, li < f.paramCount, self.localOffsets[li] - fpSaveOffset))
 			}
@@ -1845,22 +1985,28 @@ class emitter
 		}
 
 		// Prologue
-		self.emitAddImmSP(arm64.SP(64), arm64.SP(64), -self.frameSize)
-		if fpSaveOffset <= 504
+		if self.frameSize > 0
 		{
-			stp = new arm64.Instruction
-			stp.opcode = arm64.STP
-			stp.rd = arm64.GPR(29, 64)
-			stp.rt2 = arm64.GPR(30, 64)
-			stp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, fpSaveOffset)
-			self.emitInst(stp)
+			self.emitAddImmSP(arm64.SP(64), arm64.SP(64), -self.frameSize)
 		}
-		else
+		if !omitFP
 		{
-			self.emitStoreSlot64(29, fpSaveOffset)
-			self.emitStoreSlot64(30, fpSaveOffset + 8)
+			if fpSaveOffset <= 504
+			{
+				stp = new arm64.Instruction
+				stp.opcode = arm64.STP
+				stp.rd = arm64.GPR(29, 64)
+				stp.rt2 = arm64.GPR(30, 64)
+				stp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, fpSaveOffset)
+				self.emitInst(stp)
+			}
+			else
+			{
+				self.emitStoreSlot64(29, fpSaveOffset)
+				self.emitStoreSlot64(30, fpSaveOffset + 8)
+			}
+			self.emitAddImmSP(arm64.GPR(29, 64), arm64.SP(64), fpSaveOffset)
 		}
-		self.emitAddImmSP(arm64.GPR(29, 64), arm64.SP(64), fpSaveOffset)
 		ci:int64 = 0
 		for ci < len(ra.usedRegs)
 		{
@@ -1890,7 +2036,10 @@ class emitter
 			self.emitStoreSlot64(8, self.sretOffset)
 		}
 
-		// Spill incoming arguments (GPR x0..x7 and SIMD s0..s7 / d0..d7)
+		// Phase 1: Compute incoming ABI location for each parameter
+		paramInReg = new([]int64)
+		paramStackOff = new([]int64)
+		paramSlotSz = new([]int64)
 		intIdx:int64 = 0
 		fpIdx:int64 = 0
 		stackByteOff:int64 = 0
@@ -1902,15 +2051,18 @@ class emitter
 			{
 				if fpIdx < 8
 				{
-					self.emitStoreFloatSlot(fpIdx, self.localOffsets[i], pSize * 8)
+					append(paramInReg, fpIdx)
+					append(paramStackOff, -1)
+					append(paramSlotSz, 0)
 					fpIdx += 1
 				}
 				else
 				{
 					slotSz = self.stackArgSlotSize(pSize, true)
 					stackByteOff = ((stackByteOff + slotSz - 1) / slotSz) * slotSz
-					self.emitLoadFloatSlot(0, self.frameSize + stackByteOff, pSize * 8)
-					self.emitStoreFloatSlot(0, self.localOffsets[i], pSize * 8)
+					append(paramInReg, -1)
+					append(paramStackOff, stackByteOff)
+					append(paramSlotSz, slotSz)
 					stackByteOff += slotSz
 				}
 			}
@@ -1918,57 +2070,338 @@ class emitter
 			{
 				if intIdx + 1 < 8
 				{
-					self.emitStoreSlot64(intIdx, self.localOffsets[i])
-					self.emitStoreSlot64(intIdx + 1, self.localOffsets[i] + 8)
+					append(paramInReg, intIdx)
+					append(paramStackOff, -1)
+					append(paramSlotSz, 0)
 					intIdx += 2
 				}
 				else
 				{
 					intIdx = 8
 					stackByteOff = ((stackByteOff + 7) / 8) * 8
-					self.emitLoadSlot64(9, self.frameSize + stackByteOff)
-					self.emitStoreSlot64(9, self.localOffsets[i])
-					self.emitLoadSlot64(9, self.frameSize + stackByteOff + 8)
-					self.emitStoreSlot64(9, self.localOffsets[i] + 8)
+					append(paramInReg, -1)
+					append(paramStackOff, stackByteOff)
+					append(paramSlotSz, 16)
 					stackByteOff += 16
 				}
 			}
 			else if pSize > 16
 			{
-				srcPtrReg:int64 = 9
 				if intIdx < 8
 				{
-					srcPtrReg = intIdx
+					append(paramInReg, intIdx)
+					append(paramStackOff, -1)
+					append(paramSlotSz, 0)
 					intIdx += 1
 				}
 				else
 				{
 					stackByteOff = ((stackByteOff + 7) / 8) * 8
-					self.emitLoadSlot64(9, self.frameSize + stackByteOff)
+					append(paramInReg, -1)
+					append(paramStackOff, stackByteOff)
+					append(paramSlotSz, 8)
 					stackByteOff += 8
 				}
-				self.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), self.localOffsets[i])
-				self.emitCopyBytes(10, srcPtrReg, pSize)
 			}
 			else
 			{
 				if intIdx < 8
 				{
-					self.emitStoreSlot64(intIdx, self.localOffsets[i])
+					append(paramInReg, intIdx)
+					append(paramStackOff, -1)
+					append(paramSlotSz, 0)
 					intIdx += 1
 				}
 				else
 				{
 					slotSz = self.stackArgSlotSize(pSize, false)
 					stackByteOff = ((stackByteOff + slotSz - 1) / slotSz) * slotSz
-					self.emitLoadStackArg(9, self.frameSize + stackByteOff, slotSz)
-					self.emitStoreSlot64(9, self.localOffsets[i])
+					append(paramInReg, -1)
+					append(paramStackOff, stackByteOff)
+					append(paramSlotSz, slotSz)
 					stackByteOff += slotSz
 				}
 			}
 		}
 		stackByteOff = ((stackByteOff + 7) / 8) * 8
 		self.vaStartOffset = self.frameSize + stackByteOff
+
+		// Phase 2: Incoming float register params (d0..d7) before any emitCopyBytes clobbers q0/q1
+		fprMvDst = new([]int64)
+		fprMvSrc = new([]int64)
+		fprMvBits = new([]int64)
+		fprMvDone = new([]bool)
+		for i = 0; i < f.paramCount; i += 1
+		{
+			if !f.paramIsFloat[i] or paramInReg[i] < 0
+			{
+				continue
+			}
+			pSize = f.paramSizes[i]
+			if directParamInst[i] >= 0
+			{
+				if directParamDead[i]
+				{
+					continue
+				}
+				dInst = f.insts[directParamInst[i]]
+				dr = self.vregFloatRegs[dInst.dst]
+				if dr >= 0
+				{
+					append(fprMvDst, dr)
+					append(fprMvSrc, paramInReg[i])
+					append(fprMvBits, pSize * 8)
+					append(fprMvDone, false)
+				}
+				else
+				{
+					self.emitStoreFloatSlot(paramInReg[i], self.vregOffsets[dInst.dst], pSize * 8)
+				}
+			}
+			else if self.localOffsets[i] >= 0
+			{
+				self.emitStoreFloatSlot(paramInReg[i], self.localOffsets[i], pSize * 8)
+			}
+		}
+		// Resolve FPR parallel moves using d16 as cycle-breaker
+		for k = 0; k < len(fprMvDst); k += 1
+		{
+			if fprMvDst[k] == fprMvSrc[k]
+			{
+				fprMvDone[k] = true
+			}
+		}
+		for true
+		{
+			remCnt:int64 = 0
+			progressed = false
+			for k = 0; k < len(fprMvDst); k += 1
+			{
+				if fprMvDone[k]
+				{
+					continue
+				}
+				remCnt += 1
+				blocked = false
+				for j = 0; j < len(fprMvDst); j += 1
+				{
+					if !fprMvDone[j] and j != k and fprMvSrc[j] == fprMvDst[k]
+					{
+						blocked = true
+						break
+					}
+				}
+				if !blocked
+				{
+					self.emitFMovReg(fprMvDst[k], fprMvSrc[k], fprMvBits[k])
+					fprMvDone[k] = true
+					progressed = true
+				}
+			}
+			if remCnt == 0
+			{
+				break
+			}
+			if !progressed
+			{
+				for k = 0; k < len(fprMvDst); k += 1
+				{
+					if !fprMvDone[k]
+					{
+						self.emitFMovReg(16, fprMvSrc[k], 64)
+						fprMvSrc[k] = 16
+						break
+					}
+				}
+			}
+		}
+
+		// Phase 3: Incoming GPR params (x0..x7)
+		gprMvDst = new([]int64)
+		gprMvSrc = new([]int64)
+		gprMvSize = new([]int64)
+		gprMvUns = new([]bool)
+		gprMvDone = new([]bool)
+		for i = 0; i < f.paramCount; i += 1
+		{
+			if f.paramIsFloat[i] or paramInReg[i] < 0
+			{
+				continue
+			}
+			pSize = f.paramSizes[i]
+			inR = paramInReg[i]
+			if pSize > 8 and pSize <= 16
+			{
+				if self.localOffsets[i] >= 0
+				{
+					self.emitStoreSlot64(inR, self.localOffsets[i])
+					self.emitStoreSlot64(inR + 1, self.localOffsets[i] + 8)
+				}
+			}
+			else if pSize > 16
+			{
+				if self.localOffsets[i] >= 0
+				{
+					self.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), self.localOffsets[i])
+					self.emitCopyBytes(10, inR, pSize)
+				}
+			}
+			else if directParamInst[i] >= 0
+			{
+				if directParamDead[i]
+				{
+					continue
+				}
+				dInst = f.insts[directParamInst[i]]
+				dr = self.vregRegs[dInst.dst]
+				if dr >= 0
+				{
+					append(gprMvDst, dr)
+					append(gprMvSrc, inR)
+					append(gprMvSize, dInst.size)
+					append(gprMvUns, dInst.isUnsigned)
+					append(gprMvDone, false)
+				}
+				else
+				{
+					if dInst.size < 8
+					{
+						self.emitExtendReg(9, inR, dInst.size, dInst.isUnsigned)
+						self.emitStoreSlot64(9, self.vregOffsets[dInst.dst])
+					}
+					else
+					{
+						self.emitStoreSlot64(inR, self.vregOffsets[dInst.dst])
+					}
+				}
+			}
+			else if self.localOffsets[i] >= 0
+			{
+				self.emitStoreSlot64(inR, self.localOffsets[i])
+			}
+		}
+		// Resolve GPR parallel moves using x9 as cycle-breaker
+		for k = 0; k < len(gprMvDst); k += 1
+		{
+			if gprMvDst[k] == gprMvSrc[k]
+			{
+				self.emitExtendReg(gprMvDst[k], gprMvSrc[k], gprMvSize[k], gprMvUns[k])
+				gprMvDone[k] = true
+			}
+		}
+		for true
+		{
+			remCnt:int64 = 0
+			progressed = false
+			for k = 0; k < len(gprMvDst); k += 1
+			{
+				if gprMvDone[k]
+				{
+					continue
+				}
+				remCnt += 1
+				blocked = false
+				for j = 0; j < len(gprMvDst); j += 1
+				{
+					if !gprMvDone[j] and j != k and gprMvSrc[j] == gprMvDst[k]
+					{
+						blocked = true
+						break
+					}
+				}
+				if !blocked
+				{
+					self.emitExtendReg(gprMvDst[k], gprMvSrc[k], gprMvSize[k], gprMvUns[k])
+					gprMvDone[k] = true
+					progressed = true
+				}
+			}
+			if remCnt == 0
+			{
+				break
+			}
+			if !progressed
+			{
+				for k = 0; k < len(gprMvDst); k += 1
+				{
+					if !gprMvDone[k]
+					{
+						self.emitMovReg64(9, gprMvSrc[k])
+						gprMvSrc[k] = 9
+						break
+					}
+				}
+			}
+		}
+
+		// Phase 4: Incoming stack-passed params (uses x9/d16 scratch; never clobbers allocated regs)
+		for i = 0; i < f.paramCount; i += 1
+		{
+			if paramInReg[i] >= 0
+			{
+				continue
+			}
+			isF = f.paramIsFloat[i]
+			pSize = f.paramSizes[i]
+			sOff = self.frameSize + paramStackOff[i]
+			if isF
+			{
+				if directParamInst[i] >= 0
+				{
+					if directParamDead[i]
+					{
+						continue
+					}
+					dInst = f.insts[directParamInst[i]]
+					rd = self.dstFloatVregReg(dInst.dst, 16)
+					self.emitLoadFloatSlot(rd, sOff, pSize * 8)
+					self.commitFloatVreg(rd, dInst.dst, pSize * 8)
+				}
+				else if self.localOffsets[i] >= 0
+				{
+					self.emitLoadFloatSlot(16, sOff, pSize * 8)
+					self.emitStoreFloatSlot(16, self.localOffsets[i], pSize * 8)
+				}
+			}
+			else if pSize > 8 and pSize <= 16
+			{
+				if self.localOffsets[i] >= 0
+				{
+					self.emitLoadSlot64(9, sOff)
+					self.emitStoreSlot64(9, self.localOffsets[i])
+					self.emitLoadSlot64(9, sOff + 8)
+					self.emitStoreSlot64(9, self.localOffsets[i] + 8)
+				}
+			}
+			else if pSize > 16
+			{
+				if self.localOffsets[i] >= 0
+				{
+					self.emitLoadSlot64(9, sOff)
+					self.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), self.localOffsets[i])
+					self.emitCopyBytes(10, 9, pSize)
+				}
+			}
+			else
+			{
+				if directParamInst[i] >= 0
+				{
+					if directParamDead[i]
+					{
+						continue
+					}
+					dInst = f.insts[directParamInst[i]]
+					rd = self.dstVregReg(dInst.dst, 9)
+					self.emitLoadSlot(rd, sOff, dInst.size, dInst.isUnsigned, false)
+					self.commitVreg(rd, dInst.dst)
+				}
+				else if self.localOffsets[i] >= 0
+				{
+					self.emitLoadStackArg(9, sOff, paramSlotSz[i])
+					self.emitStoreSlot64(9, self.localOffsets[i])
+				}
+			}
+		}
 
 		emitFunctionBody(self, fnIdx, f, ra)
 
@@ -2001,21 +2434,27 @@ class emitter
 		{
 			self.emitLoadFloatSlot(ra.usedFloatRegs[fi], floatSaveBase + fi * 8, 64)
 		}
-		if fpSaveOffset <= 504
+		if !omitFP
 		{
-			ldp = new arm64.Instruction
-			ldp.opcode = arm64.LDP
-			ldp.rd = arm64.GPR(29, 64)
-			ldp.rt2 = arm64.GPR(30, 64)
-			ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, fpSaveOffset)
-			self.emitInst(ldp)
+			if fpSaveOffset <= 504
+			{
+				ldp = new arm64.Instruction
+				ldp.opcode = arm64.LDP
+				ldp.rd = arm64.GPR(29, 64)
+				ldp.rt2 = arm64.GPR(30, 64)
+				ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, fpSaveOffset)
+				self.emitInst(ldp)
+			}
+			else
+			{
+				self.emitLoadSlot64(29, fpSaveOffset)
+				self.emitLoadSlot64(30, fpSaveOffset + 8)
+			}
 		}
-		else
+		if self.frameSize > 0
 		{
-			self.emitLoadSlot64(29, fpSaveOffset)
-			self.emitLoadSlot64(30, fpSaveOffset + 8)
+			self.emitAddImmSP(arm64.SP(64), arm64.SP(64), self.frameSize)
 		}
-		self.emitAddImmSP(arm64.SP(64), arm64.SP(64), self.frameSize)
 		retIns = new arm64.Instruction
 		retIns.opcode = arm64.RET
 		retIns.rn = arm64.GPR(30, 64)
