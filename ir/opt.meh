@@ -66,6 +66,14 @@ fn optimizeFunction(f:Function, optLevel:int64)
 	if optLevel >= 2
 	{
 		promoteLocalsToVregs(f)
+		if cseIntraBlock(f)
+		{
+			eliminateDeadCode(f)
+		}
+		if hoistReadOnlyLoopLoads(f)
+		{
+			eliminateDeadCode(f)
+		}
 	}
 	compactLocals(f)
 	compactVregs(f)
@@ -1845,4 +1853,613 @@ fn promoteLocalsToVregs(f:Function)
 		append(out, inst)
 	}
 	f.insts = out
+}
+
+fn optIsMemBarrier(op:int64) bool
+{
+	if op == OpStoreMem or op == OpCopyMem or op == OpCall or op == OpCallIndirect or op == OpInlineAsm or op == OpAlloca or op == OpHwCrypto
+	{
+		ret true
+	}
+	if op == OpAtomicFence or op == OpAtomicLoad or op == OpAtomicStore or op == OpAtomicRMW or op == OpAtomicCAS
+	{
+		ret true
+	}
+	ret false
+}
+
+fn optIsBlockBoundary(op:int64) bool
+{
+	ret op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpIndirectBr or op == OpRet
+}
+
+fn optComputeDefCounts(f:Function) []int64
+{
+	defCount = new([]int64)
+	for i = 0; i < f.vregCount; i += 1
+	{
+		append(defCount, 0)
+	}
+	for inst = f.insts
+	{
+		if inst.dst >= 0 and inst.dst < f.vregCount
+		{
+			defCount[inst.dst] += 1
+		}
+		if inst.dst2 >= 0 and inst.dst2 < f.vregCount
+		{
+			defCount[inst.dst2] += 1
+		}
+		if inst.op == OpInlineAsm
+		{
+			for ai = 0; ai < len(inst.asmArgs); ai += 1
+			{
+				aa = inst.asmArgs[ai]
+				if aa.isOutput and !aa.isMem and ai < len(inst.args) and inst.args[ai] >= 0 and inst.args[ai] < f.vregCount
+				{
+					defCount[inst.args[ai]] += 1
+				}
+			}
+		}
+	}
+	ret defCount
+}
+
+fn cseIntraBlock(f:Function) bool
+{
+	if len(f.insts) == 0 or f.vregCount <= 0
+	{
+		ret false
+	}
+	defCount = optComputeDefCounts(f)
+	globalAlias = new(map[int64]int64)
+
+	bbConst = new(map[int64]uint64)
+	bbAddrBase = new(map[int64]int64)
+	bbAddrOff = new(map[int64]int64)
+	availLoad = new(map[string]int64)
+	availPure = new(map[string]int64)
+
+	out = new([]Inst)
+	changed = false
+
+	for inst = f.insts
+	{
+		rewriteInstUses(inst, globalAlias)
+		op = inst.op
+
+		if optIsBlockBoundary(op)
+		{
+			bbConst = new(map[int64]uint64)
+			bbAddrBase = new(map[int64]int64)
+			bbAddrOff = new(map[int64]int64)
+			availLoad = new(map[string]int64)
+			availPure = new(map[string]int64)
+			append(out, inst)
+			continue
+		}
+
+		// Eliminate single-def 64-bit copy instructions left by promoteLocalsToVregs.
+		if (op == OpSignExt or op == OpZeroExt) and inst.fromSize == 8 and inst.size == 8 and inst.dst >= 0 and inst.src1 >= 0 and inst.dst < f.vregCount and inst.src1 < f.vregCount and inst.dst != inst.src1 and defCount[inst.dst] == 1 and defCount[inst.src1] == 1
+		{
+			globalAlias[inst.dst] = resolveVreg(inst.src1, globalAlias)
+			changed = true
+			continue
+		}
+
+		if optIsMemBarrier(op)
+		{
+			availLoad = new(map[string]int64)
+		}
+
+		if op == OpLoadMem and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
+		{
+			baseV = inst.src1
+			off:int64 = 0
+			ab, hasAB = bbAddrBase[inst.src1]
+			if hasAB
+			{
+				baseV = ab
+				off = bbAddrOff[inst.src1]
+			}
+			if baseV >= 0 and baseV < f.vregCount and defCount[baseV] == 1
+			{
+				uStr = "0"
+				if inst.isUnsigned
+				{
+					uStr = "1"
+				}
+				fStr = "0"
+				if inst.isFloat
+				{
+					fStr = "1"
+				}
+				key = baseV.str() + ":" + off.str() + ":" + inst.size.str() + ":" + uStr + ":" + fStr
+				prev, ok = availLoad[key]
+				if ok
+				{
+					globalAlias[inst.dst] = prev
+					changed = true
+					continue
+				}
+				availLoad[key] = inst.dst
+			}
+		}
+		else if (op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpSignExt or op == OpZeroExt) and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount and defCount[inst.src1] == 1 and (inst.src2 < 0 or (inst.src2 < f.vregCount and defCount[inst.src2] == 1))
+		{
+			s1 = inst.src1
+			s2 = inst.src2
+			if (op == OpMul or op == OpAnd or op == OpOr or op == OpXor) and s2 >= 0 and s2 < s1
+			{
+				t = s1
+				s1 = s2
+				s2 = t
+			}
+			key = op.str() + ":" + s1.str() + ":" + s2.str() + ":" + inst.size.str() + ":" + inst.fromSize.str()
+			prev, ok = availPure[key]
+			if ok
+			{
+				globalAlias[inst.dst] = prev
+				changed = true
+				continue
+			}
+			availPure[key] = inst.dst
+		}
+
+		if op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			bbConst[inst.dst] = inst.imm
+		}
+		else if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src2 >= 0
+		{
+			c2, hasC2 = bbConst[inst.src2]
+			if hasC2 and inst.src1 < f.vregCount and defCount[inst.src1] == 1
+			{
+				bbAddrBase[inst.dst] = inst.src1
+				if op == OpAdd
+				{
+					bbAddrOff[inst.dst] = int64(c2)
+				}
+				else
+				{
+					bbAddrOff[inst.dst] = -int64(c2)
+				}
+			}
+			else if op == OpAdd
+			{
+				c1, hasC1 = bbConst[inst.src1]
+				if hasC1 and inst.src2 < f.vregCount and defCount[inst.src2] == 1
+				{
+					bbAddrBase[inst.dst] = inst.src2
+					bbAddrOff[inst.dst] = int64(c1)
+				}
+			}
+		}
+
+		append(out, inst)
+	}
+
+	if changed
+	{
+		f.insts = out
+	}
+	ret changed
+}
+
+fn hoistReadOnlyLoopLoads(f:Function) bool
+{
+	n = len(f.insts)
+	if n == 0 or f.vregCount <= 0
+	{
+		ret false
+	}
+	for inst = f.insts
+	{
+		if inst.op == OpIndirectBr or inst.op == OpAddrLabel
+		{
+			ret false
+		}
+	}
+
+	defCount = optComputeDefCounts(f)
+	labelPos = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		if f.insts[i].op == OpLabel
+		{
+			labelPos[f.insts[i].labelId] = i
+		}
+	}
+
+	// Collect (baseV, off) pairs already dereferenced in the entry block (trap-safe proof).
+	entryDerefs = new(map[string]bool)
+	eConst = new(map[int64]uint64)
+	eAddrBase = new(map[int64]int64)
+	eAddrOff = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if optIsBlockBoundary(op)
+		{
+			break
+		}
+		if op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			eConst[inst.dst] = inst.imm
+		}
+		else if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src2 >= 0
+		{
+			c2, hasC2 = eConst[inst.src2]
+			if hasC2 and inst.src1 < f.vregCount and defCount[inst.src1] == 1
+			{
+				eAddrBase[inst.dst] = inst.src1
+				if op == OpAdd
+				{
+					eAddrOff[inst.dst] = int64(c2)
+				}
+				else
+				{
+					eAddrOff[inst.dst] = -int64(c2)
+				}
+			}
+			else if op == OpAdd
+			{
+				c1, hasC1 = eConst[inst.src1]
+				if hasC1 and inst.src2 < f.vregCount and defCount[inst.src2] == 1
+				{
+					eAddrBase[inst.dst] = inst.src2
+					eAddrOff[inst.dst] = int64(c1)
+				}
+			}
+		}
+		else if op == OpLoadMem and inst.src1 >= 0 and inst.src1 < f.vregCount
+		{
+			baseV = inst.src1
+			off:int64 = 0
+			ab, hasAB = eAddrBase[inst.src1]
+			if hasAB
+			{
+				baseV = ab
+				off = eAddrOff[inst.src1]
+			}
+			if baseV >= 0 and baseV < f.vregCount and defCount[baseV] == 1
+			{
+				entryDerefs[baseV.str() + ":" + off.str()] = true
+			}
+		}
+	}
+
+	// Find back-edge loop headers and their maximum back-edge index.
+	loopMaxEnd = new(map[int64]int64)
+	hdrOrder = new([]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr or inst.op == OpCondBr
+		{
+			t1, ok1 = labelPos[inst.labelId]
+			if ok1 and t1 < i
+			{
+				cur, has = loopMaxEnd[t1]
+				if !has
+				{
+					append(hdrOrder, t1)
+					loopMaxEnd[t1] = i
+				}
+				else if i > cur
+				{
+					loopMaxEnd[t1] = i
+				}
+			}
+			if inst.op == OpCondBr
+			{
+				t2, ok2 = labelPos[inst.falseLabel]
+				if ok2 and t2 < i
+				{
+					cur, has = loopMaxEnd[t2]
+					if !has
+					{
+						append(hdrOrder, t2)
+						loopMaxEnd[t2] = i
+					}
+					else if i > cur
+					{
+						loopMaxEnd[t2] = i
+					}
+				}
+			}
+		}
+	}
+	if len(hdrOrder) == 0
+	{
+		ret false
+	}
+
+	hoistBefore = new(map[int64][]Inst)
+	removeIdx = new(map[int64]bool)
+	hoistAlias = new(map[int64]int64)
+	claimed = new([]bool)
+	for i = 0; i < n; i += 1
+	{
+		append(claimed, false)
+	}
+	changed = false
+
+	for hdrIdx = hdrOrder
+	{
+		loopEnd = loopMaxEnd[hdrIdx]
+		if hdrIdx <= 0 or claimed[hdrIdx]
+		{
+			continue
+		}
+		// Require fallthrough preheader right before hdrIdx.
+		prevOp = f.insts[hdrIdx - 1].op
+		if prevOp == OpBr or prevOp == OpCondBr or prevOp == OpRet or prevOp == OpSwitch or prevOp == OpIndirectBr
+		{
+			continue
+		}
+		// Collect all labels inside [hdrIdx..loopEnd] and ensure no outside jump enters them.
+		innerLabels = new(map[int64]bool)
+		readOnly = true
+		loopDefs = new(map[int64]bool)
+		headerEnd = loopEnd
+		seenHeaderBranch = false
+		overlap = false
+		for i = hdrIdx; i <= loopEnd; i += 1
+		{
+			if claimed[i]
+			{
+				overlap = true
+				break
+			}
+			inst = f.insts[i]
+			op = inst.op
+			if op == OpLabel
+			{
+				innerLabels[inst.labelId] = true
+			}
+			if !seenHeaderBranch and i > hdrIdx and (op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet)
+			{
+				headerEnd = i
+				seenHeaderBranch = true
+			}
+			if optIsMemBarrier(op)
+			{
+				readOnly = false
+				break
+			}
+			if inst.dst >= 0
+			{
+				loopDefs[inst.dst] = true
+			}
+			if inst.dst2 >= 0
+			{
+				loopDefs[inst.dst2] = true
+			}
+		}
+		if overlap or !readOnly
+		{
+			continue
+		}
+		singleEntry = true
+		for i = 0; i < n; i += 1
+		{
+			if i >= hdrIdx and i <= loopEnd
+			{
+				continue
+			}
+			inst = f.insts[i]
+			if inst.op == OpBr or inst.op == OpCondBr
+			{
+				if innerLabels[inst.labelId]
+				{
+					singleEntry = false
+					break
+				}
+				if inst.op == OpCondBr and innerLabels[inst.falseLabel]
+				{
+					singleEntry = false
+					break
+				}
+			}
+			else if inst.op == OpSwitch
+			{
+				if innerLabels[inst.labelId]
+				{
+					singleEntry = false
+					break
+				}
+				for sl = inst.switchLabels
+				{
+					if innerLabels[sl]
+					{
+						singleEntry = false
+						break
+					}
+				}
+				if !singleEntry
+				{
+					break
+				}
+			}
+		}
+		if !singleEntry
+		{
+			continue
+		}
+
+		// Scan loop body for loop-invariant OpLoadMem instructions.
+		hoisted = new([]Inst)
+		hoistedKeyToVreg = new(map[string]int64)
+		bbConst = new(map[int64]uint64)
+		bbAddrBase = new(map[int64]int64)
+		bbAddrOff = new(map[int64]int64)
+		for i = hdrIdx; i <= loopEnd; i += 1
+		{
+			inst = f.insts[i]
+			op = inst.op
+			if optIsBlockBoundary(op)
+			{
+				bbConst = new(map[int64]uint64)
+				bbAddrBase = new(map[int64]int64)
+				bbAddrOff = new(map[int64]int64)
+				continue
+			}
+			if op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+			{
+				bbConst[inst.dst] = inst.imm
+			}
+			else if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src2 >= 0
+			{
+				c2, hasC2 = bbConst[inst.src2]
+				if hasC2 and inst.src1 < f.vregCount and defCount[inst.src1] == 1
+				{
+					bbAddrBase[inst.dst] = inst.src1
+					if op == OpAdd
+					{
+						bbAddrOff[inst.dst] = int64(c2)
+					}
+					else
+					{
+						bbAddrOff[inst.dst] = -int64(c2)
+					}
+				}
+				else if op == OpAdd
+				{
+					c1, hasC1 = bbConst[inst.src1]
+					if hasC1 and inst.src2 < f.vregCount and defCount[inst.src2] == 1
+					{
+						bbAddrBase[inst.dst] = inst.src2
+						bbAddrOff[inst.dst] = int64(c1)
+					}
+				}
+			}
+			else if op == OpLoadMem and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
+			{
+				baseV = inst.src1
+				off:int64 = 0
+				hasOff = false
+				ab, hasAB = bbAddrBase[inst.src1]
+				if hasAB
+				{
+					baseV = ab
+					off = bbAddrOff[inst.src1]
+					hasOff = true
+				}
+				if baseV < 0 or baseV >= f.vregCount or defCount[baseV] != 1 or loopDefs[baseV]
+				{
+					continue
+				}
+				// Trap-safety: either in the loop header BB or already dereferenced in entry BB.
+				derefKey = baseV.str() + ":" + off.str()
+				if i >= headerEnd and !entryDerefs[derefKey]
+				{
+					continue
+				}
+				uStr = "0"
+				if inst.isUnsigned
+				{
+					uStr = "1"
+				}
+				fStr = "0"
+				if inst.isFloat
+				{
+					fStr = "1"
+				}
+				loadKey = derefKey + ":" + inst.size.str() + ":" + uStr + ":" + fStr
+				prevV, hasPrev = hoistedKeyToVreg[loadKey]
+				if hasPrev
+				{
+					hoistAlias[inst.dst] = prevV
+					removeIdx[i] = true
+					changed = true
+					continue
+				}
+				hoistedKeyToVreg[loadKey] = inst.dst
+				if hasOff and off != 0
+				{
+					hc = f.vregCount
+					ha = f.vregCount + 1
+					f.vregCount += 2
+					cInst = new Inst(OpConst)
+					cInst.dst = hc
+					cInst.size = 8
+					aInst = new Inst(OpAdd)
+					if off < 0
+					{
+						cInst.imm = uint64(-off)
+						aInst.op = OpSub
+					}
+					else
+					{
+						cInst.imm = uint64(off)
+					}
+					aInst.dst = ha
+					aInst.src1 = baseV
+					aInst.src2 = hc
+					aInst.size = 8
+					lInst = new Inst(OpLoadMem)
+					lInst.dst = inst.dst
+					lInst.src1 = ha
+					lInst.size = inst.size
+					lInst.isUnsigned = inst.isUnsigned
+					lInst.isFloat = inst.isFloat
+					lInst.line = inst.line
+					append(hoisted, cInst)
+					append(hoisted, aInst)
+					append(hoisted, lInst)
+				}
+				else
+				{
+					lInst = new Inst(OpLoadMem)
+					lInst.dst = inst.dst
+					lInst.src1 = baseV
+					lInst.size = inst.size
+					lInst.isUnsigned = inst.isUnsigned
+					lInst.isFloat = inst.isFloat
+					lInst.line = inst.line
+					append(hoisted, lInst)
+				}
+				removeIdx[i] = true
+				changed = true
+			}
+		}
+		if len(hoisted) > 0
+		{
+			hoistBefore[hdrIdx] = hoisted
+			for i = hdrIdx; i <= loopEnd; i += 1
+			{
+				claimed[i] = true
+			}
+		}
+	}
+
+	if !changed
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		hList, hasH = hoistBefore[i]
+		if hasH
+		{
+			for hi = hList
+			{
+				rewriteInstUses(hi, hoistAlias)
+				append(out, hi)
+			}
+		}
+		if removeIdx[i]
+		{
+			continue
+		}
+		inst = f.insts[i]
+		rewriteInstUses(inst, hoistAlias)
+		append(out, inst)
+	}
+	f.insts = out
+	ret true
 }
