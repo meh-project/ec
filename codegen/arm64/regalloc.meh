@@ -1027,8 +1027,102 @@ fn extendInterval(firstPos:[]int64, lastPos:[]int64, v:int64, pos:int64)
 	}
 }
 
-// allocateARM64RegsLinear performs exact-CFG-liveness linear-scan register
-// allocation + spill-slot colouring for giant functions (vregCount > 512).
+fn appendSegment(starts:[]int64, ends:[]int64, s:int64, e:int64) []int64, []int64
+{
+	m = len(starts)
+	if m > 0 and s <= ends[m - 1] + 1
+	{
+		if e > ends[m - 1]
+		{
+			ends[m - 1] = e
+		}
+		ret starts, ends
+	}
+	append(starts, s)
+	append(ends, e)
+	ret starts, ends
+}
+
+fn segmentsOverlapList(aStart:[]int64, aEnd:[]int64, bStart:[]int64, bEnd:[]int64) bool
+{
+	na = len(aStart)
+	nb = len(bStart)
+	if na == 0 or nb == 0
+	{
+		ret false
+	}
+	if na == 1
+	{
+		ret intervalOverlapsList(bStart, bEnd, aStart[0], aEnd[0])
+	}
+	ia:int64 = 0
+	ib:int64 = 0
+	for ia < na and ib < nb
+	{
+		if aEnd[ia] < bStart[ib]
+		{
+			ia += 1
+		}
+		else if bEnd[ib] < aStart[ia]
+		{
+			ib += 1
+		}
+		else
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn mergeSegmentsIntoList(hotS:[]int64, hotE:[]int64, addS:[]int64, addE:[]int64) []int64, []int64
+{
+	na = len(addS)
+	if na == 0
+	{
+		ret hotS, hotE
+	}
+	if na == 1
+	{
+		ret insertHotInterval(hotS, hotE, addS[0], addE[0])
+	}
+	nh = len(hotS)
+	ns = new([]int64)
+	ne = new([]int64)
+	ih:int64 = 0
+	ia:int64 = 0
+	for ih < nh and ia < na
+	{
+		if hotS[ih] <= addS[ia]
+		{
+			append(ns, hotS[ih])
+			append(ne, hotE[ih])
+			ih += 1
+		}
+		else
+		{
+			append(ns, addS[ia])
+			append(ne, addE[ia])
+			ia += 1
+		}
+	}
+	for ih < nh
+	{
+		append(ns, hotS[ih])
+		append(ne, hotE[ih])
+		ih += 1
+	}
+	for ia < na
+	{
+		append(ns, addS[ia])
+		append(ne, addE[ia])
+		ia += 1
+	}
+	ret ns, ne
+}
+
+// allocateARM64RegsLinear performs exact-CFG-liveness multi-segment linear-scan register
+// allocation + spill-slot colouring for giant functions (vregCount > 1536).
 fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64, excluded:[]bool, bbStart:[]int64, bbEnd:[]int64, instToBB:[]int64, liveIn:[][]uint64, liveOut:[][]uint64, weight:[]int64) regAllocResult
 {
 	n = f.vregCount
@@ -1036,104 +1130,170 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 	numBB = len(bbStart)
 	words = (n + 63) / 64
 
+	segStart = new([][]int64)
+	segEnd = new([][]int64)
 	firstPos = new([]int64)
 	lastPos = new([]int64)
 	crossesCall = new([]bool)
+	bbSeen = new([]int64)
+	bbFirst = new([]int64)
+	bbLast = new([]int64)
 	for i = 0; i < n; i += 1
 	{
+		append(segStart, new([]int64))
+		append(segEnd, new([]int64))
 		append(firstPos, -1)
 		append(lastPos, -1)
 		append(crossesCall, false)
-	}
-
-	// 1. Compute exact [firstPos[v], lastPos[v]] from CFG liveIn/liveOut and instruction defs/uses.
-	for b = 0; b < numBB; b += 1
-	{
-		bs = bbStart[b]
-		be = bbEnd[b] - 1
-		for w = 0; w < words; w += 1
-		{
-			liBits = liveIn[b][w]
-			for liBits != uint64(0)
-			{
-				tz = ctz64(liBits)
-				v = w * 64 + tz
-				if v < n and !excluded[v]
-				{
-					extendInterval(firstPos, lastPos, v, bs)
-				}
-				liBits = liBits & (liBits - uint64(1))
-			}
-			loBits = liveOut[b][w]
-			for loBits != uint64(0)
-			{
-				tz = ctz64(loBits)
-				v = w * 64 + tz
-				if v < n and !excluded[v]
-				{
-					extendInterval(firstPos, lastPos, v, be)
-				}
-				loBits = loBits & (loBits - uint64(1))
-			}
-		}
+		append(bbSeen, -1)
+		append(bbFirst, -1)
+		append(bbLast, -1)
 	}
 
 	callPos = new([]int64)
 	tmpUses = new([]int64)
 	tmpDefs = new([]int64)
-	for i = 0; i < numInsts; i += 1
+	touched = new([]int64)
+
+	// 1. Build exact per-BB multi-segment live intervals from CFG liveIn/liveOut + defs/uses.
+	for b = 0; b < numBB; b += 1
 	{
-		inst = f.insts[i]
-		op = inst.op
-		tmpUses = tmpUses[:0]
-		tmpDefs = tmpDefs[:0]
-		regallocCollectUses(inst, tmpUses)
-		regallocCollectDefs(inst, tmpDefs)
-		for u = tmpUses
+		bs = bbStart[b]
+		be = bbEnd[b] - 1
+		if be < bs
 		{
-			if u >= 0 and u < n and !excluded[u]
+			continue
+		}
+		// Add full-block segments for vregs live across the entire block (liveIn & liveOut).
+		for w = 0; w < words; w += 1
+		{
+			both = liveIn[b][w] & liveOut[b][w]
+			for both != uint64(0)
 			{
-				extendInterval(firstPos, lastPos, u, i)
+				tz = ctz64(both)
+				v = w * 64 + tz
+				if v < n and !excluded[v]
+				{
+					ss, se = appendSegment(segStart[v], segEnd[v], bs, be)
+					segStart[v] = ss
+					segEnd[v] = se
+				}
+				both = both & (both - uint64(1))
 			}
 		}
-		for d = tmpDefs
+
+		// Scan instructions in BB b for local defs/uses and call positions.
+		touched = touched[:0]
+		for i = bs; i <= be; i += 1
 		{
-			if d >= 0 and d < n and !excluded[d]
-			{
-				extendInterval(firstPos, lastPos, d, i)
-			}
-		}
-		if instClobbersCallerGPR(inst)
-		{
-			append(callPos, i)
+			inst = f.insts[i]
+			op = inst.op
+			tmpUses = tmpUses[:0]
+			tmpDefs = tmpDefs[:0]
+			regallocCollectUses(inst, tmpUses)
+			regallocCollectDefs(inst, tmpDefs)
 			for u = tmpUses
 			{
-				if u >= 0 and u < n
+				if u >= 0 and u < n and !excluded[u]
 				{
-					crossesCall[u] = true
-				}
-			}
-			if op == ir.OpInlineAsm or op == ir.OpAtomicCAS or op == ir.OpHwCrypto or inst.dst2 >= 0
-			{
-				for d = tmpDefs
-				{
-					if d >= 0 and d < n
+					if bbSeen[u] != b
 					{
-						crossesCall[d] = true
+						bbSeen[u] = b
+						bbFirst[u] = i
+						bbLast[u] = i
+						append(touched, u)
+					}
+					else
+					{
+						bbLast[u] = i
 					}
 				}
 			}
+			for d = tmpDefs
+			{
+				if d >= 0 and d < n and !excluded[d]
+				{
+					if bbSeen[d] != b
+					{
+						bbSeen[d] = b
+						bbFirst[d] = i
+						bbLast[d] = i
+						append(touched, d)
+					}
+					else
+					{
+						bbLast[d] = i
+					}
+				}
+			}
+			if instClobbersCallerGPR(inst)
+			{
+				append(callPos, i)
+				for u = tmpUses
+				{
+					if u >= 0 and u < n
+					{
+						crossesCall[u] = true
+					}
+				}
+				if op == ir.OpInlineAsm or op == ir.OpAtomicCAS or op == ir.OpHwCrypto or inst.dst2 >= 0
+				{
+					for d = tmpDefs
+					{
+						if d >= 0 and d < n
+						{
+							crossesCall[d] = true
+						}
+					}
+				}
+			}
+			else if op == ir.OpRet and inst.src2 >= 0
+			{
+				if inst.src1 >= 0 and inst.src1 < n
+				{
+					crossesCall[inst.src1] = true
+				}
+				if inst.src2 >= 0 and inst.src2 < n
+				{
+					crossesCall[inst.src2] = true
+				}
+			}
 		}
-		else if op == ir.OpRet and inst.src2 >= 0
+
+		// Emit segments for vregs touched in b (skipping those already in liveIn & liveOut).
+		for v = touched
 		{
-			if inst.src1 >= 0 and inst.src1 < n
+			w = v / 64
+			bit = uint64(1) << uint64(v % 64)
+			inB = (liveIn[b][w] & bit) != uint64(0)
+			outB = (liveOut[b][w] & bit) != uint64(0)
+			if inB and outB
 			{
-				crossesCall[inst.src1] = true
+				continue
 			}
-			if inst.src2 >= 0 and inst.src2 < n
+			s = bbFirst[v]
+			if inB
 			{
-				crossesCall[inst.src2] = true
+				s = bs
 			}
+			e = bbLast[v]
+			if outB
+			{
+				e = be
+			}
+			ss, se = appendSegment(segStart[v], segEnd[v], s, e)
+			segStart[v] = ss
+			segEnd[v] = se
+		}
+	}
+
+	for v = 0; v < n; v += 1
+	{
+		m = len(segStart[v])
+		if m > 0
+		{
+			firstPos[v] = segStart[v][0]
+			lastPos[v] = segEnd[v][m - 1]
 		}
 	}
 
@@ -1160,14 +1320,21 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		}
 	}
 
-	// Mark vregs whose live interval strictly spans any call or inline asm.
+	// Mark vregs whose actual live segments strictly span any call or caller-GPR clobber.
 	if len(callPos) > 0
 	{
 		for v = sortedOrder
 		{
-			if !crossesCall[v] and callPosInRange(callPos, firstPos[v], lastPos[v])
+			if !crossesCall[v]
 			{
-				crossesCall[v] = true
+				for si = 0; si < len(segStart[v]); si += 1
+				{
+					if callPosInRange(callPos, segStart[v][si], segEnd[v][si])
+					{
+						crossesCall[v] = true
+						break
+					}
+				}
 			}
 		}
 	}
@@ -1206,17 +1373,17 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 			break
 		}
 		pickedHot[bestV] = true
-		s = firstPos[bestV]
-		e = lastPos[bestV]
+		vS = segStart[bestV]
+		vE = segEnd[bestV]
 		assigned = false
 		if !crossesCall[bestV]
 		{
 			for r = callerGPRPool
 			{
-				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
 				{
 					res.vregReg[bestV] = r
-					hs, he = insertHotInterval(hotStart[r], hotEnd[r], s, e)
+					hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
 					hotStart[r] = hs
 					hotEnd[r] = he
 					assigned = true
@@ -1228,10 +1395,10 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		{
 			for r = availRegs
 			{
-				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
 				{
 					res.vregReg[bestV] = r
-					hs, he = insertHotInterval(hotStart[r], hotEnd[r], s, e)
+					hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
 					hotStart[r] = hs
 					hotEnd[r] = he
 					usedMask = usedMask | (uint64(1) << uint64(r))
@@ -1241,24 +1408,24 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		}
 	}
 
-	// Phase B: sorted interval-list linear scan for all remaining vregs (reuses holes).
+	// Phase B: sorted multi-segment linear scan for all remaining vregs (reuses holes).
 	for v = sortedOrder
 	{
 		if res.vregReg[v] >= 0
 		{
 			continue
 		}
-		s = firstPos[v]
-		e = lastPos[v]
+		vS = segStart[v]
+		vE = segEnd[v]
 		assigned = false
 		if !crossesCall[v]
 		{
 			for r = callerGPRPool
 			{
-				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
 				{
 					res.vregReg[v] = r
-					hs, he = insertHotInterval(hotStart[r], hotEnd[r], s, e)
+					hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
 					hotStart[r] = hs
 					hotEnd[r] = he
 					assigned = true
@@ -1270,10 +1437,10 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		{
 			for r = availRegs
 			{
-				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
 				{
 					res.vregReg[v] = r
-					hs, he = insertHotInterval(hotStart[r], hotEnd[r], s, e)
+					hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
 					hotStart[r] = hs
 					hotEnd[r] = he
 					usedMask = usedMask | (uint64(1) << uint64(r))
