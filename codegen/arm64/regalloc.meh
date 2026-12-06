@@ -8,7 +8,7 @@
 
 class regAllocResult
 {
-	vregReg:[]int64       // physical register (0..8 caller-saved, 19..28 callee-saved) or -1 if spilled
+	vregReg:[]int64       // physical register (0..8, 12..15 caller-saved, 19..28 callee-saved) or -1 if spilled
 	usedRegs:[]int64      // distinct callee-saved registers actually assigned
 	vregFloatReg:[]int64  // physical SIMD/FP register (18..31 caller-saved, 8..15 callee-saved) or -1
 	usedFloatRegs:[]int64 // distinct callee-saved FP registers (8..15) actually assigned
@@ -47,6 +47,20 @@ fn isSetjmpCallee(name:string) bool
 		ret true
 	}
 	ret strings.Contains(name, "setjmp")
+}
+
+fn instClobbersCallerGPR(inst:ir.Inst) bool
+{
+	op = inst.op
+	if op == ir.OpCall or op == ir.OpCallIndirect or op == ir.OpInlineAsm or op == ir.OpAtomicCAS or op == ir.OpHwCrypto
+	{
+		ret true
+	}
+	if op == ir.OpCopyMem and inst.size != 1 and inst.size != 2 and inst.size != 4 and inst.size != 8
+	{
+		ret true
+	}
+	ret false
 }
 
 fn regallocCollectUses(inst:ir.Inst, out:[]int64)
@@ -657,8 +671,8 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 				curLive[dw] = curLive[dw] & (~dbit)
 			}
 
-			// Mark vregs that cannot safely occupy caller-saved x0..x8.
-			if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect or inst.op == ir.OpInlineAsm
+			// Mark vregs that cannot safely occupy caller-saved x0..x8, x12..x15.
+			if instClobbersCallerGPR(inst)
 			{
 				for w = 0; w < words; w += 1
 				{
@@ -683,7 +697,7 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 						crossesCall[u] = true
 					}
 				}
-				if inst.op == ir.OpInlineAsm or inst.dst2 >= 0
+				if inst.op == ir.OpInlineAsm or inst.op == ir.OpAtomicCAS or inst.op == ir.OpHwCrypto or inst.dst2 >= 0
 				{
 					for d = tmpDefs
 					{
@@ -756,7 +770,7 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 				nodeK = k
 				if !crossesCall[i]
 				{
-					nodeK = k + 9
+					nodeK = k + 13
 				}
 				if degree[i] < nodeK
 				{
@@ -804,8 +818,9 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	}
 
 	// 6. Select phase: pop nodes and assign lowest available GPR.
-	// Non-call-crossing vregs prefer caller-saved x0..x8 (no prologue/epilogue cost)
+	// Non-call-crossing vregs prefer caller-saved x0..x8, x12..x15 (no prologue/epilogue cost)
 	// before falling back to callee-saved x19..x28.
+	callerGPRPool = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15]
 	usedMask:uint64 = 0
 	for si = len(stack) - 1; si >= 0; si -= 1
 	{
@@ -849,7 +864,7 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 		}
 		if !assigned and !crossesCall[v]
 		{
-			for r = 0; r <= 8; r += 1
+			for r = callerGPRPool
 			{
 				bit = uint64(1) << uint64(r)
 				if (taken & bit) == uint64(0)
@@ -1087,7 +1102,7 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 				extendInterval(firstPos, lastPos, d, i)
 			}
 		}
-		if op == ir.OpCall or op == ir.OpCallIndirect or op == ir.OpInlineAsm
+		if instClobbersCallerGPR(inst)
 		{
 			append(callPos, i)
 			for u = tmpUses
@@ -1097,7 +1112,7 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 					crossesCall[u] = true
 				}
 			}
-			if op == ir.OpInlineAsm or inst.dst2 >= 0
+			if op == ir.OpInlineAsm or op == ir.OpAtomicCAS or op == ir.OpHwCrypto or inst.dst2 >= 0
 			{
 				for d = tmpDefs
 				{
@@ -1164,6 +1179,7 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		append(hotEnd, new([]int64))
 	}
 
+	callerGPRPool = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15]
 	usedMask:uint64 = 0
 
 	// Phase A: prioritise the top 32 hottest vregs (loop variables / promoted locals).
@@ -1194,7 +1210,7 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		assigned = false
 		if !crossesCall[bestV]
 		{
-			for r = 0; r <= 8; r += 1
+			for r = callerGPRPool
 			{
 				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
 				{
@@ -1236,7 +1252,7 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		assigned = false
 		if !crossesCall[v]
 		{
-			for r = 0; r <= 8; r += 1
+			for r = callerGPRPool
 			{
 				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
 				{
