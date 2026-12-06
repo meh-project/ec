@@ -16,16 +16,21 @@ class regAllocResult
 	instToBB:[]int64
 	bbEnd:[]int64
 	excluded:[]bool
+	spillSlot:[]int64     // reusable spill-slot index (0..numSpillSlots-1) or -1 for dedicated slot
+	numSpillSlots:int64
 
 	fn init(vregCount:int64)
 	{
 		self.vregReg = new([]int64)
+		self.spillSlot = new([]int64)
 		for i = 0; i < vregCount; i += 1
 		{
 			append(self.vregReg, -1)
+			append(self.spillSlot, -1)
 		}
 		self.usedRegs = new([]int64)
 		self.spilledCount = vregCount
+		self.numSpillSlots = 0
 		self.hasLiveness = false
 	}
 }
@@ -244,13 +249,6 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	}
 	markFloatVregs(f, excluded)
 
-	// Use fast O(N) two-phase linear scan on giant functions where an O(N^2)
-	// interference matrix would be slow.
-	if n > 512
-	{
-		ret allocateARM64RegsLinear(f, res, availRegs, excluded)
-	}
-
 	// 1. Partition instructions into basic blocks.
 	numInsts = len(f.insts)
 	isLeader = new([]bool)
@@ -310,10 +308,29 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	numBB = len(bbStart)
 
 	// Build successor lists per basic block.
+	// Deduplicate address-taken label BBs and handle OpIndirectBr via a shared
+	// union bitset in dataflow so computed-goto VMs stay O(numBB + numAddrLabels).
+	addrLabelBBSeen = new(map[int64]bool)
+	addrLabelBBs = new([]int64)
+	for al = addrLabels
+	{
+		ti, ok = labelToInst[al]
+		if ok
+		{
+			abb = instToBB[ti]
+			if !addrLabelBBSeen[abb]
+			{
+				addrLabelBBSeen[abb] = true
+				append(addrLabelBBs, abb)
+			}
+		}
+	}
+	isIndirectBrBB = new([]bool)
 	succs = new([][]int64)
 	for b = 0; b < numBB; b += 1
 	{
 		s = new([]int64)
+		isInd = false
 		last = f.insts[bbEnd[b] - 1]
 		if last.op == ir.OpBr
 		{
@@ -338,14 +355,7 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 		}
 		else if last.op == ir.OpIndirectBr
 		{
-			for al = addrLabels
-			{
-				ti, ok = labelToInst[al]
-				if ok
-				{
-					append(s, instToBB[ti])
-				}
-			}
+			isInd = true
 		}
 		else if last.op == ir.OpInlineAsm and len(last.asmLabels) > 0
 		{
@@ -369,6 +379,7 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 				append(s, b + 1)
 			}
 		}
+		append(isIndirectBrBB, isInd)
 		append(succs, s)
 	}
 
@@ -466,15 +477,41 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 	}
 
 	// 3. Iterative backward dataflow liveness across basic blocks.
+	hasIndirect = len(addrLabelBBs) > 0
+	indirectIn = new([]uint64)
+	if hasIndirect
+	{
+		for w = 0; w < words; w += 1
+		{
+			append(indirectIn, uint64(0))
+		}
+	}
 	changed = true
 	for changed
 	{
 		changed = false
-		for b = numBB - 1; b >= 0; b -= 1
+		if hasIndirect
 		{
 			for w = 0; w < words; w += 1
 			{
+				u:uint64 = 0
+				for abb = addrLabelBBs
+				{
+					u = u | liveIn[abb][w]
+				}
+				indirectIn[w] = u
+			}
+		}
+		for b = numBB - 1; b >= 0; b -= 1
+		{
+			bInd = isIndirectBrBB[b]
+			for w = 0; w < words; w += 1
+			{
 				newOut:uint64 = 0
+				if bInd and hasIndirect
+				{
+					newOut = indirectIn[w]
+				}
 				for sb = succs[b]
 				{
 					newOut = newOut | liveIn[sb][w]
@@ -488,6 +525,14 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 				}
 			}
 		}
+	}
+
+	// Use fast O(N log K) interval-list linear scan with exact CFG liveness and
+	// spill-slot colouring on giant functions where an O(N^2) interference matrix
+	// would be too expensive.
+	if n > 512
+	{
+		ret allocateARM64RegsLinear(f, res, availRegs, excluded, bbStart, bbEnd, instToBB, liveIn, liveOut, weight)
 	}
 
 	// 4. Build symmetric interference graph (adjacency bitsets).
@@ -865,116 +910,150 @@ fn insertHotInterval(starts:[]int64, ends:[]int64, s:int64, e:int64) []int64, []
 
 fn intervalOverlapsList(starts:[]int64, ends:[]int64, s:int64, e:int64) bool
 {
-	for i = 0; i < len(starts); i += 1
+	lo:int64 = 0
+	hi = len(starts)
+	for lo < hi
 	{
-		if !(e < starts[i] or s > ends[i])
+		mid = lo + (hi - lo) / 2
+		if ends[mid] < s
 		{
-			ret true
+			lo = mid + 1
 		}
+		else
+		{
+			hi = mid
+		}
+	}
+	if lo < len(starts) and starts[lo] <= e
+	{
+		ret true
 	}
 	ret false
 }
 
-// allocateARM64RegsLinear is a fast O(N) two-phase linear-scan allocator for
-// giant functions (vregCount > 512) where an O(N^2) interference graph is too
-// expensive. Phase A prioritises the hottest vregs (promoted locals and loop
-// variables); Phase B packs remaining short-lived vregs in first-appearance order.
-fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64, excluded:[]bool) regAllocResult
+fn ctz64(x:uint64) int64
+{
+	n:int64 = 0
+	if (x & uint64(0xffffffff)) == uint64(0)
+	{
+		n += 32
+		x = x >> 32
+	}
+	if (x & uint64(0xffff)) == uint64(0)
+	{
+		n += 16
+		x = x >> 16
+	}
+	if (x & uint64(0xff)) == uint64(0)
+	{
+		n += 8
+		x = x >> 8
+	}
+	if (x & uint64(0xf)) == uint64(0)
+	{
+		n += 4
+		x = x >> 4
+	}
+	if (x & uint64(0x3)) == uint64(0)
+	{
+		n += 2
+		x = x >> 2
+	}
+	if (x & uint64(0x1)) == uint64(0)
+	{
+		n += 1
+	}
+	ret n
+}
+
+fn extendInterval(firstPos:[]int64, lastPos:[]int64, v:int64, pos:int64)
+{
+	if firstPos[v] < 0 or pos < firstPos[v]
+	{
+		firstPos[v] = pos
+	}
+	if pos > lastPos[v]
+	{
+		lastPos[v] = pos
+	}
+}
+
+// allocateARM64RegsLinear performs exact-CFG-liveness linear-scan register
+// allocation + spill-slot colouring for giant functions (vregCount > 512).
+fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64, excluded:[]bool, bbStart:[]int64, bbEnd:[]int64, instToBB:[]int64, liveIn:[][]uint64, liveOut:[][]uint64, weight:[]int64) regAllocResult
 {
 	n = f.vregCount
 	numInsts = len(f.insts)
+	numBB = len(bbStart)
+	words = (n + 63) / 64
+
 	firstPos = new([]int64)
 	lastPos = new([]int64)
-	firstDef = new([]int64)
-	firstUse = new([]int64)
-	defCount = new([]int64)
-	weight = new([]int64)
 	crossesCall = new([]bool)
 	for i = 0; i < n; i += 1
 	{
 		append(firstPos, -1)
 		append(lastPos, -1)
-		append(firstDef, numInsts)
-		append(firstUse, numInsts)
-		append(defCount, 0)
-		append(weight, 0)
 		append(crossesCall, false)
 	}
 
-	order = new([]int64)
-	labelPos = new(map[int64]int64)
-	addrLabelPos = new([]int64)
+	// 1. Compute exact [firstPos[v], lastPos[v]] from CFG liveIn/liveOut and instruction defs/uses.
+	for b = 0; b < numBB; b += 1
+	{
+		bs = bbStart[b]
+		be = bbEnd[b] - 1
+		for w = 0; w < words; w += 1
+		{
+			liBits = liveIn[b][w]
+			for liBits != uint64(0)
+			{
+				tz = ctz64(liBits)
+				v = w * 64 + tz
+				if v < n and !excluded[v]
+				{
+					extendInterval(firstPos, lastPos, v, bs)
+				}
+				liBits = liBits & (liBits - uint64(1))
+			}
+			loBits = liveOut[b][w]
+			for loBits != uint64(0)
+			{
+				tz = ctz64(loBits)
+				v = w * 64 + tz
+				if v < n and !excluded[v]
+				{
+					extendInterval(firstPos, lastPos, v, be)
+				}
+				loBits = loBits & (loBits - uint64(1))
+			}
+		}
+	}
+
 	callPos = new([]int64)
-	maxIndirectBr:int64 = -1
 	tmpUses = new([]int64)
 	tmpDefs = new([]int64)
-
 	for i = 0; i < numInsts; i += 1
 	{
 		inst = f.insts[i]
 		op = inst.op
-		if op == ir.OpLabel
-		{
-			labelPos[inst.labelId] = i
-			if len(inst.globalName) > 0
-			{
-				append(addrLabelPos, i)
-			}
-		}
-		else if op == ir.OpIndirectBr
-		{
-			maxIndirectBr = i
-		}
-
 		tmpUses = tmpUses[:0]
 		tmpDefs = tmpDefs[:0]
 		regallocCollectUses(inst, tmpUses)
 		regallocCollectDefs(inst, tmpDefs)
-
 		for u = tmpUses
 		{
 			if u >= 0 and u < n and !excluded[u]
 			{
-				weight[u] += 1
-				if firstPos[u] < 0
-				{
-					firstPos[u] = i
-					lastPos[u] = i
-					append(order, u)
-				}
-				else if i > lastPos[u]
-				{
-					lastPos[u] = i
-				}
-				if i < firstUse[u]
-				{
-					firstUse[u] = i
-				}
+				extendInterval(firstPos, lastPos, u, i)
 			}
 		}
 		for d = tmpDefs
 		{
 			if d >= 0 and d < n and !excluded[d]
 			{
-				weight[d] += 1
-				defCount[d] += 1
-				if firstPos[d] < 0
-				{
-					firstPos[d] = i
-					lastPos[d] = i
-					append(order, d)
-				}
-				else if i > lastPos[d]
-				{
-					lastPos[d] = i
-				}
-				if i < firstDef[d]
-				{
-					firstDef[d] = i
-				}
+				extendInterval(firstPos, lastPos, d, i)
 			}
 		}
-
 		if op == ir.OpCall or op == ir.OpCallIndirect or op == ir.OpInlineAsm
 		{
 			append(callPos, i)
@@ -1009,125 +1088,33 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		}
 	}
 
-	// Collect back-edges from branches and inline asm goto targets.
-	backStarts = new([]int64)
-	backEnds = new([]int64)
+	// Bucket-sort all active vregs by firstPos[v] in O(N + numInsts).
+	buckets = new([][]int64)
 	for i = 0; i < numInsts; i += 1
 	{
-		inst = f.insts[i]
-		op = inst.op
-		if op == ir.OpBr
+		append(buckets, new([]int64))
+	}
+	for v = 0; v < n; v += 1
+	{
+		fp = firstPos[v]
+		if fp >= 0 and fp < numInsts and !excluded[v]
 		{
-			lp, ok = labelPos[inst.labelId]
-			if ok and lp <= i
-			{
-				append(backStarts, lp)
-				append(backEnds, i)
-			}
-		}
-		else if op == ir.OpCondBr
-		{
-			lp1, ok1 = labelPos[inst.labelId]
-			if ok1 and lp1 <= i
-			{
-				append(backStarts, lp1)
-				append(backEnds, i)
-			}
-			lp2, ok2 = labelPos[inst.falseLabel]
-			if ok2 and lp2 <= i
-			{
-				append(backStarts, lp2)
-				append(backEnds, i)
-			}
-		}
-		else if op == ir.OpInlineAsm and len(inst.asmLabels) > 0
-		{
-			for albl = inst.asmLabels
-			{
-				lp, ok = labelPos[albl]
-				if ok and lp <= i
-				{
-					append(backStarts, lp)
-					append(backEnds, i)
-				}
-			}
+			append(buckets[fp], v)
 		}
 	}
-
-	// Compute conservative indirect-branch span if computed gotos exist.
-	minAddrLbl:int64 = maxIndirectBr + 1
-	maxAddrLbl:int64 = -1
-	if maxIndirectBr >= 0 and len(addrLabelPos) > 0
+	sortedOrder = new([]int64)
+	for i = 0; i < numInsts; i += 1
 	{
-		for lp = addrLabelPos
+		for v = buckets[i]
 		{
-			if lp <= maxIndirectBr
-			{
-				if lp < minAddrLbl
-				{
-					minAddrLbl = lp
-				}
-				if lp > maxAddrLbl
-				{
-					maxAddrLbl = lp
-				}
-			}
-		}
-	}
-
-	// Extend live intervals across loops and indirect branches (2 passes for nesting).
-	for pass = 0; pass < 2; pass += 1
-	{
-		for bi = 0; bi < len(backStarts); bi += 1
-		{
-			ls = backStarts[bi]
-			le = backEnds[bi]
-			for v = order
-			{
-				if firstPos[v] < ls and lastPos[v] >= ls and lastPos[v] < le
-				{
-					lastPos[v] = le
-				}
-				if (defCount[v] > 1 or firstUse[v] < firstDef[v]) and firstPos[v] <= le and lastPos[v] >= ls
-				{
-					if ls < firstPos[v]
-					{
-						firstPos[v] = ls
-					}
-					if le > lastPos[v]
-					{
-						lastPos[v] = le
-					}
-				}
-			}
-		}
-		if maxAddrLbl >= 0
-		{
-			for v = order
-			{
-				if firstPos[v] < maxAddrLbl and lastPos[v] >= minAddrLbl and lastPos[v] < maxIndirectBr
-				{
-					lastPos[v] = maxIndirectBr
-				}
-				if (defCount[v] > 1 or firstUse[v] < firstDef[v]) and firstPos[v] <= maxIndirectBr and lastPos[v] >= minAddrLbl
-				{
-					if minAddrLbl < firstPos[v]
-					{
-						firstPos[v] = minAddrLbl
-					}
-					if maxIndirectBr > lastPos[v]
-					{
-						lastPos[v] = maxIndirectBr
-					}
-				}
-			}
+			append(sortedOrder, v)
 		}
 	}
 
 	// Mark vregs whose live interval strictly spans any call or inline asm.
 	if len(callPos) > 0
 	{
-		for v = order
+		for v = sortedOrder
 		{
 			if !crossesCall[v] and callPosInRange(callPos, firstPos[v], lastPos[v])
 			{
@@ -1138,17 +1125,15 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 
 	hotStart = new([][]int64)
 	hotEnd = new([][]int64)
-	lastEnd = new([]int64)
 	for r = 0; r < 29; r += 1
 	{
 		append(hotStart, new([]int64))
 		append(hotEnd, new([]int64))
-		append(lastEnd, -1)
 	}
 
 	usedMask:uint64 = 0
 
-	// Phase A: prioritise the top 32 hottest vregs.
+	// Phase A: prioritise the top 32 hottest vregs (loop variables / promoted locals).
 	pickedHot = new([]bool)
 	for i = 0; i < n; i += 1
 	{
@@ -1158,7 +1143,7 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 	{
 		bestV:int64 = -1
 		bestW:int64 = 1
-		for v = order
+		for v = sortedOrder
 		{
 			if !pickedHot[v] and weight[v] > bestW
 			{
@@ -1206,10 +1191,10 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		}
 	}
 
-	// Phase B: fast linear scan for all remaining vregs.
-	for v = order
+	// Phase B: sorted interval-list linear scan for all remaining vregs (reuses holes).
+	for v = sortedOrder
 	{
-		if res.vregReg[v] >= 0 or weight[v] == 0
+		if res.vregReg[v] >= 0
 		{
 			continue
 		}
@@ -1220,10 +1205,12 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		{
 			for r = 0; r <= 8; r += 1
 			{
-				if lastEnd[r] < s and !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
 				{
 					res.vregReg[v] = r
-					lastEnd[r] = e
+					hs, he = insertHotInterval(hotStart[r], hotEnd[r], s, e)
+					hotStart[r] = hs
+					hotEnd[r] = he
 					assigned = true
 					break
 				}
@@ -1233,16 +1220,47 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		{
 			for r = availRegs
 			{
-				if lastEnd[r] < s and !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
+				if !intervalOverlapsList(hotStart[r], hotEnd[r], s, e)
 				{
 					res.vregReg[v] = r
-					lastEnd[r] = e
+					hs, he = insertHotInterval(hotStart[r], hotEnd[r], s, e)
+					hotStart[r] = hs
+					hotEnd[r] = he
 					usedMask = usedMask | (uint64(1) << uint64(r))
 					break
 				}
 			}
 		}
 	}
+
+	// Phase C: spill-slot colouring for remaining spilled integer vregs in sorted firstPos order.
+	slotEnd = new([]int64)
+	for v = sortedOrder
+	{
+		if res.vregReg[v] >= 0
+		{
+			continue
+		}
+		s = firstPos[v]
+		e = lastPos[v]
+		slot:int64 = -1
+		for k = 0; k < len(slotEnd); k += 1
+		{
+			if slotEnd[k] < s
+			{
+				slot = k
+				slotEnd[k] = e
+				break
+			}
+		}
+		if slot < 0
+		{
+			slot = len(slotEnd)
+			append(slotEnd, e)
+		}
+		res.spillSlot[v] = slot
+	}
+	res.numSpillSlots = len(slotEnd)
 
 	for r = availRegs
 	{
@@ -1260,5 +1278,10 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		}
 	}
 	res.spilledCount = spilled
+	res.hasLiveness = true
+	res.bbLiveOut = liveOut
+	res.instToBB = instToBB
+	res.bbEnd = bbEnd
+	res.excluded = excluded
 	ret res
 }
