@@ -1941,6 +1941,8 @@ fn cseIntraBlock(f:Function) bool
 	bbConst = new(map[int64]uint64)
 	bbAddrBase = new(map[int64]int64)
 	bbAddrOff = new(map[int64]int64)
+	bbZext32 = new(map[int64]bool)
+	bbSext32 = new(map[int64]bool)
 	availLoad = new(map[string]int64)
 	availLoadBase = new(map[string]int64)
 	availLoadOff = new(map[string]int64)
@@ -1960,6 +1962,8 @@ fn cseIntraBlock(f:Function) bool
 			bbConst = new(map[int64]uint64)
 			bbAddrBase = new(map[int64]int64)
 			bbAddrOff = new(map[int64]int64)
+			bbZext32 = new(map[int64]bool)
+			bbSext32 = new(map[int64]bool)
 			availLoad = new(map[string]int64)
 			availLoadBase = new(map[string]int64)
 			availLoadOff = new(map[string]int64)
@@ -2017,6 +2021,52 @@ fn cseIntraBlock(f:Function) bool
 				availLoadBase = new(map[string]int64)
 				availLoadOff = new(map[string]int64)
 				availLoadSz = new(map[string]int64)
+			}
+			// Store-to-load forwarding: record stored value when upper-bit width matches.
+			if stBase >= 0 and stBase < f.vregCount and defCount[stBase] == 1 and inst.src2 >= 0 and inst.src2 < f.vregCount and defCount[inst.src2] == 1
+			{
+				valV = inst.src2
+				prefix = stBase.str() + ":" + stOff.str() + ":" + inst.size.str()
+				if inst.isFloat
+				{
+					k = prefix + ":0:1"
+					availLoad[k] = valV
+					availLoadBase[k] = stBase
+					availLoadOff[k] = stOff
+					availLoadSz[k] = inst.size
+				}
+				else if inst.size == 8
+				{
+					k0 = prefix + ":0:0"
+					k1 = prefix + ":1:0"
+					availLoad[k0] = valV
+					availLoadBase[k0] = stBase
+					availLoadOff[k0] = stOff
+					availLoadSz[k0] = 8
+					availLoad[k1] = valV
+					availLoadBase[k1] = stBase
+					availLoadOff[k1] = stOff
+					availLoadSz[k1] = 8
+				}
+				else if inst.size == 4
+				{
+					if bbZext32[valV]
+					{
+						k = prefix + ":1:0"
+						availLoad[k] = valV
+						availLoadBase[k] = stBase
+						availLoadOff[k] = stOff
+						availLoadSz[k] = 4
+					}
+					if bbSext32[valV]
+					{
+						k = prefix + ":0:0"
+						availLoad[k] = valV
+						availLoadBase[k] = stBase
+						availLoadOff[k] = stOff
+						availLoadSz[k] = 4
+					}
+				}
 			}
 		}
 		else if optIsMemBarrier(op)
@@ -2111,6 +2161,18 @@ fn cseIntraBlock(f:Function) bool
 					bbAddrBase[inst.dst] = inst.src2
 					bbAddrOff[inst.dst] = int64(c1)
 				}
+			}
+		}
+
+		if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			if (op == OpLoadMem and !inst.isFloat and inst.isUnsigned and inst.size <= 4) or (op == OpZeroExt and inst.fromSize <= 4) or (op == OpConst and inst.imm <= uint64(0xffffffff)) or (inst.size == 4 and (op == OpAdd or op == OpSub or op == OpMul or op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpNeg or op == OpBitNot)) or (op >= OpCmpEq and op <= OpCmpUGe) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpLogNot
+			{
+				bbZext32[inst.dst] = true
+			}
+			if (op == OpLoadMem and !inst.isFloat and !inst.isUnsigned and inst.size <= 4) or (op == OpSignExt and inst.fromSize <= 4)
+			{
+				bbSext32[inst.dst] = true
 			}
 		}
 
