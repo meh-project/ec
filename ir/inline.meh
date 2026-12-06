@@ -58,7 +58,7 @@ fn funcHasImmAsmParam(f:Function) bool
 	ret false
 }
 
-fn canInlineFunc(caller:Function, callee:Function) bool
+fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool) bool
 {
 	if callee == nil
 	{
@@ -69,7 +69,8 @@ fn canInlineFunc(caller:Function, callee:Function) bool
 		ret false
 	}
 	isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= 40 or (len(callee.insts) <= 80 and len(caller.insts) < 2000))
-	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee) and !isSmallStaticInline
+	isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and len(callee.insts) <= 30 and len(caller.insts) < 3000
+	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee) and !isSmallStaticInline and !isTinyStatic
 	{
 		ret false
 	}
@@ -104,6 +105,10 @@ fn canInlineFunc(caller:Function, callee:Function) bool
 			ret false
 		}
 		if inst.op == OpAddrLabel or inst.op == OpIndirectBr or inst.op == OpVaStart
+		{
+			ret false
+		}
+		if isTinyStatic and !callee.isAlwaysInline and !callee.isInline and inst.op == OpAlloca
 		{
 			ret false
 		}
@@ -210,7 +215,7 @@ fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, u
 	ret dst
 }
 
-fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64) bool
+fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allowSmallStatic:bool) bool
 {
 	anyChanged = false
 	for caller = mod.functions
@@ -222,7 +227,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64) bool
 			if inst.op == OpCall and len(inst.callee) > 0 and inst.callee != caller.name
 			{
 				callee, ok = fnByName[inst.callee]
-				if ok and canInlineFunc(caller, callee) and len(inst.args) >= callee.paramCount
+				if ok and (!allowSmallStatic or len(newInsts) <= 3500) and canInlineFunc(caller, callee, allowSmallStatic) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
@@ -615,7 +620,7 @@ fn inlineAndPrune(mod:Module)
 	append(inlSeq, 0)
 	for round = 0; round < 4; round += 1
 	{
-		if !inlineOneRound(mod, fnByName, inlSeq)
+		if !inlineOneRound(mod, fnByName, inlSeq, false)
 		{
 			break
 		}
@@ -635,6 +640,28 @@ fn inlineAndPrune(mod:Module)
 		if hasAsm
 		{
 			propagateAsmImmediates(f)
+		}
+	}
+}
+
+fn inlineSmallStaticsAtO2(mod:Module)
+{
+	if mod == nil or len(mod.functions) == 0
+	{
+		ret
+	}
+	fnByName = new(map[string]Function)
+	for f = mod.functions
+	{
+		fnByName[f.name] = f
+	}
+	inlSeq = new([]int64)
+	append(inlSeq, 100000)
+	for round = 0; round < 2; round += 1
+	{
+		if !inlineOneRound(mod, fnByName, inlSeq, true)
+		{
+			break
 		}
 	}
 }
