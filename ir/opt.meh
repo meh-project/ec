@@ -240,6 +240,7 @@ fn foldAndSimplify(f:Function) bool
 	constVal = new(map[int64]uint64)
 	alias = new(map[int64]int64)
 	zextWidth = new(map[int64]int64)
+	sextWidth = new(map[int64]int64)
 	isBool01 = new(map[int64]bool)
 	out = new([]Inst)
 
@@ -364,12 +365,30 @@ fn foldAndSimplify(f:Function) bool
 			}
 		}
 
-		// Eliminate redundant OpSignExt on 0/1 boolean results.
-		if op == OpSignExt and inst.dst >= 0 and inst.src1 >= 0 and isBool01[inst.src1] and inst.fromSize >= 1
+		// Eliminate redundant OpSignExt on 0/1 boolean results, narrow zero-extended values,
+		// or already sign-extended values of <= fromSize bytes.
+		if op == OpSignExt and inst.dst >= 0 and inst.src1 >= 0
 		{
-			alias[inst.dst] = inst.src1
-			changed = true
-			continue
+			if isBool01[inst.src1] and inst.fromSize >= 1
+			{
+				alias[inst.dst] = inst.src1
+				changed = true
+				continue
+			}
+			zw = zextWidth[inst.src1]
+			if zw > 0 and zw < inst.fromSize
+			{
+				alias[inst.dst] = inst.src1
+				changed = true
+				continue
+			}
+			sw = sextWidth[inst.src1]
+			if sw > 0 and sw <= inst.fromSize
+			{
+				alias[inst.dst] = inst.src1
+				changed = true
+				continue
+			}
 		}
 
 		// Fold binary integer and comparison operations on constants.
@@ -503,14 +522,55 @@ fn foldAndSimplify(f:Function) bool
 		{
 			isConst[inst.dst] = false
 			zextWidth[inst.dst] = 0
+			sextWidth[inst.dst] = 0
 			isBool01[inst.dst] = false
-			if (op == OpLoadMem or op == OpLoadLocal) and !inst.isFloat and inst.isUnsigned and inst.size >= 1 and inst.size <= 4
+			if (op == OpLoadMem or op == OpLoadLocal) and !inst.isFloat and inst.size >= 1 and inst.size <= 4
 			{
-				zextWidth[inst.dst] = inst.size
+				if inst.isUnsigned
+				{
+					zextWidth[inst.dst] = inst.size
+				}
+				else
+				{
+					sextWidth[inst.dst] = inst.size
+				}
 			}
 			else if op == OpZeroExt and inst.fromSize >= 1 and inst.fromSize <= 4
 			{
 				zextWidth[inst.dst] = inst.fromSize
+			}
+			else if op == OpSignExt and inst.fromSize >= 1 and inst.fromSize <= 4
+			{
+				sextWidth[inst.dst] = inst.fromSize
+			}
+			else if op == OpAnd and (inst.size == 4 or inst.size == 8)
+			{
+				hasMask = false
+				mval:uint64 = 0
+				if inst.src2 >= 0 and isConst[inst.src2]
+				{
+					hasMask = true
+					mval = maskToSize(constVal[inst.src2], inst.size)
+				}
+				else if inst.src1 >= 0 and isConst[inst.src1]
+				{
+					hasMask = true
+					mval = maskToSize(constVal[inst.src1], inst.size)
+				}
+				if hasMask
+				{
+					if mval <= uint64(0xff) { zextWidth[inst.dst] = 1 }
+					else if mval <= uint64(0xffff) { zextWidth[inst.dst] = 2 }
+					else if mval <= uint64(0x7fffffff) { zextWidth[inst.dst] = 3 }
+					else if mval <= uint64(0xffffffff) { zextWidth[inst.dst] = 4 }
+				}
+			}
+			else if op == OpLShr and inst.size == 4 and inst.src2 >= 0 and isConst[inst.src2]
+			{
+				sh = constVal[inst.src2] & uint64(31)
+				if sh >= uint64(24) { zextWidth[inst.dst] = 1 }
+				else if sh >= uint64(16) { zextWidth[inst.dst] = 2 }
+				else if sh >= uint64(1) { zextWidth[inst.dst] = 3 }
 			}
 			else if (op >= OpCmpEq and op <= OpCmpUGe) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpLogNot
 			{
@@ -1612,32 +1672,21 @@ fn promoteLocalsToVregs(f:Function)
 		}
 	}
 
-	// Pick up to 16 hottest eligible locals with >= 2 accesses.
+	// Promote all eligible non-address-taken scalar locals with >= 2 accesses.
 	localToVreg = new([]int64)
 	for li = 0; li < nLoc; li += 1
 	{
 		append(localToVreg, -1)
 	}
 	promotedCount:int64 = 0
-	for k = 0; k < 16; k += 1
+	for li = 0; li < nLoc; li += 1
 	{
-		bestIdx:int64 = -1
-		bestAcc:int64 = 1
-		for li = 0; li < nLoc; li += 1
+		if eligible[li] and accesses[li] >= 2
 		{
-			if eligible[li] and localToVreg[li] < 0 and accesses[li] > bestAcc
-			{
-				bestAcc = accesses[li]
-				bestIdx = li
-			}
+			localToVreg[li] = f.vregCount
+			f.vregCount += 1
+			promotedCount += 1
 		}
-		if bestIdx < 0
-		{
-			break
-		}
-		localToVreg[bestIdx] = f.vregCount
-		f.vregCount += 1
-		promotedCount += 1
 	}
 	if promotedCount == 0
 	{
