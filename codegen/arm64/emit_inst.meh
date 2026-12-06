@@ -588,6 +588,95 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		em.emitInst(br)
 		ret
 	}
+	if op == ir.OpSwitch
+	{
+		w:int64 = 64
+		if inst.size <= 4
+		{
+			w = 32
+		}
+		rv = em.loadVregReg(inst.src1, 9)
+		if inst.switchMin == 0
+		{
+			if w == 32
+			{
+				// Zero-extend wVal into x9 via 32-bit MOV w9, wVal.
+				mv = new arm64.Instruction
+				mv.opcode = arm64.ORRReg
+				mv.rd = arm64.GPR(9, 32)
+				mv.rn = arm64.ZR(32)
+				mv.rm = arm64.GPR(rv, 32)
+				em.emitInst(mv)
+			}
+			else if rv != 9
+			{
+				mv = new arm64.Instruction
+				mv.opcode = arm64.ORRReg
+				mv.rd = arm64.GPR(9, 64)
+				mv.rn = arm64.ZR(64)
+				mv.rm = arm64.GPR(rv, 64)
+				em.emitInst(mv)
+			}
+		}
+		else if inst.switchMin > 0 and inst.switchMin < 4096
+		{
+			sb = new arm64.Instruction
+			sb.opcode = arm64.SUBImm
+			sb.rd = arm64.GPR(9, w)
+			sb.rn = arm64.GPR(rv, w)
+			sb.immediate = inst.switchMin
+			em.emitInst(sb)
+		}
+		else if inst.switchMin < 0 and (-inst.switchMin) < 4096
+		{
+			ad = new arm64.Instruction
+			ad.opcode = arm64.ADDImm
+			ad.rd = arm64.GPR(9, w)
+			ad.rn = arm64.GPR(rv, w)
+			ad.immediate = -inst.switchMin
+			em.emitInst(ad)
+		}
+		else
+		{
+			em.emitMovImm64(10, uint64(inst.switchMin))
+			sb = new arm64.Instruction
+			sb.opcode = arm64.SUBReg
+			sb.rd = arm64.GPR(9, w)
+			sb.rn = arm64.GPR(rv, w)
+			sb.rm = arm64.GPR(10, w)
+			em.emitInst(sb)
+		}
+		span = len(inst.switchLabels) - 1
+		cmp = new arm64.Instruction
+		cmp.opcode = arm64.SUBSImm
+		cmp.rd = arm64.ZR(w)
+		cmp.rn = arm64.GPR(9, w)
+		cmp.immediate = span
+		em.emitInst(cmp)
+
+		bhi = new arm64.Instruction
+		bhi.opcode = arm64.BCond
+		bhi.condition = condHI
+		em.emitInstRef(bhi, em.blkLabel(fnIdx, inst.labelId))
+
+		// Emit PC-relative jump table dispatch as raw words so peephole cannot split them:
+		//   adr   x10, #16
+		//   ldrsw x11, [x10, x9, lsl #2]
+		//   add   x10, x10, x11
+		//   br    x10
+		em.emitRawInst(uint32(0x1000008a))
+		em.emitRawInst(uint32(0xb8a9794b))
+		em.emitRawInst(uint32(0x8b0b014a))
+		em.emitRawInst(uint32(0xd61f0140))
+
+		jtLabels = new([]string)
+		for slbl = inst.switchLabels
+		{
+			append(jtLabels, em.blkLabel(fnIdx, slbl))
+		}
+		em.emitJumpTable(jtLabels)
+		ret
+	}
 	if op == ir.OpBr
 	{
 		b = new arm64.Instruction

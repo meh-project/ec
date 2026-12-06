@@ -163,6 +163,22 @@ class emitter
 		append(self.text.items, arm64obj.Label(name))
 	}
 
+	fn emitJumpTable(labels:[]string)
+	{
+		if self.fnBuffering
+		{
+			it = new mcItem(mcKindJumpTable, self.textBytes - self.fnCodeStart)
+			it.jtLabels = labels
+			append(self.fnItems, it)
+			self.textBytes += len(labels) * 4
+			ret
+		}
+		// Fallback (should not happen during function emission)
+		z = bytes(len(labels) * 4)
+		append(self.text.items, arm64obj.Data(z))
+		self.textBytes += len(labels) * 4
+	}
+
 	fn flushFnItems(f:ir.Function)
 	{
 		if !self.fnBuffering
@@ -170,6 +186,35 @@ class emitter
 			ret
 		}
 		opt = peepholeArm64(self.fnItems)
+		hasJT = false
+		for it = opt
+		{
+			if it.kind == mcKindJumpTable
+			{
+				hasJT = true
+				break
+			}
+		}
+		labelOffs = new(map[string]int64)
+		if hasJT
+		{
+			scanOff:int64 = 0
+			for it = opt
+			{
+				if it.kind == mcKindLabel
+				{
+					labelOffs[it.label] = scanOff
+				}
+				else if it.kind == mcKindJumpTable
+				{
+					scanOff += len(it.jtLabels) * 4
+				}
+				else
+				{
+					scanOff += 4
+				}
+			}
+		}
 		hasDebug = len(f.debugLines) > 0
 		origOffs = new([]int64)
 		newOffs = new([]int64)
@@ -189,6 +234,22 @@ class emitter
 				}
 				append(self.text.items, arm64obj.Data(it.raw))
 				curOff += 4
+			}
+			else if it.kind == mcKindJumpTable
+			{
+				tableOff = curOff
+				tb = new([]byte)
+				for lbl = it.jtLabels
+				{
+					targetOff = labelOffs[lbl]
+					delta = uint32(int32(targetOff - tableOff))
+					append(tb, byte(delta & 0xff))
+					append(tb, byte((delta >> 8) & 0xff))
+					append(tb, byte((delta >> 16) & 0xff))
+					append(tb, byte((delta >> 24) & 0xff))
+				}
+				append(self.text.items, arm64obj.Data(tb))
+				curOff += len(it.jtLabels) * 4
 			}
 			else
 			{

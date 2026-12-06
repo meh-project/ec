@@ -1071,45 +1071,144 @@ fn lowerStmtImpl(l:lowerer, s:ast.Stmt)
 			swSize = 4
 		}
 		swUns = s.expr.type != nil and s.expr.type.isUnsigned
-		for c = ctx.cases
-		{
-			nextLbl = l.fnCur.newLabel()
-			if c.hasRange
-			{
-				loV = l.emitConst(uint64(c.val), swSize)
-				hiV = l.emitConst(uint64(c.hiVal), swSize)
-				geOp = OpCmpSGe
-				leOp = OpCmpSLe
-				if swUns
-				{
-					geOp = OpCmpUGe
-					leOp = OpCmpULe
-				}
-				ge = emitBinOp(l, geOp, swVal, loV, swSize, swUns)
-				le = emitBinOp(l, leOp, swVal, hiV, swSize, swUns)
-				inRange = emitBinOp(l, OpAnd, ge, le, 4, true)
-				l.emitCondBr(inRange, c.labelId, nextLbl)
-				l.emitLabel(nextLbl)
-				continue
-			}
-			cv = l.emitConst(uint64(c.val), swSize)
-			eq = l.fnCur.newVreg()
-			ci = new Inst(OpCmpEq)
-			ci.dst = eq
-			ci.src1 = swVal
-			ci.src2 = cv
-			ci.size = swSize
-			l.fnCur.emit(ci)
-			l.emitCondBr(eq, c.labelId, nextLbl)
-			l.emitLabel(nextLbl)
-		}
+		defLbl = endLbl
 		if ctx.hasDefault
 		{
-			l.emitBr(ctx.defaultLabel)
+			defLbl = ctx.defaultLabel
 		}
-		else
+		// Check if this switch is dense enough for a jump table (OpSwitch).
+		canJT = len(ctx.cases) > 0
+		hasMin = false
+		minVal:int64 = 0
+		maxVal:int64 = 0
+		numVals:int64 = 0
+		for c = ctx.cases
 		{
-			l.emitBr(endLbl)
+			lo = c.val
+			hi = c.val
+			if c.hasRange
+			{
+				hi = c.hiVal
+			}
+			if swSize == 4
+			{
+				if swUns
+				{
+					lo = int64(uint64(uint32(lo)))
+					hi = int64(uint64(uint32(hi)))
+				}
+				else
+				{
+					lo = int64(int32(lo))
+					hi = int64(int32(hi))
+				}
+			}
+			else if swUns and (lo < 0 or hi < 0)
+			{
+				canJT = false
+				break
+			}
+			if hi < lo or uint64(hi) - uint64(lo) > 256
+			{
+				canJT = false
+				break
+			}
+			numVals += (hi - lo) + 1
+			if !hasMin
+			{
+				minVal = lo
+				maxVal = hi
+				hasMin = true
+			}
+			else
+			{
+				if lo < minVal { minVal = lo }
+				if hi > maxVal { maxVal = hi }
+			}
+		}
+		emittedJT = false
+		if canJT and hasMin and numVals >= 5 and maxVal >= minVal and uint64(maxVal) - uint64(minVal) <= 1023
+		{
+			tblSize = int64(uint64(maxVal) - uint64(minVal)) + 1
+			if numVals * 2 >= tblSize
+			{
+				tbl = new([]int64)
+				for ti = 0; ti < tblSize; ti += 1
+				{
+					append(tbl, defLbl)
+				}
+				for c = ctx.cases
+				{
+					lo = c.val
+					hi = c.val
+					if c.hasRange
+					{
+						hi = c.hiVal
+					}
+					if swSize == 4
+					{
+						if swUns
+						{
+							lo = int64(uint64(uint32(lo)))
+							hi = int64(uint64(uint32(hi)))
+						}
+						else
+						{
+							lo = int64(int32(lo))
+							hi = int64(int32(hi))
+						}
+					}
+					for v = lo; v <= hi; v += 1
+					{
+						tbl[v - minVal] = c.labelId
+					}
+				}
+				swi = new Inst(OpSwitch)
+				swi.src1 = swVal
+				swi.size = swSize
+				swi.isUnsigned = swUns
+				swi.labelId = defLbl
+				swi.switchMin = minVal
+				swi.switchLabels = tbl
+				l.fnCur.emit(swi)
+				emittedJT = true
+			}
+		}
+		if !emittedJT
+		{
+			for c = ctx.cases
+			{
+				nextLbl = l.fnCur.newLabel()
+				if c.hasRange
+				{
+					loV = l.emitConst(uint64(c.val), swSize)
+					hiV = l.emitConst(uint64(c.hiVal), swSize)
+					geOp = OpCmpSGe
+					leOp = OpCmpSLe
+					if swUns
+					{
+						geOp = OpCmpUGe
+						leOp = OpCmpULe
+					}
+					ge = emitBinOp(l, geOp, swVal, loV, swSize, swUns)
+					le = emitBinOp(l, leOp, swVal, hiV, swSize, swUns)
+					inRange = emitBinOp(l, OpAnd, ge, le, 4, true)
+					l.emitCondBr(inRange, c.labelId, nextLbl)
+					l.emitLabel(nextLbl)
+					continue
+				}
+				cv = l.emitConst(uint64(c.val), swSize)
+				eq = l.fnCur.newVreg()
+				ci = new Inst(OpCmpEq)
+				ci.dst = eq
+				ci.src1 = swVal
+				ci.src2 = cv
+				ci.size = swSize
+				l.fnCur.emit(ci)
+				l.emitCondBr(eq, c.labelId, nextLbl)
+				l.emitLabel(nextLbl)
+			}
+			l.emitBr(defLbl)
 		}
 		// Preserve enclosing loop's continueLabel if any
 		contLbl:int64 = -1

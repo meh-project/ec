@@ -286,6 +286,31 @@ fn foldAndSimplify(f:Function) bool
 			changed = true
 			continue
 		}
+		if op == OpSwitch and isConst[inst.src1]
+		{
+			cv = constVal[inst.src1]
+			idx:uint64 = 0
+			if inst.size <= 4
+			{
+				idx = uint64(uint32(cv) - uint32(inst.switchMin))
+			}
+			else
+			{
+				idx = cv - uint64(inst.switchMin)
+			}
+			br = new Inst(OpBr)
+			if idx < uint64(len(inst.switchLabels))
+			{
+				br.labelId = inst.switchLabels[int64(idx)]
+			}
+			else
+			{
+				br.labelId = inst.labelId
+			}
+			append(out, br)
+			changed = true
+			continue
+		}
 
 		// Fold unary integer operations on constants.
 		if (op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt) and isConst[inst.src1]
@@ -595,7 +620,7 @@ fn promoteLocals(f:Function) bool
 		rewriteInstUses(inst, alias)
 		op = inst.op
 
-		if op == OpLabel or op == OpBr or op == OpCondBr or op == OpRet or op == OpIndirectBr
+		if op == OpLabel or op == OpBr or op == OpCondBr or op == OpRet or op == OpIndirectBr or op == OpSwitch
 		{
 			localVal = new(map[int64]int64)
 			append(out, inst)
@@ -734,6 +759,24 @@ fn threadBranches(f:Function) bool
 				changed = true
 			}
 		}
+		else if inst.op == OpSwitch
+		{
+			t = resolveLabel(inst.labelId, redirect)
+			if t != inst.labelId
+			{
+				inst.labelId = t
+				changed = true
+			}
+			for si = 0; si < len(inst.switchLabels); si += 1
+			{
+				st = resolveLabel(inst.switchLabels[si], redirect)
+				if st != inst.switchLabels[si]
+				{
+					inst.switchLabels[si] = st
+					changed = true
+				}
+			}
+		}
 	}
 	ret changed
 }
@@ -767,7 +810,7 @@ fn eliminateUnreachable(f:Function) bool
 		{
 			labelToBlk[inst.labelId] = len(blkStart)
 		}
-		if inst.op == OpBr or inst.op == OpCondBr or inst.op == OpRet or inst.op == OpIndirectBr
+		if inst.op == OpBr or inst.op == OpCondBr or inst.op == OpRet or inst.op == OpIndirectBr or inst.op == OpSwitch
 		{
 			append(blkStart, curStart)
 			append(blkEnd, i + 1)
@@ -856,6 +899,24 @@ fn eliminateUnreachable(f:Function) bool
 				append(queue, tb2)
 			}
 		}
+		else if last.op == OpSwitch
+		{
+			tbd, tokd = labelToBlk[last.labelId]
+			if tokd and !blkReach[tbd]
+			{
+				blkReach[tbd] = true
+				append(queue, tbd)
+			}
+			for slbl = last.switchLabels
+			{
+				tbs, toks = labelToBlk[slbl]
+				if toks and !blkReach[tbs]
+				{
+					blkReach[tbs] = true
+					append(queue, tbs)
+				}
+			}
+		}
 		else if last.op != OpRet and last.op != OpIndirectBr
 		{
 			if b + 1 < nBlks and !blkReach[b + 1]
@@ -906,6 +967,14 @@ fn eliminateUnreachable(f:Function) bool
 			usedLabels2[inst.labelId] = true
 			usedLabels2[inst.falseLabel] = true
 		}
+		else if inst.op == OpSwitch
+		{
+			usedLabels2[inst.labelId] = true
+			for slbl = inst.switchLabels
+			{
+				usedLabels2[slbl] = true
+			}
+		}
 		else if inst.op == OpLabel and inst.globalName != "" and addrTakenLabels[inst.globalName]
 		{
 			usedLabels2[inst.labelId] = true
@@ -938,7 +1007,7 @@ fn isSideEffectFree(op:int64) bool
 	{
 		ret false
 	}
-	if op == OpCall or op == OpCallIndirect or op == OpLabel or op == OpBr or op == OpCondBr or op == OpRet or op == OpIndirectBr or op == OpAlloca or op == OpHwCrypto or op == OpAtomicFence or op == OpAtomicLoad or op == OpAtomicStore or op == OpAtomicRMW or op == OpAtomicCAS or op == OpInlineAsm
+	if op == OpCall or op == OpCallIndirect or op == OpLabel or op == OpBr or op == OpCondBr or op == OpRet or op == OpIndirectBr or op == OpSwitch or op == OpAlloca or op == OpHwCrypto or op == OpAtomicFence or op == OpAtomicLoad or op == OpAtomicStore or op == OpAtomicRMW or op == OpAtomicCAS or op == OpInlineAsm
 	{
 		ret false
 	}
@@ -1102,6 +1171,22 @@ fn compactVregs(f:Function)
 			if ok2 and lp2 <= i
 			{
 				extendForLoop(lp2, i, firstPos, lastPos, order)
+			}
+		}
+		else if inst.op == OpSwitch
+		{
+			lpd, okd = labelPos[inst.labelId]
+			if okd and lpd <= i
+			{
+				extendForLoop(lpd, i, firstPos, lastPos, order)
+			}
+			for slbl = inst.switchLabels
+			{
+				lps, oks = labelPos[slbl]
+				if oks and lps <= i
+				{
+					extendForLoop(lps, i, firstPos, lastPos, order)
+				}
 			}
 		}
 		else if inst.op == OpInlineAsm and len(inst.asmLabels) > 0
@@ -1628,7 +1713,7 @@ fn promoteLocalsToVregs(f:Function)
 						endJ = j + 1
 						break
 					}
-					if (jop == OpStoreLocal and ji.localIndex == li) or jop == OpLabel or jop == OpBr or jop == OpCondBr or jop == OpRet or jop == OpIndirectBr
+					if (jop == OpStoreLocal and ji.localIndex == li) or jop == OpLabel or jop == OpBr or jop == OpCondBr or jop == OpRet or jop == OpIndirectBr or jop == OpSwitch
 					{
 						break
 					}
