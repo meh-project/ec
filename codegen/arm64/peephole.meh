@@ -157,6 +157,253 @@ fn mcPairOffsetOK(off:int64, sz:int64) bool
 	ret off >= minOff and off <= maxOff
 }
 
+fn mcIsIndexableMem(ins:arm64.Instruction) bool
+{
+	if ins == nil or ins.memory == nil or ins.rd == nil
+	{
+		ret false
+	}
+	if ins.memory.mode != arm64.UnsignedOffset or ins.memory.offset != 0 or !mcIsGPR(ins.memory.base)
+	{
+		ret false
+	}
+	op = ins.opcode
+	if op == arm64.LDR or op == arm64.STR
+	{
+		ret ins.rd.width == 32 or ins.rd.width == 64
+	}
+	ret op == arm64.LDRB or op == arm64.STRB or op == arm64.LDRH or op == arm64.STRH or op == arm64.LDRSW
+}
+
+fn mcIsImmAddSubSelf(ins:arm64.Instruction) arm64.Register, int64, bool
+{
+	if ins == nil or ins.shift != 0 or !mcIsGPR(ins.rd) or ins.rd.width != 64
+	{
+		ret nil, 0, false
+	}
+	if !mcSameReg(ins.rd, ins.rn)
+	{
+		ret nil, 0, false
+	}
+	if ins.opcode == arm64.ADDImm
+	{
+		d = ins.immediate
+		if d > 0 and d <= 255
+		{
+			ret ins.rd, d, true
+		}
+	}
+	else if ins.opcode == arm64.SUBImm
+	{
+		d = -ins.immediate
+		if d >= -256 and d < 0
+		{
+			ret ins.rd, d, true
+		}
+	}
+	ret nil, 0, false
+}
+
+fn mcClobbersWithoutReading(ins:arm64.Instruction, reg:arm64.Register) bool
+{
+	if ins == nil or !mcIsGPR(reg) or !mcIsGPR(ins.rd) or !mcSameRegAnyWidth(ins.rd, reg)
+	{
+		ret false
+	}
+	op = ins.opcode
+	if op == arm64.MOVZ
+	{
+		ret true
+	}
+	if mcIsMovReg(ins) and !mcSameRegAnyWidth(ins.rm, reg)
+	{
+		ret true
+	}
+	if (op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.LDRSW) and ins.memory != nil and ins.memory.mode == arm64.UnsignedOffset and ins.memory.base != nil and !mcSameRegAnyWidth(ins.memory.base, reg)
+	{
+		ret true
+	}
+	ret false
+}
+
+fn mcIsControlOrBarrier(op:int64) bool
+{
+	ret op == arm64.B or op == arm64.BCond or op == arm64.BL or op == arm64.BLR or op == arm64.BR or op == arm64.CBZ or op == arm64.CBNZ or op == arm64.TBZ or op == arm64.TBNZ or op == arm64.RET
+}
+
+fn mcInvalidateReg(slotReg:map[int64]arm64.Register, slotWidth:map[int64]int64, r:arm64.Register)
+{
+	if r == nil or mcIsZR(r)
+	{
+		ret
+	}
+	dropKeys = new([]int64)
+	for off, sr = slotReg
+	{
+		if mcSameRegAnyWidth(sr, r)
+		{
+			append(dropKeys, off)
+		}
+	}
+	for k = dropKeys
+	{
+		delete(slotReg, k)
+		delete(slotWidth, k)
+	}
+}
+
+fn mcInvalidateOverlap(slotReg:map[int64]arm64.Register, slotWidth:map[int64]int64, off:int64, sz:int64)
+{
+	dropKeys = new([]int64)
+	for o2, w2 = slotWidth
+	{
+		sz2 = w2 / 8
+		if off < o2 + sz2 and o2 < off + sz
+		{
+			append(dropKeys, o2)
+		}
+	}
+	for k = dropKeys
+	{
+		delete(slotReg, k)
+		delete(slotWidth, k)
+	}
+}
+
+// peepholeSpForward tracks SP-relative stack-slot values within each basic block
+// to drop redundant reloads or forward them via register-to-register MOV.
+fn peepholeSpForward(items:[]mcItem) []mcItem, bool
+{
+	n = len(items)
+	out = new([]mcItem)
+	changed = false
+	slotReg = new(map[int64]arm64.Register)
+	slotWidth = new(map[int64]int64)
+	for i:int64 = 0; i < n; i += 1
+	{
+		it = items[i]
+		if !mcIsPlainInst(it)
+		{
+			slotReg = new(map[int64]arm64.Register)
+			slotWidth = new(map[int64]int64)
+			append(out, it)
+			continue
+		}
+		ins = it.ins
+		op = ins.opcode
+
+		if mcIsControlOrBarrier(op)
+		{
+			slotReg = new(map[int64]arm64.Register)
+			slotWidth = new(map[int64]int64)
+			append(out, it)
+			continue
+		}
+
+		// Any SP modification invalidates all SP-relative offsets.
+		if (ins.rd != nil and mcIsSP(ins.rd)) or (ins.memory != nil and (ins.memory.mode == arm64.PreIndex or ins.memory.mode == arm64.PostIndex) and mcIsSP(ins.memory.base))
+		{
+			slotReg = new(map[int64]arm64.Register)
+			slotWidth = new(map[int64]int64)
+			append(out, it)
+			continue
+		}
+
+		// SP-relative LDR: check cache before emitting.
+		if mcIsPlainMem(ins, arm64.LDR) and mcIsSP(ins.memory.base)
+		{
+			off = ins.memory.offset
+			cached, ok = slotReg[off]
+			if ok and slotWidth[off] == ins.rd.width
+			{
+				sameClass = (mcIsGPRorZR(cached) and mcIsGPR(ins.rd)) or (mcIsSIMD(cached) and mcIsSIMD(ins.rd))
+				if sameClass
+				{
+					if mcSameReg(cached, ins.rd) and !mcIsZR(cached)
+					{
+						changed = true
+						continue
+					}
+					if mcIsGPRorZR(cached) and mcIsGPR(ins.rd)
+					{
+						mv = new mcItem(mcKindInst, it.origOff)
+						mv.ins = mcMakeMovReg(ins.rd, cached)
+						append(out, mv)
+						mcInvalidateReg(slotReg, slotWidth, ins.rd)
+						changed = true
+						continue
+					}
+				}
+			}
+			mcInvalidateReg(slotReg, slotWidth, ins.rd)
+			slotReg[off] = ins.rd
+			slotWidth[off] = ins.rd.width
+			append(out, it)
+			continue
+		}
+
+		// SP-relative STR: update cache for this slot.
+		if mcIsPlainMem(ins, arm64.STR) and mcIsSP(ins.memory.base)
+		{
+			off = ins.memory.offset
+			sz = ins.rd.width / 8
+			mcInvalidateOverlap(slotReg, slotWidth, off, sz)
+			slotReg[off] = ins.rd
+			slotWidth[off] = ins.rd.width
+			append(out, it)
+			continue
+		}
+
+		// SP-relative STP: update cache for both slots.
+		if mcIsPlainPairMem(ins, arm64.STP) and mcIsSP(ins.memory.base)
+		{
+			off = ins.memory.offset
+			sz = ins.rd.width / 8
+			mcInvalidateOverlap(slotReg, slotWidth, off, sz * 2)
+			slotReg[off] = ins.rd
+			slotWidth[off] = ins.rd.width
+			slotReg[off + sz] = ins.rt2
+			slotWidth[off + sz] = ins.rt2.width
+			append(out, it)
+			continue
+		}
+
+		// SP-relative LDP: invalidate dest regs, then record both loaded slots.
+		if mcIsPlainPairMem(ins, arm64.LDP) and mcIsSP(ins.memory.base)
+		{
+			mcInvalidateReg(slotReg, slotWidth, ins.rd)
+			mcInvalidateReg(slotReg, slotWidth, ins.rt2)
+			off = ins.memory.offset
+			sz = ins.rd.width / 8
+			slotReg[off] = ins.rd
+			slotWidth[off] = ins.rd.width
+			slotReg[off + sz] = ins.rt2
+			slotWidth[off + sz] = ins.rt2.width
+			append(out, it)
+			continue
+		}
+
+		// Any other store (non-SP pointer store or narrow SP store) may alias stack slots: clear cache.
+		if op == arm64.STR or op == arm64.STRB or op == arm64.STRH or op == arm64.STP
+		{
+			slotReg = new(map[int64]arm64.Register)
+			slotWidth = new(map[int64]int64)
+			append(out, it)
+			continue
+		}
+
+		// General instruction: invalidate any cached register overwritten by rd, rt2, or writeback base.
+		mcInvalidateReg(slotReg, slotWidth, ins.rd)
+		mcInvalidateReg(slotReg, slotWidth, ins.rt2)
+		if ins.memory != nil and (ins.memory.mode == arm64.PreIndex or ins.memory.mode == arm64.PostIndex)
+		{
+			mcInvalidateReg(slotReg, slotWidth, ins.memory.base)
+		}
+		append(out, it)
+	}
+	ret out, changed
+}
+
 // peepholeArm64Once performs one pass of local machine-instruction peepholes
 // over a function's buffered items, never crossing labels, raw data, or relocs.
 fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
@@ -418,6 +665,61 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					}
 				}
 			}
+
+			// Rule 10: Post-index addressing: LDR*/STR* r, [xBase, #0] ; ADD/SUB xBase, xBase, #delta -> LDR*/STR* r, [xBase], #delta
+			if mcIsIndexableMem(a)
+			{
+				bBase, delta, okAdd = mcIsImmAddSubSelf(b)
+				if okAdd and mcSameReg(a.memory.base, bBase) and !mcSameRegAnyWidth(a.rd, bBase)
+				{
+					pi = new arm64.Instruction
+					pi.opcode = a.opcode
+					pi.rd = a.rd
+					pi.memory = new arm64.MemoryOperand(bBase, arm64.PostIndex, delta)
+					ni = new mcItem(mcKindInst, it.origOff)
+					ni.ins = pi
+					append(out, ni)
+					changed = true
+					i += 2
+					continue
+				}
+			}
+
+			// Rule 11: Pre-index addressing: ADD/SUB xBase, xBase, #delta ; LDR*/STR* r, [xBase, #0] -> LDR*/STR* r, [xBase, #delta]!
+			if mcIsIndexableMem(b)
+			{
+				aBase, delta, okAdd = mcIsImmAddSubSelf(a)
+				if okAdd and mcSameReg(b.memory.base, aBase) and !mcSameRegAnyWidth(b.rd, aBase)
+				{
+					pi = new arm64.Instruction
+					pi.opcode = b.opcode
+					pi.rd = b.rd
+					pi.memory = new arm64.MemoryOperand(aBase, arm64.PreIndex, delta)
+					ni = new mcItem(mcKindInst, it.origOff)
+					ni.ins = pi
+					append(out, ni)
+					changed = true
+					i += 2
+					continue
+				}
+			}
+
+			// Rule 12: Dead-scratch MOV copy-fold into STR:
+			//   mov rTmp, rSrc ; str rTmp, [base, #off] ; <overwrites rTmp without reading rTmp>
+			//   -> str rSrc, [base, #off] ; <overwrites rTmp>
+			if i + 2 < n and mcIsMovReg(a) and mcIsPlainMem(b, arm64.STR) and mcSameReg(a.rd, b.rd) and !mcSameRegAnyWidth(a.rd, b.memory.base) and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
+			{
+				st = new arm64.Instruction
+				st.opcode = arm64.STR
+				st.rd = a.rm
+				st.memory = b.memory
+				ni = new mcItem(mcKindInst, it2.origOff)
+				ni.ins = st
+				append(out, ni)
+				changed = true
+				i += 2
+				continue
+			}
 		}
 
 		append(out, it)
@@ -431,9 +733,10 @@ fn peepholeArm64(items:[]mcItem) []mcItem
 	cur = items
 	for pass:int64 = 0; pass < 3; pass += 1
 	{
-		next, changed = peepholeArm64Once(cur)
-		cur = next
-		if !changed
+		n1, c1 = peepholeSpForward(cur)
+		n2, c2 = peepholeArm64Once(n1)
+		cur = n2
+		if !c1 and !c2
 		{
 			break
 		}

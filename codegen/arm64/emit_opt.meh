@@ -670,6 +670,236 @@ fn emitFoldedRegMem(em:emitter, f:ir.Function, ra:regAllocResult, vregUses:[]int
 	ret 1
 }
 
+// isCondSelectArm returns true if inst is a pure, side-effect-free 64-bit value
+// assignment suitable for ARM64 CSEL/CSINC/CSINV/CSNEG diamond folding.
+fn isCondSelectArm(inst:ir.Inst, vregCount:int64) bool
+{
+	if inst.dst < 0 or inst.dst >= vregCount
+	{
+		ret false
+	}
+	if isCopy64(inst)
+	{
+		ret inst.src1 >= 0 and inst.src1 < vregCount
+	}
+	if inst.op == ir.OpConst
+	{
+		ret inst.imm <= uint64(65535) or inst.imm == uint64(-1)
+	}
+	if inst.op == ir.OpNeg and inst.size == 8 and !inst.isFloat
+	{
+		ret inst.src1 >= 0 and inst.src1 < vregCount
+	}
+	ret false
+}
+
+// isSpecialFalseArm returns true if arm can be folded into the Rm operand of
+// CSEL/CSINC/CSINV/CSNEG with zero extra instructions.
+fn isSpecialFalseArm(arm:ir.Inst) bool
+{
+	if arm.op == ir.OpConst
+	{
+		ret arm.imm == 0 or arm.imm == 1 or arm.imm == uint64(-1)
+	}
+	if arm.op == ir.OpNeg and arm.size == 8 and !arm.isFloat
+	{
+		ret true
+	}
+	ret false
+}
+
+// canFoldCondSelect checks whether OpCondBr at brIdx can be folded into a
+// branchless CSEL/CSINC/CSINV/CSNEG (two-arm diamond or one-sided if).
+fn canFoldCondSelect(f:ir.Function, brIdx:int64, labelRefs:map[int64]int64) bool
+{
+	n = len(f.insts)
+	br = f.insts[brIdx]
+	if br.op != ir.OpCondBr
+	{
+		ret false
+	}
+	// Two-arm diamond: L1: arm1 -> dst ; Br(LJoin) ; L2: arm2 -> dst ; LJoin:
+	if brIdx + 6 < n
+	{
+		lbl1 = f.insts[brIdx + 1]
+		arm1 = f.insts[brIdx + 2]
+		brJ = f.insts[brIdx + 3]
+		lbl2 = f.insts[brIdx + 4]
+		arm2 = f.insts[brIdx + 5]
+		lblJ = f.insts[brIdx + 6]
+		if lbl1.op == ir.OpLabel and brJ.op == ir.OpBr and lbl2.op == ir.OpLabel and lblJ.op == ir.OpLabel and brJ.labelId == lblJ.labelId and arm1.dst == arm2.dst and isCondSelectArm(arm1, f.vregCount) and isCondSelectArm(arm2, f.vregCount) and labelRefs[lbl1.labelId] == 1 and labelRefs[lbl2.labelId] == 1
+		{
+			if (lbl1.labelId == br.labelId and lbl2.labelId == br.falseLabel) or (lbl1.labelId == br.falseLabel and lbl2.labelId == br.labelId)
+			{
+				// Avoid needing two simultaneous OpNeg operands (only Rm can be negated in CSNEG).
+				if !(arm1.op == ir.OpNeg and arm2.op == ir.OpNeg)
+				{
+					ret true
+				}
+			}
+		}
+	}
+	// One-sided if: L1: arm1 -> dst ; LJoin:
+	if brIdx + 3 < n
+	{
+		lbl1 = f.insts[brIdx + 1]
+		arm1 = f.insts[brIdx + 2]
+		lblJ = f.insts[brIdx + 3]
+		if lbl1.op == ir.OpLabel and lblJ.op == ir.OpLabel and isCondSelectArm(arm1, f.vregCount) and labelRefs[lbl1.labelId] == 1
+		{
+			if (lbl1.labelId == br.labelId and lblJ.labelId == br.falseLabel) or (lbl1.labelId == br.falseLabel and lblJ.labelId == br.labelId)
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+// emitCondSelectPair emits CSEL/CSINC/CSINV/CSNEG for (tArm when cond else fArm) -> dstVreg.
+// NZCV flags must already be set for cond.
+fn emitCondSelectPair(em:emitter, tArm:ir.Inst, fArm:ir.Inst, dstVreg:int64, cond:int64)
+{
+	// Put any special false-side arm (const 0/1/-1 or OpNeg) on the fArm side by flipping cond.
+	if !isSpecialFalseArm(fArm) and isSpecialFalseArm(tArm)
+	{
+		tmp = tArm
+		tArm = fArm
+		fArm = tmp
+		cond = cond ^ 1
+	}
+
+	// Materialise tArm into rn (using 31 for XZR when tArm is const 0, or scratch 9).
+	rn:int64 = 9
+	if isCopy64(tArm)
+	{
+		rn = em.loadVregReg(tArm.src1, 9)
+	}
+	else if tArm.op == ir.OpConst and tArm.imm == 0
+	{
+		rn = 31
+	}
+	else if tArm.op == ir.OpConst
+	{
+		em.emitMovImm64(9, tArm.imm)
+		rn = 9
+	}
+	else if tArm.op == ir.OpNeg
+	{
+		rs = em.loadVregReg(tArm.src1, 9)
+		neg = new arm64.Instruction
+		neg.opcode = arm64.SUBReg
+		neg.rd = arm64.GPR(9, 64)
+		neg.rn = arm64.ZR(64)
+		neg.rm = arm64.GPR(rs, 64)
+		em.emitInst(neg)
+		rn = 9
+	}
+
+	rd = em.dstVregReg(dstVreg, 9)
+
+	// Emit optimal single-instruction conditional select when fArm is special.
+	if fArm.op == ir.OpConst and fArm.imm == 0
+	{
+		em.emitCondSelect(0, 0, rd, rn, 31, cond, 64)
+		em.commitVreg(rd, dstVreg)
+		ret
+	}
+	if fArm.op == ir.OpConst and fArm.imm == 1
+	{
+		em.emitCondSelect(0, 1, rd, rn, 31, cond, 64)
+		em.commitVreg(rd, dstVreg)
+		ret
+	}
+	if fArm.op == ir.OpConst and fArm.imm == uint64(-1)
+	{
+		em.emitCondSelect(1, 0, rd, rn, 31, cond, 64)
+		em.commitVreg(rd, dstVreg)
+		ret
+	}
+	if fArm.op == ir.OpNeg
+	{
+		rm = em.loadVregReg(fArm.src1, 10)
+		em.emitCondSelect(1, 1, rd, rn, rm, cond, 64)
+		em.commitVreg(rd, dstVreg)
+		ret
+	}
+
+	rm:int64 = 10
+	if isCopy64(fArm)
+	{
+		rm = em.loadVregReg(fArm.src1, 10)
+	}
+	else if fArm.op == ir.OpConst
+	{
+		em.emitMovImm64(10, fArm.imm)
+		rm = 10
+	}
+	em.emitCondSelect(0, 0, rd, rn, rm, cond, 64)
+	em.commitVreg(rd, dstVreg)
+}
+
+// tryFoldCondSelect emits a branchless CSEL/CSINC/CSINV/CSNEG for OpCondBr at brIdx.
+// Returns the number of instructions consumed AFTER brIdx (5 for diamond, 2 for one-sided if), or 0.
+fn tryFoldCondSelect(em:emitter, f:ir.Function, brIdx:int64, cond:int64, labelRefs:map[int64]int64) int64
+{
+	n = len(f.insts)
+	br = f.insts[brIdx]
+	if br.op != ir.OpCondBr
+	{
+		ret 0
+	}
+	// Two-arm diamond
+	if brIdx + 6 < n
+	{
+		lbl1 = f.insts[brIdx + 1]
+		arm1 = f.insts[brIdx + 2]
+		brJ = f.insts[brIdx + 3]
+		lbl2 = f.insts[brIdx + 4]
+		arm2 = f.insts[brIdx + 5]
+		lblJ = f.insts[brIdx + 6]
+		if lbl1.op == ir.OpLabel and brJ.op == ir.OpBr and lbl2.op == ir.OpLabel and lblJ.op == ir.OpLabel and brJ.labelId == lblJ.labelId and arm1.dst == arm2.dst and isCondSelectArm(arm1, f.vregCount) and isCondSelectArm(arm2, f.vregCount) and labelRefs[lbl1.labelId] == 1 and labelRefs[lbl2.labelId] == 1 and !(arm1.op == ir.OpNeg and arm2.op == ir.OpNeg)
+		{
+			if lbl1.labelId == br.labelId and lbl2.labelId == br.falseLabel
+			{
+				emitCondSelectPair(em, arm1, arm2, arm1.dst, cond)
+				ret 5
+			}
+			if lbl1.labelId == br.falseLabel and lbl2.labelId == br.labelId
+			{
+				emitCondSelectPair(em, arm2, arm1, arm1.dst, cond)
+				ret 5
+			}
+		}
+	}
+	// One-sided if: if (cond) dst = arm1
+	if brIdx + 3 < n
+	{
+		lbl1 = f.insts[brIdx + 1]
+		arm1 = f.insts[brIdx + 2]
+		lblJ = f.insts[brIdx + 3]
+		if lbl1.op == ir.OpLabel and lblJ.op == ir.OpLabel and isCondSelectArm(arm1, f.vregCount) and labelRefs[lbl1.labelId] == 1
+		{
+			keep = new ir.Inst(ir.OpZeroExt)
+			keep.dst = arm1.dst
+			keep.src1 = arm1.dst
+			keep.fromSize = 8
+			keep.size = 8
+			if lbl1.labelId == br.labelId and lblJ.labelId == br.falseLabel
+			{
+				emitCondSelectPair(em, arm1, keep, arm1.dst, cond)
+				ret 2
+			}
+			if lbl1.labelId == br.falseLabel and lblJ.labelId == br.labelId
+			{
+				emitCondSelectPair(em, arm1, keep, arm1.dst, cond ^ 1)
+				ret 2
+			}
+		}
+	}
+	ret 0
+}
+
 fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 {
 	n = len(f.insts)
@@ -1533,8 +1763,8 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						shift12 = ((immEnc >> 12) & 1) != 0
 						isNeg = ((immEnc >> 13) & 1) != 0
 						r1 = em.loadVregReg(otherSrc, 9)
-						// Direct CBZ/CBNZ when comparing against 0 for a conditional branch.
-						if imm12 == 0 and !shift12 and !isNeg and (nop == ir.OpCmpEq or nop == ir.OpCmpNe) and i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
+						// Direct CBZ/CBNZ when comparing against 0 for a conditional branch (unless foldable to CSEL).
+						if imm12 == 0 and !shift12 and !isNeg and (nop == ir.OpCmpEq or nop == ir.OpCmpNe) and i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses) and !canFoldCondSelect(f, i + 2, labelRefs)
 						{
 							br = f.insts[i + 2]
 							if nop == ir.OpCmpNe
@@ -1556,6 +1786,12 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						}
 						if i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
 						{
+							folded = tryFoldCondSelect(em, f, i + 2, cond, labelRefs)
+							if folded > 0
+							{
+								i += 3 + folded
+								continue
+							}
 							br = f.insts[i + 2]
 							emitBCondBranch(em, fnIdx, cond, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel), shortBranches)
 							i += 3
@@ -1713,57 +1949,12 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			}
 		}
 
-		// Fuse integer comparison directly into conditional branch (or branchless CSEL diamond).
+		// Fuse integer comparison directly into conditional branch (or branchless CSEL/CSINC/CSINV/CSNEG).
 		if op >= ir.OpCmpEq and op <= ir.OpCmpUGe and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
 		{
 			next = f.insts[i + 1]
 			if next.op == ir.OpCondBr and next.src1 == inst.dst and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
 			{
-				// Check for branchless CSEL diamond:
-				//   OpCmp* + OpCondBr(tLbl, fLbl) + L1: copy64(v1->dst) + Br(join) + L2: copy64(v2->dst) + L(join)
-				if i + 7 < n
-				{
-					lbl1 = f.insts[i + 2]
-					cp1 = f.insts[i + 3]
-					brJ = f.insts[i + 4]
-					lbl2 = f.insts[i + 5]
-					cp2 = f.insts[i + 6]
-					lblJ = f.insts[i + 7]
-					if lbl1.op == ir.OpLabel and isCopy64(cp1) and brJ.op == ir.OpBr and lbl2.op == ir.OpLabel and isCopy64(cp2) and lblJ.op == ir.OpLabel and brJ.labelId == lblJ.labelId and cp1.dst == cp2.dst and cp1.dst >= 0 and cp1.dst < f.vregCount and cp1.src1 >= 0 and cp1.src1 < f.vregCount and cp2.src1 >= 0 and cp2.src1 < f.vregCount and labelRefs[lbl1.labelId] == 1 and labelRefs[lbl2.labelId] == 1
-					{
-						tSrc:int64 = -1
-						fSrc:int64 = -1
-						if lbl1.labelId == next.labelId and lbl2.labelId == next.falseLabel
-						{
-							tSrc = cp1.src1
-							fSrc = cp2.src1
-						}
-						else if lbl1.labelId == next.falseLabel and lbl2.labelId == next.labelId
-						{
-							tSrc = cp2.src1
-							fSrc = cp1.src1
-						}
-						if tSrc >= 0 and fSrc >= 0
-						{
-							w = widthBits(inst.size)
-							r1 = em.loadVregReg(inst.src1, 9)
-							r2 = em.loadVregReg(inst.src2, 10)
-							cmp = new arm64.Instruction
-							cmp.opcode = arm64.SUBSReg
-							cmp.rd = arm64.ZR(w)
-							cmp.rn = arm64.GPR(r1, w)
-							cmp.rm = arm64.GPR(r2, w)
-							em.emitInst(cmp)
-							rt = em.loadVregReg(tSrc, 9)
-							rf = em.loadVregReg(fSrc, 10)
-							rd = em.dstVregReg(cp1.dst, 9)
-							em.emitCSEL(rd, rt, rf, mapCond(op), 64)
-							em.commitVreg(rd, cp1.dst)
-							i += 7
-							continue
-						}
-					}
-				}
 				w = widthBits(inst.size)
 				r1 = em.loadVregReg(inst.src1, 9)
 				r2 = em.loadVregReg(inst.src2, 10)
@@ -1773,6 +1964,12 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 				cmp.rn = arm64.GPR(r1, w)
 				cmp.rm = arm64.GPR(r2, w)
 				em.emitInst(cmp)
+				folded = tryFoldCondSelect(em, f, i + 1, mapCond(op), labelRefs)
+				if folded > 0
+				{
+					i += 2 + folded
+					continue
+				}
 				emitBCondBranch(em, fnIdx, mapCond(op), next.labelId, next.falseLabel, nextLabelMatches(f.insts, i + 2, next.labelId), nextLabelMatches(f.insts, i + 2, next.falseLabel), shortBranches)
 				i += 2
 				continue
@@ -1803,10 +2000,20 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			}
 		}
 
-		// Optimised standalone OpCondBr with fallthrough elision.
+		// Optimised standalone OpCondBr with CSEL folding or fallthrough elision.
 		if op == ir.OpCondBr
 		{
 			rc = em.loadVregReg(inst.src1, 9)
+			if canFoldCondSelect(f, i, labelRefs)
+			{
+				em.emitImm12ALU(true, true, 31, rc, 0, false, 64)
+				folded = tryFoldCondSelect(em, f, i, condNE, labelRefs)
+				if folded > 0
+				{
+					i += 1 + folded
+					continue
+				}
+			}
 			emitZeroBranch(em, fnIdx, rc, 64, inst.labelId, inst.falseLabel, nextLabelMatches(f.insts, i + 1, inst.labelId), nextLabelMatches(f.insts, i + 1, inst.falseLabel), shortBranches)
 			i += 1
 			continue
