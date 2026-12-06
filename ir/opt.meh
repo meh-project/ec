@@ -1148,8 +1148,125 @@ fn compactVregs(f:Function)
 		}
 	}
 
-	// Greedy linear-scan slot assignment in order of first appearance.
+	// Classify vregs so float/inline-asm vregs never contaminate integer vregs
+	// (which would exclude them from GPR allocation and isDeadAfter folding),
+	// and call-crossing integer vregs stay separate from short-lived temporaries.
+	vClass = new([]int64)
+	for v = 0; v < vc; v += 1
+	{
+		append(vClass, 0)
+	}
+	callPos = new([]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpFConst or op == OpFAdd or op == OpFSub or op == OpFMul or op == OpFDiv or op == OpFNeg or op == OpIntToFloat or op == OpFloatToFloat
+		{
+			if inst.dst >= 0 and inst.dst < vc
+			{
+				vClass[inst.dst] = 2
+			}
+		}
+		if op == OpFAdd or op == OpFSub or op == OpFMul or op == OpFDiv or op == OpFNeg or op == OpFloatToInt or op == OpFloatToFloat or op == OpFCmpEq or op == OpFCmpNe or op == OpFCmpLt or op == OpFCmpLe or op == OpFCmpGt or op == OpFCmpGe
+		{
+			if inst.src1 >= 0 and inst.src1 < vc
+			{
+				vClass[inst.src1] = 2
+			}
+			if inst.src2 >= 0 and inst.src2 < vc
+			{
+				vClass[inst.src2] = 2
+			}
+		}
+		if inst.isFloat
+		{
+			if (op == OpLoadLocal or op == OpLoadMem or op == OpCall or op == OpCallIndirect) and inst.dst >= 0 and inst.dst < vc
+			{
+				vClass[inst.dst] = 2
+			}
+			if (op == OpStoreLocal or op == OpRet) and inst.src1 >= 0 and inst.src1 < vc
+			{
+				vClass[inst.src1] = 2
+			}
+			if op == OpStoreMem and inst.src2 >= 0 and inst.src2 < vc
+			{
+				vClass[inst.src2] = 2
+			}
+		}
+		if op == OpCall or op == OpCallIndirect
+		{
+			append(callPos, i)
+			for ai = 0; ai < len(inst.args); ai += 1
+			{
+				av = inst.args[ai]
+				if av >= 0 and av < vc
+				{
+					if ai < len(inst.argIsFloat) and inst.argIsFloat[ai]
+					{
+						vClass[av] = 2
+					}
+					else if vClass[av] == 0
+					{
+						vClass[av] = 1
+					}
+				}
+			}
+			if inst.src1 >= 0 and inst.src1 < vc and vClass[inst.src1] == 0
+			{
+				vClass[inst.src1] = 1
+			}
+			if inst.sretVreg >= 0 and inst.sretVreg < vc and vClass[inst.sretVreg] == 0
+			{
+				vClass[inst.sretVreg] = 1
+			}
+		}
+		if op == OpInlineAsm
+		{
+			append(callPos, i)
+			for av = inst.args
+			{
+				if av >= 0 and av < vc
+				{
+					vClass[av] = 2
+				}
+			}
+		}
+	}
+	if len(callPos) > 0
+	{
+		for v = order
+		{
+			if vClass[v] == 0
+			{
+				s = firstPos[v]
+				e = lastPos[v]
+				lo:int64 = 0
+				hi = len(callPos)
+				for lo < hi
+				{
+					mid = lo + (hi - lo) / 2
+					if callPos[mid] <= s
+					{
+						lo = mid + 1
+					}
+					else
+					{
+						hi = mid
+					}
+				}
+				if lo < len(callPos) and callPos[lo] < e
+				{
+					vClass[v] = 1
+				}
+			}
+		}
+	}
+
+	// Greedy linear-scan slot assignment in order of first appearance,
+	// partitioned by vreg class (int-nocall, int-call, float/asm).
 	slotEnd = new([]int64)
+	slotClass = new([]int64)
 	remap = new([]int64)
 	for v = 0; v < vc; v += 1
 	{
@@ -1159,10 +1276,11 @@ fn compactVregs(f:Function)
 	{
 		s = firstPos[v]
 		e = lastPos[v]
+		vcCls = vClass[v]
 		chosen:int64 = -1
 		for idx = 0; idx < len(slotEnd); idx += 1
 		{
-			if slotEnd[idx] < s
+			if slotClass[idx] == vcCls and slotEnd[idx] < s
 			{
 				chosen = idx
 				slotEnd[idx] = e
@@ -1173,6 +1291,7 @@ fn compactVregs(f:Function)
 		{
 			chosen = len(slotEnd)
 			append(slotEnd, e)
+			append(slotClass, vcCls)
 		}
 		remap[v] = chosen
 	}
