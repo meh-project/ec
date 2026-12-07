@@ -58,7 +58,7 @@ fn funcHasImmAsmParam(f:Function) bool
 	ret false
 }
 
-fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool) bool
+fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, singleCall:bool) bool
 {
 	if callee == nil
 	{
@@ -69,7 +69,7 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool) bool
 		ret false
 	}
 	isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= 40 or (len(callee.insts) <= 80 and len(caller.insts) < 2000))
-	isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and len(callee.insts) <= 30 and len(caller.insts) < 3000
+	isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 20 and len(caller.insts) < 30000) or (len(callee.insts) <= 45 and len(caller.insts) < 4000) or (singleCall and len(callee.insts) <= 120 and len(caller.insts) < 6000))
 	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee) and !isSmallStaticInline and !isTinyStatic
 	{
 		ret false
@@ -217,6 +217,35 @@ fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, u
 
 fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allowSmallStatic:bool) bool
 {
+	callCount = new(map[string]int64)
+	fnAddrTaken = new(map[string]bool)
+	if allowSmallStatic
+	{
+		for f = mod.functions
+		{
+			for inst = f.insts
+			{
+				if inst.op == OpCall and len(inst.callee) > 0
+				{
+					callCount[inst.callee] = callCount[inst.callee] + 1
+				}
+				else if inst.op == OpAddrGlobal and len(inst.globalName) > 0
+				{
+					fnAddrTaken[inst.globalName] = true
+				}
+			}
+		}
+		for gv = mod.globals
+		{
+			for r = gv.relocs
+			{
+				if !r.isStr and len(r.symName) > 0
+				{
+					fnAddrTaken[r.symName] = true
+				}
+			}
+		}
+	}
 	anyChanged = false
 	for caller = mod.functions
 	{
@@ -227,7 +256,17 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 			if inst.op == OpCall and len(inst.callee) > 0 and inst.callee != caller.name
 			{
 				callee, ok = fnByName[inst.callee]
-				if ok and (!allowSmallStatic or len(newInsts) <= 3500) and canInlineFunc(caller, callee, allowSmallStatic) and len(inst.args) >= callee.paramCount
+				singleCall = allowSmallStatic and callCount[inst.callee] == 1 and !fnAddrTaken[inst.callee]
+				maxNew:int64 = 4500
+				if ok and len(callee.insts) <= 20
+				{
+					maxNew = 32000
+				}
+				else if singleCall
+				{
+					maxNew = 6500
+				}
+				if ok and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
