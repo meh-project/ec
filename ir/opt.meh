@@ -2011,6 +2011,46 @@ fn optComputeDefCounts(f:Function) []int64
 	ret defCount
 }
 
+class cseState
+{
+	bbConst:map[int64]uint64
+	bbAddrBase:map[int64]int64
+	bbAddrOff:map[int64]int64
+	bbZext32:map[int64]bool
+	bbSext32:map[int64]bool
+	availLoad:map[string]int64
+	availLoadBase:map[string]int64
+	availLoadOff:map[string]int64
+	availLoadSz:map[string]int64
+	availPure:map[string]int64
+}
+
+fn cloneCseState(bbConst:map[int64]uint64, bbAddrBase:map[int64]int64, bbAddrOff:map[int64]int64, bbZext32:map[int64]bool, bbSext32:map[int64]bool, availLoad:map[string]int64, availLoadBase:map[string]int64, availLoadOff:map[string]int64, availLoadSz:map[string]int64, availPure:map[string]int64) cseState
+{
+	st = new cseState
+	st.bbConst = new(map[int64]uint64)
+	for k, v = bbConst { st.bbConst[k] = v }
+	st.bbAddrBase = new(map[int64]int64)
+	for k, v = bbAddrBase { st.bbAddrBase[k] = v }
+	st.bbAddrOff = new(map[int64]int64)
+	for k, v = bbAddrOff { st.bbAddrOff[k] = v }
+	st.bbZext32 = new(map[int64]bool)
+	for k, v = bbZext32 { st.bbZext32[k] = v }
+	st.bbSext32 = new(map[int64]bool)
+	for k, v = bbSext32 { st.bbSext32[k] = v }
+	st.availLoad = new(map[string]int64)
+	for k, v = availLoad { st.availLoad[k] = v }
+	st.availLoadBase = new(map[string]int64)
+	for k, v = availLoadBase { st.availLoadBase[k] = v }
+	st.availLoadOff = new(map[string]int64)
+	for k, v = availLoadOff { st.availLoadOff[k] = v }
+	st.availLoadSz = new(map[string]int64)
+	for k, v = availLoadSz { st.availLoadSz[k] = v }
+	st.availPure = new(map[string]int64)
+	for k, v = availPure { st.availPure[k] = v }
+	ret st
+}
+
 fn cseIntraBlock(f:Function) bool
 {
 	if len(f.insts) == 0 or f.vregCount <= 0
@@ -2019,6 +2059,71 @@ fn cseIntraBlock(f:Function) bool
 	}
 	defCount = optComputeDefCounts(f)
 	globalAlias = new(map[int64]int64)
+
+	// Pre-scan incoming control-flow predecessor counts per label so CSE state
+	// can propagate safely along single-predecessor dominating edges.
+	labelPreds = new(map[int64]int64)
+	prevTerminates = true
+	for inst = f.insts
+	{
+		op = inst.op
+		if op == OpLabel
+		{
+			if !prevTerminates
+			{
+				labelPreds[inst.labelId] = labelPreds[inst.labelId] + 1
+			}
+			if len(inst.globalName) > 0
+			{
+				labelPreds[inst.labelId] = labelPreds[inst.labelId] + 2
+			}
+			prevTerminates = false
+			continue
+		}
+		if op == OpAddrLabel
+		{
+			labelPreds[inst.labelId] = labelPreds[inst.labelId] + 2
+			prevTerminates = false
+			continue
+		}
+		if op == OpBr
+		{
+			labelPreds[inst.labelId] = labelPreds[inst.labelId] + 1
+			prevTerminates = true
+			continue
+		}
+		if op == OpCondBr
+		{
+			labelPreds[inst.labelId] = labelPreds[inst.labelId] + 1
+			labelPreds[inst.falseLabel] = labelPreds[inst.falseLabel] + 1
+			prevTerminates = true
+			continue
+		}
+		if op == OpSwitch
+		{
+			labelPreds[inst.labelId] = labelPreds[inst.labelId] + 1
+			for sl = inst.switchLabels
+			{
+				labelPreds[sl] = labelPreds[sl] + 1
+			}
+			prevTerminates = true
+			continue
+		}
+		if op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for al = inst.asmLabels
+			{
+				labelPreds[al] = labelPreds[al] + 2
+			}
+			prevTerminates = false
+			continue
+		}
+		prevTerminates = op == OpRet or op == OpIndirectBr
+	}
+
+	savedState = new(map[int64]cseState)
+	labelSeen = new(map[int64]bool)
+	curReachable = true
 
 	bbConst = new(map[int64]uint64)
 	bbAddrBase = new(map[int64]int64)
@@ -2041,6 +2146,81 @@ fn cseIntraBlock(f:Function) bool
 
 		if optIsBlockBoundary(op)
 		{
+			if op == OpLabel
+			{
+				labelSeen[inst.labelId] = true
+				if labelPreds[inst.labelId] == 1
+				{
+					if curReachable
+					{
+						// Pure fallthrough into single-predecessor label: keep state.
+					}
+					else
+					{
+						st, hasSt = savedState[inst.labelId]
+						if hasSt
+						{
+							bbConst = st.bbConst
+							bbAddrBase = st.bbAddrBase
+							bbAddrOff = st.bbAddrOff
+							bbZext32 = st.bbZext32
+							bbSext32 = st.bbSext32
+							availLoad = st.availLoad
+							availLoadBase = st.availLoadBase
+							availLoadOff = st.availLoadOff
+							availLoadSz = st.availLoadSz
+							availPure = st.availPure
+						}
+						else
+						{
+							bbConst = new(map[int64]uint64)
+							bbAddrBase = new(map[int64]int64)
+							bbAddrOff = new(map[int64]int64)
+							bbZext32 = new(map[int64]bool)
+							bbSext32 = new(map[int64]bool)
+							availLoad = new(map[string]int64)
+							availLoadBase = new(map[string]int64)
+							availLoadOff = new(map[string]int64)
+							availLoadSz = new(map[string]int64)
+							availPure = new(map[string]int64)
+						}
+					}
+				}
+				else
+				{
+					bbConst = new(map[int64]uint64)
+					bbAddrBase = new(map[int64]int64)
+					bbAddrOff = new(map[int64]int64)
+					bbZext32 = new(map[int64]bool)
+					bbSext32 = new(map[int64]bool)
+					availLoad = new(map[string]int64)
+					availLoadBase = new(map[string]int64)
+					availLoadOff = new(map[string]int64)
+					availLoadSz = new(map[string]int64)
+					availPure = new(map[string]int64)
+				}
+				curReachable = true
+				append(out, inst)
+				continue
+			}
+			if curReachable and (len(availLoad) + len(availPure)) > 0 and (len(availLoad) + len(availPure)) <= 64
+			{
+				if op == OpBr and labelPreds[inst.labelId] == 1 and !labelSeen[inst.labelId]
+				{
+					savedState[inst.labelId] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, availLoad, availLoadBase, availLoadOff, availLoadSz, availPure)
+				}
+				else if op == OpCondBr
+				{
+					if labelPreds[inst.labelId] == 1 and !labelSeen[inst.labelId]
+					{
+						savedState[inst.labelId] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, availLoad, availLoadBase, availLoadOff, availLoadSz, availPure)
+					}
+					if labelPreds[inst.falseLabel] == 1 and !labelSeen[inst.falseLabel]
+					{
+						savedState[inst.falseLabel] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, availLoad, availLoadBase, availLoadOff, availLoadSz, availPure)
+					}
+				}
+			}
 			bbConst = new(map[int64]uint64)
 			bbAddrBase = new(map[int64]int64)
 			bbAddrOff = new(map[int64]int64)
@@ -2051,6 +2231,7 @@ fn cseIntraBlock(f:Function) bool
 			availLoadOff = new(map[string]int64)
 			availLoadSz = new(map[string]int64)
 			availPure = new(map[string]int64)
+			curReachable = false
 			append(out, inst)
 			continue
 		}
