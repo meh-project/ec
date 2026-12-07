@@ -799,7 +799,71 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 						i += 3
 						continue
 					}
+					if i + 3 < n and mcIsMovReg(c) and c.rd.width == 64 and mcSameReg(b.rd, c.rm) and !mcSameReg(c.rd, b.rd) and mcIsPlainInst(items[i + 3])
+					{
+						d = items[i + 3].ins
+						if d.opcode == arm64.SBFM and mcIsGPR(d.rd) and d.rd.width == 64 and mcIsGPR(d.rn) and d.shift == 0 and d.bit == 31 and (mcSameRegAnyWidth(b.rd, d.rn) or mcSameRegAnyWidth(c.rd, d.rn))
+						{
+							srcRegNum = b.rd.number
+							if mcSameRegAnyWidth(c.rd, d.rn)
+							{
+								srcRegNum = c.rd.number
+							}
+							append(out, it)
+							append(out, it2)
+							append(out, items[i + 2])
+							if d.rd.number != srcRegNum
+							{
+								mv = new arm64.Instruction
+								mv.opcode = arm64.ORRReg
+								mv.rd = d.rd
+								mv.rn = arm64.ZR(64)
+								mv.rm = arm64.GPR(srcRegNum, 64)
+								ni = new mcItem(mcKindInst, items[i + 3].origOff)
+								ni.ins = mv
+								append(out, ni)
+							}
+							changed = true
+							i += 4
+							continue
+						}
+					}
 				}
+			}
+
+			// Rule 15: Fold zero-register store when the zero temp is immediately overwritten:
+			//   movz xR, #0 ; str/strh/strb rR, [base, #off] ; <clobbers xR without reading>
+			//   -> str/strh/strb xzr/wzr, [base, #off]
+			if i + 2 < n and a.opcode == arm64.MOVZ and mcIsGPR(a.rd) and a.immediate == 0 and a.shift == 0 and (mcIsPlainMem(b, arm64.STR) or mcIsPlainMem(b, arm64.STRH) or mcIsPlainMem(b, arm64.STRB)) and mcSameRegAnyWidth(a.rd, b.rd) and !mcSameRegAnyWidth(a.rd, b.memory.base) and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
+			{
+				st = new arm64.Instruction
+				st.opcode = b.opcode
+				st.rd = arm64.ZR(b.rd.width)
+				st.memory = b.memory
+				ni = new mcItem(mcKindInst, it2.origOff)
+				ni.ins = st
+				append(out, ni)
+				changed = true
+				i += 2
+				continue
+			}
+
+			// Rule 16: Fold zero-extension or sign-extension of constant 0 when temp is immediately overwritten:
+			//   movz xR, #0 ; sbfm/ubfm xD, xR, #0, #imm ; <clobbers xR without reading>
+			//   -> movz xD, #0
+			if i + 2 < n and a.opcode == arm64.MOVZ and mcIsGPR(a.rd) and a.immediate == 0 and a.shift == 0 and (b.opcode == arm64.SBFM or b.opcode == arm64.UBFM) and mcIsGPR(b.rd) and mcIsGPR(b.rn) and b.shift == 0 and mcSameRegAnyWidth(a.rd, b.rn) and (b.rd.number == a.rd.number or (mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)))
+			{
+				mz = new arm64.Instruction
+				mz.opcode = arm64.MOVZ
+				mz.rd = b.rd
+				mz.immediate = 0
+				mz.shift = 0
+				ni = new mcItem(mcKindInst, it2.origOff)
+				ni.ins = mz
+				append(out, ni)
+				changed = true
+				i += 2
+				continue
 			}
 		}
 

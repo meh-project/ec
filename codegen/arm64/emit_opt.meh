@@ -1039,6 +1039,34 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			continue
 		}
 
+		// Fold OpConst + OpRet -> mov x0, #imm [; b epilogue] (avoids temp reg + mov x0, xTmp).
+		if op == ir.OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n and em.sretOffset < 0
+		{
+			rInst = f.insts[i + 1]
+			if rInst.op == ir.OpRet and !rInst.isFloat and rInst.src1 == inst.dst and rInst.src2 < 0 and rInst.size <= 16 and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+			{
+				em.emitMovImm64(0, inst.imm)
+				if i + 2 < n
+				{
+					if em.trivialEpilogue
+					{
+						retIns = new arm64.Instruction
+						retIns.opcode = arm64.RET
+						retIns.rn = arm64.GPR(30, 64)
+						em.emitInst(retIns)
+					}
+					else
+					{
+						br = new arm64.Instruction
+						br.opcode = arm64.B
+						em.emitInstRef(br, em.epilogueLabel)
+					}
+				}
+				i += 2
+				continue
+			}
+		}
+
 		// Final OpRet falls straight into the epilogue label.
 		if op == ir.OpRet and i + 1 == n
 		{
