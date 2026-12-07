@@ -283,12 +283,20 @@ fn foldAndSimplify(f:Function) bool
 	notSrc = new(map[int64]int64)
 	hasCmpDef = new(map[int64]bool)
 	cmpDefInst = new(map[int64]Inst)
+	hasAddBase = new(map[int64]bool)
+	addBaseVreg = new(map[int64]int64)
+	addBaseDelta = new(map[int64]uint64)
 	out = new([]Inst)
 
 	for inst = f.insts
 	{
 		rewriteInstUses(inst, alias)
 		op = inst.op
+
+		if op == OpLabel
+		{
+			hasAddBase = new(map[int64]bool)
+		}
 
 		if op == OpConst
 		{
@@ -519,6 +527,90 @@ fn foldAndSimplify(f:Function) bool
 					append(out, c)
 					changed = true
 					continue
+				}
+			}
+			// Fold chained 64-bit constant offset arithmetic: (base + c1) +/- c2 -> base +/- (c1 +/- c2).
+			if inst.size == 8 and inst.dst >= 0 and (op == OpAdd or op == OpSub) and (lc != rc)
+			{
+				canFoldOff = false
+				baseOp:int64 = -1
+				stepDelta:uint64 = 0
+				if op == OpAdd and rc
+				{
+					canFoldOff = true
+					baseOp = inst.src1
+					stepDelta = constVal[inst.src2]
+				}
+				else if op == OpAdd and lc
+				{
+					canFoldOff = true
+					baseOp = inst.src2
+					stepDelta = constVal[inst.src1]
+				}
+				else if op == OpSub and rc
+				{
+					canFoldOff = true
+					baseOp = inst.src1
+					stepDelta = uint64(0) - constVal[inst.src2]
+				}
+				if canFoldOff and baseOp >= 0
+				{
+					if hasAddBase[baseOp] and defCount[baseOp] == 1 and defCount[addBaseVreg[baseOp]] == 1
+					{
+						rootBase = addBaseVreg[baseOp]
+						combined = addBaseDelta[baseOp] + stepDelta
+						if combined == uint64(0)
+						{
+							alias[inst.dst] = rootBase
+							changed = true
+							continue
+						}
+						cv = f.vregCount
+						f.vregCount += 1
+						sDelta = int64(combined)
+						if sDelta < 0 and sDelta >= -4095
+						{
+							mag = uint64(-sDelta)
+							cc = makeConstInst(cv, mag, 8)
+							cc.line = inst.line
+							isConst[cv] = true
+							constVal[cv] = mag
+							append(out, cc)
+							inst.op = OpSub
+							inst.src1 = rootBase
+							inst.src2 = cv
+						}
+						else
+						{
+							cc = makeConstInst(cv, combined, 8)
+							cc.line = inst.line
+							isConst[cv] = true
+							constVal[cv] = combined
+							append(out, cc)
+							inst.op = OpAdd
+							inst.src1 = rootBase
+							inst.src2 = cv
+						}
+						isConst[inst.dst] = false
+						zextWidth[inst.dst] = 0
+						sextWidth[inst.dst] = 0
+						isBool01[inst.dst] = false
+						if defCount[inst.dst] == 1
+						{
+							hasAddBase[inst.dst] = true
+							addBaseVreg[inst.dst] = rootBase
+							addBaseDelta[inst.dst] = combined
+						}
+						append(out, inst)
+						changed = true
+						continue
+					}
+					if defCount[inst.dst] == 1 and defCount[baseOp] == 1
+					{
+						hasAddBase[inst.dst] = true
+						addBaseVreg[inst.dst] = baseOp
+						addBaseDelta[inst.dst] = stepDelta
+					}
 				}
 			}
 			// Algebraic identities (only when width matches so no implicit truncation is lost).

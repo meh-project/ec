@@ -379,6 +379,7 @@ class Module
 	topLevelAsms:[]string
 	hasInlineAsm:bool
 	rawAsms:map[string]string
+	stringBuckets:map[uint64][]int64
 
 	fn init(file:string)
 	{
@@ -391,6 +392,7 @@ class Module
 		self.aliases = new([]SymbolAlias)
 		self.topLevelAsms = new([]string)
 		self.rawAsms = new(map[string]string)
+		self.stringBuckets = new(map[uint64][]int64)
 	}
 
 	fn addString(raw:[]byte) int64
@@ -400,13 +402,45 @@ class Module
 
 	fn addStringWide(raw:[]byte, wideKind:int64) int64
 	{
-		idx = len(self.strings)
 		nulBytes = wideKind
 		if nulBytes <= 0
 		{
 			nulBytes = 1
 		}
-		data = bytes(len(raw) + nulBytes)
+		// FNV-1a 64-bit hash over wideKind + raw bytes for O(1) string-literal deduplication.
+		h:uint64 = uint64(14695981039346656037)
+		h = (h ^ uint64(nulBytes)) * uint64(1099511628211)
+		for i = 0; i < len(raw); i += 1
+		{
+			h = (h ^ uint64(raw[i])) * uint64(1099511628211)
+		}
+		totalLen = len(raw) + nulBytes
+		bucket, hasBucket = self.stringBuckets[h]
+		if hasBucket
+		{
+			for cand = bucket
+			{
+				sc0 = self.strings[cand]
+				if sc0.wideKind == wideKind and len(sc0.data) == totalLen
+				{
+					eq = true
+					for i = 0; i < len(raw); i += 1
+					{
+						if sc0.data[i] != raw[i]
+						{
+							eq = false
+							break
+						}
+					}
+					if eq
+					{
+						ret cand
+					}
+				}
+			}
+		}
+		idx = len(self.strings)
+		data = bytes(totalLen)
 		for i = 0; i < len(raw); i += 1
 		{
 			data[i] = raw[i]
@@ -418,6 +452,12 @@ class Module
 		sc = new StringConst(idx, data)
 		sc.wideKind = wideKind
 		append(self.strings, sc)
+		if !hasBucket
+		{
+			bucket = new([]int64)
+		}
+		append(bucket, idx)
+		self.stringBuckets[h] = bucket
 		ret idx
 	}
 }

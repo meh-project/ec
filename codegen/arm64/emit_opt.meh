@@ -1462,8 +1462,8 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						}
 					}
 				}
-				// Fold OpConst(off) + OpAdd(base, off) + OpConst(0) + OpStoreMem -> STR* XZR/WZR, [base, #off]
-				if nop == ir.OpAdd and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and i + 3 < n and isDeadAfter(f.insts, ra, i + 3, next.dst, vregUses)
+				// Fold OpConst(off) + OpAdd/OpSub(base, off) + OpConst(0) + OpStoreMem -> STR*/STUR* XZR/WZR, [base, #off]
+				if (nop == ir.OpAdd or (nop == ir.OpSub and constOnRight)) and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and i + 3 < n and isDeadAfter(f.insts, ra, i + 3, next.dst, vregUses)
 				{
 					zConst = f.insts[i + 2]
 					mInst = f.insts[i + 3]
@@ -1474,17 +1474,33 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						{
 							step = mInst.size
 						}
-						if inst.imm <= uint64(4095 * step) and (int64(inst.imm) % step) == 0
+						if nop == ir.OpAdd and inst.imm <= uint64(4095 * step) and (int64(inst.imm) % step) == 0
 						{
 							raddr = em.loadVregReg(otherSrc, 10)
 							em.emitStoreMemOff(31, raddr, int64(inst.imm), mInst.size, false)
 							i += 4
 							continue
 						}
+						sOff:int64 = 1000
+						if nop == ir.OpAdd
+						{
+							sOff = int64(inst.imm)
+						}
+						else if inst.imm <= uint64(256)
+						{
+							sOff = -int64(inst.imm)
+						}
+						if sOff >= -256 and sOff <= 255 and (mInst.size == 1 or mInst.size == 2 or mInst.size == 4 or mInst.size == 8)
+						{
+							raddr = em.loadVregReg(otherSrc, 10)
+							em.emitStoreUnscaled(31, raddr, sOff, mInst.size, false)
+							i += 4
+							continue
+						}
 					}
 				}
-				// Fold OpConst(off) + OpAdd(base, off) + OpLoadMem/OpStoreMem -> LDR/STR [base, #off]
-				if nop == ir.OpAdd and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and i + 2 < n and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
+				// Fold OpConst(off) + OpAdd/OpSub(base, off) + OpLoadMem/OpStoreMem -> LDR/STR/LDUR/STUR [base, #off]
+				if (nop == ir.OpAdd or (nop == ir.OpSub and constOnRight)) and next.size == 8 and next.dst >= 0 and next.dst < f.vregCount and i + 2 < n and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
 				{
 					mInst = f.insts[i + 2]
 					if (mInst.op == ir.OpLoadMem and mInst.src1 == next.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == next.dst and mInst.src2 != next.dst)
@@ -1494,16 +1510,43 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						{
 							step = mInst.size
 						}
-						if inst.imm <= uint64(4095 * step) and (int64(inst.imm) % step) == 0
+						useUnsigned = nop == ir.OpAdd and inst.imm <= uint64(4095 * step) and (int64(inst.imm) % step) == 0
+						sOff:int64 = 1000
+						if nop == ir.OpAdd
 						{
-							off = int64(inst.imm)
+							sOff = int64(inst.imm)
+						}
+						else if inst.imm <= uint64(256)
+						{
+							sOff = -int64(inst.imm)
+						}
+						validUnscaledSz = mInst.size == 1 or mInst.size == 2 or mInst.size == 4 or mInst.size == 8
+						if mInst.isFloat
+						{
+							validUnscaledSz = mInst.size == 4 or mInst.size == 8
+						}
+						useUnscaled = !useUnsigned and sOff >= -256 and sOff <= 255 and validUnscaledSz
+						if useUnsigned or useUnscaled
+						{
+							off = sOff
+							if useUnsigned
+							{
+								off = int64(inst.imm)
+							}
 							raddr = em.loadVregReg(otherSrc, 10)
 							if mInst.op == ir.OpLoadMem
 							{
 								if mInst.isFloat
 								{
 									rd = em.dstFloatVregReg(mInst.dst, 0)
-									em.emitLoadMemOff(rd, raddr, off, mInst.size, false, true)
+									if useUnsigned
+									{
+										em.emitLoadMemOff(rd, raddr, off, mInst.size, false, true)
+									}
+									else
+									{
+										em.emitLoadUnscaled(rd, raddr, off, mInst.size, false, true)
+									}
 									em.commitFloatVreg(rd, mInst.dst, mInst.size * 8)
 									i += 3
 									continue
@@ -1515,14 +1558,28 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 									if ((mInst.isUnsigned and zInst.op == ir.OpZeroExt) or (!mInst.isUnsigned and zInst.op == ir.OpSignExt)) and zInst.src1 == mInst.dst and zInst.fromSize >= mInst.size and isDeadAfter(f.insts, ra, i + 3, mInst.dst, vregUses)
 									{
 										rd = em.dstVregReg(zInst.dst, 9)
-										em.emitLoadMemOff(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
+										if useUnsigned
+										{
+											em.emitLoadMemOff(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
+										}
+										else
+										{
+											em.emitLoadUnscaled(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
+										}
 										em.commitVreg(rd, zInst.dst)
 										i += 4
 										continue
 									}
 								}
 								rd = em.dstVregReg(mInst.dst, 9)
-								em.emitLoadMemOff(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
+								if useUnsigned
+								{
+									em.emitLoadMemOff(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
+								}
+								else
+								{
+									em.emitLoadUnscaled(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
+								}
 								em.commitVreg(rd, mInst.dst)
 								i += 3
 								continue
@@ -1530,12 +1587,26 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 							if mInst.isFloat
 							{
 								rv = em.loadFloatVregReg(mInst.src2, 0, mInst.size * 8)
-								em.emitStoreMemOff(rv, raddr, off, mInst.size, true)
+								if useUnsigned
+								{
+									em.emitStoreMemOff(rv, raddr, off, mInst.size, true)
+								}
+								else
+								{
+									em.emitStoreUnscaled(rv, raddr, off, mInst.size, true)
+								}
 							}
 							else
 							{
 								rv = em.loadVregReg(mInst.src2, 9)
-								em.emitStoreMemOff(rv, raddr, off, mInst.size, false)
+								if useUnsigned
+								{
+									em.emitStoreMemOff(rv, raddr, off, mInst.size, false)
+								}
+								else
+								{
+									em.emitStoreUnscaled(rv, raddr, off, mInst.size, false)
+								}
 							}
 							i += 3
 							continue
