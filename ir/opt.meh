@@ -199,18 +199,43 @@ fn pow2Shift(val:uint64, size:int64) int64
 	ret 0
 }
 
+fn invertIntCmp(op:int64) int64
+{
+	if op == OpCmpEq { ret OpCmpNe }
+	if op == OpCmpNe { ret OpCmpEq }
+	if op == OpCmpSLt { ret OpCmpSGe }
+	if op == OpCmpSGe { ret OpCmpSLt }
+	if op == OpCmpSLe { ret OpCmpSGt }
+	if op == OpCmpSGt { ret OpCmpSLe }
+	if op == OpCmpULt { ret OpCmpUGe }
+	if op == OpCmpUGe { ret OpCmpULt }
+	if op == OpCmpULe { ret OpCmpUGt }
+	if op == OpCmpUGt { ret OpCmpULe }
+	ret -1
+}
+
 fn foldAndSimplify(f:Function) bool
 {
 	changed = false
-	// Pre-scan for cross-block uniform-constant local slots (all stores write the same constant).
+	// Pre-scan for cross-block uniform-constant local slots (all stores write the same constant)
+	// and vreg definition counts.
 	preConst = new(map[int64]uint64)
 	preIsConst = new(map[int64]bool)
 	localAddrTaken = new(map[int64]bool)
 	localStoreCnt = new(map[int64]int64)
 	localConstVal = new(map[int64]uint64)
 	localConstBad = new(map[int64]bool)
+	defCount = new(map[int64]int64)
 	for inst = f.insts
 	{
+		if inst.dst >= 0
+		{
+			defCount[inst.dst] = defCount[inst.dst] + 1
+		}
+		if inst.dst2 >= 0
+		{
+			defCount[inst.dst2] = defCount[inst.dst2] + 1
+		}
 		if inst.op == OpConst and inst.dst >= 0
 		{
 			preIsConst[inst.dst] = true
@@ -254,6 +279,10 @@ fn foldAndSimplify(f:Function) bool
 	zextWidth = new(map[int64]int64)
 	sextWidth = new(map[int64]int64)
 	isBool01 = new(map[int64]bool)
+	hasNot = new(map[int64]bool)
+	notSrc = new(map[int64]int64)
+	hasCmpDef = new(map[int64]bool)
+	cmpDefInst = new(map[int64]Inst)
 	out = new([]Inst)
 
 	for inst = f.insts
@@ -281,6 +310,20 @@ fn foldAndSimplify(f:Function) bool
 			append(out, cInst)
 			changed = true
 			continue
+		}
+
+		// Unwrap OpLogNot on conditional branches by swapping true/false targets.
+		// This folds !x, !!x, likely(x), and unlikely(x) directly into the branch.
+		if op == OpCondBr and inst.src1 >= 0
+		{
+			for hasNot[inst.src1]
+			{
+				inst.src1 = notSrc[inst.src1]
+				tmp = inst.labelId
+				inst.labelId = inst.falseLabel
+				inst.falseLabel = tmp
+				changed = true
+			}
 		}
 
 		// Fold constant conditional branches into unconditional branches.
@@ -363,6 +406,35 @@ fn foldAndSimplify(f:Function) bool
 			append(out, c)
 			changed = true
 			continue
+		}
+
+		// Fold OpLogNot(OpLogNot(b)) -> b for 0/1 booleans, and OpLogNot(OpCmp*) -> inverted OpCmp*.
+		if op == OpLogNot and inst.dst >= 0 and inst.src1 >= 0 and defCount[inst.src1] == 1
+		{
+			if hasNot[inst.src1]
+			{
+				orig = notSrc[inst.src1]
+				if orig >= 0 and isBool01[orig] and defCount[orig] == 1
+				{
+					alias[inst.dst] = orig
+					changed = true
+					continue
+				}
+			}
+			if hasCmpDef[inst.src1]
+			{
+				ci = cmpDefInst[inst.src1]
+				invOp = invertIntCmp(ci.op)
+				if invOp >= 0 and defCount[ci.src1] == 1 and defCount[ci.src2] == 1
+				{
+					inst.op = invOp
+					inst.src1 = ci.src1
+					inst.src2 = ci.src2
+					inst.size = ci.size
+					op = invOp
+					changed = true
+				}
+			}
 		}
 
 		// Eliminate redundant OpZeroExt when source is already zero-extended to <= fromSize bytes.
@@ -588,6 +660,16 @@ fn foldAndSimplify(f:Function) bool
 			{
 				zextWidth[inst.dst] = 1
 				isBool01[inst.dst] = true
+				if op == OpLogNot and inst.src1 >= 0 and defCount[inst.dst] == 1 and defCount[inst.src1] == 1
+				{
+					hasNot[inst.dst] = true
+					notSrc[inst.dst] = inst.src1
+				}
+				else if op >= OpCmpEq and op <= OpCmpUGe and defCount[inst.dst] == 1
+				{
+					hasCmpDef[inst.dst] = true
+					cmpDefInst[inst.dst] = inst
+				}
 			}
 		}
 		append(out, inst)
