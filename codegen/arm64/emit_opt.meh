@@ -156,6 +156,61 @@ fn emitZeroBranch(em:emitter, fnIdx:int64, condReg:int64, w:int64, trueLbl:int64
 	em.emitInstRef(bf, em.blkLabel(fnIdx, falseLbl))
 }
 
+fn singleBitIndex(v:uint64, w:int64) int64
+{
+	m = v
+	if w == 32
+	{
+		m = m & uint64(0xffffffff)
+	}
+	if m == uint64(0) or (m & (m - uint64(1))) != uint64(0)
+	{
+		ret -1
+	}
+	b:int64 = 0
+	for (m & uint64(1)) == uint64(0)
+	{
+		m = m >> 1
+		b += 1
+	}
+	ret b
+}
+
+fn emitBitBranch(em:emitter, fnIdx:int64, condReg:int64, bitIdx:int64, trueLbl:int64, falseLbl:int64, nextIsTrue:bool, nextIsFalse:bool)
+{
+	bw:int64 = 32
+	if bitIdx >= 32
+	{
+		bw = 64
+	}
+	if nextIsTrue
+	{
+		tbz = new arm64.Instruction
+		tbz.opcode = arm64.TBZ
+		tbz.rd = arm64.GPR(condReg, bw)
+		tbz.bit = bitIdx
+		em.emitInstRef(tbz, em.blkLabel(fnIdx, falseLbl))
+		ret
+	}
+	if nextIsFalse
+	{
+		tbnz = new arm64.Instruction
+		tbnz.opcode = arm64.TBNZ
+		tbnz.rd = arm64.GPR(condReg, bw)
+		tbnz.bit = bitIdx
+		em.emitInstRef(tbnz, em.blkLabel(fnIdx, trueLbl))
+		ret
+	}
+	tbnz = new arm64.Instruction
+	tbnz.opcode = arm64.TBNZ
+	tbnz.rd = arm64.GPR(condReg, bw)
+	tbnz.bit = bitIdx
+	em.emitInstRef(tbnz, em.blkLabel(fnIdx, trueLbl))
+	bf = new arm64.Instruction
+	bf.opcode = arm64.B
+	em.emitInstRef(bf, em.blkLabel(fnIdx, falseLbl))
+}
+
 fn instUsesVreg(inst:ir.Inst, v:int64) bool
 {
 	if inst.src1 == v or inst.src2 == v or inst.sretVreg == v
@@ -948,8 +1003,10 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			switchWords += len(bInst.switchLabels)
 		}
 	}
-	// ±1 MiB range of B.cond / CBZ / CBNZ is 262,144 words.
-	shortBranches = (n * 5 + switchWords) < 200000
+	// ±1 MiB range of B.cond / CBZ / CBNZ is 262,144 words; ±32 KiB range of TBZ/TBNZ is 8,192 words.
+	estWords = n * 5 + switchWords
+	shortBranches = estWords < 200000
+	tbzBranches = estWords < 6000
 
 	lastDebugLine:int64 = 0
 	if f.declLine > 0
@@ -1706,15 +1763,53 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						immN = (logEnc >> 12) & 1
 						immr = (logEnc >> 6) & 63
 						imms = logEnc & 63
-						// OpConst(bitmask) + OpAnd + OpCondBr -> TST rn, #bitmask ; B.NE/B.EQ
+						// OpConst(bitmask) + OpAnd + OpCondBr -> TBZ/TBNZ (1 bit) or TST rn, #bitmask ; B.NE/B.EQ
 						if nop == ir.OpAnd and next.dst >= 0 and next.dst < f.vregCount and i + 2 < n and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
 						{
 							r1 = em.loadVregReg(otherSrc, 9)
-							em.emitLogicalImm(ir.OpAnd, true, 31, r1, immN, immr, imms, w)
 							br = f.insts[i + 2]
-							emitBCondBranch(em, fnIdx, condNE, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel), shortBranches)
+							bitIdx = singleBitIndex(inst.imm, w)
+							if tbzBranches and bitIdx >= 0
+							{
+								emitBitBranch(em, fnIdx, r1, bitIdx, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel))
+							}
+							else
+							{
+								em.emitLogicalImm(ir.OpAnd, true, 31, r1, immN, immr, imms, w)
+								emitBCondBranch(em, fnIdx, condNE, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel), shortBranches)
+							}
 							i += 3
 							continue
+						}
+						// OpConst(bitmask) + OpAnd + OpConst(0) + OpCmpEq/OpCmpNe + OpCondBr -> TBZ/TBNZ or TST + B.cond
+						if nop == ir.OpAnd and next.dst >= 0 and next.dst < f.vregCount and i + 4 < n
+						{
+							zConst = f.insts[i + 2]
+							cmpInst = f.insts[i + 3]
+							br = f.insts[i + 4]
+							if zConst.op == ir.OpConst and zConst.imm == uint64(0) and zConst.dst >= 0 and zConst.dst < f.vregCount and zConst.dst != next.dst and (cmpInst.op == ir.OpCmpEq or cmpInst.op == ir.OpCmpNe) and cmpInst.size == next.size and ((cmpInst.src1 == next.dst and cmpInst.src2 == zConst.dst) or (cmpInst.src2 == next.dst and cmpInst.src1 == zConst.dst)) and br.op == ir.OpCondBr and br.src1 == cmpInst.dst and isDeadAfter(f.insts, ra, i + 4, next.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, zConst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, cmpInst.dst, vregUses) and !canFoldCondSelect(f, i + 4, labelRefs)
+							{
+								r1 = em.loadVregReg(otherSrc, 9)
+								tLbl = br.labelId
+								fLbl = br.falseLabel
+								if cmpInst.op == ir.OpCmpEq
+								{
+									tLbl = br.falseLabel
+									fLbl = br.labelId
+								}
+								bitIdx = singleBitIndex(inst.imm, w)
+								if tbzBranches and bitIdx >= 0
+								{
+									emitBitBranch(em, fnIdx, r1, bitIdx, tLbl, fLbl, nextLabelMatches(f.insts, i + 5, tLbl), nextLabelMatches(f.insts, i + 5, fLbl))
+								}
+								else
+								{
+									em.emitLogicalImm(ir.OpAnd, true, 31, r1, immN, immr, imms, w)
+									emitBCondBranch(em, fnIdx, condNE, tLbl, fLbl, nextLabelMatches(f.insts, i + 5, tLbl), nextLabelMatches(f.insts, i + 5, fLbl), shortBranches)
+								}
+								i += 5
+								continue
+							}
 						}
 						r1 = em.loadVregReg(otherSrc, 9)
 						finalDst = next.dst
