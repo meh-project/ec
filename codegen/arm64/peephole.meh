@@ -865,12 +865,155 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				i += 2
 				continue
 			}
+
+			// Rule 17: Eliminate duplicate consecutive SP-relative stores to the exact same slot and width.
+			if mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.STR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and a.memory.offset == b.memory.offset and a.rd.width == b.rd.width
+			{
+				append(out, it2)
+				changed = true
+				i += 2
+				continue
+			}
+
+			// Rule 18: Store-to-load forwarding across one clobbering SP-relative load (Bitwuzla-verified):
+			//   str xA, [sp, #o1] ; ldr xA, [sp, #o2] ; ldr xB, [sp, #o1] (o1 != o2, xA != xB)
+			//   -> str xA, [sp, #o1] ; mov xB, xA ; ldr xA, [sp, #o2]
+			if i + 2 < n and mcIsPlainInst(items[i + 2]) and mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.LDR) and mcIsPlainMem(items[i + 2].ins, arm64.LDR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and mcIsSP(items[i + 2].ins.memory.base)
+			{
+				c = items[i + 2].ins
+				if a.rd.width == 64 and b.rd.width == 64 and c.rd.width == 64 and mcIsGPR(a.rd) and mcIsGPR(b.rd) and mcIsGPR(c.rd) and mcSameReg(a.rd, b.rd) and !mcSameReg(a.rd, c.rd) and a.memory.offset == c.memory.offset and a.memory.offset != b.memory.offset
+				{
+					append(out, it)
+					mv = new mcItem(mcKindInst, items[i + 2].origOff)
+					mv.ins = mcMakeMovReg(c.rd, a.rd)
+					append(out, mv)
+					append(out, it2)
+					changed = true
+					i += 3
+					continue
+				}
+			}
+		}
+
+		// Rule 19: Copy-to-branch dependency breaking (Bitwuzla-verified):
+		//   mov rD, rS ; cbz/cbnz/tbz/tbnz rD, L -> mov rD, rS ; cbz/cbnz/tbz/tbnz rS, L
+		if mcIsMovReg(a) and mcIsGPR(a.rd) and mcIsGPR(a.rm) and !mcSameReg(a.rd, a.rm) and i + 1 < n and items[i + 1].kind == mcKindInst and items[i + 1].ins != nil and items[i + 1].expr != nil
+		{
+			b2 = items[i + 1].ins
+			if (b2.opcode == arm64.CBZ or b2.opcode == arm64.CBNZ or b2.opcode == arm64.TBZ or b2.opcode == arm64.TBNZ) and b2.rd != nil and mcIsGPR(b2.rd) and b2.rd.number == a.rd.number and (a.rd.width == 64 or b2.rd.width == 32)
+			{
+				nb = new arm64.Instruction
+				nb.opcode = b2.opcode
+				nb.rd = arm64.GPR(a.rm.number, b2.rd.width)
+				nb.bit = b2.bit
+				nbItem = new mcItem(mcKindInst, items[i + 1].origOff)
+				nbItem.ins = nb
+				nbItem.expr = items[i + 1].expr
+				append(out, it)
+				append(out, nbItem)
+				changed = true
+				i += 2
+				continue
+			}
 		}
 
 		append(out, it)
 		i += 1
 	}
 	ret out, changed
+}
+
+// relaxFarTbz rewrites any TBZ/TBNZ whose target label could exceed the +-32 KiB
+// (+-8192 words) immediate range into an inverted TBZ/TBNZ skipping an unconditional B.
+fn relaxFarTbz(items:[]mcItem) []mcItem
+{
+	cur = items
+	seq:int64 = 0
+	for round:int64 = 0; round < 3; round += 1
+	{
+		labelWord = new(map[string]int64)
+		wordPos:int64 = 0
+		for it = cur
+		{
+			if it.kind == mcKindLabel
+			{
+				labelWord[it.label] = wordPos
+			}
+			else if it.kind == mcKindJumpTable
+			{
+				wordPos += len(it.jtLabels)
+			}
+			else
+			{
+				wordPos += 1
+			}
+		}
+		changed = false
+		out = new([]mcItem)
+		wordPos = 0
+		for it = cur
+		{
+			if it.kind == mcKindInst and it.ins != nil and it.expr != nil and (it.ins.opcode == arm64.TBZ or it.ins.opcode == arm64.TBNZ)
+			{
+				tWord, ok = labelWord[it.expr.symbol]
+				dist = tWord - wordPos
+				if dist < 0
+				{
+					dist = -dist
+				}
+				if !ok or dist >= 7500
+				{
+					skipLbl = ".Ltbz_rel_" + it.expr.symbol + "_" + seq.str()
+					seq += 1
+					inv = new arm64.Instruction
+					if it.ins.opcode == arm64.TBZ
+					{
+						inv.opcode = arm64.TBNZ
+					}
+					else
+					{
+						inv.opcode = arm64.TBZ
+					}
+					inv.rd = it.ins.rd
+					inv.bit = it.ins.bit
+					invItem = new mcItem(mcKindInst, it.origOff)
+					invItem.ins = inv
+					invItem.expr = new arm64obj.Expression(skipLbl, 0)
+					append(out, invItem)
+
+					br = new arm64.Instruction
+					br.opcode = arm64.B
+					brItem = new mcItem(mcKindInst, it.origOff)
+					brItem.ins = br
+					brItem.expr = it.expr
+					append(out, brItem)
+
+					lblItem = new mcItem(mcKindLabel, it.origOff)
+					lblItem.label = skipLbl
+					append(out, lblItem)
+
+					changed = true
+					wordPos += 1
+					continue
+				}
+			}
+			append(out, it)
+			if it.kind == mcKindJumpTable
+			{
+				wordPos += len(it.jtLabels)
+			}
+			else if it.kind != mcKindLabel
+			{
+				wordPos += 1
+			}
+		}
+		cur = out
+		if !changed
+		{
+			break
+		}
+	}
+	ret cur
 }
 
 fn peepholeArm64(items:[]mcItem) []mcItem
@@ -886,5 +1029,5 @@ fn peepholeArm64(items:[]mcItem) []mcItem
 			break
 		}
 	}
-	ret cur
+	ret relaxFarTbz(cur)
 }
