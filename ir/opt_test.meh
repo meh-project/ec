@@ -356,3 +356,31 @@ fn testConditionalJumpThreadingAndEntryCSE(t:test.Tester)
 	}
 	t.equal(addrGlobals, 1, "entry-block OpAddrGlobal deduplicated across join blocks")
 }
+
+fn testNarrowAddrLocalFoldAndDeadStaticGlobalPruning(t:test.Tester)
+{
+	src = "static const unsigned int le_tbl[2] = { 11, 22 };\n" +
+		"static const unsigned int be_tbl[2] = { 33, 44 };\n" +
+		"const unsigned int exported_tbl[2] = { 55, 66 };\n" +
+		"unsigned int pick(int idx) {\n" +
+		"  unsigned int endian = 1;\n" +
+		"  if (*(unsigned char *)&endian) return le_tbl[idx];\n" +
+		"  return be_tbl[idx];\n" +
+		"}\n"
+
+	mod = compileIR(src)
+	Optimize(mod, 2)
+
+	hasLE:int64 = 0
+	hasBE:int64 = 0
+	hasExp:int64 = 0
+	for g = mod.globals
+	{
+		if g.name == "le_tbl" { hasLE += 1 }
+		if g.name == "be_tbl" { hasBE += 1 }
+		if g.name == "exported_tbl" { hasExp += 1 }
+	}
+	t.equal(hasLE, 1, "referenced static global le_tbl preserved")
+	t.equal(hasBE, 0, "unreferenced static global be_tbl pruned after endian branch fold")
+	t.equal(hasExp, 1, "non-static global exported_tbl preserved")
+}

@@ -28,6 +28,7 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 		optimizeFunction(f, mod, optLevel, optSize)
 	}
 	pruneDeadStaticInlines(mod)
+	pruneDeadStaticGlobals(mod)
 }
 
 fn optimizeFunction(f:Function, mod:Module, optLevel:int64, optSize:bool)
@@ -1577,6 +1578,7 @@ fn foldAddrLocalMem(f:Function) bool
 		ret false
 	}
 	changed = false
+	out = new([]Inst)
 	for inst = f.insts
 	{
 		if inst.op == OpLoadMem and !inst.isVolatile
@@ -1594,7 +1596,37 @@ fn foldAddrLocalMem(f:Function) bool
 					{
 						inst.isUnsigned = loc.isUnsigned
 					}
+					append(out, inst)
 					changed = true
+					continue
+				}
+				// Little-endian narrower or sign-reinterpreting integer load at offset 0
+				// of a non-volatile scalar local (e.g. *(unsigned char *)&endian in crc32.c).
+				if !loc.isVolatile and !loc.isFloat and !inst.isFloat and (inst.size == 1 or inst.size == 2 or inst.size == 4) and inst.size <= loc.size
+				{
+					tmpV = f.vregCount
+					f.vregCount += 1
+					ld = new Inst(OpLoadLocal)
+					ld.dst = tmpV
+					ld.localIndex = li
+					ld.size = loc.size
+					ld.isUnsigned = loc.isUnsigned
+					ld.line = inst.line
+					append(out, ld)
+					extOp = OpSignExt
+					if inst.isUnsigned
+					{
+						extOp = OpZeroExt
+					}
+					ext = new Inst(extOp)
+					ext.dst = inst.dst
+					ext.src1 = tmpV
+					ext.fromSize = inst.size
+					ext.size = 8
+					ext.line = inst.line
+					append(out, ext)
+					changed = true
+					continue
 				}
 			}
 		}
@@ -1614,6 +1646,11 @@ fn foldAddrLocalMem(f:Function) bool
 				}
 			}
 		}
+		append(out, inst)
+	}
+	if changed
+	{
+		f.insts = out
 	}
 	ret changed
 }

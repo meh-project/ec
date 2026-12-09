@@ -68,6 +68,7 @@ class emitter
 	omitFrame:bool
 	localOffsets:[]int64
 	volatileSlots:map[int64]bool
+	spillSlots:map[int64]bool
 	vregOffsets:[]int64
 	vregRegs:[]int64
 	savedRegs:[]int64
@@ -164,20 +165,31 @@ class emitter
 			self.emitZeroReg(reg)
 			ret
 		}
-		if val <= uint64(0x7fffffff)
+		if val <= uint64(0xffffffff)
 		{
 			ins = new amd64.Instruction
 			ins.opcode = amd64.MOVImm
 			ins.destination = amd64.GPR(reg, 32)
-			ins.immediate = int64(val)
+			ins.immediate = int64(int32(uint32(val)))
 			ins.immediateWidth = 0
+			self.emitInst(ins)
+			ret
+		}
+		sv = int64(val)
+		if sv >= -2147483648 and sv < 0
+		{
+			ins = new amd64.Instruction
+			ins.opcode = amd64.MOVImm
+			ins.destination = amd64.GPR(reg, 64)
+			ins.immediate = sv
+			ins.immediateWidth = 32
 			self.emitInst(ins)
 			ret
 		}
 		ins = new amd64.Instruction
 		ins.opcode = amd64.MOVImm
 		ins.destination = amd64.GPR(reg, 64)
-		ins.immediate = int64(val)
+		ins.immediate = sv
 		ins.immediateWidth = 0
 		self.emitInst(ins)
 	}
@@ -691,6 +703,8 @@ class emitter
 		lastPos = new([]int64)
 		weight = new([]int64)
 		isFloatV = new([]bool)
+		isSmallConstV = new([]bool)
+		defCntV = new([]int64)
 		for v = 0; v < nV; v += 1
 		{
 			append(self.vregRegs, -1)
@@ -698,6 +712,8 @@ class emitter
 			append(lastPos, -1)
 			append(weight, 0)
 			append(isFloatV, false)
+			append(isSmallConstV, false)
+			append(defCntV, 0)
 		}
 		nInst = len(f.insts)
 		instBB = new([]int64)
@@ -958,6 +974,15 @@ class emitter
 				if firstPos[v] < 0 { firstPos[v] = i }
 				if i > lastPos[v] { lastPos[v] = i }
 				weight[v] = weight[v] + w
+				defCntV[v] = defCntV[v] + 1
+				if op == ir.OpConst and !inLoop[i]
+				{
+					isSmallConstV[v] = true
+				}
+				else
+				{
+					isSmallConstV[v] = false
+				}
 			}
 			if inst.dst2 >= 0
 			{
@@ -1129,6 +1154,11 @@ class emitter
 			startIdx:int64 = 0
 			if crossesCall
 			{
+				// Don't waste scarce callee-saved registers on single-use non-loop OpConst temps.
+				if isSmallConstV[v] and defCntV[v] == 1 and weight[v] <= 2
+				{
+					continue
+				}
 				startIdx = calleeStart
 			}
 			for p = startIdx; p < len(pool); p += 1
@@ -1191,6 +1221,7 @@ class emitter
 		savedBytes = len(self.savedRegs) * 8
 		self.localOffsets = new([]int64)
 		self.volatileSlots = new(map[int64]bool)
+		self.spillSlots = new(map[int64]bool)
 		self.vregOffsets = new([]int64)
 		cursor = savedBytes
 		for loc = f.locals
@@ -1220,7 +1251,9 @@ class emitter
 			{
 				spilledCount += 1
 				cursor += 8
-				append(self.vregOffsets, -cursor)
+				soff = -cursor
+				append(self.vregOffsets, soff)
+				self.spillSlots[soff] = true
 			}
 		}
 		alignedCursor = ((cursor + 15) / 16) * 16
@@ -1435,7 +1468,7 @@ class emitter
 		self.emitInst(retIns)
 		if self.opts.optLevel > 0
 		{
-			self.text.items = peepholeAMD64(self.text.items, funcItemStart, self.volatileSlots)
+			self.text.items = peepholeAMD64(self.text.items, funcItemStart, self.volatileSlots, self.spillSlots)
 		}
 		f.codeSize = self.textBytes - f.codeStart
 	}

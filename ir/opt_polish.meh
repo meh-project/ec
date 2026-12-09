@@ -562,3 +562,79 @@ fn domExprKey(inst:Inst, defCount:[]int64) string
 	}
 	ret ""
 }
+
+// pruneDeadStaticGlobals removes unreferenced static globals (such as unused
+// endianness lookup tables in crc32.c) after IR optimisation and dead-branch
+// pruning. Custom-section globals (e.g. kernel initcall/ksymtab entries) and
+// globals referenced by functions, aliases, inline asm, or live global relocs
+// are always preserved.
+fn pruneDeadStaticGlobals(mod:Module)
+{
+	if mod == nil or len(mod.globals) == 0
+	{
+		ret
+	}
+	live = new(map[string]bool)
+	// Seed with non-static globals and custom-section globals.
+	for g = mod.globals
+	{
+		if !g.isStatic or len(g.sectionName) > 0
+		{
+			live[g.name] = true
+		}
+	}
+	// Seed with all globals referenced by functions or aliases.
+	for f = mod.functions
+	{
+		for inst = f.insts
+		{
+			if inst.op == OpAddrGlobal and len(inst.globalName) > 0
+			{
+				live[inst.globalName] = true
+			}
+		}
+	}
+	for al = mod.aliases
+	{
+		if len(al.target) > 0
+		{
+			live[al.target] = true
+		}
+	}
+	// If the module contains any inline/raw/top-level asm, conservatively keep all
+	// static globals so asm symbol references are never broken.
+	if mod.hasInlineAsm or len(mod.rawAsms) > 0 or len(mod.topLevelAsms) > 0
+	{
+		ret
+	}
+	// Transitively mark globals referenced by relocations of live globals.
+	changed = true
+	for changed
+	{
+		changed = false
+		for g = mod.globals
+		{
+			if !live[g.name]
+			{
+				continue
+			}
+			for r = g.relocs
+			{
+				if len(r.symName) > 0 and !live[r.symName]
+				{
+					live[r.symName] = true
+					changed = true
+				}
+			}
+		}
+	}
+	kept = new([]GlobalVar)
+	for g = mod.globals
+	{
+		if live[g.name]
+		{
+			append(kept, g)
+		}
+	}
+	mod.globals = kept
+}
