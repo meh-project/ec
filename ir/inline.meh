@@ -58,7 +58,74 @@ fn funcHasImmAsmParam(f:Function) bool
 	ret false
 }
 
-fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, singleCall:bool) bool
+fn computeInLoopInsts(f:Function) []bool
+{
+	n = len(f.insts)
+	inLoop = new([]bool)
+	for i = 0; i < n; i += 1
+	{
+		append(inLoop, false)
+	}
+	if n == 0
+	{
+		ret inLoop
+	}
+	lblPos = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		if f.insts[i].op == OpLabel
+		{
+			lblPos[f.insts[i].labelId] = i
+		}
+	}
+	// Collect max back-edge end per loop header, then mark intervals.
+	hdrMax = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr or inst.op == OpCondBr
+		{
+			p1, ok1 = lblPos[inst.labelId]
+			if ok1 and p1 < i
+			{
+				cur, has = hdrMax[p1]
+				if !has or i > cur
+				{
+					hdrMax[p1] = i
+				}
+			}
+			if inst.op == OpCondBr
+			{
+				p2, ok2 = lblPos[inst.falseLabel]
+				if ok2 and p2 < i
+				{
+					cur, has = hdrMax[p2]
+					if !has or i > cur
+					{
+						hdrMax[p2] = i
+					}
+				}
+			}
+		}
+	}
+	// Only treat reasonably tight loops (<= 500 IR insts) as hot loop-inlining
+	// contexts so giant VM dispatch loops (sqlite3VdbeExec, JS_CallInternal)
+	// don't inline 85-inst helpers into hundreds of cold opcode handlers.
+	for s, e = hdrMax
+	{
+		if e - s > 500
+		{
+			continue
+		}
+		for k = s; k <= e; k += 1
+		{
+			inLoop[k] = true
+		}
+	}
+	ret inLoop
+}
+
+fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, singleCall:bool, inLoop:bool) bool
 {
 	if callee == nil
 	{
@@ -68,9 +135,10 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 	{
 		ret false
 	}
-	isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= 40 or (len(callee.insts) <= 80 and len(caller.insts) < 2000))
-	isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 20 and len(caller.insts) < 30000) or (len(callee.insts) <= 45 and len(caller.insts) < 4000) or (singleCall and len(callee.insts) <= 120 and len(caller.insts) < 6000))
-	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee) and !isSmallStaticInline and !isTinyStatic
+	isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= 40 or (len(callee.insts) <= 80 and len(caller.insts) < 2000) or (inLoop and len(callee.insts) <= 100 and len(caller.insts) < 30000))
+	isLoopStatic = allowSmallStatic and inLoop and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 85 and len(caller.insts) < 30000) or (len(callee.insts) <= 120 and len(caller.insts) < 6000))
+	isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 20 and len(caller.insts) < 30000) or (len(callee.insts) <= 45 and len(caller.insts) < 4000) or (singleCall and len(callee.insts) <= 180 and len(caller.insts) < 20000))
+	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee) and !isSmallStaticInline and !isTinyStatic and !isLoopStatic
 	{
 		ret false
 	}
@@ -108,7 +176,7 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 		{
 			ret false
 		}
-		if isTinyStatic and !callee.isAlwaysInline and !callee.isInline and inst.op == OpAlloca
+		if (isTinyStatic or isLoopStatic) and !callee.isAlwaysInline and !callee.isInline and inst.op == OpAlloca
 		{
 			ret false
 		}
@@ -250,23 +318,26 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 	for caller = mod.functions
 	{
 		callerChanged = false
+		inLoopInst = computeInLoopInsts(caller)
 		newInsts = new([]Inst)
-		for inst = caller.insts
+		for ciIdx = 0; ciIdx < len(caller.insts); ciIdx += 1
 		{
+			inst = caller.insts[ciIdx]
 			if inst.op == OpCall and len(inst.callee) > 0 and inst.callee != caller.name
 			{
 				callee, ok = fnByName[inst.callee]
 				singleCall = allowSmallStatic and callCount[inst.callee] == 1 and !fnAddrTaken[inst.callee]
+				inLoop = inLoopInst[ciIdx]
 				maxNew:int64 = 4500
-				if ok and len(callee.insts) <= 20
+				if ok and (len(callee.insts) <= 20 or (inLoop and len(callee.insts) <= 85))
 				{
 					maxNew = 32000
 				}
 				else if singleCall
 				{
-					maxNew = 6500
+					maxNew = 20000
 				}
-				if ok and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall) and len(inst.args) >= callee.paramCount
+				if ok and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)

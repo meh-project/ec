@@ -69,6 +69,10 @@ fn optimizeFunction(f:Function, optLevel:int64)
 	}
 	if optLevel >= 2
 	{
+		if rotateLoops(f)
+		{
+			eliminateUnreachable(f)
+		}
 		promoteLocalsToVregs(f)
 		if cseIntraBlock(f)
 		{
@@ -2731,11 +2735,6 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 		scanAddrOff = new(map[int64]int64)
 		for i = hdrIdx; i <= loopEnd; i += 1
 		{
-			if claimed[i]
-			{
-				overlap = true
-				break
-			}
 			inst = f.insts[i]
 			op = inst.op
 			if op == OpLabel and i > hdrIdx
@@ -2782,32 +2781,33 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 					}
 				}
 			}
-			if op == OpStoreMem
+			if !hasOpaqueBarrier
 			{
-				stBase = inst.src1
-				stOff:int64 = 0
-				sab, hasSAB = scanAddrBase[inst.src1]
-				if hasSAB
+				if op == OpStoreMem
 				{
-					stBase = sab
-					stOff = scanAddrOff[inst.src1]
+					stBase = inst.src1
+					stOff:int64 = 0
+					sab, hasSAB = scanAddrBase[inst.src1]
+					if hasSAB
+					{
+						stBase = sab
+						stOff = scanAddrOff[inst.src1]
+					}
+					if stBase >= 0 and stBase < f.vregCount and defCount[stBase] == 1
+					{
+						append(storeBases, stBase)
+						append(storeOffs, stOff)
+						append(storeSizes, inst.size)
+					}
+					else
+					{
+						hasOpaqueBarrier = true
+					}
 				}
-				if stBase >= 0 and stBase < f.vregCount and defCount[stBase] == 1
-				{
-					append(storeBases, stBase)
-					append(storeOffs, stOff)
-					append(storeSizes, inst.size)
-				}
-				else
+				else if optIsMemBarrier(op)
 				{
 					hasOpaqueBarrier = true
-					break
 				}
-			}
-			else if optIsMemBarrier(op)
-			{
-				hasOpaqueBarrier = true
-				break
 			}
 			if inst.dst >= 0
 			{
@@ -2818,7 +2818,7 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 				loopDefs[inst.dst2] = true
 			}
 		}
-		if overlap or hasOpaqueBarrier
+		if overlap
 		{
 			continue
 		}
@@ -2869,7 +2869,7 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 			continue
 		}
 
-		// Scan loop body for loop-invariant OpLoadMem instructions.
+		// Scan loop body for loop-invariant pure ops (Tier 1) and OpLoadMem (Tier 2).
 		hoisted = new([]Inst)
 		hoistedKeyToVreg = new(map[string]int64)
 		bbConst = new(map[int64]uint64)
@@ -2877,6 +2877,10 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 		bbAddrOff = new(map[int64]int64)
 		for i = hdrIdx; i <= loopEnd; i += 1
 		{
+			if removeIdx[i]
+			{
+				continue
+			}
 			inst = f.insts[i]
 			op = inst.op
 			if optIsBlockBoundary(op)
@@ -2884,6 +2888,38 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 				bbConst = new(map[int64]uint64)
 				bbAddrBase = new(map[int64]int64)
 				bbAddrOff = new(map[int64]int64)
+				continue
+			}
+			// Tier 1: Unconditional pure-op hoisting (survives stores and calls).
+			if (op == OpAddrGlobal or op == OpAddrString) and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+			{
+				pureKey = ""
+				if op == OpAddrGlobal
+				{
+					pureKey = "AG:" + inst.globalName
+				}
+				else
+				{
+					pureKey = "AS:" + inst.strIndex.str()
+				}
+				prevV, hasPrev = hoistedKeyToVreg[pureKey]
+				if hasPrev
+				{
+					hoistAlias[inst.dst] = prevV
+					removeIdx[i] = true
+					changed = true
+					continue
+				}
+				hoistedKeyToVreg[pureKey] = inst.dst
+				pInst = new Inst(op)
+				pInst.dst = inst.dst
+				pInst.globalName = inst.globalName
+				pInst.strIndex = inst.strIndex
+				pInst.size = inst.size
+				pInst.line = inst.line
+				append(hoisted, pInst)
+				removeIdx[i] = true
+				changed = true
 				continue
 			}
 			if op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
@@ -2915,7 +2951,7 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 					}
 				}
 			}
-			else if op == OpLoadMem and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
+			else if !hasOpaqueBarrier and op == OpLoadMem and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
 			{
 				baseV = inst.src1
 				off:int64 = 0
@@ -3035,10 +3071,7 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 			preHdrOfHdr[hdrLabel] = preHdrLbl
 			hdrLoopStart[hdrLabel] = hdrIdx
 			hdrLoopEnd[hdrLabel] = loopEnd
-			for i = hdrIdx; i <= loopEnd; i += 1
-			{
-				claimed[i] = true
-			}
+			claimed[hdrIdx] = true
 		}
 	}
 
@@ -3105,6 +3138,303 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 		inst = f.insts[i]
 		rewriteInstUses(inst, hoistAlias)
 		append(out, inst)
+	}
+	f.insts = out
+	ret true
+}
+
+fn optIsRotatableHeaderOp(op:int64) bool
+{
+	if op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet or op == OpCall or op == OpCallIndirect or op == OpInlineAsm or op == OpAlloca or op == OpStoreMem or op == OpCopyMem or op == OpAtomicFence or op == OpAtomicLoad or op == OpAtomicStore or op == OpAtomicRMW or op == OpAtomicCAS or op == OpAddrLabel or op == OpIndirectBr or op == OpVaStart
+	{
+		ret false
+	}
+	ret true
+}
+
+fn cloneInstRemapVregs(src:Inst, vmap:map[int64]int64) Inst
+{
+	dst = new Inst(src.op)
+	if src.dst >= 0
+	{
+		nv, ok = vmap[src.dst]
+		if ok { dst.dst = nv } else { dst.dst = src.dst }
+	}
+	if src.dst2 >= 0
+	{
+		nv, ok = vmap[src.dst2]
+		if ok { dst.dst2 = nv } else { dst.dst2 = src.dst2 }
+	}
+	if src.src1 >= 0
+	{
+		nv, ok = vmap[src.src1]
+		if ok { dst.src1 = nv } else { dst.src1 = src.src1 }
+	}
+	if src.src2 >= 0
+	{
+		nv, ok = vmap[src.src2]
+		if ok { dst.src2 = nv } else { dst.src2 = src.src2 }
+	}
+	if src.sretVreg >= 0
+	{
+		nv, ok = vmap[src.sretVreg]
+		if ok { dst.sretVreg = nv } else { dst.sretVreg = src.sretVreg }
+	}
+	dst.imm = src.imm
+	dst.size = src.size
+	dst.fromSize = src.fromSize
+	dst.isUnsigned = src.isUnsigned
+	dst.isFloat = src.isFloat
+	dst.isVariadic = src.isVariadic
+	dst.fixedArgCount = src.fixedArgCount
+	dst.localIndex = src.localIndex
+	dst.strIndex = src.strIndex
+	dst.globalName = src.globalName
+	dst.callee = src.callee
+	dst.labelId = src.labelId
+	dst.falseLabel = src.falseLabel
+	dst.line = src.line
+	ret dst
+}
+
+// rotateLoops converts simple top-tested loops (hdr: cond -> body/exit; body: ...; br hdr; exit:)
+// into bottom-tested loops (hdr guard -> body/exit; body: ...; latch: cond' -> body/exit; exit:),
+// eliminating the unconditional back-edge branch on every iteration.
+fn rotateLoops(f:Function) bool
+{
+	n = len(f.insts)
+	if n < 6 or f.vregCount <= 0
+	{
+		ret false
+	}
+
+	labelPos = new(map[int64]int64)
+	pinnedLabels = new(map[int64]bool)
+	vMin = new([]int64)
+	vMax = new([]int64)
+	for v = 0; v < f.vregCount; v += 1
+	{
+		append(vMin, n)
+		append(vMax, -1)
+	}
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel
+		{
+			labelPos[inst.labelId] = i
+		}
+		else if inst.op == OpAddrLabel
+		{
+			pinnedLabels[inst.labelId] = true
+		}
+		else if inst.op == OpSwitch
+		{
+			pinnedLabels[inst.labelId] = true
+			for sl = inst.switchLabels
+			{
+				pinnedLabels[sl] = true
+			}
+		}
+		if inst.dst >= 0 and inst.dst < f.vregCount
+		{
+			if i < vMin[inst.dst] { vMin[inst.dst] = i }
+			if i > vMax[inst.dst] { vMax[inst.dst] = i }
+		}
+		if inst.dst2 >= 0 and inst.dst2 < f.vregCount
+		{
+			if i < vMin[inst.dst2] { vMin[inst.dst2] = i }
+			if i > vMax[inst.dst2] { vMax[inst.dst2] = i }
+		}
+		if inst.src1 >= 0 and inst.src1 < f.vregCount
+		{
+			if i < vMin[inst.src1] { vMin[inst.src1] = i }
+			if i > vMax[inst.src1] { vMax[inst.src1] = i }
+		}
+		if inst.src2 >= 0 and inst.src2 < f.vregCount
+		{
+			if i < vMin[inst.src2] { vMin[inst.src2] = i }
+			if i > vMax[inst.src2] { vMax[inst.src2] = i }
+		}
+		if inst.sretVreg >= 0 and inst.sretVreg < f.vregCount
+		{
+			if i < vMin[inst.sretVreg] { vMin[inst.sretVreg] = i }
+			if i > vMax[inst.sretVreg] { vMax[inst.sretVreg] = i }
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < f.vregCount
+			{
+				if i < vMin[a] { vMin[a] = i }
+				if i > vMax[a] { vMax[a] = i }
+			}
+		}
+	}
+
+	replaceBack = new(map[int64][]Inst)
+	claimedBack = new(map[int64]bool)
+	changed = false
+
+	for hdrIdx = 0; hdrIdx < n; hdrIdx += 1
+	{
+		hdrInst = f.insts[hdrIdx]
+		if hdrInst.op != OpLabel
+		{
+			continue
+		}
+		hdrLbl = hdrInst.labelId
+		if pinnedLabels[hdrLbl]
+		{
+			continue
+		}
+		// Find header OpCondBr within 16 instructions.
+		condIdx:int64 = -1
+		okHdr = true
+		limit = hdrIdx + 17
+		if limit > n
+		{
+			limit = n
+		}
+		for j = hdrIdx + 1; j < limit; j += 1
+		{
+			jop = f.insts[j].op
+			if jop == OpCondBr
+			{
+				condIdx = j
+				break
+			}
+			if !optIsRotatableHeaderOp(jop)
+			{
+				okHdr = false
+				break
+			}
+		}
+		if !okHdr or condIdx < 0 or condIdx + 1 >= n
+		{
+			continue
+		}
+		bodyInst = f.insts[condIdx + 1]
+		if bodyInst.op != OpLabel
+		{
+			continue
+		}
+		bodyLbl = bodyInst.labelId
+		condBr = f.insts[condIdx]
+		exitLbl:int64 = -1
+		if condBr.labelId == bodyLbl and condBr.falseLabel != bodyLbl
+		{
+			exitLbl = condBr.falseLabel
+		}
+		else if condBr.falseLabel == bodyLbl and condBr.labelId != bodyLbl
+		{
+			exitLbl = condBr.labelId
+		}
+		else
+		{
+			continue
+		}
+		exitIdx, hasExit = labelPos[exitLbl]
+		if !hasExit or exitIdx <= condIdx + 2
+		{
+			continue
+		}
+		backIdx = exitIdx - 1
+		if claimedBack[backIdx]
+		{
+			continue
+		}
+		backInst = f.insts[backIdx]
+		if backInst.op != OpBr or backInst.labelId != hdrLbl
+		{
+			continue
+		}
+		// Verify all vregs defined in the header are used strictly within the header.
+		defsOk = true
+		hdrDefs = new([]int64)
+		for j = hdrIdx + 1; j < condIdx; j += 1
+		{
+			ji = f.insts[j]
+			if ji.dst >= 0 and ji.dst < len(vMin)
+			{
+				if vMin[ji.dst] < hdrIdx + 1 or vMax[ji.dst] > condIdx
+				{
+					defsOk = false
+					break
+				}
+				append(hdrDefs, ji.dst)
+			}
+			if ji.dst2 >= 0 and ji.dst2 < len(vMin)
+			{
+				if vMin[ji.dst2] < hdrIdx + 1 or vMax[ji.dst2] > condIdx
+				{
+					defsOk = false
+					break
+				}
+				append(hdrDefs, ji.dst2)
+			}
+		}
+		if !defsOk
+		{
+			continue
+		}
+
+		// Clone header into bottom latch block and redirect interior continue edges to latchLbl.
+		latchLbl = f.newLabel()
+		vmap = new(map[int64]int64)
+		for d = hdrDefs
+		{
+			vmap[d] = f.newVreg()
+		}
+		latchSeq = new([]Inst)
+		lLblInst = new Inst(OpLabel)
+		lLblInst.labelId = latchLbl
+		append(latchSeq, lLblInst)
+		for j = hdrIdx + 1; j <= condIdx; j += 1
+		{
+			append(latchSeq, cloneInstRemapVregs(f.insts[j], vmap))
+		}
+		for j = condIdx + 1; j < backIdx; j += 1
+		{
+			ji = f.insts[j]
+			if ji.op == OpBr and ji.labelId == hdrLbl
+			{
+				ji.labelId = latchLbl
+			}
+			else if ji.op == OpCondBr
+			{
+				if ji.labelId == hdrLbl
+				{
+					ji.labelId = latchLbl
+				}
+				if ji.falseLabel == hdrLbl
+				{
+					ji.falseLabel = latchLbl
+				}
+			}
+		}
+		replaceBack[backIdx] = latchSeq
+		claimedBack[backIdx] = true
+		changed = true
+	}
+
+	if !changed
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		seq, hasRep = replaceBack[i]
+		if hasRep
+		{
+			for si = seq
+			{
+				append(out, si)
+			}
+			continue
+		}
+		append(out, f.insts[i])
 	}
 	f.insts = out
 	ret true
