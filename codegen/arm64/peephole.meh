@@ -103,6 +103,34 @@ fn mcWritesZeroExt32(ins:arm64.Instruction) bool
 	ret op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.ADDImm or op == arm64.ADDReg or op == arm64.SUBImm or op == arm64.SUBReg or op == arm64.ANDImm or op == arm64.ANDReg or op == arm64.ORRImm or op == arm64.ORRReg or op == arm64.EORImm or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV or op == arm64.UBFM or op == arm64.MADD or op == arm64.MSUB or op == arm64.UDIV or op == arm64.SDIV or op == arm64.CSINC or op == arm64.CSINV or op == arm64.CSNEG or op == arm64.CSEL or op == arm64.MOVZ
 }
 
+// mcWritesSignExt32 reports whether ins writes a GPR whose 64-bit value is already
+// guaranteed to equal sign_extend_32_to_64(low32(rd)).
+fn mcWritesSignExt32(ins:arm64.Instruction) bool
+{
+	if ins == nil or !mcIsGPR(ins.rd)
+	{
+		ret false
+	}
+	op = ins.opcode
+	if op == arm64.LDRSW or op == arm64.LDRB or op == arm64.LDRH
+	{
+		ret true
+	}
+	if op == arm64.MOVZ and ins.shift == 0
+	{
+		ret true
+	}
+	if op == arm64.SBFM and ins.rd.width == 64
+	{
+		ret (ins.shift == 0 and ins.bit <= 31) or (ins.shift >= 32 and ins.bit == 63)
+	}
+	if op == arm64.UBFM and ins.rd.width == 64
+	{
+		ret (ins.shift == 0 and ins.bit <= 30) or (ins.shift >= 33 and ins.bit == 63)
+	}
+	ret false
+}
+
 fn mcIsPlainMem(ins:arm64.Instruction, op:int64) bool
 {
 	if ins == nil or ins.opcode != op or ins.memory == nil or ins.rd == nil
@@ -804,6 +832,80 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					ni.ins = mv
 					append(out, ni)
 				}
+				changed = true
+				i += 2
+				continue
+			}
+
+			// Rule 14a: Redundant SXTW after any instruction already producing a 32-bit sign-extended 64-bit value
+			// (LDRSW, LDRB, LDRH, MOVZ #imm16, SBFM sxtw/sxth/sxtb/asr>=32, UBFM uxtb/uxth/lsr>=33).
+			if mcWritesSignExt32(a) and b.opcode == arm64.SBFM and mcIsGPR(b.rd) and b.rd.width == 64 and mcIsGPR(b.rn) and b.shift == 0 and b.bit == 31 and mcSameRegAnyWidth(a.rd, b.rn)
+			{
+				if b.rd.number == a.rd.number
+				{
+					append(out, it)
+					changed = true
+					i += 2
+					continue
+				}
+				// If a is a pure reg/imm producer and a.rd is clobbered right after, redirect a directly to b.rd.
+				if i + 2 < n and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd) and (a.opcode == arm64.MOVZ or a.opcode == arm64.SBFM or a.opcode == arm64.UBFM)
+				{
+					rep = new arm64.Instruction
+					rep.opcode = a.opcode
+					rep.rd = arm64.GPR(b.rd.number, a.rd.width)
+					rep.rn = a.rn
+					rep.immediate = a.immediate
+					rep.shift = a.shift
+					rep.bit = a.bit
+					ni = new mcItem(mcKindInst, it.origOff)
+					ni.ins = rep
+					append(out, ni)
+					changed = true
+					i += 2
+					continue
+				}
+				append(out, it)
+				if a.opcode == arm64.MOVZ and a.shift == 0
+				{
+					mz = new arm64.Instruction
+					mz.opcode = arm64.MOVZ
+					mz.rd = b.rd
+					mz.immediate = a.immediate
+					mz.shift = 0
+					ni = new mcItem(mcKindInst, it2.origOff)
+					ni.ins = mz
+					append(out, ni)
+				}
+				else
+				{
+					mv = new arm64.Instruction
+					mv.opcode = arm64.ORRReg
+					mv.rd = b.rd
+					mv.rn = arm64.ZR(64)
+					mv.rm = arm64.GPR(a.rd.number, 64)
+					ni = new mcItem(mcKindInst, it2.origOff)
+					ni.ins = mv
+					append(out, ni)
+				}
+				changed = true
+				i += 2
+				continue
+			}
+
+			// Rule 14b: Dead-temp SXTW + MOV -> SXTW directly into final destination:
+			//   sxtw xTmp, wS ; mov xDst, xTmp ; <clobbers xTmp without reading> -> sxtw xDst, wS
+			if i + 2 < n and a.opcode == arm64.SBFM and mcIsGPR(a.rd) and a.rd.width == 64 and a.shift == 0 and a.bit == 31 and mcIsMovReg(b) and b.rd.width == 64 and mcSameReg(a.rd, b.rm) and !mcSameReg(a.rd, b.rd) and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
+			{
+				sx = new arm64.Instruction
+				sx.opcode = arm64.SBFM
+				sx.rd = b.rd
+				sx.rn = a.rn
+				sx.shift = 0
+				sx.bit = 31
+				ni = new mcItem(mcKindInst, it.origOff)
+				ni.ins = sx
+				append(out, ni)
 				changed = true
 				i += 2
 				continue

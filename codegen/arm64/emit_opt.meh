@@ -1825,6 +1825,23 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 							finalDst = zDst
 							step = 3
 						}
+						else if w == 64 and i + 2 < n
+						{
+							zInst = f.insts[i + 2]
+							if zInst.src1 == next.dst and zInst.fromSize > 0 and zInst.fromSize < 8 and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
+							{
+								if nop == ir.OpAShr and zInst.op == ir.OpSignExt and k >= 64 - zInst.fromSize * 8
+								{
+									finalDst = zInst.dst
+									step = 3
+								}
+								else if nop == ir.OpLShr and ((zInst.op == ir.OpZeroExt and k >= 64 - zInst.fromSize * 8) or (zInst.op == ir.OpSignExt and k > 64 - zInst.fromSize * 8))
+								{
+									finalDst = zInst.dst
+									step = 3
+								}
+							}
+						}
 						rd = em.dstVregReg(finalDst, 9)
 						ins = new arm64.Instruction
 						if nop == ir.OpAShr
@@ -2239,6 +2256,30 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 				inst.dst = savedDst
 				i += 2
 				continue
+			}
+		}
+
+		// Skip dead call-return extend/store, or fold trailing redundant extend after call.
+		if op == ir.OpCall or op == ir.OpCallIndirect
+		{
+			if inst.dst >= 0 and inst.dst < len(vregUses) and vregUses[inst.dst] == 0 and inst.dst2 < 0
+			{
+				emitCall(em, inst, true)
+				i += 1
+				continue
+			}
+			if inst.dst >= 0 and inst.dst < f.vregCount and !inst.isFloat and inst.dst2 < 0 and inst.size > 0 and inst.size < 8 and i + 1 < n
+			{
+				next = f.insts[i + 1]
+				if ((inst.isUnsigned and next.op == ir.OpZeroExt) or (!inst.isUnsigned and next.op == ir.OpSignExt)) and next.src1 == inst.dst and next.fromSize >= inst.size and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+				{
+					savedDst = inst.dst
+					inst.dst = next.dst
+					emitCall(em, inst, false)
+					inst.dst = savedDst
+					i += 2
+					continue
+				}
 			}
 		}
 
