@@ -1988,20 +1988,38 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						shift12 = ((immEnc >> 12) & 1) != 0
 						isNeg = ((immEnc >> 13) & 1) != 0
 						r1 = em.loadVregReg(otherSrc, 9)
-						// Direct CBZ/CBNZ when comparing against 0 for a conditional branch (unless foldable to CSEL).
-						if imm12 == 0 and !shift12 and !isNeg and (nop == ir.OpCmpEq or nop == ir.OpCmpNe) and i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses) and !canFoldCondSelect(f, i + 2, labelRefs)
+						// Direct CBZ/CBNZ (==0 / !=0) or TBZ/TBNZ (<0 / >=0) when comparing against 0 for a conditional branch.
+						if imm12 == 0 and !shift12 and !isNeg and i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses) and !canFoldCondSelect(f, i + 2, labelRefs)
 						{
 							br = f.insts[i + 2]
-							if nop == ir.OpCmpNe
+							if nop == ir.OpCmpEq or nop == ir.OpCmpNe
 							{
-								emitZeroBranch(em, fnIdx, r1, w, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel), shortBranches)
+								if nop == ir.OpCmpNe
+								{
+									emitZeroBranch(em, fnIdx, r1, w, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel), shortBranches)
+								}
+								else
+								{
+									emitZeroBranch(em, fnIdx, r1, w, br.falseLabel, br.labelId, nextLabelMatches(f.insts, i + 3, br.falseLabel), nextLabelMatches(f.insts, i + 3, br.labelId), shortBranches)
+								}
+								i += 3
+								continue
 							}
-							else
+							isSignLt = (nop == ir.OpCmpSLt and !constOnLeft) or (nop == ir.OpCmpSGt and constOnLeft)
+							isSignGe = (nop == ir.OpCmpSGe and !constOnLeft) or (nop == ir.OpCmpSLe and constOnLeft)
+							if isSignLt or isSignGe
 							{
-								emitZeroBranch(em, fnIdx, r1, w, br.falseLabel, br.labelId, nextLabelMatches(f.insts, i + 3, br.falseLabel), nextLabelMatches(f.insts, i + 3, br.labelId), shortBranches)
+								if isSignLt
+								{
+									emitBitBranch(em, fnIdx, r1, w - 1, br.labelId, br.falseLabel, nextLabelMatches(f.insts, i + 3, br.labelId), nextLabelMatches(f.insts, i + 3, br.falseLabel))
+								}
+								else
+								{
+									emitBitBranch(em, fnIdx, r1, w - 1, br.falseLabel, br.labelId, nextLabelMatches(f.insts, i + 3, br.falseLabel), nextLabelMatches(f.insts, i + 3, br.labelId))
+								}
+								i += 3
+								continue
 							}
-							i += 3
-							continue
 						}
 						em.emitImm12ALU(!isNeg, true, 31, r1, imm12, shift12, w)
 						cond = mapCond(nop)

@@ -1023,6 +1023,83 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				continue
 			}
 
+			// Rule 19: Fuse ADD/SUB [+ optional flag-preserving STR*] + CMP rD, #0 + B.cond (EQ/NE/LT/GE)
+			// into ADDS/SUBS [+ STR*] + B.cond (remapping LT->MI, GE->PL so overflow V-flag cannot differ).
+			if (a.opcode == arm64.ADDImm or a.opcode == arm64.SUBImm or a.opcode == arm64.ADDReg or a.opcode == arm64.SUBReg) and mcIsGPR(a.rd)
+			{
+				cmpIdx:int64 = -1
+				if b.opcode == arm64.SUBSImm and mcIsZR(b.rd) and mcSameReg(b.rn, a.rd) and b.immediate == 0 and b.shift == 0
+				{
+					cmpIdx = i + 1
+				}
+				else if i + 3 < n and (mcIsPlainMem(b, arm64.STR) or mcIsPlainMem(b, arm64.STRH) or mcIsPlainMem(b, arm64.STRB)) and mcIsPlainInst(items[i + 2])
+				{
+					cCmp = items[i + 2].ins
+					if cCmp.opcode == arm64.SUBSImm and mcIsZR(cCmp.rd) and mcSameReg(cCmp.rn, a.rd) and cCmp.immediate == 0 and cCmp.shift == 0
+					{
+						cmpIdx = i + 2
+					}
+				}
+				if cmpIdx > 0 and cmpIdx + 1 < n and items[cmpIdx + 1].kind == mcKindInst and items[cmpIdx + 1].ins != nil and items[cmpIdx + 1].ins.opcode == arm64.BCond
+				{
+					brItem = items[cmpIdx + 1]
+					bc = brItem.ins.condition
+					if bc == condEQ or bc == condNE or bc == condLT or bc == condGE
+					{
+						alu = new arm64.Instruction
+						if a.opcode == arm64.ADDImm
+						{
+							alu.opcode = arm64.ADDSImm
+						}
+						else if a.opcode == arm64.SUBImm
+						{
+							alu.opcode = arm64.SUBSImm
+						}
+						else if a.opcode == arm64.ADDReg
+						{
+							alu.opcode = arm64.ADDSReg
+						}
+						else
+						{
+							alu.opcode = arm64.SUBSReg
+						}
+						alu.rd = a.rd
+						alu.rn = a.rn
+						alu.rm = a.rm
+						alu.immediate = a.immediate
+						alu.shift = a.shift
+						aluItem = new mcItem(mcKindInst, it.origOff)
+						aluItem.ins = alu
+						append(out, aluItem)
+						if cmpIdx == i + 2
+						{
+							append(out, it2)
+						}
+						newBr = new arm64.Instruction
+						newBr.opcode = arm64.BCond
+						if bc == condLT
+						{
+							newBr.condition = condMI
+						}
+						else if bc == condGE
+						{
+							newBr.condition = 5 // PL
+						}
+						else
+						{
+							newBr.condition = bc
+						}
+						newBrItem = new mcItem(mcKindInst, brItem.origOff)
+						newBrItem.ins = newBr
+						newBrItem.expr = brItem.expr
+						append(out, newBrItem)
+						changed = true
+						i = cmpIdx + 2
+						continue
+					}
+				}
+			}
+
 			// Rule 17: Eliminate duplicate consecutive SP-relative stores to the exact same slot and width.
 			if mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.STR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and a.memory.offset == b.memory.offset and a.rd.width == b.rd.width
 			{
