@@ -36,6 +36,10 @@ fn optimizeFunction(f:Function, optLevel:int64)
 		{
 			changed = true
 		}
+		if sroa16ByteLocals(f)
+		{
+			changed = true
+		}
 		if promoteLocals(f)
 		{
 			changed = true
@@ -1050,6 +1054,266 @@ fn foldAddrLocalMem(f:Function) bool
 				{
 					inst.op = OpStoreLocal
 					inst.localIndex = li
+					inst.src1 = inst.src2
+					inst.src2 = -1
+					changed = true
+				}
+			}
+		}
+	}
+	ret changed
+}
+
+// sroa16ByteLocals splits non-escaping 16-byte local structs (e.g. { u; tag; } or
+// { ptr; len; } pairs) whose only memory accesses are 8-byte loads/stores at
+// offsets 0 and 8 into two 8-byte scalar locals so promoteLocalsToVregs can
+// keep both halves in registers.
+fn sroa16ByteLocals(f:Function) bool
+{
+	n = len(f.insts)
+	nLoc = len(f.locals)
+	if n == 0 or nLoc == 0 or f.vregCount <= 0
+	{
+		ret false
+	}
+	hasCand = false
+	for li = f.paramCount; li < nLoc; li += 1
+	{
+		loc = f.locals[li]
+		if loc.size == 16 and !loc.isFloat
+		{
+			hasCand = true
+			break
+		}
+	}
+	if !hasCand
+	{
+		ret false
+	}
+
+	defCount = optComputeDefCounts(f)
+	constVal = new(map[int64]uint64)
+	for inst = f.insts
+	{
+		if inst.op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			constVal[inst.dst] = inst.imm
+		}
+	}
+
+	addrBase = new(map[int64]int64)
+	addrOff = new(map[int64]int64)
+	escaped = new(map[int64]bool)
+	loSeen = new(map[int64]bool)
+	loFloat = new(map[int64]bool)
+	hiSeen = new(map[int64]bool)
+	hiFloat = new(map[int64]bool)
+	memCount = new(map[int64]int64)
+
+	for inst = f.insts
+	{
+		op = inst.op
+		if (op == OpLoadLocal or op == OpStoreLocal) and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			if f.locals[inst.localIndex].size == 16
+			{
+				escaped[inst.localIndex] = true
+			}
+			continue
+		}
+		if op == OpAddrLocal and inst.localIndex >= f.paramCount and inst.localIndex < nLoc
+		{
+			loc = f.locals[inst.localIndex]
+			if loc.size == 16 and !loc.isFloat
+			{
+				if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+				{
+					addrBase[inst.dst] = inst.localIndex
+					addrOff[inst.dst] = 0
+				}
+				else
+				{
+					escaped[inst.localIndex] = true
+				}
+			}
+			continue
+		}
+		if (op == OpSignExt or op == OpZeroExt) and inst.fromSize == 8 and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				addrBase[inst.dst] = li
+				addrOff[inst.dst] = addrOff[inst.src1]
+				continue
+			}
+		}
+		if op == OpAdd and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			li1, ok1 = addrBase[inst.src1]
+			c2, hasC2 = constVal[inst.src2]
+			if ok1 and hasC2 and addrOff[inst.src1] == 0 and c2 == uint64(8)
+			{
+				addrBase[inst.dst] = li1
+				addrOff[inst.dst] = 8
+				continue
+			}
+			li2, ok2 = addrBase[inst.src2]
+			c1, hasC1 = constVal[inst.src1]
+			if ok2 and hasC1 and addrOff[inst.src2] == 0 and c1 == uint64(8)
+			{
+				addrBase[inst.dst] = li2
+				addrOff[inst.dst] = 8
+				continue
+			}
+		}
+		if op == OpLoadMem
+		{
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				off = addrOff[inst.src1]
+				if inst.size != 8 or (off != 0 and off != 8)
+				{
+					escaped[li] = true
+				}
+				else if off == 0
+				{
+					if loSeen[li] and loFloat[li] != inst.isFloat { escaped[li] = true }
+					loSeen[li] = true
+					loFloat[li] = inst.isFloat
+					memCount[li] = memCount[li] + 1
+				}
+				else
+				{
+					if hiSeen[li] and hiFloat[li] != inst.isFloat { escaped[li] = true }
+					hiSeen[li] = true
+					hiFloat[li] = inst.isFloat
+					memCount[li] = memCount[li] + 1
+				}
+				continue
+			}
+		}
+		if op == OpStoreMem
+		{
+			li2, ok2 = addrBase[inst.src2]
+			if ok2
+			{
+				escaped[li2] = true
+			}
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				off = addrOff[inst.src1]
+				if inst.size != 8 or (off != 0 and off != 8)
+				{
+					escaped[li] = true
+				}
+				else if off == 0
+				{
+					if loSeen[li] and loFloat[li] != inst.isFloat { escaped[li] = true }
+					loSeen[li] = true
+					loFloat[li] = inst.isFloat
+					memCount[li] = memCount[li] + 1
+				}
+				else
+				{
+					if hiSeen[li] and hiFloat[li] != inst.isFloat { escaped[li] = true }
+					hiSeen[li] = true
+					hiFloat[li] = inst.isFloat
+					memCount[li] = memCount[li] + 1
+				}
+				continue
+			}
+		}
+		// Any other instruction referencing a derived address escapes that local.
+		if inst.src1 >= 0
+		{
+			li, ok = addrBase[inst.src1]
+			if ok { escaped[li] = true }
+		}
+		if inst.src2 >= 0
+		{
+			li, ok = addrBase[inst.src2]
+			if ok { escaped[li] = true }
+		}
+		if inst.sretVreg >= 0
+		{
+			li, ok = addrBase[inst.sretVreg]
+			if ok { escaped[li] = true }
+		}
+		for a = inst.args
+		{
+			if a >= 0
+			{
+				li, ok = addrBase[a]
+				if ok { escaped[li] = true }
+			}
+		}
+	}
+
+	loSlotMap = new(map[int64]int64)
+	hiSlotMap = new(map[int64]int64)
+	for li, cnt = memCount
+	{
+		if cnt > 0 and !escaped[li]
+		{
+			orig = f.locals[li]
+			loIdx = len(f.locals)
+			append(f.locals, new LocalSlot(loIdx, orig.name + "_lo", 8, !loFloat[li], loFloat[li]))
+			hiIdx = len(f.locals)
+			append(f.locals, new LocalSlot(hiIdx, orig.name + "_hi", 8, !hiFloat[li], hiFloat[li]))
+			loSlotMap[li] = loIdx
+			hiSlotMap[li] = hiIdx
+		}
+	}
+	if len(loSlotMap) == 0
+	{
+		ret false
+	}
+
+	changed = false
+	for inst = f.insts
+	{
+		if inst.op == OpLoadMem
+		{
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				loIdx, hasSplit = loSlotMap[li]
+				if hasSplit
+				{
+					target = loIdx
+					if addrOff[inst.src1] == 8
+					{
+						target = hiSlotMap[li]
+					}
+					inst.op = OpLoadLocal
+					inst.localIndex = target
+					inst.src1 = -1
+					if !f.locals[target].isFloat
+					{
+						inst.isUnsigned = true
+					}
+					changed = true
+				}
+			}
+		}
+		else if inst.op == OpStoreMem
+		{
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				loIdx, hasSplit = loSlotMap[li]
+				if hasSplit
+				{
+					target = loIdx
+					if addrOff[inst.src1] == 8
+					{
+						target = hiSlotMap[li]
+					}
+					inst.op = OpStoreLocal
+					inst.localIndex = target
 					inst.src1 = inst.src2
 					inst.src2 = -1
 					changed = true

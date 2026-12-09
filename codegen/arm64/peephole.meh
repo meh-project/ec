@@ -315,6 +315,21 @@ fn mcInvalidateOverlap(slotReg:map[int64]arm64.Register, slotWidth:map[int64]int
 fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 {
 	n = len(items)
+	labelRefs = new(map[string]int64)
+	for ki = items
+	{
+		if ki.kind == mcKindInst and ki.expr != nil and len(ki.expr.symbol) > 0
+		{
+			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
+		}
+		else if ki.kind == mcKindJumpTable
+		{
+			for jt = ki.jtLabels
+			{
+				labelRefs[jt] = labelRefs[jt] + 1
+			}
+		}
+	}
 	out = new([]mcItem)
 	changed = false
 	slotReg = new(map[int64]arm64.Register)
@@ -383,6 +398,13 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 					continue
 				}
 			}
+		}
+		// Unreferenced internal block labels (L_.ec.bb.*) are pure fall-throughs;
+		// address-taken labels emit a separate mangled globalName label which still clears state.
+		if it != nil and it.kind == mcKindLabel and len(it.label) >= 9 and it.label[0:9] == "L_.ec.bb." and labelRefs[it.label] == 0
+		{
+			append(out, it)
+			continue
 		}
 		// Conditional branches (including symbolic-target branches with expr != nil)
 		// do not modify any register or memory on their fall-through edge.
@@ -763,6 +785,21 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 {
 	n = len(items)
+	labelRefs = new(map[string]int64)
+	for ki = items
+	{
+		if ki.kind == mcKindInst and ki.expr != nil and len(ki.expr.symbol) > 0
+		{
+			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
+		}
+		else if ki.kind == mcKindJumpTable
+		{
+			for jt = ki.jtLabels
+			{
+				labelRefs[jt] = labelRefs[jt] + 1
+			}
+		}
+	}
 	out = new([]mcItem)
 	changed = false
 	i:int64 = 0
@@ -1458,6 +1495,25 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				nbItem.ins = nb
 				nbItem.expr = items[i + 1].expr
 				append(out, it)
+				append(out, nbItem)
+				changed = true
+				i += 2
+				continue
+			}
+		}
+
+		// Rule 21: Fold scratch copy into indirect call/branch:
+		//   mov x16, xR ; blr/br x16 -> blr/br xR
+		if mcIsMovReg(a) and mcIsGPR(a.rd) and a.rd.width == 64 and a.rd.number == 16 and mcIsGPR(a.rm) and a.rm.width == 64 and i + 1 < n and mcIsPlainInst(items[i + 1])
+		{
+			b2 = items[i + 1].ins
+			if (b2.opcode == arm64.BLR or b2.opcode == arm64.BR) and mcIsGPR(b2.rn) and b2.rn.number == 16
+			{
+				nb = new arm64.Instruction
+				nb.opcode = b2.opcode
+				nb.rn = arm64.GPR(a.rm.number, 64)
+				nbItem = new mcItem(mcKindInst, items[i + 1].origOff)
+				nbItem.ins = nb
 				append(out, nbItem)
 				changed = true
 				i += 2
