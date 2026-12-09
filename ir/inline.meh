@@ -125,7 +125,7 @@ fn computeInLoopInsts(f:Function) []bool
 	ret inLoop
 }
 
-fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, singleCall:bool, inLoop:bool) bool
+fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, singleCall:bool, inLoop:bool, hasAddrLocalArg:bool) bool
 {
 	if callee == nil
 	{
@@ -137,8 +137,9 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 	}
 	isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= 40 or (len(callee.insts) <= 80 and len(caller.insts) < 2000) or (inLoop and len(callee.insts) <= 100 and len(caller.insts) < 30000))
 	isLoopStatic = allowSmallStatic and inLoop and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 85 and len(caller.insts) < 30000) or (len(callee.insts) <= 120 and len(caller.insts) < 6000))
-	isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 20 and len(caller.insts) < 30000) or (len(callee.insts) <= 45 and len(caller.insts) < 4000) or (singleCall and len(callee.insts) <= 180 and len(caller.insts) < 20000))
-	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee) and !isSmallStaticInline and !isTinyStatic and !isLoopStatic
+	isOutParamStatic = allowSmallStatic and hasAddrLocalArg and callee.isStatic and !callee.isConstructor and !callee.isDestructor and len(callee.insts) <= 120 and len(caller.insts) < 2000
+	isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 20 and len(caller.insts) < 30000) or (len(callee.insts) <= 45 and len(caller.insts) < 4000) or (singleCall and len(callee.insts) <= 360 and len(caller.insts) < 20000))
+	if !callee.isAlwaysInline and !funcHasImmAsmParam(callee) and !isSmallStaticInline and !isTinyStatic and !isLoopStatic and !isOutParamStatic
 	{
 		ret false
 	}
@@ -147,6 +148,10 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 		ret false
 	}
 	maxInsts:int64 = 300
+	if singleCall and callee.isStatic
+	{
+		maxInsts = 360
+	}
 	if callee.isAlwaysInline or funcHasImmAsmParam(callee)
 	{
 		maxInsts = 2000
@@ -176,7 +181,7 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 		{
 			ret false
 		}
-		if (isTinyStatic or isLoopStatic) and !callee.isAlwaysInline and !callee.isInline and inst.op == OpAlloca
+		if (isTinyStatic or isLoopStatic or isOutParamStatic) and !callee.isAlwaysInline and !callee.isInline and inst.op == OpAlloca
 		{
 			ret false
 		}
@@ -319,6 +324,22 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 	{
 		callerChanged = false
 		inLoopInst = computeInLoopInsts(caller)
+		addrLocalVregs = new(map[int64]bool)
+		if allowSmallStatic
+		{
+			for ai = 0; ai < len(caller.insts); ai += 1
+			{
+				ainst = caller.insts[ai]
+				if ainst.op == OpAddrLocal and ainst.dst >= 0
+				{
+					addrLocalVregs[ainst.dst] = true
+				}
+				else if (ainst.op == OpZeroExt or ainst.op == OpSignExt) and ainst.size == 8 and ainst.dst >= 0 and addrLocalVregs[ainst.src1]
+				{
+					addrLocalVregs[ainst.dst] = true
+				}
+			}
+		}
 		newInsts = new([]Inst)
 		for ciIdx = 0; ciIdx < len(caller.insts); ciIdx += 1
 		{
@@ -328,6 +349,18 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 				callee, ok = fnByName[inst.callee]
 				singleCall = allowSmallStatic and callCount[inst.callee] == 1 and !fnAddrTaken[inst.callee]
 				inLoop = inLoopInst[ciIdx]
+				hasAddrLocalArg = false
+				if allowSmallStatic and len(addrLocalVregs) > 0
+				{
+					for argV = inst.args
+					{
+						if addrLocalVregs[argV]
+						{
+							hasAddrLocalArg = true
+							break
+						}
+					}
+				}
 				maxNew:int64 = 4500
 				if ok and (len(callee.insts) <= 20 or (inLoop and len(callee.insts) <= 85))
 				{
@@ -337,7 +370,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 				{
 					maxNew = 20000
 				}
-				if ok and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop) and len(inst.args) >= callee.paramCount
+				if ok and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)

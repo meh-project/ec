@@ -32,6 +32,10 @@ fn optimizeFunction(f:Function, optLevel:int64)
 		{
 			changed = true
 		}
+		if foldAddrLocalMem(f)
+		{
+			changed = true
+		}
 		if promoteLocals(f)
 		{
 			changed = true
@@ -948,6 +952,114 @@ fn foldConstBinOp(op:int64, lv:uint64, rv:uint64, size:int64) uint64, bool
 
 // promoteLocals performs intra-block scalar local forwarding (mem2reg-style) for
 // non-address-taken scalar local slots.
+// foldAddrLocalMem rewrites scalar OpLoadMem/OpStoreMem through a known OpAddrLocal
+// pointer directly into OpLoadLocal/OpStoreLocal. Once the OpAddrLocal becomes dead,
+// promoteLocals can keep the local in a register (and unlock leaf/tail-call frames).
+fn foldAddrLocalMem(f:Function) bool
+{
+	n = len(f.insts)
+	nLoc = len(f.locals)
+	if n == 0 or nLoc == 0 or f.vregCount <= 0
+	{
+		ret false
+	}
+	defCount = optComputeDefCounts(f)
+	localStoreCount = new(map[int64]int64)
+	localAddrTaken = new(map[int64]bool)
+	for inst = f.insts
+	{
+		if inst.op == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			localStoreCount[inst.localIndex] += 1
+		}
+		else if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			localAddrTaken[inst.localIndex] = true
+		}
+	}
+	addrOf = new(map[int64]int64)
+	slotAddrOf = new(map[int64]int64)
+	for inst = f.insts
+	{
+		if inst.op == OpAddrLocal and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			loc = f.locals[inst.localIndex]
+			if loc.size > 0 and loc.size <= 8
+			{
+				addrOf[inst.dst] = inst.localIndex
+			}
+		}
+		else if (inst.op == OpSignExt or inst.op == OpZeroExt) and inst.fromSize == 8 and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			li, ok = addrOf[inst.src1]
+			if ok
+			{
+				addrOf[inst.dst] = li
+			}
+		}
+		else if inst.op == OpStoreLocal and inst.localIndex >= f.paramCount and inst.localIndex < nLoc and localStoreCount[inst.localIndex] == 1 and !localAddrTaken[inst.localIndex]
+		{
+			li, ok = addrOf[inst.src1]
+			if ok
+			{
+				slotAddrOf[inst.localIndex] = li
+			}
+		}
+		else if inst.op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < nLoc and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			li, ok = slotAddrOf[inst.localIndex]
+			if ok
+			{
+				addrOf[inst.dst] = li
+			}
+		}
+	}
+	if len(addrOf) == 0
+	{
+		ret false
+	}
+	changed = false
+	for inst = f.insts
+	{
+		if inst.op == OpLoadMem
+		{
+			li, ok = addrOf[inst.src1]
+			if ok
+			{
+				loc = f.locals[li]
+				if inst.size == loc.size and inst.isFloat == loc.isFloat and (loc.isFloat or inst.isUnsigned == loc.isUnsigned or loc.size == 8)
+				{
+					inst.op = OpLoadLocal
+					inst.localIndex = li
+					inst.src1 = -1
+					if !loc.isFloat and loc.size == 8
+					{
+						inst.isUnsigned = loc.isUnsigned
+					}
+					changed = true
+				}
+			}
+		}
+		else if inst.op == OpStoreMem
+		{
+			li, ok = addrOf[inst.src1]
+			if ok
+			{
+				loc = f.locals[li]
+				if inst.size == loc.size and inst.isFloat == loc.isFloat
+				{
+					inst.op = OpStoreLocal
+					inst.localIndex = li
+					inst.src1 = inst.src2
+					inst.src2 = -1
+					changed = true
+				}
+			}
+		}
+	}
+	ret changed
+}
+
 fn promoteLocals(f:Function) bool
 {
 	addrTaken = new(map[int64]bool)
@@ -2529,6 +2641,7 @@ fn cseIntraBlock(f:Function) bool
 	availLoadBase = new(map[string]int64)
 	availLoadOff = new(map[string]int64)
 	availLoadSz = new(map[string]int64)
+	availNarrowStore = new(map[string]int64)
 	availPure = new(map[string]int64)
 
 	out = new([]Inst)
@@ -2564,6 +2677,7 @@ fn cseIntraBlock(f:Function) bool
 							availLoadBase = st.availLoadBase
 							availLoadOff = st.availLoadOff
 							availLoadSz = st.availLoadSz
+							availNarrowStore = new(map[string]int64)
 							availPure = st.availPure
 						}
 						else
@@ -2577,6 +2691,7 @@ fn cseIntraBlock(f:Function) bool
 							availLoadBase = new(map[string]int64)
 							availLoadOff = new(map[string]int64)
 							availLoadSz = new(map[string]int64)
+							availNarrowStore = new(map[string]int64)
 							availPure = new(map[string]int64)
 						}
 					}
@@ -2592,6 +2707,7 @@ fn cseIntraBlock(f:Function) bool
 					availLoadBase = new(map[string]int64)
 					availLoadOff = new(map[string]int64)
 					availLoadSz = new(map[string]int64)
+					availNarrowStore = new(map[string]int64)
 					availPure = new(map[string]int64)
 				}
 				curReachable = true
@@ -2600,19 +2716,51 @@ fn cseIntraBlock(f:Function) bool
 			}
 			if curReachable and (len(availLoad) + len(availPure)) > 0 and (len(availLoad) + len(availPure)) <= 64
 			{
+				// Strip multi-def base entries from availLoad before cloning across branch edges.
+				cleanLoad = availLoad
+				cleanBase = availLoadBase
+				cleanOff = availLoadOff
+				cleanSz = availLoadSz
+				hasMultiBase = false
+				for _, lb = availLoadBase
+				{
+					if lb < 0 or lb >= f.vregCount or defCount[lb] != 1
+					{
+						hasMultiBase = true
+						break
+					}
+				}
+				if hasMultiBase
+				{
+					cleanLoad = new(map[string]int64)
+					cleanBase = new(map[string]int64)
+					cleanOff = new(map[string]int64)
+					cleanSz = new(map[string]int64)
+					for k, v = availLoad
+					{
+						lb = availLoadBase[k]
+						if lb >= 0 and lb < f.vregCount and defCount[lb] == 1
+						{
+							cleanLoad[k] = v
+							cleanBase[k] = lb
+							cleanOff[k] = availLoadOff[k]
+							cleanSz[k] = availLoadSz[k]
+						}
+					}
+				}
 				if op == OpBr and labelPreds[inst.labelId] == 1 and !labelSeen[inst.labelId]
 				{
-					savedState[inst.labelId] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, availLoad, availLoadBase, availLoadOff, availLoadSz, availPure)
+					savedState[inst.labelId] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, cleanLoad, cleanBase, cleanOff, cleanSz, availPure)
 				}
 				else if op == OpCondBr
 				{
 					if labelPreds[inst.labelId] == 1 and !labelSeen[inst.labelId]
 					{
-						savedState[inst.labelId] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, availLoad, availLoadBase, availLoadOff, availLoadSz, availPure)
+						savedState[inst.labelId] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, cleanLoad, cleanBase, cleanOff, cleanSz, availPure)
 					}
 					if labelPreds[inst.falseLabel] == 1 and !labelSeen[inst.falseLabel]
 					{
-						savedState[inst.falseLabel] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, availLoad, availLoadBase, availLoadOff, availLoadSz, availPure)
+						savedState[inst.falseLabel] = cloneCseState(bbConst, bbAddrBase, bbAddrOff, bbZext32, bbSext32, cleanLoad, cleanBase, cleanOff, cleanSz, availPure)
 					}
 				}
 			}
@@ -2625,6 +2773,7 @@ fn cseIntraBlock(f:Function) bool
 			availLoadBase = new(map[string]int64)
 			availLoadOff = new(map[string]int64)
 			availLoadSz = new(map[string]int64)
+			availNarrowStore = new(map[string]int64)
 			availPure = new(map[string]int64)
 			curReachable = false
 			append(out, inst)
@@ -2641,6 +2790,7 @@ fn cseIntraBlock(f:Function) bool
 
 		if op == OpStoreMem
 		{
+			availNarrowStore = new(map[string]int64)
 			stBase = inst.src1
 			stOff:int64 = 0
 			sab, hasSAB = bbAddrBase[inst.src1]
@@ -2725,6 +2875,10 @@ fn cseIntraBlock(f:Function) bool
 						availLoadSz[k] = 4
 					}
 				}
+				else if inst.size == 1 or inst.size == 2
+				{
+					availNarrowStore[prefix] = valV
+				}
 			}
 		}
 		else if optIsMemBarrier(op)
@@ -2733,6 +2887,7 @@ fn cseIntraBlock(f:Function) bool
 			availLoadBase = new(map[string]int64)
 			availLoadOff = new(map[string]int64)
 			availLoadSz = new(map[string]int64)
+			availNarrowStore = new(map[string]int64)
 		}
 
 		if op == OpLoadMem and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
@@ -2745,8 +2900,30 @@ fn cseIntraBlock(f:Function) bool
 				baseV = ab
 				off = bbAddrOff[inst.src1]
 			}
-			if baseV >= 0 and baseV < f.vregCount and defCount[baseV] == 1
+			if baseV >= 0 and baseV < f.vregCount
 			{
+				if !inst.isFloat and (inst.size == 1 or inst.size == 2) and defCount[baseV] == 1
+				{
+					nk = baseV.str() + ":" + off.str() + ":" + inst.size.str()
+					nval, hasN = availNarrowStore[nk]
+					if hasN
+					{
+						if inst.isUnsigned
+						{
+							inst.op = OpZeroExt
+						}
+						else
+						{
+							inst.op = OpSignExt
+						}
+						inst.src1 = nval
+						inst.fromSize = inst.size
+						inst.size = 8
+						changed = true
+						append(out, inst)
+						continue
+					}
+				}
 				uStr = "0"
 				if inst.isUnsigned
 				{
@@ -2831,6 +3008,36 @@ fn cseIntraBlock(f:Function) bool
 			if (op == OpLoadMem and !inst.isFloat and !inst.isUnsigned and inst.size <= 4) or (op == OpSignExt and inst.fromSize <= 4)
 			{
 				bbSext32[inst.dst] = true
+			}
+		}
+
+		// Invalidate any cached loads whose multi-def base register is redefined.
+		if len(availLoad) > 0
+		{
+			d1 = inst.dst
+			d2 = inst.dst2
+			needInv = (d1 >= 0 and d1 < f.vregCount and defCount[d1] > 1) or (d2 >= 0 and d2 < f.vregCount and defCount[d2] > 1)
+			if needInv
+			{
+				nextLoad = new(map[string]int64)
+				nextBase = new(map[string]int64)
+				nextOff = new(map[string]int64)
+				nextSz = new(map[string]int64)
+				for k, v = availLoad
+				{
+					lb = availLoadBase[k]
+					if lb != d1 and lb != d2 and v != d1 and v != d2
+					{
+						nextLoad[k] = v
+						nextBase[k] = lb
+						nextOff[k] = availLoadOff[k]
+						nextSz[k] = availLoadSz[k]
+					}
+				}
+				availLoad = nextLoad
+				availLoadBase = nextBase
+				availLoadOff = nextOff
+				availLoadSz = nextSz
 			}
 		}
 

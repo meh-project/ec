@@ -384,6 +384,17 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 				}
 			}
 		}
+		// Conditional branches (including symbolic-target branches with expr != nil)
+		// do not modify any register or memory on their fall-through edge.
+		if it != nil and it.kind == mcKindInst and it.ins != nil
+		{
+			bop = it.ins.opcode
+			if bop == arm64.BCond or bop == arm64.CBZ or bop == arm64.CBNZ or bop == arm64.TBZ or bop == arm64.TBNZ
+			{
+				append(out, it)
+				continue
+			}
+		}
 		if !mcIsPlainInst(it)
 		{
 			slotReg = new(map[int64]arm64.Register)
@@ -400,6 +411,55 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 			slotWidth = new(map[int64]int64)
 			append(out, it)
 			continue
+		}
+
+		// Handle 2-instruction large negative FP-relative loads/stores:
+		//   sub x17, x29, #imm12 ; ldr/str xR/wR, [x17]
+		if op == arm64.SUBImm and ins.shift == 0 and ins.immediate > 0 and ins.immediate <= 4095 and mcIsGPR(ins.rd) and ins.rd.number == 17 and ins.rd.width == 64 and mcIsGPR(ins.rn) and ins.rn.number == 29 and ins.rn.width == 64 and i + 1 < n and mcIsPlainInst(items[i + 1])
+		{
+			it2 = items[i + 1]
+			ins2 = it2.ins
+			fpOff = -ins.immediate
+			if mcIsPlainMem(ins2, arm64.LDR) and mcIsGPR(ins2.memory.base) and ins2.memory.base.number == 17 and ins2.memory.offset == 0 and mcIsGPR(ins2.rd)
+			{
+				cached, ok = slotReg[fpOff]
+				if ok and slotWidth[fpOff] == ins2.rd.width and mcIsGPRorZR(cached)
+				{
+					if mcSameReg(cached, ins2.rd) and !mcIsZR(cached)
+					{
+						i += 1
+						changed = true
+						continue
+					}
+					mv = new mcItem(mcKindInst, it2.origOff)
+					mv.ins = mcMakeMovReg(ins2.rd, cached)
+					append(out, mv)
+					mcInvalidateReg(slotReg, slotWidth, ins2.rd)
+					i += 1
+					changed = true
+					continue
+				}
+				mcInvalidateReg(slotReg, slotWidth, arm64.GPR(17, 64))
+				mcInvalidateReg(slotReg, slotWidth, ins2.rd)
+				slotReg[fpOff] = ins2.rd
+				slotWidth[fpOff] = ins2.rd.width
+				append(out, it)
+				append(out, it2)
+				i += 1
+				continue
+			}
+			if mcIsPlainMem(ins2, arm64.STR) and mcIsGPR(ins2.memory.base) and ins2.memory.base.number == 17 and ins2.memory.offset == 0 and mcIsGPRorZR(ins2.rd)
+			{
+				sz = ins2.rd.width / 8
+				mcInvalidateOverlap(slotReg, slotWidth, fpOff, sz)
+				mcInvalidateReg(slotReg, slotWidth, arm64.GPR(17, 64))
+				slotReg[fpOff] = ins2.rd
+				slotWidth[fpOff] = ins2.rd.width
+				append(out, it)
+				append(out, it2)
+				i += 1
+				continue
+			}
 		}
 
 		// Any SP or FP (x29) modification invalidates all SP/FP-relative offsets.
