@@ -366,6 +366,13 @@ class emitter
 		self.emitRawInst(inst)
 	}
 
+	fn emitMovN32(reg:int64, imm16:int64, shift:int64)
+	{
+		hw = uint32((shift / 16) & 1)
+		inst = (uint32(0x25) << 23) | (hw << 21) | (uint32(imm16 & 0xffff) << 5) | uint32(reg & 31)
+		self.emitRawInst(inst)
+	}
+
 	// Instruction builders
 	fn emitMovImm64(reg:int64, val:uint64)
 	{
@@ -428,6 +435,33 @@ class emitter
 					self.emitMovN64(reg, int64(c ^ uint64(0xffff)), shift)
 					ret
 				}
+			}
+		}
+		// Single 32-bit MOVN / ORR Wd, WZR, #bitmask when upper 32 bits are zero
+		// (32-bit writes zero-extend the upper 32 bits of Xd, covering negative 32-bit
+		// error codes like -EINVAL = 0xffffffea in 1 instruction instead of MOVZ+MOVK).
+		if (val >> uint64(32)) == uint64(0)
+		{
+			lo16 = val & uint64(0xffff)
+			hi16 = (val >> uint64(16)) & uint64(0xffff)
+			if hi16 == uint64(0xffff)
+			{
+				self.emitMovN32(reg, int64(lo16 ^ uint64(0xffff)), 0)
+				ret
+			}
+			if lo16 == uint64(0xffff)
+			{
+				self.emitMovN32(reg, int64(hi16 ^ uint64(0xffff)), 16)
+				ret
+			}
+			logEnc32 = encodeLogicalImm(val, 32)
+			if logEnc32 >= 0
+			{
+				immN = (logEnc32 >> 12) & 1
+				immr = (logEnc32 >> 6) & 63
+				imms = logEnc32 & 63
+				self.emitLogicalImm(ir.OpOr, false, reg, 31, immN, immr, imms, 32)
+				ret
 			}
 		}
 		// Single ORR Xd, XZR, #bitmask for any valid 64-bit ARM64 bitmask immediate.

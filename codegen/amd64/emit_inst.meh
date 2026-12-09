@@ -4,13 +4,21 @@
 @inc ir
 @inc target
 
-fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
+fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst, nextLbl:int64, isLast:bool)
 {
 	op = inst.op
 	if op == ir.OpConst
 	{
-		em.emitMovImm64(regRAX, inst.imm)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		dstReg = em.vregReg(inst.dst)
+		if dstReg >= 0
+		{
+			em.emitMovImm64(dstReg, inst.imm)
+		}
+		else
+		{
+			em.emitMovImm64(regRAX, inst.imm)
+			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		}
 		ret
 	}
 	if op == ir.OpFConst
@@ -43,27 +51,39 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	}
 	if op == ir.OpAddrLocal
 	{
+		dstReg = em.vregReg(inst.dst)
+		targetReg = regRAX
+		if dstReg >= 0 { targetReg = dstReg }
 		lea = new amd64.Instruction
 		lea.opcode = amd64.LEA
-		lea.destination = amd64.GPR(regRAX, 64)
+		lea.destination = amd64.GPR(targetReg, 64)
 		lea.memory = em.memDisp(regRBP, em.localOffsets[inst.localIndex])
 		em.emitInst(lea)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		if dstReg < 0
+		{
+			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		}
 		ret
 	}
 	if op == ir.OpVaStart
 	{
+		dstReg = em.vregReg(inst.dst)
+		targetReg = regRAX
+		if dstReg >= 0 { targetReg = dstReg }
 		lea = new amd64.Instruction
 		lea.opcode = amd64.LEA
-		lea.destination = amd64.GPR(regRAX, 64)
+		lea.destination = amd64.GPR(targetReg, 64)
 		lea.memory = em.memDisp(regRBP, 16)
 		em.emitInst(lea)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		if dstReg < 0
+		{
+			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		}
 		ret
 	}
 	if op == ir.OpFrameAddr
 	{
-		em.emitStoreSlot64(regRBP, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRBP, inst.dst)
 		ret
 	}
 	if op == ir.OpAtomicFence or op == ir.OpAtomicLoad or op == ir.OpAtomicStore or op == ir.OpAtomicRMW or op == ir.OpAtomicCAS
@@ -78,7 +98,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	}
 	if op == ir.OpAlloca
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		em.emitLoadVreg(regRAX, inst.src1)
 		add15 = new amd64.Instruction
 		add15.opcode = amd64.ADDImm
 		add15.destination = amd64.GPR(regRAX, 64)
@@ -96,8 +116,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		subRsp.destination = amd64.GPR(regRSP, 64)
 		subRsp.source = amd64.GPR(regRAX, 64)
 		em.emitInst(subRsp)
-		em.emitMovReg64(regRAX, regRSP)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRSP, inst.dst)
 		ret
 	}
 	if op == ir.OpLoadLocal
@@ -105,58 +124,88 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		if inst.isFloat
 		{
 			em.emitLoadSlot64(regRAX, em.localOffsets[inst.localIndex])
-			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			em.emitStoreVreg(regRAX, inst.dst)
 			ret
 		}
-		lea = new amd64.Instruction
-		lea.opcode = amd64.LEA
-		lea.destination = amd64.GPR(regR10, 64)
-		lea.memory = em.memDisp(regRBP, em.localOffsets[inst.localIndex])
-		em.emitInst(lea)
-		em.emitLoadMem(regRAX, regR10, inst.size, inst.isUnsigned)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		dstReg = em.vregReg(inst.dst)
+		targetReg = regRAX
+		if dstReg >= 0 { targetReg = dstReg }
+		em.emitLoadMemDisp(targetReg, regRBP, em.localOffsets[inst.localIndex], inst.size, inst.isUnsigned)
+		if dstReg < 0
+		{
+			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		}
 		ret
 	}
 	if op == ir.OpStoreLocal
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
 		if inst.isFloat
 		{
+			em.emitLoadVreg(regRAX, inst.src1)
 			em.emitStoreSlot64(regRAX, em.localOffsets[inst.localIndex])
 			ret
 		}
-		lea = new amd64.Instruction
-		lea.opcode = amd64.LEA
-		lea.destination = amd64.GPR(regR10, 64)
-		lea.memory = em.memDisp(regRBP, em.localOffsets[inst.localIndex])
-		em.emitInst(lea)
-		em.emitStoreMem(regRAX, regR10, inst.size)
+		srcReg = em.vregReg(inst.src1)
+		valReg = regRAX
+		if srcReg >= 0
+		{
+			valReg = srcReg
+		}
+		else
+		{
+			em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		}
+		em.emitStoreMemDisp(valReg, regRBP, em.localOffsets[inst.localIndex], inst.size)
 		ret
 	}
 	if op == ir.OpLoadMem
 	{
-		em.emitLoadSlot64(regR10, em.vregOffsets[inst.src1])
+		addrReg = em.vregReg(inst.src1)
+		if addrReg < 0
+		{
+			em.emitLoadSlot64(regR10, em.vregOffsets[inst.src1])
+			addrReg = regR10
+		}
 		if inst.isFloat
 		{
-			em.emitLoadMem(regRAX, regR10, inst.size, true)
-			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			em.emitLoadMem(regRAX, addrReg, inst.size, true)
+			em.emitStoreVreg(regRAX, inst.dst)
 			ret
 		}
-		em.emitLoadMem(regRAX, regR10, inst.size, inst.isUnsigned)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		dstReg = em.vregReg(inst.dst)
+		targetReg = regRAX
+		if dstReg >= 0 and dstReg != addrReg
+		{
+			targetReg = dstReg
+		}
+		em.emitLoadMem(targetReg, addrReg, inst.size, inst.isUnsigned)
+		if dstReg < 0 or dstReg == addrReg
+		{
+			em.emitStoreVreg(targetReg, inst.dst)
+		}
 		ret
 	}
 	if op == ir.OpStoreMem
 	{
-		em.emitLoadSlot64(regR10, em.vregOffsets[inst.src1])
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src2])
-		em.emitStoreMem(regRAX, regR10, inst.size)
+		addrReg = em.vregReg(inst.src1)
+		if addrReg < 0
+		{
+			em.emitLoadSlot64(regR10, em.vregOffsets[inst.src1])
+			addrReg = regR10
+		}
+		valReg = em.vregReg(inst.src2)
+		if valReg < 0
+		{
+			em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src2])
+			valReg = regRAX
+		}
+		em.emitStoreMem(valReg, addrReg, inst.size)
 		ret
 	}
 	if op == ir.OpCopyMem
 	{
-		em.emitLoadSlot64(regRDI, em.vregOffsets[inst.src1])
-		em.emitLoadSlot64(regRSI, em.vregOffsets[inst.src2])
+		em.emitLoadVreg(regRDI, inst.src1)
+		em.emitLoadVreg(regRSI, inst.src2)
 		off:int64 = 0
 		for off + 8 <= inst.size
 		{
@@ -190,14 +239,20 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	}
 	if op == ir.OpSignExt or op == ir.OpZeroExt
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
-		em.emitExtend(regRAX, inst.fromSize, op == ir.OpSignExt)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		dstReg = em.vregReg(inst.dst)
+		targetReg = regRAX
+		if dstReg >= 0 { targetReg = dstReg }
+		em.emitLoadVreg(targetReg, inst.src1)
+		em.emitExtend(targetReg, inst.fromSize, op == ir.OpSignExt)
+		if dstReg < 0
+		{
+			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		}
 		ret
 	}
 	if op == ir.OpIntToFloat
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		em.emitLoadVreg(regRAX, inst.src1)
 		if inst.fromSize < 8
 		{
 			em.emitExtend(regRAX, inst.fromSize, !inst.isUnsigned)
@@ -222,7 +277,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
 		}
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRAX, inst.dst)
 		ret
 	}
 	if op == ir.OpFloatToFloat
@@ -326,24 +381,24 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 			}
 			em.emitInst(set)
 		}
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRAX, inst.dst)
 		ret
 	}
 	if op == ir.OpNeg
 	{
-		em.emitLoadSlot64(regRCX, em.vregOffsets[inst.src1])
+		em.emitLoadVreg(regRCX, inst.src1)
 		em.emitZeroReg(regRAX)
 		sub = new amd64.Instruction
 		sub.opcode = amd64.SUBReg
 		sub.destination = amd64.GPR(regRAX, widthBits(inst.size))
 		sub.source = amd64.GPR(regRCX, widthBits(inst.size))
 		em.emitInst(sub)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRAX, inst.dst)
 		ret
 	}
 	if op == ir.OpBitNot
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		em.emitLoadVreg(regRAX, inst.src1)
 		em.emitMovImm64(regRCX, uint64(0xffffffffffffffff))
 		xr = new amd64.Instruction
 		xr.opcode = amd64.XORReg
@@ -354,16 +409,25 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
 		}
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRAX, inst.dst)
 		ret
 	}
 	if op == ir.OpLogNot
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		srcReg = em.vregReg(inst.src1)
+		testReg = regRAX
+		if srcReg >= 0
+		{
+			testReg = srcReg
+		}
+		else
+		{
+			em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		}
 		tst = new amd64.Instruction
 		tst.opcode = amd64.TESTReg
-		tst.destination = amd64.GPR(regRAX, 64)
-		tst.source = amd64.GPR(regRAX, 64)
+		tst.destination = amd64.GPR(testReg, 64)
+		tst.source = amd64.GPR(testReg, 64)
 		em.emitInst(tst)
 		em.emitZeroReg(regRAX)
 		set = new amd64.Instruction
@@ -371,7 +435,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		set.destination = amd64.GPR(regRAX, 8)
 		set.condition = ccE
 		em.emitInst(set)
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRAX, inst.dst)
 		ret
 	}
 	if op == ir.OpLabel
@@ -385,7 +449,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	}
 	if op == ir.OpIndirectBr
 	{
-		em.emitLoadSlot64(regR11, em.vregOffsets[inst.src1])
+		em.emitLoadVreg(regR11, inst.src1)
 		psh = new amd64.Instruction
 		psh.opcode = amd64.PUSH
 		psh.destination = amd64.GPR(regR11, 64)
@@ -397,7 +461,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	}
 	if op == ir.OpSwitch
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		em.emitLoadVreg(regRAX, inst.src1)
 		w:int64 = 64
 		if inst.size <= 4
 		{
@@ -422,37 +486,64 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 			je.displacementWidth = 32
 			em.emitInstRef(je, em.irLabel(fnIdx, slbl))
 		}
-		jmp = new amd64.Instruction
-		jmp.opcode = amd64.JMP
-		jmp.displacementWidth = 32
-		em.emitInstRef(jmp, em.irLabel(fnIdx, inst.labelId))
+		if inst.labelId != nextLbl
+		{
+			jmp = new amd64.Instruction
+			jmp.opcode = amd64.JMP
+			jmp.displacementWidth = 32
+			em.emitInstRef(jmp, em.irLabel(fnIdx, inst.labelId))
+		}
 		ret
 	}
 	if op == ir.OpBr
 	{
-		jmp = new amd64.Instruction
-		jmp.opcode = amd64.JMP
-		jmp.displacementWidth = 32
-		em.emitInstRef(jmp, em.irLabel(fnIdx, inst.labelId))
+		if inst.labelId != nextLbl
+		{
+			jmp = new amd64.Instruction
+			jmp.opcode = amd64.JMP
+			jmp.displacementWidth = 32
+			em.emitInstRef(jmp, em.irLabel(fnIdx, inst.labelId))
+		}
 		ret
 	}
 	if op == ir.OpCondBr
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		srcReg = em.vregReg(inst.src1)
+		testReg = regRAX
+		if srcReg >= 0
+		{
+			testReg = srcReg
+		}
+		else
+		{
+			em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		}
 		tst = new amd64.Instruction
 		tst.opcode = amd64.TESTReg
-		tst.destination = amd64.GPR(regRAX, 64)
-		tst.source = amd64.GPR(regRAX, 64)
+		tst.destination = amd64.GPR(testReg, 64)
+		tst.source = amd64.GPR(testReg, 64)
 		em.emitInst(tst)
+		if inst.labelId == nextLbl
+		{
+			jz = new amd64.Instruction
+			jz.opcode = amd64.Jcc
+			jz.condition = ccE
+			jz.displacementWidth = 32
+			em.emitInstRef(jz, em.irLabel(fnIdx, inst.falseLabel))
+			ret
+		}
 		jnz = new amd64.Instruction
 		jnz.opcode = amd64.Jcc
 		jnz.condition = ccNE
 		jnz.displacementWidth = 32
 		em.emitInstRef(jnz, em.irLabel(fnIdx, inst.labelId))
-		jmp = new amd64.Instruction
-		jmp.opcode = amd64.JMP
-		jmp.displacementWidth = 32
-		em.emitInstRef(jmp, em.irLabel(fnIdx, inst.falseLabel))
+		if inst.falseLabel != nextLbl
+		{
+			jmp = new amd64.Instruction
+			jmp.opcode = amd64.JMP
+			jmp.displacementWidth = 32
+			em.emitInstRef(jmp, em.irLabel(fnIdx, inst.falseLabel))
+		}
 		ret
 	}
 	if op == ir.OpRet
@@ -461,7 +552,7 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 		{
 			if inst.isFloat
 			{
-				em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+				em.emitLoadVreg(regRAX, inst.src1)
 				mv = new amd64.Instruction
 				mv.opcode = amd64.MOVQToXMM
 				mv.destination = amd64.XMM(0)
@@ -470,17 +561,20 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 			}
 			else
 			{
-				em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+				em.emitLoadVreg(regRAX, inst.src1)
 				if inst.src2 >= 0
 				{
-					em.emitLoadSlot64(regRDX, em.vregOffsets[inst.src2])
+					em.emitLoadVreg(regRDX, inst.src2)
 				}
 			}
 		}
-		jmp = new amd64.Instruction
-		jmp.opcode = amd64.JMP
-		jmp.displacementWidth = 32
-		em.emitInstRef(jmp, em.epilogueLabel)
+		if !isLast
+		{
+			jmp = new amd64.Instruction
+			jmp.opcode = amd64.JMP
+			jmp.displacementWidth = 32
+			em.emitInstRef(jmp, em.epilogueLabel)
+		}
 		ret
 	}
 	if op == ir.OpCall or op == ir.OpCallIndirect
@@ -546,7 +640,7 @@ fn emitCall(em:emitter, inst:ir.Inst)
 	for k = len(stackArgs) - 1; k >= 0; k -= 1
 	{
 		argIdx = stackArgs[k]
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.args[argIdx]])
+		em.emitLoadVreg(regRAX, inst.args[argIdx])
 		p = new amd64.Instruction
 		p.opcode = amd64.PUSH
 		p.destination = amd64.GPR(regRAX, 64)
@@ -562,7 +656,7 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		{
 			if fpReg < 8
 			{
-				em.emitLoadSlot64(regRAX, em.vregOffsets[inst.args[i]])
+				em.emitLoadVreg(regRAX, inst.args[i])
 				mv = new amd64.Instruction
 				mv.opcode = amd64.MOVQToXMM
 				mv.destination = amd64.XMM(fpReg)
@@ -575,7 +669,7 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		{
 			if intReg < 6
 			{
-				em.emitLoadSlot64(intRegs[intReg], em.vregOffsets[inst.args[i]])
+				em.emitLoadVreg(intRegs[intReg], inst.args[i])
 				intReg += 1
 			}
 		}
@@ -589,7 +683,7 @@ fn emitCall(em:emitter, inst:ir.Inst)
 
 	if inst.op == ir.OpCallIndirect
 	{
-		em.emitLoadSlot64(regR11, em.vregOffsets[inst.src1])
+		em.emitLoadVreg(regR11, inst.src1)
 		callIns = new amd64.Instruction
 		callIns.opcode = amd64.CALLReg
 		callIns.destination = amd64.GPR(regR11, 64)
@@ -623,7 +717,7 @@ fn emitCall(em:emitter, inst:ir.Inst)
 			mv.destination = amd64.GPR(regRAX, 64)
 			mv.source = amd64.XMM(0)
 			em.emitInst(mv)
-			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			em.emitStoreVreg(regRAX, inst.dst)
 		}
 		else
 		{
@@ -631,10 +725,10 @@ fn emitCall(em:emitter, inst:ir.Inst)
 			{
 				em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
 			}
-			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			em.emitStoreVreg(regRAX, inst.dst)
 			if inst.dst2 >= 0
 			{
-				em.emitStoreSlot64(regRDX, em.vregOffsets[inst.dst2])
+				em.emitStoreVreg(regRDX, inst.dst2)
 			}
 		}
 	}
@@ -663,7 +757,7 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 	}
 	for k = len(inst.args) - 1; k >= 4; k -= 1
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.args[k]])
+		em.emitLoadVreg(regRAX, inst.args[k])
 		p = new amd64.Instruction
 		p.opcode = amd64.PUSH
 		p.destination = amd64.GPR(regRAX, 64)
@@ -688,7 +782,7 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 	{
 		if inst.argIsFloat[i]
 		{
-			em.emitLoadSlot64(regRAX, em.vregOffsets[inst.args[i]])
+			em.emitLoadVreg(regRAX, inst.args[i])
 			mv = new amd64.Instruction
 			mv.opcode = amd64.MOVQToXMM
 			mv.destination = amd64.XMM(i)
@@ -702,13 +796,13 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 		}
 		else
 		{
-			em.emitLoadSlot64(winRegs[i], em.vregOffsets[inst.args[i]])
+			em.emitLoadVreg(winRegs[i], inst.args[i])
 		}
 	}
 
 	if inst.op == ir.OpCallIndirect
 	{
-		em.emitLoadSlot64(regR11, em.vregOffsets[inst.src1])
+		em.emitLoadVreg(regR11, inst.src1)
 		callIns = new amd64.Instruction
 		callIns.opcode = amd64.CALLReg
 		callIns.destination = amd64.GPR(regR11, 64)
@@ -739,7 +833,7 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 			mv.destination = amd64.GPR(regRAX, 64)
 			mv.source = amd64.XMM(0)
 			em.emitInst(mv)
-			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			em.emitStoreVreg(regRAX, inst.dst)
 		}
 		else
 		{
@@ -747,10 +841,10 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 			{
 				em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
 			}
-			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			em.emitStoreVreg(regRAX, inst.dst)
 			if inst.dst2 >= 0
 			{
-				em.emitStoreSlot64(regRDX, em.vregOffsets[inst.dst2])
+				em.emitStoreVreg(regRDX, inst.dst2)
 			}
 		}
 	}
@@ -759,12 +853,12 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 fn emitBinary(em:emitter, inst:ir.Inst)
 {
 	w = widthBits(inst.size)
-	em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
-	em.emitLoadSlot64(regRCX, em.vregOffsets[inst.src2])
 	op = inst.op
 
 	if op == ir.OpSDiv or op == ir.OpSRem or op == ir.OpUDiv or op == ir.OpURem
 	{
+		em.emitLoadVreg(regRAX, inst.src1)
+		em.emitLoadVreg(regRCX, inst.src2)
 		isUnsigned = op == ir.OpUDiv or op == ir.OpURem
 		if inst.size < 8
 		{
@@ -791,32 +885,41 @@ fn emitBinary(em:emitter, inst:ir.Inst)
 		}
 		if op == ir.OpSRem or op == ir.OpURem
 		{
-			em.emitStoreSlot64(regRDX, em.vregOffsets[inst.dst])
+			em.emitStoreVreg(regRDX, inst.dst)
 		}
 		else
 		{
-			em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+			em.emitStoreVreg(regRAX, inst.dst)
 		}
 		ret
 	}
 
 	if op == ir.OpMul
 	{
+		em.emitLoadVreg(regRAX, inst.src1)
+		r2 = em.vregReg(inst.src2)
+		if r2 < 0
+		{
+			em.emitLoadSlot64(regRCX, em.vregOffsets[inst.src2])
+			r2 = regRCX
+		}
 		imul = new amd64.Instruction
 		imul.opcode = amd64.IMULReg
 		imul.destination = amd64.GPR(regRAX, 64)
-		imul.source = amd64.GPR(regRCX, 64)
+		imul.source = amd64.GPR(r2, 64)
 		em.emitInst(imul)
 		if inst.size > 0 and inst.size < 8
 		{
 			em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
 		}
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRAX, inst.dst)
 		ret
 	}
 
 	if op == ir.OpShl or op == ir.OpLShr or op == ir.OpAShr
 	{
+		em.emitLoadVreg(regRAX, inst.src1)
+		em.emitLoadVreg(regRCX, inst.src2)
 		sh = new amd64.Instruction
 		if op == ir.OpShl { sh.opcode = amd64.SHLCL }
 		else if op == ir.OpLShr { sh.opcode = amd64.SHRCL }
@@ -828,13 +931,26 @@ fn emitBinary(em:emitter, inst:ir.Inst)
 		{
 			em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
 		}
-		em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+		em.emitStoreVreg(regRAX, inst.dst)
 		ret
 	}
 
+	dstReg = em.vregReg(inst.dst)
+	r2 = em.vregReg(inst.src2)
+	targetReg = regRAX
+	if dstReg >= 0 and dstReg != r2
+	{
+		targetReg = dstReg
+	}
+	em.emitLoadVreg(targetReg, inst.src1)
+	if r2 < 0
+	{
+		em.emitLoadSlot64(regRCX, em.vregOffsets[inst.src2])
+		r2 = regRCX
+	}
 	ins = new amd64.Instruction
-	ins.destination = amd64.GPR(regRAX, w)
-	ins.source = amd64.GPR(regRCX, w)
+	ins.destination = amd64.GPR(targetReg, w)
+	ins.source = amd64.GPR(r2, w)
 	if op == ir.OpAdd { ins.opcode = amd64.ADDReg }
 	else if op == ir.OpSub { ins.opcode = amd64.SUBReg }
 	else if op == ir.OpAnd { ins.opcode = amd64.ANDReg }
@@ -843,20 +959,33 @@ fn emitBinary(em:emitter, inst:ir.Inst)
 	em.emitInst(ins)
 	if inst.size < 4
 	{
-		em.emitExtend(regRAX, inst.size, !inst.isUnsigned)
+		em.emitExtend(targetReg, inst.size, !inst.isUnsigned)
 	}
-	em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+	if dstReg < 0 or dstReg != targetReg
+	{
+		em.emitStoreVreg(targetReg, inst.dst)
+	}
 }
 
 fn emitCompare(em:emitter, inst:ir.Inst)
 {
 	w = widthBits(inst.size)
-	em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
-	em.emitLoadSlot64(regRCX, em.vregOffsets[inst.src2])
+	r1 = em.vregReg(inst.src1)
+	if r1 < 0
+	{
+		em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+		r1 = regRAX
+	}
+	r2 = em.vregReg(inst.src2)
+	if r2 < 0
+	{
+		em.emitLoadSlot64(regRCX, em.vregOffsets[inst.src2])
+		r2 = regRCX
+	}
 	cmp = new amd64.Instruction
 	cmp.opcode = amd64.CMPReg
-	cmp.destination = amd64.GPR(regRAX, w)
-	cmp.source = amd64.GPR(regRCX, w)
+	cmp.destination = amd64.GPR(r1, w)
+	cmp.source = amd64.GPR(r2, w)
 	em.emitInst(cmp)
 	em.emitZeroReg(regRAX)
 	set = new amd64.Instruction
@@ -864,7 +993,51 @@ fn emitCompare(em:emitter, inst:ir.Inst)
 	set.destination = amd64.GPR(regRAX, 8)
 	set.condition = mapCond(inst.op)
 	em.emitInst(set)
-	em.emitStoreSlot64(regRAX, em.vregOffsets[inst.dst])
+	em.emitStoreVreg(regRAX, inst.dst)
+}
+
+fn emitFusedCmpCondBr(em:emitter, fnIdx:int64, cmpInst:ir.Inst, brInst:ir.Inst, nextLbl:int64)
+{
+	w = widthBits(cmpInst.size)
+	r1 = em.vregReg(cmpInst.src1)
+	if r1 < 0
+	{
+		em.emitLoadSlot64(regRAX, em.vregOffsets[cmpInst.src1])
+		r1 = regRAX
+	}
+	r2 = em.vregReg(cmpInst.src2)
+	if r2 < 0
+	{
+		em.emitLoadSlot64(regRCX, em.vregOffsets[cmpInst.src2])
+		r2 = regRCX
+	}
+	cmp = new amd64.Instruction
+	cmp.opcode = amd64.CMPReg
+	cmp.destination = amd64.GPR(r1, w)
+	cmp.source = amd64.GPR(r2, w)
+	em.emitInst(cmp)
+	cc = mapCond(cmpInst.op)
+	if brInst.labelId == nextLbl
+	{
+		jcc = new amd64.Instruction
+		jcc.opcode = amd64.Jcc
+		jcc.condition = cc ^ 1
+		jcc.displacementWidth = 32
+		em.emitInstRef(jcc, em.irLabel(fnIdx, brInst.falseLabel))
+		ret
+	}
+	jcc = new amd64.Instruction
+	jcc.opcode = amd64.Jcc
+	jcc.condition = cc
+	jcc.displacementWidth = 32
+	em.emitInstRef(jcc, em.irLabel(fnIdx, brInst.labelId))
+	if brInst.falseLabel != nextLbl
+	{
+		jmp = new amd64.Instruction
+		jmp.opcode = amd64.JMP
+		jmp.displacementWidth = 32
+		em.emitInstRef(jmp, em.irLabel(fnIdx, brInst.falseLabel))
+	}
 }
 
 fn mapCond(op:int64) int64

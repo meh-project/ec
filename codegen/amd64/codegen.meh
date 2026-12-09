@@ -19,6 +19,10 @@ const regR8:int64 = 8
 const regR9:int64 = 9
 const regR10:int64 = 10
 const regR11:int64 = 11
+const regR12:int64 = 12
+const regR13:int64 = 13
+const regR14:int64 = 14
+const regR15:int64 = 15
 
 // AMD64 condition codes (0..15)
 const ccB:int64 = 2
@@ -48,6 +52,9 @@ class emitter
 	frameSize:int64
 	localOffsets:[]int64
 	vregOffsets:[]int64
+	vregRegs:[]int64
+	savedRegs:[]int64
+	savedRegOffsets:[]int64
 	epilogueLabel:string
 	textBytes:int64
 
@@ -86,6 +93,9 @@ class emitter
 
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
+		self.vregRegs = new([]int64)
+		self.savedRegs = new([]int64)
+		self.savedRegOffsets = new([]int64)
 		self.aliasesByTarget = new(map[string][]ir.SymbolAlias)
 	}
 
@@ -130,12 +140,64 @@ class emitter
 
 	fn emitMovImm64(reg:int64, val:uint64)
 	{
+		if val == uint64(0)
+		{
+			self.emitZeroReg(reg)
+			ret
+		}
+		if val <= uint64(0x7fffffff)
+		{
+			ins = new amd64.Instruction
+			ins.opcode = amd64.MOVImm
+			ins.destination = amd64.GPR(reg, 32)
+			ins.immediate = int64(val)
+			ins.immediateWidth = 0
+			self.emitInst(ins)
+			ret
+		}
 		ins = new amd64.Instruction
 		ins.opcode = amd64.MOVImm
 		ins.destination = amd64.GPR(reg, 64)
 		ins.immediate = int64(val)
 		ins.immediateWidth = 0
 		self.emitInst(ins)
+	}
+
+	fn vregReg(v:int64) int64
+	{
+		if v >= 0 and v < len(self.vregRegs)
+		{
+			ret self.vregRegs[v]
+		}
+		ret -1
+	}
+
+	fn emitLoadVreg(reg:int64, v:int64)
+	{
+		pr = self.vregReg(v)
+		if pr >= 0
+		{
+			if pr != reg
+			{
+				self.emitMovReg64(reg, pr)
+			}
+			ret
+		}
+		self.emitLoadSlot64(reg, self.vregOffsets[v])
+	}
+
+	fn emitStoreVreg(reg:int64, v:int64)
+	{
+		pr = self.vregReg(v)
+		if pr >= 0
+		{
+			if pr != reg
+			{
+				self.emitMovReg64(pr, reg)
+			}
+			ret
+		}
+		self.emitStoreSlot64(reg, self.vregOffsets[v])
 	}
 
 	fn emitMovReg64(dst:int64, src:int64)
@@ -253,7 +315,7 @@ class emitter
 		self.emitInst(shr)
 	}
 
-	fn emitLoadMem(dstReg:int64, addrReg:int64, size:int64, isUnsigned:bool)
+	fn emitLoadMemDisp(dstReg:int64, baseReg:int64, disp:int64, size:int64, isUnsigned:bool)
 	{
 		w = widthBits(size)
 		if w < 32
@@ -263,7 +325,7 @@ class emitter
 		ins = new amd64.Instruction
 		ins.opcode = amd64.MOVLoad
 		ins.destination = amd64.GPR(dstReg, w)
-		ins.memory = self.memDisp(addrReg, 0)
+		ins.memory = self.memDisp(baseReg, disp)
 		self.emitInst(ins)
 		if !isUnsigned and size < 8
 		{
@@ -271,25 +333,44 @@ class emitter
 		}
 	}
 
-	fn emitStoreMem(valReg:int64, addrReg:int64, size:int64)
+	fn emitLoadMem(dstReg:int64, addrReg:int64, size:int64, isUnsigned:bool)
+	{
+		self.emitLoadMemDisp(dstReg, addrReg, 0, size, isUnsigned)
+	}
+
+	fn emitStoreMemDisp(valReg:int64, baseReg:int64, disp:int64, size:int64)
 	{
 		ins = new amd64.Instruction
 		ins.opcode = amd64.MOVStore
 		ins.destination = amd64.GPR(valReg, widthBits(size))
-		ins.memory = self.memDisp(addrReg, 0)
+		ins.memory = self.memDisp(baseReg, disp)
 		self.emitInst(ins)
+	}
+
+	fn emitStoreMem(valReg:int64, addrReg:int64, size:int64)
+	{
+		self.emitStoreMemDisp(valReg, addrReg, 0, size)
 	}
 
 	fn emitAddrSymbol(sym:string, dstVreg:int64)
 	{
+		dstReg = self.vregReg(dstVreg)
+		targetReg = regRAX
+		if dstReg >= 0
+		{
+			targetReg = dstReg
+		}
 		mem = new amd64.MemoryOperand
 		mem.mode = amd64.RIPRelative
 		lea = new amd64.Instruction
 		lea.opcode = amd64.LEA
-		lea.destination = amd64.GPR(regRAX, 64)
+		lea.destination = amd64.GPR(targetReg, 64)
 		lea.memory = mem
 		self.emitInstRef(lea, sym)
-		self.emitStoreSlot64(regRAX, self.vregOffsets[dstVreg])
+		if dstReg < 0
+		{
+			self.emitStoreSlot64(regRAX, self.vregOffsets[dstVreg])
+		}
 	}
 
 	fn emitStrings(mod:ir.Module)
@@ -381,12 +462,322 @@ class emitter
 		}
 	}
 
+	fn allocateAMD64Regs(f:ir.Function) []bool
+	{
+		nV = f.vregCount
+		self.vregRegs = new([]int64)
+		self.savedRegs = new([]int64)
+		self.savedRegOffsets = new([]int64)
+		firstPos = new([]int64)
+		lastPos = new([]int64)
+		weight = new([]int64)
+		useCount = new([]int64)
+		isFloatV = new([]bool)
+		blockLocal = new([]bool)
+		defInCurBB = new([]bool)
+		for v = 0; v < nV; v += 1
+		{
+			append(self.vregRegs, -1)
+			append(firstPos, -1)
+			append(lastPos, -1)
+			append(weight, 0)
+			append(useCount, 0)
+			append(isFloatV, false)
+			append(blockLocal, true)
+			append(defInCurBB, false)
+		}
+		nInst = len(f.insts)
+		if nV == 0 or nInst == 0
+		{
+			ret blockLocal
+		}
+
+		lblPos = new(map[int64]int64)
+		hasIndirectBr = false
+		for i = 0; i < nInst; i += 1
+		{
+			inst = f.insts[i]
+			if inst.op == ir.OpLabel
+			{
+				lblPos[inst.labelId] = i
+			}
+			else if inst.op == ir.OpIndirectBr
+			{
+				hasIndirectBr = true
+			}
+		}
+
+		// Compute loop depth (0 or 1) and back-edges for conservative live-range extension.
+		backStart = new([]int64)
+		backEnd = new([]int64)
+		inLoop = new([]bool)
+		for i = 0; i < nInst; i += 1
+		{
+			append(inLoop, false)
+		}
+		for i = 0; i < nInst; i += 1
+		{
+			inst = f.insts[i]
+			if inst.op == ir.OpBr or inst.op == ir.OpCondBr
+			{
+				p1, ok1 = lblPos[inst.labelId]
+				if ok1 and p1 <= i
+				{
+					append(backStart, p1)
+					append(backEnd, i)
+					for k = p1; k <= i; k += 1 { inLoop[k] = true }
+				}
+				if inst.op == ir.OpCondBr
+				{
+					p2, ok2 = lblPos[inst.falseLabel]
+					if ok2 and p2 <= i
+					{
+						append(backStart, p2)
+						append(backEnd, i)
+						for k = p2; k <= i; k += 1 { inLoop[k] = true }
+					}
+				}
+			}
+			else if inst.op == ir.OpSwitch
+			{
+				pDef, okD = lblPos[inst.labelId]
+				if okD and pDef <= i
+				{
+					append(backStart, pDef)
+					append(backEnd, i)
+					for k = pDef; k <= i; k += 1 { inLoop[k] = true }
+				}
+				for sl = inst.switchLabels
+				{
+					ps, okS = lblPos[sl]
+					if okS and ps <= i
+					{
+						append(backStart, ps)
+						append(backEnd, i)
+						for k = ps; k <= i; k += 1 { inLoop[k] = true }
+					}
+				}
+			}
+		}
+
+		// Track block-local vregs (never read before being defined in the same basic block),
+		// which are guaranteed dead across block boundaries (so OpCmp*+OpCondBr always fuses).
+		for i = 0; i < nInst; i += 1
+		{
+			inst = f.insts[i]
+			op = inst.op
+			if op == ir.OpLabel
+			{
+				for v = 0; v < nV; v += 1 { defInCurBB[v] = false }
+			}
+			w:int64 = 1
+			if inLoop[i]
+			{
+				w = 10
+			}
+			// Mark float vregs so they stay in their stack slots (XMM load/store helpers use vregOffsets).
+			if op == ir.OpFConst or op == ir.OpIntToFloat or op == ir.OpFloatToFloat or op == ir.OpFNeg or (op >= ir.OpFAdd and op <= ir.OpFDiv)
+			{
+				if inst.dst >= 0 { isFloatV[inst.dst] = true }
+			}
+			if op == ir.OpFloatToInt or op == ir.OpFloatToFloat or op == ir.OpFNeg or (op >= ir.OpFAdd and op <= ir.OpFCmpGe)
+			{
+				if inst.src1 >= 0 { isFloatV[inst.src1] = true }
+				if inst.src2 >= 0 { isFloatV[inst.src2] = true }
+			}
+			if (op == ir.OpLoadLocal or op == ir.OpLoadMem or op == ir.OpCall or op == ir.OpCallIndirect) and inst.isFloat
+			{
+				if inst.dst >= 0 { isFloatV[inst.dst] = true }
+			}
+			if (op == ir.OpStoreLocal or op == ir.OpRet) and inst.isFloat
+			{
+				if inst.src1 >= 0 { isFloatV[inst.src1] = true }
+			}
+			if op == ir.OpCall or op == ir.OpCallIndirect
+			{
+				for ai = 0; ai < len(inst.args); ai += 1
+				{
+					if ai < len(inst.argIsFloat) and inst.argIsFloat[ai] and inst.args[ai] >= 0
+					{
+						isFloatV[inst.args[ai]] = true
+					}
+				}
+			}
+
+			// Record uses before defs (for accurate blockLocal detection).
+			if inst.src1 >= 0
+			{
+				v = inst.src1
+				if !defInCurBB[v] { blockLocal[v] = false }
+				if firstPos[v] < 0 { firstPos[v] = i }
+				if i > lastPos[v] { lastPos[v] = i }
+				weight[v] = weight[v] + w
+				useCount[v] = useCount[v] + 1
+			}
+			if inst.src2 >= 0
+			{
+				v = inst.src2
+				if !defInCurBB[v] { blockLocal[v] = false }
+				if firstPos[v] < 0 { firstPos[v] = i }
+				if i > lastPos[v] { lastPos[v] = i }
+				weight[v] = weight[v] + w
+				useCount[v] = useCount[v] + 1
+			}
+			if inst.sretVreg >= 0
+			{
+				v = inst.sretVreg
+				if !defInCurBB[v] { blockLocal[v] = false }
+				if firstPos[v] < 0 { firstPos[v] = i }
+				if i > lastPos[v] { lastPos[v] = i }
+				weight[v] = weight[v] + w
+				useCount[v] = useCount[v] + 1
+			}
+			for a = inst.args
+			{
+				if a >= 0
+				{
+					if !defInCurBB[a] { blockLocal[a] = false }
+					if firstPos[a] < 0 { firstPos[a] = i }
+					if i > lastPos[a] { lastPos[a] = i }
+					weight[a] = weight[a] + w
+					useCount[a] = useCount[a] + 1
+				}
+			}
+			if inst.dst >= 0
+			{
+				v = inst.dst
+				defInCurBB[v] = true
+				if firstPos[v] < 0 { firstPos[v] = i }
+				if i > lastPos[v] { lastPos[v] = i }
+				weight[v] = weight[v] + w
+			}
+			if inst.dst2 >= 0
+			{
+				v = inst.dst2
+				defInCurBB[v] = true
+				if firstPos[v] < 0 { firstPos[v] = i }
+				if i > lastPos[v] { lastPos[v] = i }
+				weight[v] = weight[v] + w
+			}
+			if op == ir.OpBr or op == ir.OpCondBr or op == ir.OpRet or op == ir.OpIndirectBr or op == ir.OpSwitch
+			{
+				for v = 0; v < nV; v += 1 { defInCurBB[v] = false }
+			}
+		}
+
+		// Extend intervals across loops (and conservatively across the whole function if indirectbr is present).
+		for v = 0; v < nV; v += 1
+		{
+			if firstPos[v] < 0
+			{
+				continue
+			}
+			if hasIndirectBr
+			{
+				firstPos[v] = 0
+				lastPos[v] = nInst - 1
+				continue
+			}
+			changed = true
+			for changed
+			{
+				changed = false
+				for bi = 0; bi < len(backStart); bi += 1
+				{
+					bs = backStart[bi]
+					be = backEnd[bi]
+					if firstPos[v] <= be and lastPos[v] >= bs
+					{
+						if firstPos[v] < bs and lastPos[v] < be
+						{
+							lastPos[v] = be
+							changed = true
+						}
+					}
+				}
+			}
+		}
+
+		// Greedy priority allocation over the 5 callee-saved GPRs (rbx, r12..r15).
+		// Callee-saved regs survive OpCall and never conflict with scratch regs (rax..r11).
+		pool = [regRBX, regR12, regR13, regR14, regR15]
+		cands = new([]int64)
+		for v = 0; v < nV; v += 1
+		{
+			if !isFloatV[v] and firstPos[v] >= 0 and weight[v] >= 2
+			{
+				append(cands, v)
+			}
+		}
+		// Insertion sort candidates by descending weight (small list).
+		for i = 1; i < len(cands); i += 1
+		{
+			key = cands[i]
+			kw = weight[key]
+			j = i - 1
+			for j >= 0 and weight[cands[j]] < kw
+			{
+				cands[j + 1] = cands[j]
+				j -= 1
+			}
+			cands[j + 1] = key
+		}
+
+		// Track assigned intervals per pool slot.
+		slotStarts = new([][]int64)
+		slotEnds = new([][]int64)
+		slotUsed = new([]bool)
+		for p = 0; p < len(pool); p += 1
+		{
+			append(slotStarts, new([]int64))
+			append(slotEnds, new([]int64))
+			append(slotUsed, false)
+		}
+		for v = cands
+		{
+			vs = firstPos[v]
+			ve = lastPos[v]
+			for p = 0; p < len(pool); p += 1
+			{
+				conflict = false
+				starts = slotStarts[p]
+				ends = slotEnds[p]
+				for k = 0; k < len(starts); k += 1
+				{
+					if !(ve < starts[k] or ends[k] < vs)
+					{
+						conflict = true
+						break
+					}
+				}
+				if !conflict
+				{
+					self.vregRegs[v] = pool[p]
+					append(slotStarts[p], vs)
+					append(slotEnds[p], ve)
+					slotUsed[p] = true
+					break
+				}
+			}
+		}
+		for p = 0; p < len(pool); p += 1
+		{
+			if slotUsed[p]
+			{
+				append(self.savedRegs, pool[p])
+			}
+		}
+		ret blockLocal
+	}
+
 	fn emitFunction(fnIdx:int64, f:ir.Function)
 	{
 		mangled = self.tgt.mangle(f.name)
 		self.epilogueLabel = ".L.ec.epilogue." + fnIdx.str()
 
-		// Allocate RBP-relative negative offsets for locals and vregs
+		blockLocal = self.allocateAMD64Regs(f)
+
+		// Allocate RBP-relative negative offsets for locals, callee-saved regs, and spilled vregs
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
 		cursor:int64 = 0
@@ -401,10 +792,22 @@ class emitter
 			cursor += sz
 			append(self.localOffsets, -cursor)
 		}
-		for v = 0; v < f.vregCount; v += 1
+		for sr = self.savedRegs
 		{
 			cursor += 8
-			append(self.vregOffsets, -cursor)
+			append(self.savedRegOffsets, -cursor)
+		}
+		for v = 0; v < f.vregCount; v += 1
+		{
+			if self.vregRegs[v] >= 0
+			{
+				append(self.vregOffsets, 0)
+			}
+			else
+			{
+				cursor += 8
+				append(self.vregOffsets, -cursor)
+			}
 		}
 		self.frameSize = ((cursor + 15) / 16) * 16
 
@@ -432,6 +835,10 @@ class emitter
 			subRsp.immediate = self.frameSize
 			subRsp.immediateWidth = 32
 			self.emitInst(subRsp)
+		}
+		for si = 0; si < len(self.savedRegs); si += 1
+		{
+			self.emitStoreSlot64(self.savedRegs[si], self.savedRegOffsets[si])
 		}
 
 		// Store incoming ABI parameters into their local slots.
@@ -550,17 +957,44 @@ class emitter
 			append(f.debugLines, new ir.DebugLineEntry(0, f.declLine))
 			lastDebugLine = f.declLine
 		}
-		for inst = f.insts
+		for idx = 0; idx < len(f.insts); idx += 1
 		{
+			inst = f.insts[idx]
 			if inst.line > 0 and inst.line != lastDebugLine
 			{
 				append(f.debugLines, new ir.DebugLineEntry(self.textBytes - f.codeStart, inst.line))
 				lastDebugLine = inst.line
 			}
-			emitIRInst(self, fnIdx, inst)
+			// Fuse OpCmp* + OpCondBr when cmp dst is block-local (dead across block boundaries).
+			if inst.op >= ir.OpCmpEq and inst.op <= ir.OpCmpUGe and idx + 1 < len(f.insts)
+			{
+				nxt = f.insts[idx + 1]
+				if nxt.op == ir.OpCondBr and nxt.src1 == inst.dst and inst.dst >= 0 and blockLocal[inst.dst]
+				{
+					nextLbl:int64 = -1
+					if idx + 2 < len(f.insts) and f.insts[idx + 2].op == ir.OpLabel
+					{
+						nextLbl = f.insts[idx + 2].labelId
+					}
+					emitFusedCmpCondBr(self, fnIdx, inst, nxt, nextLbl)
+					idx += 1
+					continue
+				}
+			}
+			nextLbl:int64 = -1
+			if idx + 1 < len(f.insts) and f.insts[idx + 1].op == ir.OpLabel
+			{
+				nextLbl = f.insts[idx + 1].labelId
+			}
+			isLast = idx + 1 == len(f.insts)
+			emitIRInst(self, fnIdx, inst, nextLbl, isLast)
 		}
 
 		self.emitLabel(self.epilogueLabel)
+		for si = 0; si < len(self.savedRegs); si += 1
+		{
+			self.emitLoadSlot64(self.savedRegs[si], self.savedRegOffsets[si])
+		}
 		leaveIns = new amd64.Instruction
 		leaveIns.opcode = amd64.LEAVE
 		self.emitInst(leaveIns)

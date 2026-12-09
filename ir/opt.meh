@@ -3,22 +3,28 @@
 // Optimize runs mid-end IR optimisation passes according to optLevel (0 = none, 1+ = fold/promote/DCE/compact).
 fn Optimize(mod:Module, optLevel:int64)
 {
+	OptimizeEx(mod, optLevel, false)
+}
+
+// OptimizeEx runs mid-end IR optimisation passes with an optional size-optimisation mode (-Os/-Oz).
+fn OptimizeEx(mod:Module, optLevel:int64, optSize:bool)
+{
 	if mod == nil or optLevel <= 0
 	{
 		ret
 	}
 	if optLevel >= 2
 	{
-		inlineSmallStaticsAtO2(mod)
+		inlineSmallStaticsAtO2(mod, optSize)
 	}
 	for f = mod.functions
 	{
-		optimizeFunction(f, optLevel)
+		optimizeFunction(f, optLevel, optSize)
 	}
 	pruneDeadStaticInlines(mod)
 }
 
-fn optimizeFunction(f:Function, optLevel:int64)
+fn optimizeFunction(f:Function, optLevel:int64, optSize:bool)
 {
 	rounds:int64 = 2
 	if optLevel >= 2
@@ -36,11 +42,15 @@ fn optimizeFunction(f:Function, optLevel:int64)
 		{
 			changed = true
 		}
-		if sroa16ByteLocals(f)
+		if sroaSmallStructs(f)
 		{
 			changed = true
 		}
 		if promoteLocals(f)
+		{
+			changed = true
+		}
+		if pruneDeadZeroBranches(f)
 		{
 			changed = true
 		}
@@ -77,7 +87,7 @@ fn optimizeFunction(f:Function, optLevel:int64)
 	}
 	if optLevel >= 2
 	{
-		if rotateLoops(f)
+		if !optSize and rotateLoops(f)
 		{
 			eliminateUnreachable(f)
 		}
@@ -86,11 +96,14 @@ fn optimizeFunction(f:Function, optLevel:int64)
 		{
 			eliminateDeadCode(f)
 		}
-		if hoistReadOnlyLoopLoads(f)
+		if !optSize and hoistReadOnlyLoopLoads(f)
 		{
 			eliminateDeadCode(f)
 		}
-		rotateStepBlocks(f)
+		if !optSize
+		{
+			rotateStepBlocks(f)
+		}
 	}
 	compactLocals(f)
 	compactVregs(f)
@@ -1064,11 +1077,12 @@ fn foldAddrLocalMem(f:Function) bool
 	ret changed
 }
 
-// sroa16ByteLocals splits non-escaping 16-byte local structs (e.g. { u; tag; } or
-// { ptr; len; } pairs) whose only memory accesses are 8-byte loads/stores at
-// offsets 0 and 8 into two 8-byte scalar locals so promoteLocalsToVregs can
-// keep both halves in registers.
-fn sroa16ByteLocals(f:Function) bool
+// sroaSmallStructs splits non-escaping local structs (8 < size <= 64, e.g.
+// 16-byte { u; tag; } pairs or 32-byte scoped_seqlock state structs) whose
+// memory accesses are all non-overlapping fixed-offset scalar loads/stores
+// (plus optional 8-byte/1-byte zero-initialisation stores) into independent
+// scalar locals so promoteLocals / promoteLocalsToVregs can keep them in registers.
+fn sroaSmallStructs(f:Function) bool
 {
 	n = len(f.insts)
 	nLoc = len(f.locals)
@@ -1080,7 +1094,7 @@ fn sroa16ByteLocals(f:Function) bool
 	for li = f.paramCount; li < nLoc; li += 1
 	{
 		loc = f.locals[li]
-		if loc.size == 16 and !loc.isFloat
+		if loc.size > 8 and loc.size <= 64 and !loc.isFloat
 		{
 			hasCand = true
 			break
@@ -1093,38 +1107,103 @@ fn sroa16ByteLocals(f:Function) bool
 
 	defCount = optComputeDefCounts(f)
 	constVal = new(map[int64]uint64)
-	for inst = f.insts
+	localStoreCount = new(map[int64]int64)
+	localStorePos = new(map[int64]int64)
+	localMinLoadPos = new(map[int64]int64)
+	localBadLoad = new(map[int64]bool)
+	localAddrTaken = new(map[int64]bool)
+	for ii = 0; ii < n; ii += 1
 	{
+		inst = f.insts[ii]
 		if inst.op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
 		{
 			constVal[inst.dst] = inst.imm
+		}
+		else if inst.op == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			localStoreCount[inst.localIndex] += 1
+			localStorePos[inst.localIndex] = ii
+		}
+		else if inst.op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			_, hasMin = localMinLoadPos[inst.localIndex]
+			if !hasMin
+			{
+				localMinLoadPos[inst.localIndex] = ii
+			}
+			if inst.dst < 0 or inst.dst >= f.vregCount or defCount[inst.dst] != 1
+			{
+				localBadLoad[inst.localIndex] = true
+			}
+		}
+		else if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			localAddrTaken[inst.localIndex] = true
 		}
 	}
 
 	addrBase = new(map[int64]int64)
 	addrOff = new(map[int64]int64)
+	slotAddrBase = new(map[int64]int64)
+	slotAddrOff = new(map[int64]int64)
 	escaped = new(map[int64]bool)
-	loSeen = new(map[int64]bool)
-	loFloat = new(map[int64]bool)
-	hiSeen = new(map[int64]bool)
-	hiFloat = new(map[int64]bool)
+	fieldSize = new(map[int64]int64)
+	fieldFloat = new(map[int64]bool)
+	fieldUnsigned = new(map[int64]bool)
+	fieldLoadSeen = new(map[int64]bool)
+	structOffsets = new(map[int64][]int64)
 	memCount = new(map[int64]int64)
+	zeroStoreIndices = new(map[int64]bool)
 
-	for inst = f.insts
+	for ii = 0; ii < n; ii += 1
 	{
+		inst = f.insts[ii]
 		op = inst.op
-		if (op == OpLoadLocal or op == OpStoreLocal) and inst.localIndex >= 0 and inst.localIndex < nLoc
+		if op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
 		{
-			if f.locals[inst.localIndex].size == 16
+			loc = f.locals[inst.localIndex]
+			if loc.size > 8 and loc.size <= 64
 			{
 				escaped[inst.localIndex] = true
+			}
+			else if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+			{
+				sli, ok = slotAddrBase[inst.localIndex]
+				if ok
+				{
+					addrBase[inst.dst] = sli
+					addrOff[inst.dst] = slotAddrOff[inst.localIndex]
+				}
+			}
+			continue
+		}
+		if op == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			loc = f.locals[inst.localIndex]
+			if loc.size > 8 and loc.size <= 64
+			{
+				escaped[inst.localIndex] = true
+			}
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				minLd, hasLd = localMinLoadPos[inst.localIndex]
+				if inst.localIndex >= f.paramCount and localStoreCount[inst.localIndex] == 1 and !localAddrTaken[inst.localIndex] and !localBadLoad[inst.localIndex] and (!hasLd or minLd > ii)
+				{
+					slotAddrBase[inst.localIndex] = li
+					slotAddrOff[inst.localIndex] = addrOff[inst.src1]
+				}
+				else
+				{
+					escaped[li] = true
+				}
 			}
 			continue
 		}
 		if op == OpAddrLocal and inst.localIndex >= f.paramCount and inst.localIndex < nLoc
 		{
 			loc = f.locals[inst.localIndex]
-			if loc.size == 16 and !loc.isFloat
+			if loc.size > 8 and loc.size <= 64 and !loc.isFloat
 			{
 				if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
 				{
@@ -1152,18 +1231,30 @@ fn sroa16ByteLocals(f:Function) bool
 		{
 			li1, ok1 = addrBase[inst.src1]
 			c2, hasC2 = constVal[inst.src2]
-			if ok1 and hasC2 and addrOff[inst.src1] == 0 and c2 == uint64(8)
+			if ok1 and hasC2
 			{
-				addrBase[inst.dst] = li1
-				addrOff[inst.dst] = 8
+				newOff = addrOff[inst.src1] + int64(c2)
+				if newOff >= 0 and newOff < f.locals[li1].size
+				{
+					addrBase[inst.dst] = li1
+					addrOff[inst.dst] = newOff
+					continue
+				}
+				escaped[li1] = true
 				continue
 			}
 			li2, ok2 = addrBase[inst.src2]
 			c1, hasC1 = constVal[inst.src1]
-			if ok2 and hasC1 and addrOff[inst.src2] == 0 and c1 == uint64(8)
+			if ok2 and hasC1
 			{
-				addrBase[inst.dst] = li2
-				addrOff[inst.dst] = 8
+				newOff = addrOff[inst.src2] + int64(c1)
+				if newOff >= 0 and newOff < f.locals[li2].size
+				{
+					addrBase[inst.dst] = li2
+					addrOff[inst.dst] = newOff
+					continue
+				}
+				escaped[li2] = true
 				continue
 			}
 		}
@@ -1173,22 +1264,38 @@ fn sroa16ByteLocals(f:Function) bool
 			if ok
 			{
 				off = addrOff[inst.src1]
-				if inst.size != 8 or (off != 0 and off != 8)
+				sz = inst.size
+				if (sz != 1 and sz != 2 and sz != 4 and sz != 8) or off < 0 or off + sz > f.locals[li].size or (inst.isFloat and sz != 4 and sz != 8)
 				{
 					escaped[li] = true
 				}
-				else if off == 0
-				{
-					if loSeen[li] and loFloat[li] != inst.isFloat { escaped[li] = true }
-					loSeen[li] = true
-					loFloat[li] = inst.isFloat
-					memCount[li] = memCount[li] + 1
-				}
 				else
 				{
-					if hiSeen[li] and hiFloat[li] != inst.isFloat { escaped[li] = true }
-					hiSeen[li] = true
-					hiFloat[li] = inst.isFloat
+					fkey = li * 64 + off
+					prevSz, seen = fieldSize[fkey]
+					if seen
+					{
+						if prevSz != sz or fieldFloat[fkey] != inst.isFloat or (!inst.isFloat and sz < 8 and fieldLoadSeen[fkey] and fieldUnsigned[fkey] != inst.isUnsigned)
+						{
+							escaped[li] = true
+						}
+						if !inst.isFloat and sz < 8 and !fieldLoadSeen[fkey]
+						{
+							fieldUnsigned[fkey] = inst.isUnsigned
+							fieldLoadSeen[fkey] = true
+						}
+					}
+					else
+					{
+						fieldSize[fkey] = sz
+						fieldFloat[fkey] = inst.isFloat
+						fieldUnsigned[fkey] = inst.isUnsigned
+						if sz == 8 and !inst.isFloat { fieldUnsigned[fkey] = true }
+						fieldLoadSeen[fkey] = true
+						offs = structOffsets[li]
+						append(offs, off)
+						structOffsets[li] = offs
+					}
 					memCount[li] = memCount[li] + 1
 				}
 				continue
@@ -1205,24 +1312,39 @@ fn sroa16ByteLocals(f:Function) bool
 			if ok
 			{
 				off = addrOff[inst.src1]
-				if inst.size != 8 or (off != 0 and off != 8)
+				sz = inst.size
+				if (sz != 1 and sz != 2 and sz != 4 and sz != 8) or off < 0 or off + sz > f.locals[li].size or (inst.isFloat and sz != 4 and sz != 8)
 				{
 					escaped[li] = true
+					continue
 				}
-				else if off == 0
+				cv, hasCv = constVal[inst.src2]
+				if hasCv and cv == uint64(0) and !inst.isFloat and (sz == 8 or sz == 1)
 				{
-					if loSeen[li] and loFloat[li] != inst.isFloat { escaped[li] = true }
-					loSeen[li] = true
-					loFloat[li] = inst.isFloat
+					zeroStoreIndices[ii] = true
 					memCount[li] = memCount[li] + 1
+					continue
+				}
+				fkey = li * 64 + off
+				prevSz, seen = fieldSize[fkey]
+				if seen
+				{
+					if prevSz != sz or fieldFloat[fkey] != inst.isFloat
+					{
+						escaped[li] = true
+					}
 				}
 				else
 				{
-					if hiSeen[li] and hiFloat[li] != inst.isFloat { escaped[li] = true }
-					hiSeen[li] = true
-					hiFloat[li] = inst.isFloat
-					memCount[li] = memCount[li] + 1
+					fieldSize[fkey] = sz
+					fieldFloat[fkey] = inst.isFloat
+					fieldUnsigned[fkey] = sz == 8 and !inst.isFloat
+					fieldLoadSeen[fkey] = false
+					offs = structOffsets[li]
+					append(offs, off)
+					structOffsets[li] = offs
 				}
+				memCount[li] = memCount[li] + 1
 				continue
 			}
 		}
@@ -1252,72 +1374,632 @@ fn sroa16ByteLocals(f:Function) bool
 		}
 	}
 
-	loSlotMap = new(map[int64]int64)
-	hiSlotMap = new(map[int64]int64)
+	// Validate non-overlapping fields and zero-init store containment.
+	for li, cnt = memCount
+	{
+		if cnt <= 0 or escaped[li]
+		{
+			continue
+		}
+		offs = structOffsets[li]
+		if len(offs) == 0
+		{
+			escaped[li] = true
+			continue
+		}
+		for a = 0; a < len(offs); a += 1
+		{
+			o1 = offs[a]
+			s1 = fieldSize[li * 64 + o1]
+			for b = a + 1; b < len(offs); b += 1
+			{
+				o2 = offs[b]
+				s2 = fieldSize[li * 64 + o2]
+				if o1 < o2 + s2 and o2 < o1 + s1
+				{
+					escaped[li] = true
+					break
+				}
+			}
+			if escaped[li] { break }
+		}
+	}
+	for ii, _ = zeroStoreIndices
+	{
+		inst = f.insts[ii]
+		li = addrBase[inst.src1]
+		if escaped[li]
+		{
+			continue
+		}
+		zOff = addrOff[inst.src1]
+		zEnd = zOff + inst.size
+		for fOff = structOffsets[li]
+		{
+			fkey = li * 64 + fOff
+			fEnd = fOff + fieldSize[fkey]
+			if fOff < zEnd and zOff < fEnd
+			{
+				if fOff < zOff or fEnd > zEnd or fieldFloat[fkey]
+				{
+					escaped[li] = true
+					break
+				}
+			}
+		}
+	}
+
+	fieldSlot = new(map[int64]int64)
+	splitStructs = new(map[int64]bool)
 	for li, cnt = memCount
 	{
 		if cnt > 0 and !escaped[li]
 		{
 			orig = f.locals[li]
-			loIdx = len(f.locals)
-			append(f.locals, new LocalSlot(loIdx, orig.name + "_lo", 8, !loFloat[li], loFloat[li]))
-			hiIdx = len(f.locals)
-			append(f.locals, new LocalSlot(hiIdx, orig.name + "_hi", 8, !hiFloat[li], hiFloat[li]))
-			loSlotMap[li] = loIdx
-			hiSlotMap[li] = hiIdx
+			splitStructs[li] = true
+			for fOff = structOffsets[li]
+			{
+				fkey = li * 64 + fOff
+				slotIdx = len(f.locals)
+				append(f.locals, new LocalSlot(slotIdx, orig.name + "_f" + fOff.str(), fieldSize[fkey], fieldUnsigned[fkey], fieldFloat[fkey]))
+				fieldSlot[fkey] = slotIdx
+			}
 		}
 	}
-	if len(loSlotMap) == 0
+	if len(splitStructs) == 0
 	{
 		ret false
 	}
 
 	changed = false
-	for inst = f.insts
+	out = new([]Inst)
+	for ii = 0; ii < n; ii += 1
 	{
+		inst = f.insts[ii]
 		if inst.op == OpLoadMem
 		{
 			li, ok = addrBase[inst.src1]
-			if ok
+			if ok and splitStructs[li]
 			{
-				loIdx, hasSplit = loSlotMap[li]
-				if hasSplit
+				fkey = li * 64 + addrOff[inst.src1]
+				target = fieldSlot[fkey]
+				inst.op = OpLoadLocal
+				inst.localIndex = target
+				inst.src1 = -1
+				if !f.locals[target].isFloat and f.locals[target].size == 8
 				{
-					target = loIdx
-					if addrOff[inst.src1] == 8
-					{
-						target = hiSlotMap[li]
-					}
-					inst.op = OpLoadLocal
-					inst.localIndex = target
-					inst.src1 = -1
-					if !f.locals[target].isFloat
-					{
-						inst.isUnsigned = true
-					}
-					changed = true
+					inst.isUnsigned = true
 				}
+				changed = true
 			}
+			append(out, inst)
 		}
 		else if inst.op == OpStoreMem
 		{
 			li, ok = addrBase[inst.src1]
-			if ok
+			if ok and splitStructs[li]
 			{
-				loIdx, hasSplit = loSlotMap[li]
-				if hasSplit
+				if zeroStoreIndices[ii]
 				{
-					target = loIdx
-					if addrOff[inst.src1] == 8
+					zOff = addrOff[inst.src1]
+					zEnd = zOff + inst.size
+					for fOff = structOffsets[li]
 					{
-						target = hiSlotMap[li]
+						fkey = li * 64 + fOff
+						fEnd = fOff + fieldSize[fkey]
+						if fOff >= zOff and fEnd <= zEnd
+						{
+							target = fieldSlot[fkey]
+							st = new Inst(OpStoreLocal)
+							st.localIndex = target
+							st.src1 = inst.src2
+							st.size = fieldSize[fkey]
+							st.isFloat = fieldFloat[fkey]
+							append(out, st)
+						}
 					}
-					inst.op = OpStoreLocal
-					inst.localIndex = target
-					inst.src1 = inst.src2
-					inst.src2 = -1
+					changed = true
+					continue
+				}
+				fkey = li * 64 + addrOff[inst.src1]
+				target = fieldSlot[fkey]
+				inst.op = OpStoreLocal
+				inst.localIndex = target
+				inst.src1 = inst.src2
+				inst.src2 = -1
+				changed = true
+			}
+			append(out, inst)
+		}
+		else
+		{
+			append(out, inst)
+		}
+	}
+	if changed
+	{
+		f.insts = out
+	}
+	ret changed
+}
+
+// pruneDeadZeroBranches uses forward must-non-zero dataflow on non-address-taken
+// scalar locals to fold provably impossible zero-checks (OpCondBr on x==0/x!=0
+// and OpSwitch case 0, e.g. Linux's scoped_seqlock_read __scoped_seqlock_bug).
+fn pruneDeadZeroBranches(f:Function) bool
+{
+	n = len(f.insts)
+	nLoc = len(f.locals)
+	if n == 0 or nLoc == 0 or f.vregCount <= 0
+	{
+		ret false
+	}
+
+	localAddrTaken = new(map[int64]bool)
+	defCount = optComputeDefCounts(f)
+	constVal = new(map[int64]uint64)
+	hasCondOrSw = false
+	for inst = f.insts
+	{
+		if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			localAddrTaken[inst.localIndex] = true
+		}
+		else if inst.op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			constVal[inst.dst] = inst.imm
+		}
+		else if inst.op == OpCondBr or inst.op == OpSwitch
+		{
+			hasCondOrSw = true
+		}
+	}
+	if !hasCondOrSw
+	{
+		ret false
+	}
+
+	// Partition into basic blocks.
+	isLeader = new([]bool)
+	for i = 0; i < n; i += 1 { append(isLeader, false) }
+	isLeader[0] = true
+	labelToInst = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		op = f.insts[i].op
+		if op == OpLabel
+		{
+			isLeader[i] = true
+			labelToInst[f.insts[i].labelId] = i
+		}
+		if optIsTerminatorOp(op) or (op == OpInlineAsm and len(f.insts[i].asmLabels) > 0)
+		{
+			if i + 1 < n { isLeader[i + 1] = true }
+		}
+	}
+	bbStart = new([]int64)
+	bbEnd = new([]int64)
+	instToBB = new([]int64)
+	curBB:int64 = -1
+	for i = 0; i < n; i += 1
+	{
+		if isLeader[i]
+		{
+			if curBB >= 0 { append(bbEnd, i) }
+			curBB += 1
+			append(bbStart, i)
+		}
+		append(instToBB, curBB)
+	}
+	if curBB >= 0 { append(bbEnd, n) }
+	numBB = len(bbStart)
+	if numBB == 0 { ret false }
+
+	// Collect non-address-taken locals that are tested against 0 at an OpCondBr.
+	trackedBit = new(map[int64]int64)
+	numTracked:int64 = 0
+	for b = 0; b < numBB; b += 1
+	{
+		last = f.insts[bbEnd[b] - 1]
+		if last.op != OpCondBr
+		{
+			continue
+		}
+		vLoc = new(map[int64]int64)
+		vCmp = new(map[int64]int64)
+		for i = bbStart[b]; i < bbEnd[b] - 1; i += 1
+		{
+			ins = f.insts[i]
+			if ins.op == OpLoadLocal and ins.dst >= 0 and ins.localIndex >= 0 and ins.localIndex < nLoc and !localAddrTaken[ins.localIndex] and !f.locals[ins.localIndex].isFloat and ins.size >= f.locals[ins.localIndex].size
+			{
+				vLoc[ins.dst] = ins.localIndex
+				vCmp[ins.dst] = -1
+			}
+			else if (ins.op == OpSignExt or ins.op == OpZeroExt) and ins.dst >= 0
+			{
+				li, ok = vLoc[ins.src1]
+				if ok and li >= 0 and ins.fromSize >= f.locals[li].size
+				{
+					vLoc[ins.dst] = li
+				}
+				else
+				{
+					vLoc[ins.dst] = -1
+				}
+				vCmp[ins.dst] = -1
+			}
+			else if (ins.op == OpCmpEq or ins.op == OpCmpNe) and ins.dst >= 0
+			{
+				vLoc[ins.dst] = -1
+				vCmp[ins.dst] = -1
+				li1, ok1 = vLoc[ins.src1]
+				c2, hasC2 = constVal[ins.src2]
+				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and hasC2 and c2 == uint64(0) { vCmp[ins.dst] = li1 }
+				li2, ok2 = vLoc[ins.src2]
+				c1, hasC1 = constVal[ins.src1]
+				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and hasC1 and c1 == uint64(0) { vCmp[ins.dst] = li2 }
+			}
+			else if ins.op == OpStoreLocal
+			{
+				for k, v = vLoc { if v == ins.localIndex { vLoc[k] = -1 } }
+				for k, v = vCmp { if v == ins.localIndex { vCmp[k] = -1 } }
+			}
+			else if ins.dst >= 0
+			{
+				vLoc[ins.dst] = -1
+				vCmp[ins.dst] = -1
+			}
+		}
+		candLi:int64 = -1
+		li, ok = vLoc[last.src1]
+		if ok and li >= 0 { candLi = li }
+		liC, okC = vCmp[last.src1]
+		if okC and liC >= 0 { candLi = liC }
+		if candLi >= 0
+		{
+			_, already = trackedBit[candLi]
+			if !already and numTracked < 64
+			{
+				trackedBit[candLi] = numTracked
+				numTracked += 1
+			}
+		}
+	}
+	if numTracked == 0
+	{
+		ret false
+	}
+
+	// Build predecessors, kill masks, and conditional branch non-zero edge gens.
+	preds = new([][]int64)
+	isAddrLblBB = new([]bool)
+	killMask = new([]uint64)
+	trueGen = new([]uint64)
+	falseGen = new([]uint64)
+	trueSucc = new([]int64)
+	falseSucc = new([]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		append(preds, new([]int64))
+		first = f.insts[bbStart[b]]
+		append(isAddrLblBB, first.op == OpLabel and len(first.globalName) > 0)
+		append(killMask, uint64(0))
+		append(trueGen, uint64(0))
+		append(falseGen, uint64(0))
+		append(trueSucc, -1)
+		append(falseSucc, -1)
+	}
+	for b = 0; b < numBB; b += 1
+	{
+		last = f.insts[bbEnd[b] - 1]
+		if last.op == OpBr
+		{
+			ti, ok = labelToInst[last.labelId]
+			if ok { append(preds[instToBB[ti]], b) }
+		}
+		else if last.op == OpCondBr
+		{
+			ti, ok1 = labelToInst[last.labelId]
+			if ok1
+			{
+				tb = instToBB[ti]
+				trueSucc[b] = tb
+				append(preds[tb], b)
+			}
+			fi, ok2 = labelToInst[last.falseLabel]
+			if ok2
+			{
+				fb = instToBB[fi]
+				falseSucc[b] = fb
+				if fb != trueSucc[b] { append(preds[fb], b) }
+			}
+		}
+		else if last.op == OpSwitch
+		{
+			seen = new(map[int64]bool)
+			td, okd = labelToInst[last.labelId]
+			if okd
+			{
+				db = instToBB[td]
+				seen[db] = true
+				append(preds[db], b)
+			}
+			for sl = last.switchLabels
+			{
+				ts, oks = labelToInst[sl]
+				if oks
+				{
+					sb = instToBB[ts]
+					if !seen[sb] { seen[sb] = true; append(preds[sb], b) }
+				}
+			}
+		}
+		else if last.op == OpInlineAsm and len(last.asmLabels) > 0
+		{
+			if b + 1 < numBB { append(preds[b + 1], b) }
+			for al = last.asmLabels
+			{
+				ti, ok = labelToInst[al]
+				if ok { append(preds[instToBB[ti]], b) }
+			}
+		}
+		else if last.op != OpRet and last.op != OpIndirectBr
+		{
+			if b + 1 < numBB { append(preds[b + 1], b) }
+		}
+
+		// Compute killMask and trueGen/falseGen for block b.
+		vLoc = new(map[int64]int64)
+		vCmpNe0 = new(map[int64]int64)
+		vCmpEq0 = new(map[int64]int64)
+		km:uint64 = 0
+		for i = bbStart[b]; i < bbEnd[b]; i += 1
+		{
+			ins = f.insts[i]
+			if ins.op == OpLoadLocal and ins.dst >= 0
+			{
+				_, isTr = trackedBit[ins.localIndex]
+				if isTr and ins.size >= f.locals[ins.localIndex].size { vLoc[ins.dst] = ins.localIndex } else { vLoc[ins.dst] = -1 }
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+			}
+			else if (ins.op == OpSignExt or ins.op == OpZeroExt) and ins.dst >= 0
+			{
+				li, ok = vLoc[ins.src1]
+				if ok and li >= 0 and ins.fromSize >= f.locals[li].size { vLoc[ins.dst] = li } else { vLoc[ins.dst] = -1 }
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+			}
+			else if ins.op == OpCmpNe and ins.dst >= 0
+			{
+				vLoc[ins.dst] = -1
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+				li1, ok1 = vLoc[ins.src1]
+				c2, hasC2 = constVal[ins.src2]
+				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and hasC2 and c2 == uint64(0) { vCmpNe0[ins.dst] = li1 }
+				li2, ok2 = vLoc[ins.src2]
+				c1, hasC1 = constVal[ins.src1]
+				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and hasC1 and c1 == uint64(0) { vCmpNe0[ins.dst] = li2 }
+			}
+			else if ins.op == OpCmpEq and ins.dst >= 0
+			{
+				vLoc[ins.dst] = -1
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+				li1, ok1 = vLoc[ins.src1]
+				c2, hasC2 = constVal[ins.src2]
+				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and hasC2 and c2 == uint64(0) { vCmpEq0[ins.dst] = li1 }
+				li2, ok2 = vLoc[ins.src2]
+				c1, hasC1 = constVal[ins.src1]
+				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and hasC1 and c1 == uint64(0) { vCmpEq0[ins.dst] = li2 }
+			}
+			else if ins.op == OpStoreLocal
+			{
+				bitIdx, isTr = trackedBit[ins.localIndex]
+				if isTr
+				{
+					km = km | (uint64(1) << uint64(bitIdx))
+					for k, v = vLoc { if v == ins.localIndex { vLoc[k] = -1 } }
+					for k, v = vCmpNe0 { if v == ins.localIndex { vCmpNe0[k] = -1 } }
+					for k, v = vCmpEq0 { if v == ins.localIndex { vCmpEq0[k] = -1 } }
+				}
+			}
+			else if ins.dst >= 0
+			{
+				vLoc[ins.dst] = -1
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+			}
+		}
+		killMask[b] = km
+		if last.op == OpCondBr
+		{
+			li, ok = vLoc[last.src1]
+			if ok and li >= 0
+			{
+				trueGen[b] = trueGen[b] | (uint64(1) << uint64(trackedBit[li]))
+			}
+			liNe, okNe = vCmpNe0[last.src1]
+			if okNe and liNe >= 0
+			{
+				trueGen[b] = trueGen[b] | (uint64(1) << uint64(trackedBit[liNe]))
+			}
+			liEq, okEq = vCmpEq0[last.src1]
+			if okEq and liEq >= 0
+			{
+				falseGen[b] = falseGen[b] | (uint64(1) << uint64(trackedBit[liEq]))
+			}
+		}
+	}
+
+	allOnes:uint64 = uint64(0)
+	if numTracked == 64 { allOnes = ~uint64(0) } else { allOnes = (uint64(1) << uint64(numTracked)) - uint64(1) }
+	inMask = new([]uint64)
+	outMask = new([]uint64)
+	for b = 0; b < numBB; b += 1
+	{
+		if b == 0 or isAddrLblBB[b] or len(preds[b]) == 0
+		{
+			append(inMask, uint64(0))
+			append(outMask, uint64(0))
+		}
+		else
+		{
+			append(inMask, allOnes)
+			append(outMask, allOnes & (~killMask[b]))
+		}
+	}
+	dfChanged = true
+	for dfChanged
+	{
+		dfChanged = false
+		for b = 1; b < numBB; b += 1
+		{
+			if isAddrLblBB[b] or len(preds[b]) == 0
+			{
+				continue
+			}
+			acc = allOnes
+			for p = preds[b]
+			{
+				em = outMask[p]
+				if trueSucc[p] == b and falseSucc[p] != b
+				{
+					em = em | trueGen[p]
+				}
+				else if falseSucc[p] == b and trueSucc[p] != b
+				{
+					em = em | falseGen[p]
+				}
+				acc = acc & em
+			}
+			newOut = acc & (~killMask[b])
+			if acc != inMask[b] or newOut != outMask[b]
+			{
+				inMask[b] = acc
+				outMask[b] = newOut
+				dfChanged = true
+			}
+		}
+	}
+
+	changed = false
+	for b = 0; b < numBB; b += 1
+	{
+		last = f.insts[bbEnd[b] - 1]
+		if last.op != OpSwitch and last.op != OpCondBr
+		{
+			continue
+		}
+		curKnown = inMask[b]
+		if curKnown == uint64(0)
+		{
+			continue
+		}
+		vLoc = new(map[int64]int64)
+		vCmpNe0 = new(map[int64]int64)
+		vCmpEq0 = new(map[int64]int64)
+		for i = bbStart[b]; i < bbEnd[b] - 1; i += 1
+		{
+			ins = f.insts[i]
+			if ins.op == OpLoadLocal and ins.dst >= 0
+			{
+				_, isTr = trackedBit[ins.localIndex]
+				if isTr and ins.size >= f.locals[ins.localIndex].size { vLoc[ins.dst] = ins.localIndex } else { vLoc[ins.dst] = -1 }
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+			}
+			else if (ins.op == OpSignExt or ins.op == OpZeroExt) and ins.dst >= 0
+			{
+				li, ok = vLoc[ins.src1]
+				if ok and li >= 0 and ins.fromSize >= f.locals[li].size { vLoc[ins.dst] = li } else { vLoc[ins.dst] = -1 }
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+			}
+			else if ins.op == OpCmpNe and ins.dst >= 0
+			{
+				vLoc[ins.dst] = -1
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+				li1, ok1 = vLoc[ins.src1]
+				c2, hasC2 = constVal[ins.src2]
+				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and hasC2 and c2 == uint64(0) { vCmpNe0[ins.dst] = li1 }
+				li2, ok2 = vLoc[ins.src2]
+				c1, hasC1 = constVal[ins.src1]
+				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and hasC1 and c1 == uint64(0) { vCmpNe0[ins.dst] = li2 }
+			}
+			else if ins.op == OpCmpEq and ins.dst >= 0
+			{
+				vLoc[ins.dst] = -1
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+				li1, ok1 = vLoc[ins.src1]
+				c2, hasC2 = constVal[ins.src2]
+				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and hasC2 and c2 == uint64(0) { vCmpEq0[ins.dst] = li1 }
+				li2, ok2 = vLoc[ins.src2]
+				c1, hasC1 = constVal[ins.src1]
+				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and hasC1 and c1 == uint64(0) { vCmpEq0[ins.dst] = li2 }
+			}
+			else if ins.op == OpStoreLocal
+			{
+				bitIdx, isTr = trackedBit[ins.localIndex]
+				if isTr
+				{
+					curKnown = curKnown & (~(uint64(1) << uint64(bitIdx)))
+					for k, v = vLoc { if v == ins.localIndex { vLoc[k] = -1 } }
+					for k, v = vCmpNe0 { if v == ins.localIndex { vCmpNe0[k] = -1 } }
+					for k, v = vCmpEq0 { if v == ins.localIndex { vCmpEq0[k] = -1 } }
+				}
+			}
+			else if ins.dst >= 0
+			{
+				vLoc[ins.dst] = -1
+				vCmpNe0[ins.dst] = -1
+				vCmpEq0[ins.dst] = -1
+			}
+		}
+		if last.op == OpSwitch
+		{
+			li, ok = vLoc[last.src1]
+			if ok and li >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[li]))) != uint64(0)
+			{
+				zeroIdx = 0 - last.switchMin
+				if zeroIdx >= 0 and zeroIdx < len(last.switchLabels) and last.switchLabels[zeroIdx] != last.labelId
+				{
+					last.switchLabels[zeroIdx] = last.labelId
 					changed = true
 				}
+			}
+		}
+		else if last.op == OpCondBr
+		{
+			li, ok = vLoc[last.src1]
+			if ok and li >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[li]))) != uint64(0)
+			{
+				last.op = OpBr
+				last.src1 = -1
+				last.falseLabel = -1
+				changed = true
+				continue
+			}
+			liNe, okNe = vCmpNe0[last.src1]
+			if okNe and liNe >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[liNe]))) != uint64(0)
+			{
+				last.op = OpBr
+				last.src1 = -1
+				last.falseLabel = -1
+				changed = true
+				continue
+			}
+			liEq, okEq = vCmpEq0[last.src1]
+			if okEq and liEq >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[liEq]))) != uint64(0)
+			{
+				last.op = OpBr
+				last.labelId = last.falseLabel
+				last.src1 = -1
+				last.falseLabel = -1
+				changed = true
 			}
 		}
 	}
