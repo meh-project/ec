@@ -40,6 +40,16 @@ class Options
 	entrySymbol:string
 	optLevel:int64
 	optSize:bool
+	optDebug:bool
+	generalRegsOnly:bool
+	noOmitFramePointer:bool
+	noInline:bool
+	freestanding:bool
+	unsignedChar:int64
+	picMode:int64
+	pieMode:int64
+	pthread:bool
+	strictAnsi:bool
 	debugInfo:bool
 	verbose:bool
 	showHelp:bool
@@ -59,6 +69,7 @@ class Options
 	systemDirs:[]string
 	defines:[]string
 	undefs:[]string
+	macroOps:[]string
 	libDirs:[]string
 	libs:[]string
 	frameworkDirs:[]string
@@ -68,12 +79,14 @@ class Options
 	{
 		self.mode = ModeLink
 		self.std = "c23"
+		self.picMode = -1
 		self.forceIncludes = new([]string)
 		self.inputs = new([]string)
 		self.includeDirs = new([]string)
 		self.systemDirs = new([]string)
 		self.defines = new([]string)
 		self.undefs = new([]string)
+		self.macroOps = new([]string)
 		self.libDirs = new([]string)
 		self.libs = new([]string)
 		self.frameworkDirs = new([]string)
@@ -206,7 +219,7 @@ fn ParseOptions(rawArgs:[]string) Options, error
 			i += 1
 			continue
 		}
-		if arg == "-g0"
+		if arg == "-g0" or strings.HasPrefix(arg, "-gno-")
 		{
 			opts.debugInfo = false
 			i += 1
@@ -222,6 +235,7 @@ fn ParseOptions(rawArgs:[]string) Options, error
 		{
 			opts.optLevel = 0
 			opts.optSize = false
+			opts.optDebug = false
 			i += 1
 			continue
 		}
@@ -229,13 +243,31 @@ fn ParseOptions(rawArgs:[]string) Options, error
 		{
 			opts.optLevel = 1
 			opts.optSize = false
+			opts.optDebug = false
 			i += 1
 			continue
 		}
-		if arg == "-O2" or arg == "-O3"
+		if arg == "-Og"
+		{
+			opts.optLevel = 1
+			opts.optSize = false
+			opts.optDebug = true
+			i += 1
+			continue
+		}
+		if arg == "-O2"
 		{
 			opts.optLevel = 2
 			opts.optSize = false
+			opts.optDebug = false
+			i += 1
+			continue
+		}
+		if arg == "-O3" or arg == "-Ofast"
+		{
+			opts.optLevel = 3
+			opts.optSize = false
+			opts.optDebug = false
 			i += 1
 			continue
 		}
@@ -243,6 +275,7 @@ fn ParseOptions(rawArgs:[]string) Options, error
 		{
 			opts.optLevel = 2
 			opts.optSize = true
+			opts.optDebug = false
 			i += 1
 			continue
 		}
@@ -464,6 +497,8 @@ fn ParseOptions(rawArgs:[]string) Options, error
 		if strings.HasPrefix(arg, "-std=")
 		{
 			opts.std = strings.Substring(arg, 5, len(arg) - 5)
+			stdLower = strings.ToLower(opts.std)
+			opts.strictAnsi = strings.HasPrefix(stdLower, "c") or strings.HasPrefix(stdLower, "iso")
 			i += 1
 			continue
 		}
@@ -584,12 +619,15 @@ fn ParseOptions(rawArgs:[]string) Options, error
 				ret nil, error("missing macro after '-D'")
 			}
 			append(opts.defines, args[i + 1])
+			append(opts.macroOps, "D:" + args[i + 1])
 			i += 2
 			continue
 		}
 		if strings.HasPrefix(arg, "-D") and len(arg) > 2
 		{
-			append(opts.defines, strings.Substring(arg, 2, len(arg) - 2))
+			def = strings.Substring(arg, 2, len(arg) - 2)
+			append(opts.defines, def)
+			append(opts.macroOps, "D:" + def)
 			i += 1
 			continue
 		}
@@ -600,12 +638,15 @@ fn ParseOptions(rawArgs:[]string) Options, error
 				ret nil, error("missing macro after '-U'")
 			}
 			append(opts.undefs, args[i + 1])
+			append(opts.macroOps, "U:" + args[i + 1])
 			i += 2
 			continue
 		}
 		if strings.HasPrefix(arg, "-U") and len(arg) > 2
 		{
-			append(opts.undefs, strings.Substring(arg, 2, len(arg) - 2))
+			und = strings.Substring(arg, 2, len(arg) - 2)
+			append(opts.undefs, und)
+			append(opts.macroOps, "U:" + und)
 			i += 1
 			continue
 		}
@@ -684,7 +725,20 @@ fn ParseOptions(rawArgs:[]string) Options, error
 			i += 1
 			continue
 		}
-		if arg == "-pedantic" or arg == "-pedantic-errors" or arg == "-ansi" or arg == "-pipe" or arg == "-pthread" or arg == "-rdynamic" or arg == "-MMD" or arg == "-MD" or arg == "-MP" or arg == "-MG"
+		if arg == "-ansi"
+		{
+			opts.std = "c89"
+			opts.strictAnsi = true
+			i += 1
+			continue
+		}
+		if arg == "-pthread"
+		{
+			opts.pthread = true
+			i += 1
+			continue
+		}
+		if arg == "-pedantic" or arg == "-pedantic-errors" or arg == "-pipe" or arg == "-rdynamic" or arg == "-MMD" or arg == "-MD" or arg == "-MP" or arg == "-MG"
 		{
 			i += 1
 			continue
@@ -740,6 +794,122 @@ fn ParseOptions(rawArgs:[]string) Options, error
 		{
 			opts.shortWchar = true
 			i += 1
+			continue
+		}
+		if arg == "-fno-short-wchar"
+		{
+			opts.shortWchar = false
+			i += 1
+			continue
+		}
+		if arg == "-mgeneral-regs-only" or arg == "-msoft-float"
+		{
+			opts.generalRegsOnly = true
+			i += 1
+			continue
+		}
+		if arg == "-mno-general-regs-only" or arg == "-mhard-float"
+		{
+			opts.generalRegsOnly = false
+			i += 1
+			continue
+		}
+		if arg == "-fno-omit-frame-pointer"
+		{
+			opts.noOmitFramePointer = true
+			i += 1
+			continue
+		}
+		if arg == "-fomit-frame-pointer"
+		{
+			opts.noOmitFramePointer = false
+			i += 1
+			continue
+		}
+		if arg == "-fno-inline" or arg == "-fno-inline-functions"
+		{
+			opts.noInline = true
+			i += 1
+			continue
+		}
+		if arg == "-finline" or arg == "-finline-functions"
+		{
+			opts.noInline = false
+			i += 1
+			continue
+		}
+		if arg == "-ffreestanding"
+		{
+			opts.freestanding = true
+			i += 1
+			continue
+		}
+		if arg == "-fhosted"
+		{
+			opts.freestanding = false
+			i += 1
+			continue
+		}
+		if arg == "-funsigned-char"
+		{
+			opts.unsignedChar = 1
+			i += 1
+			continue
+		}
+		if arg == "-fsigned-char"
+		{
+			opts.unsignedChar = -1
+			i += 1
+			continue
+		}
+		if arg == "-fPIC"
+		{
+			opts.picMode = 2
+			opts.pieMode = 0
+			i += 1
+			continue
+		}
+		if arg == "-fpic"
+		{
+			opts.picMode = 1
+			opts.pieMode = 0
+			i += 1
+			continue
+		}
+		if arg == "-fPIE"
+		{
+			opts.picMode = 2
+			opts.pieMode = 2
+			i += 1
+			continue
+		}
+		if arg == "-fpie"
+		{
+			opts.picMode = 1
+			opts.pieMode = 1
+			i += 1
+			continue
+		}
+		if arg == "-fno-pic" or arg == "-fno-PIC"
+		{
+			opts.picMode = 0
+			opts.pieMode = 0
+			i += 1
+			continue
+		}
+		if arg == "-fno-pie" or arg == "-fno-PIE"
+		{
+			opts.pieMode = 0
+			i += 1
+			continue
+		}
+		if arg == "-mllvm"
+		{
+			if i + 1 >= len(args)
+			{
+				ret nil, error("missing argument after '-mllvm'")
+			}
+			i += 2
 			continue
 		}
 		if strings.HasPrefix(arg, "-MT") or strings.HasPrefix(arg, "-MQ") or strings.HasPrefix(arg, "-W") or strings.HasPrefix(arg, "-f") or strings.HasPrefix(arg, "-m")

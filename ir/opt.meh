@@ -9,22 +9,28 @@ fn Optimize(mod:Module, optLevel:int64)
 // OptimizeEx runs mid-end IR optimisation passes with an optional size-optimisation mode (-Os/-Oz).
 fn OptimizeEx(mod:Module, optLevel:int64, optSize:bool)
 {
+	OptimizeWithOpts(mod, optLevel, optSize, false)
+}
+
+// OptimizeWithOpts runs mid-end IR optimisation passes with explicit size and inlining controls.
+fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
+{
 	if mod == nil or optLevel <= 0
 	{
 		ret
 	}
-	if optLevel >= 2
+	if optLevel >= 2 and !noInline
 	{
 		inlineSmallStaticsAtO2(mod, optSize)
 	}
 	for f = mod.functions
 	{
-		optimizeFunction(f, optLevel, optSize)
+		optimizeFunction(f, mod, optLevel, optSize)
 	}
 	pruneDeadStaticInlines(mod)
 }
 
-fn optimizeFunction(f:Function, optLevel:int64, optSize:bool)
+fn optimizeFunction(f:Function, mod:Module, optLevel:int64, optSize:bool)
 {
 	rounds:int64 = 2
 	if optLevel >= 2
@@ -34,7 +40,7 @@ fn optimizeFunction(f:Function, optLevel:int64, optSize:bool)
 	for r = 0; r < rounds; r += 1
 	{
 		changed = false
-		if foldAndSimplify(f)
+		if foldAndSimplify(f, mod)
 		{
 			changed = true
 		}
@@ -69,6 +75,23 @@ fn optimizeFunction(f:Function, optLevel:int64, optSize:bool)
 		if !changed
 		{
 			break
+		}
+	}
+	if resolveRemainingIsConst(f)
+	{
+		for rc = 0; rc < 3; rc += 1
+		{
+			rcChanged = false
+			if foldAndSimplify(f, mod) { rcChanged = true }
+			if promoteLocals(f) { rcChanged = true }
+			if pruneDeadZeroBranches(f) { rcChanged = true }
+			if threadBranches(f) { rcChanged = true }
+			if eliminateUnreachable(f) { rcChanged = true }
+			if eliminateDeadCode(f) { rcChanged = true }
+			if !rcChanged
+			{
+				break
+			}
 		}
 	}
 	hasAsm = false
@@ -107,6 +130,23 @@ fn optimizeFunction(f:Function, optLevel:int64, optSize:bool)
 	}
 	compactLocals(f)
 	compactVregs(f)
+}
+
+fn resolveRemainingIsConst(f:Function) bool
+{
+	changed = false
+	for inst = f.insts
+	{
+		if inst.op == OpIsConst
+		{
+			inst.op = OpConst
+			inst.src1 = -1
+			inst.imm = 0
+			inst.size = 4
+			changed = true
+		}
+	}
+	ret changed
 }
 
 fn resolveVreg(v:int64, alias:map[int64]int64) int64
@@ -240,17 +280,35 @@ fn invertIntCmp(op:int64) int64
 	ret -1
 }
 
-fn foldAndSimplify(f:Function) bool
+fn foldAndSimplify(f:Function, mod:Module) bool
 {
 	changed = false
 	// Pre-scan for cross-block uniform-constant local slots (all stores write the same constant)
 	// and vreg definition counts.
 	preConst = new(map[int64]uint64)
 	preIsConst = new(map[int64]bool)
+	strAddr = new(map[int64]int64)
+	globAddr = new(map[int64]string)
+	constGlobals = new(map[string]GlobalVar)
+	if mod != nil
+	{
+		for gv = mod.globals
+		{
+			if gv.isStatic and gv.isConst and len(gv.relocs) == 0 and gv.size > 0
+			{
+				constGlobals[gv.name] = gv
+			}
+		}
+	}
 	localAddrTaken = new(map[int64]bool)
 	localStoreCnt = new(map[int64]int64)
 	localConstVal = new(map[int64]uint64)
 	localConstBad = new(map[int64]bool)
+	localBits = new(map[int64]uint64)
+	localBitsBad = new(map[int64]bool)
+	localMinS = new(map[int64]int64)
+	localMaxS = new(map[int64]int64)
+	localRangeBad = new(map[int64]bool)
 	defCount = new(map[int64]int64)
 	for inst = f.insts
 	{
@@ -278,6 +336,11 @@ fn foldAndSimplify(f:Function) bool
 		else if inst.op == OpStoreLocal and inst.localIndex >= 0
 		{
 			idx = inst.localIndex
+			if inst.isVolatile or (idx < len(f.locals) and f.locals[idx].isVolatile)
+			{
+				localConstBad[idx] = true
+				localRangeBad[idx] = true
+			}
 			cnt = localStoreCnt[idx]
 			localStoreCnt[idx] = cnt + 1
 			if preIsConst[inst.src1]
@@ -291,16 +354,188 @@ fn foldAndSimplify(f:Function) bool
 				{
 					localConstBad[idx] = true
 				}
+				mSz = inst.size
+				if idx < len(f.locals) and f.locals[idx].size > 0 and f.locals[idx].size < mSz
+				{
+					mSz = f.locals[idx].size
+				}
+				sval = signExtendVal(sv, mSz)
+				if cnt == 0
+				{
+					localMinS[idx] = sval
+					localMaxS[idx] = sval
+				}
+				else
+				{
+					if sval < localMinS[idx] { localMinS[idx] = sval }
+					if sval > localMaxS[idx] { localMaxS[idx] = sval }
+				}
 			}
 			else
 			{
 				localConstBad[idx] = true
+				localRangeBad[idx] = true
 			}
 		}
+	}
+	// Multi-pass known-possible-bits pre-scan over locals (handles ternary tmp -> local -> inlined param and local |= const).
+	for bp = 0; bp < 4; bp += 1
+	{
+		nextBits = new(map[int64]uint64)
+		nextBad = new(map[int64]bool)
+		vHasB = new(map[int64]bool)
+		vPosB = new(map[int64]uint64)
+		vLoadIdx = new(map[int64]int64)
+		vSelfOrIdx = new(map[int64]int64)
+		vSelfOrMask = new(map[int64]uint64)
+		for inst = f.insts
+		{
+			op0 = inst.op
+			if op0 == OpConst and inst.dst >= 0
+			{
+				vHasB[inst.dst] = true
+				vPosB[inst.dst] = maskToSize(inst.imm, inst.size)
+			}
+			else if op0 == OpLoadLocal and inst.dst >= 0 and !inst.isVolatile and !inst.isFloat and inst.localIndex >= f.paramCount and (inst.localIndex >= len(f.locals) or !f.locals[inst.localIndex].isVolatile) and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0
+			{
+				vLoadIdx[inst.dst] = inst.localIndex + 1
+				if bp > 0 and !localBitsBad[inst.localIndex]
+				{
+					lb = maskToSize(localBits[inst.localIndex], inst.size)
+					sb:uint64 = 0
+					if !inst.isUnsigned and inst.size < 8
+					{
+						sb = uint64(1) << uint64(inst.size * 8 - 1)
+					}
+					if sb == uint64(0) or (lb & sb) == uint64(0)
+					{
+						vHasB[inst.dst] = true
+						vPosB[inst.dst] = lb
+					}
+				}
+			}
+			else if op0 == OpZeroExt and inst.dst >= 0 and inst.src1 >= 0
+			{
+				if vHasB[inst.src1]
+				{
+					vHasB[inst.dst] = true
+					vPosB[inst.dst] = maskToSize(vPosB[inst.src1], inst.fromSize)
+				}
+				if vLoadIdx[inst.src1] > 0
+				{
+					vLoadIdx[inst.dst] = vLoadIdx[inst.src1]
+				}
+				if vSelfOrIdx[inst.src1] > 0
+				{
+					vSelfOrIdx[inst.dst] = vSelfOrIdx[inst.src1]
+					vSelfOrMask[inst.dst] = maskToSize(vSelfOrMask[inst.src1], inst.fromSize)
+				}
+			}
+			else if op0 == OpSignExt and inst.dst >= 0 and inst.src1 >= 0
+			{
+				if vHasB[inst.src1]
+				{
+					sb = uint64(1) << uint64(inst.fromSize * 8 - 1)
+					pb = maskToSize(vPosB[inst.src1], inst.fromSize)
+					if (pb & sb) == uint64(0)
+					{
+						vHasB[inst.dst] = true
+						vPosB[inst.dst] = pb
+					}
+				}
+				if vLoadIdx[inst.src1] > 0
+				{
+					vLoadIdx[inst.dst] = vLoadIdx[inst.src1]
+				}
+				if vSelfOrIdx[inst.src1] > 0
+				{
+					vSelfOrIdx[inst.dst] = vSelfOrIdx[inst.src1]
+					vSelfOrMask[inst.dst] = maskToSize(vSelfOrMask[inst.src1], inst.fromSize)
+				}
+			}
+			else if op0 == OpOr and inst.dst >= 0 and inst.src1 >= 0 and inst.src2 >= 0
+			{
+				if vHasB[inst.src1] and vHasB[inst.src2]
+				{
+					vHasB[inst.dst] = true
+					vPosB[inst.dst] = maskToSize(vPosB[inst.src1] | vPosB[inst.src2], inst.size)
+				}
+				if vLoadIdx[inst.src1] > 0 and preIsConst[inst.src2]
+				{
+					vSelfOrIdx[inst.dst] = vLoadIdx[inst.src1]
+					vSelfOrMask[inst.dst] = maskToSize(preConst[inst.src2], inst.size)
+				}
+				else if vLoadIdx[inst.src2] > 0 and preIsConst[inst.src1]
+				{
+					vSelfOrIdx[inst.dst] = vLoadIdx[inst.src2]
+					vSelfOrMask[inst.dst] = maskToSize(preConst[inst.src1], inst.size)
+				}
+			}
+			else if op0 == OpAnd and inst.dst >= 0 and inst.src1 >= 0 and inst.src2 >= 0
+			{
+				if vHasB[inst.src1] and vHasB[inst.src2]
+				{
+					vHasB[inst.dst] = true
+					vPosB[inst.dst] = maskToSize(vPosB[inst.src1] & vPosB[inst.src2], inst.size)
+				}
+				else if preIsConst[inst.src2]
+				{
+					vHasB[inst.dst] = true
+					vPosB[inst.dst] = maskToSize(preConst[inst.src2], inst.size)
+				}
+				else if preIsConst[inst.src1]
+				{
+					vHasB[inst.dst] = true
+					vPosB[inst.dst] = maskToSize(preConst[inst.src1], inst.size)
+				}
+			}
+			else if ((op0 >= OpCmpEq and op0 <= OpCmpUGe) or (op0 >= OpFCmpEq and op0 <= OpFCmpGe) or op0 == OpLogNot) and inst.dst >= 0
+			{
+				vHasB[inst.dst] = true
+				vPosB[inst.dst] = 1
+			}
+			else if op0 == OpStoreLocal and inst.localIndex >= 0
+			{
+				idx = inst.localIndex
+				if inst.isVolatile or (idx < len(f.locals) and f.locals[idx].isVolatile)
+				{
+					nextBad[idx] = true
+				}
+				else if vHasB[inst.src1]
+				{
+					mSz = inst.size
+					if idx < len(f.locals) and f.locals[idx].size > 0 and f.locals[idx].size < mSz
+					{
+						mSz = f.locals[idx].size
+					}
+					nextBits[idx] = nextBits[idx] | maskToSize(vPosB[inst.src1], mSz)
+				}
+				else if vSelfOrIdx[inst.src1] == idx + 1
+				{
+					mSz = inst.size
+					if idx < len(f.locals) and f.locals[idx].size > 0 and f.locals[idx].size < mSz
+					{
+						mSz = f.locals[idx].size
+					}
+					nextBits[idx] = nextBits[idx] | maskToSize(vSelfOrMask[inst.src1], mSz)
+				}
+				else
+				{
+					nextBad[idx] = true
+				}
+			}
+		}
+		localBits = nextBits
+		localBitsBad = nextBad
 	}
 
 	isConst = new(map[int64]bool)
 	constVal = new(map[int64]uint64)
+	hasBits = new(map[int64]bool)
+	posBits = new(map[int64]uint64)
+	hasRange = new(map[int64]bool)
+	minS = new(map[int64]int64)
+	maxS = new(map[int64]int64)
 	alias = new(map[int64]int64)
 	zextWidth = new(map[int64]int64)
 	sextWidth = new(map[int64]int64)
@@ -329,12 +564,105 @@ fn foldAndSimplify(f:Function) bool
 		if op == OpConst
 		{
 			isConst[inst.dst] = true
-			constVal[inst.dst] = maskToSize(inst.imm, inst.size)
+			cv = maskToSize(inst.imm, inst.size)
+			constVal[inst.dst] = cv
+			hasBits[inst.dst] = true
+			posBits[inst.dst] = cv
+			hasRange[inst.dst] = true
+			sv = signExtendVal(cv, inst.size)
+			minS[inst.dst] = sv
+			maxS[inst.dst] = sv
 			append(out, inst)
 			continue
 		}
 
-		if op == OpLoadLocal and !inst.isFloat and inst.dst >= 0 and inst.localIndex >= f.paramCount and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0 and !localConstBad[inst.localIndex]
+		if op == OpAddrString and inst.dst >= 0 and inst.strIndex >= 0
+		{
+			strAddr[inst.dst] = inst.strIndex
+		}
+
+		if op == OpAddrGlobal and inst.dst >= 0 and len(inst.globalName) > 0
+		{
+			globAddr[inst.dst] = inst.globalName
+		}
+
+		if op == OpLoadMem and !inst.isVolatile and !inst.isFloat and inst.dst >= 0 and mod != nil
+		{
+			if inst.size == 1
+			{
+				sIdx, isStr = strAddr[inst.src1]
+				if isStr and sIdx >= 0 and sIdx < len(mod.strings)
+				{
+					sc = mod.strings[sIdx]
+					if sc.wideKind == 0 and len(sc.data) > 0
+					{
+						b0 = uint64(sc.data[0])
+						if !inst.isUnsigned and b0 >= 128
+						{
+							b0 = uint64(int64(int8(b0)))
+						}
+						cInst = makeConstInst(inst.dst, b0, 8)
+						isConst[inst.dst] = true
+						constVal[inst.dst] = b0
+						hasBits[inst.dst] = true
+						posBits[inst.dst] = b0
+						append(out, cInst)
+						changed = true
+						continue
+					}
+				}
+			}
+			if inst.size == 1 or inst.size == 2 or inst.size == 4 or inst.size == 8
+			{
+				gname, isG = globAddr[inst.src1]
+				if isG
+				{
+					gv, isConstGv = constGlobals[gname]
+					if isConstGv and inst.size <= gv.size
+					{
+						gval:uint64 = 0
+						for bi = 0; bi < inst.size; bi += 1
+						{
+							b:uint64 = 0
+							if gv.hasInit and bi < len(gv.initData)
+							{
+								b = uint64(gv.initData[bi])
+							}
+							gval = gval | (b << uint64(bi * 8))
+						}
+						resSz = inst.size
+						if !inst.isUnsigned and inst.size < 8
+						{
+							gval = uint64(signExtendVal(gval, inst.size))
+							resSz = 8
+						}
+						cInst = makeConstInst(inst.dst, gval, resSz)
+						isConst[inst.dst] = true
+						constVal[inst.dst] = cInst.imm
+						hasBits[inst.dst] = true
+						posBits[inst.dst] = cInst.imm
+						append(out, cInst)
+						changed = true
+						continue
+					}
+				}
+			}
+		}
+
+		if op == OpIsConst and inst.dst >= 0
+		{
+			if isConst[inst.src1]
+			{
+				cInst = makeConstInst(inst.dst, 1, 4)
+				isConst[inst.dst] = true
+				constVal[inst.dst] = 1
+				append(out, cInst)
+				changed = true
+				continue
+			}
+		}
+
+		if op == OpLoadLocal and !inst.isVolatile and !inst.isFloat and inst.dst >= 0 and inst.localIndex >= f.paramCount and (inst.localIndex >= len(f.locals) or !f.locals[inst.localIndex].isVolatile) and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0 and !localConstBad[inst.localIndex]
 		{
 			cv = localConstVal[inst.localIndex]
 			cInst = new Inst(OpConst)
@@ -356,6 +684,12 @@ fn foldAndSimplify(f:Function) bool
 			}
 			isConst[inst.dst] = true
 			constVal[inst.dst] = cInst.imm
+			hasBits[inst.dst] = true
+			posBits[inst.dst] = cInst.imm
+			hasRange[inst.dst] = true
+			sv = signExtendVal(cInst.imm, cInst.size)
+			minS[inst.dst] = sv
+			maxS[inst.dst] = sv
 			append(out, cInst)
 			changed = true
 			continue
@@ -641,6 +975,87 @@ fn foldAndSimplify(f:Function) bool
 					}
 				}
 			}
+			// Known-bits and value-range folding against a constant operand.
+			if op == OpAnd and inst.dst >= 0
+			{
+				if rc and hasBits[inst.src1] and (posBits[inst.src1] & maskToSize(constVal[inst.src2], inst.size)) == uint64(0)
+				{
+					c = makeConstInst(inst.dst, 0, inst.size)
+					isConst[c.dst] = true
+					constVal[c.dst] = 0
+					hasBits[c.dst] = true
+					posBits[c.dst] = 0
+					hasRange[c.dst] = true
+					minS[c.dst] = 0
+					maxS[c.dst] = 0
+					append(out, c)
+					changed = true
+					continue
+				}
+				if lc and hasBits[inst.src2] and (posBits[inst.src2] & maskToSize(constVal[inst.src1], inst.size)) == uint64(0)
+				{
+					c = makeConstInst(inst.dst, 0, inst.size)
+					isConst[c.dst] = true
+					constVal[c.dst] = 0
+					hasBits[c.dst] = true
+					posBits[c.dst] = 0
+					hasRange[c.dst] = true
+					minS[c.dst] = 0
+					maxS[c.dst] = 0
+					append(out, c)
+					changed = true
+					continue
+				}
+			}
+			if op >= OpCmpEq and op <= OpCmpUGe and inst.dst >= 0 and (lc != rc)
+			{
+				cmpFolded = false
+				cmpRes:uint64 = 0
+				if rc and hasBits[inst.src1]
+				{
+					pb = maskToSize(posBits[inst.src1], inst.size)
+					rv = maskToSize(constVal[inst.src2], inst.size)
+					if op == OpCmpUGt and pb <= rv { cmpFolded = true; cmpRes = 0 }
+					else if op == OpCmpULe and pb <= rv { cmpFolded = true; cmpRes = 1 }
+				}
+				else if lc and hasBits[inst.src2]
+				{
+					pb = maskToSize(posBits[inst.src2], inst.size)
+					lv = maskToSize(constVal[inst.src1], inst.size)
+					if op == OpCmpULt and pb <= lv { cmpFolded = true; cmpRes = 0 }
+					else if op == OpCmpUGe and pb <= lv { cmpFolded = true; cmpRes = 1 }
+				}
+				if !cmpFolded and rc and hasRange[inst.src1]
+				{
+					rs = signExtendVal(constVal[inst.src2], inst.size)
+					if op == OpCmpSGt and maxS[inst.src1] <= rs { cmpFolded = true; cmpRes = 0 }
+					else if op == OpCmpSLe and maxS[inst.src1] <= rs { cmpFolded = true; cmpRes = 1 }
+					else if op == OpCmpSLt and minS[inst.src1] >= rs { cmpFolded = true; cmpRes = 0 }
+					else if op == OpCmpSGe and minS[inst.src1] >= rs { cmpFolded = true; cmpRes = 1 }
+				}
+				else if !cmpFolded and lc and hasRange[inst.src2]
+				{
+					ls = signExtendVal(constVal[inst.src1], inst.size)
+					if op == OpCmpSLt and ls >= maxS[inst.src2] { cmpFolded = true; cmpRes = 0 }
+					else if op == OpCmpSGe and ls >= maxS[inst.src2] { cmpFolded = true; cmpRes = 1 }
+					else if op == OpCmpSGt and ls <= minS[inst.src2] { cmpFolded = true; cmpRes = 0 }
+					else if op == OpCmpSLe and ls <= minS[inst.src2] { cmpFolded = true; cmpRes = 1 }
+				}
+				if cmpFolded
+				{
+					c = makeConstInst(inst.dst, cmpRes, 4)
+					isConst[c.dst] = true
+					constVal[c.dst] = cmpRes
+					hasBits[c.dst] = true
+					posBits[c.dst] = cmpRes
+					hasRange[c.dst] = true
+					minS[c.dst] = int64(cmpRes)
+					maxS[c.dst] = int64(cmpRes)
+					append(out, c)
+					changed = true
+					continue
+				}
+			}
 			// Algebraic identities (only when width matches so no implicit truncation is lost).
 			if rc
 			{
@@ -807,9 +1222,34 @@ fn foldAndSimplify(f:Function) bool
 		if inst.dst >= 0
 		{
 			isConst[inst.dst] = false
+			hasBits[inst.dst] = false
+			hasRange[inst.dst] = false
 			zextWidth[inst.dst] = 0
 			sextWidth[inst.dst] = 0
 			isBool01[inst.dst] = false
+			if op == OpLoadLocal and !inst.isVolatile and !inst.isFloat and inst.localIndex >= f.paramCount and (inst.localIndex >= len(f.locals) or !f.locals[inst.localIndex].isVolatile) and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0
+			{
+				if !localBitsBad[inst.localIndex]
+				{
+					lb = maskToSize(localBits[inst.localIndex], inst.size)
+					signBit:uint64 = 0
+					if !inst.isUnsigned and inst.size < 8
+					{
+						signBit = uint64(1) << uint64(inst.size * 8 - 1)
+					}
+					if signBit == uint64(0) or (lb & signBit) == uint64(0)
+					{
+						hasBits[inst.dst] = true
+						posBits[inst.dst] = lb
+					}
+				}
+				if !localRangeBad[inst.localIndex]
+				{
+					hasRange[inst.dst] = true
+					minS[inst.dst] = localMinS[inst.localIndex]
+					maxS[inst.dst] = localMaxS[inst.localIndex]
+				}
+			}
 			if (op == OpLoadMem or op == OpLoadLocal) and !inst.isFloat and inst.size >= 1 and inst.size <= 4
 			{
 				if inst.isUnsigned
@@ -824,13 +1264,53 @@ fn foldAndSimplify(f:Function) bool
 			else if op == OpZeroExt and inst.fromSize >= 1 and inst.fromSize <= 4
 			{
 				zextWidth[inst.dst] = inst.fromSize
+				if inst.src1 >= 0 and hasBits[inst.src1]
+				{
+					hasBits[inst.dst] = true
+					posBits[inst.dst] = maskToSize(posBits[inst.src1], inst.fromSize)
+				}
+				if inst.src1 >= 0 and hasRange[inst.src1] and minS[inst.src1] >= 0
+				{
+					hasRange[inst.dst] = true
+					minS[inst.dst] = minS[inst.src1]
+					maxS[inst.dst] = maxS[inst.src1]
+				}
 			}
 			else if op == OpSignExt and inst.fromSize >= 1 and inst.fromSize <= 4
 			{
 				sextWidth[inst.dst] = inst.fromSize
+				if inst.src1 >= 0 and hasBits[inst.src1]
+				{
+					sb = uint64(1) << uint64(inst.fromSize * 8 - 1)
+					pb = maskToSize(posBits[inst.src1], inst.fromSize)
+					if (pb & sb) == uint64(0)
+					{
+						hasBits[inst.dst] = true
+						posBits[inst.dst] = pb
+					}
+				}
+				if inst.src1 >= 0 and hasRange[inst.src1]
+				{
+					hasRange[inst.dst] = true
+					minS[inst.dst] = minS[inst.src1]
+					maxS[inst.dst] = maxS[inst.src1]
+				}
+			}
+			else if op == OpOr and inst.src1 >= 0 and inst.src2 >= 0
+			{
+				if hasBits[inst.src1] and hasBits[inst.src2]
+				{
+					hasBits[inst.dst] = true
+					posBits[inst.dst] = maskToSize(posBits[inst.src1] | posBits[inst.src2], inst.size)
+				}
 			}
 			else if op == OpAnd and (inst.size == 4 or inst.size == 8)
 			{
+				if inst.src1 >= 0 and inst.src2 >= 0 and hasBits[inst.src1] and hasBits[inst.src2]
+				{
+					hasBits[inst.dst] = true
+					posBits[inst.dst] = maskToSize(posBits[inst.src1] & posBits[inst.src2], inst.size)
+				}
 				hasMask = false
 				mval:uint64 = 0
 				if inst.src2 >= 0 and isConst[inst.src2]
@@ -845,10 +1325,50 @@ fn foldAndSimplify(f:Function) bool
 				}
 				if hasMask
 				{
+					if !hasBits[inst.dst]
+					{
+						hasBits[inst.dst] = true
+						posBits[inst.dst] = mval
+					}
 					if mval <= uint64(0xff) { zextWidth[inst.dst] = 1 }
 					else if mval <= uint64(0xffff) { zextWidth[inst.dst] = 2 }
 					else if mval <= uint64(0x7fffffff) { zextWidth[inst.dst] = 3 }
 					else if mval <= uint64(0xffffffff) { zextWidth[inst.dst] = 4 }
+				}
+			}
+			else if (op == OpSub or op == OpAdd) and (inst.size == 4 or inst.size == 8) and inst.src1 >= 0 and inst.src2 >= 0
+			{
+				if hasRange[inst.src1] and isConst[inst.src2]
+				{
+					sc = signExtendVal(constVal[inst.src2], inst.size)
+					lo = minS[inst.src1]
+					hi = maxS[inst.src1]
+					if lo >= -1000000000 and hi <= 1000000000 and sc >= -1000000000 and sc <= 1000000000
+					{
+						hasRange[inst.dst] = true
+						if op == OpSub
+						{
+							minS[inst.dst] = lo - sc
+							maxS[inst.dst] = hi - sc
+						}
+						else
+						{
+							minS[inst.dst] = lo + sc
+							maxS[inst.dst] = hi + sc
+						}
+					}
+				}
+				else if op == OpAdd and hasRange[inst.src2] and isConst[inst.src1]
+				{
+					sc = signExtendVal(constVal[inst.src1], inst.size)
+					lo = minS[inst.src2]
+					hi = maxS[inst.src2]
+					if lo >= -1000000000 and hi <= 1000000000 and sc >= -1000000000 and sc <= 1000000000
+					{
+						hasRange[inst.dst] = true
+						minS[inst.dst] = lo + sc
+						maxS[inst.dst] = hi + sc
+					}
 				}
 			}
 			else if op == OpLShr and inst.size == 4 and inst.src2 >= 0 and isConst[inst.src2]
@@ -862,6 +1382,11 @@ fn foldAndSimplify(f:Function) bool
 			{
 				zextWidth[inst.dst] = 1
 				isBool01[inst.dst] = true
+				hasBits[inst.dst] = true
+				posBits[inst.dst] = 1
+				hasRange[inst.dst] = true
+				minS[inst.dst] = 0
+				maxS[inst.dst] = 1
 				if op == OpLogNot and inst.src1 >= 0 and defCount[inst.dst] == 1 and defCount[inst.src1] == 1
 				{
 					hasNot[inst.dst] = true
@@ -1001,7 +1526,7 @@ fn foldAddrLocalMem(f:Function) bool
 		if inst.op == OpAddrLocal and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.localIndex >= 0 and inst.localIndex < nLoc
 		{
 			loc = f.locals[inst.localIndex]
-			if loc.size > 0 and loc.size <= 8
+			if loc.size > 0 and loc.size <= 8 and !loc.isVolatile
 			{
 				addrOf[inst.dst] = inst.localIndex
 			}
@@ -1038,13 +1563,13 @@ fn foldAddrLocalMem(f:Function) bool
 	changed = false
 	for inst = f.insts
 	{
-		if inst.op == OpLoadMem
+		if inst.op == OpLoadMem and !inst.isVolatile
 		{
 			li, ok = addrOf[inst.src1]
 			if ok
 			{
 				loc = f.locals[li]
-				if inst.size == loc.size and inst.isFloat == loc.isFloat and (loc.isFloat or inst.isUnsigned == loc.isUnsigned or loc.size == 8)
+				if !loc.isVolatile and inst.size == loc.size and inst.isFloat == loc.isFloat and (loc.isFloat or inst.isUnsigned == loc.isUnsigned or loc.size == 8)
 				{
 					inst.op = OpLoadLocal
 					inst.localIndex = li
@@ -1057,7 +1582,7 @@ fn foldAddrLocalMem(f:Function) bool
 				}
 			}
 		}
-		else if inst.op == OpStoreMem
+		else if inst.op == OpStoreMem and !inst.isVolatile
 		{
 			li, ok = addrOf[inst.src1]
 			if ok
@@ -1094,7 +1619,7 @@ fn sroaSmallStructs(f:Function) bool
 	for li = f.paramCount; li < nLoc; li += 1
 	{
 		loc = f.locals[li]
-		if loc.size > 8 and loc.size <= 64 and !loc.isFloat
+		if loc.size > 8 and loc.size <= 64 and !loc.isFloat and !loc.isVolatile
 		{
 			hasCand = true
 			break
@@ -1203,7 +1728,7 @@ fn sroaSmallStructs(f:Function) bool
 		if op == OpAddrLocal and inst.localIndex >= f.paramCount and inst.localIndex < nLoc
 		{
 			loc = f.locals[inst.localIndex]
-			if loc.size > 8 and loc.size <= 64 and !loc.isFloat
+			if loc.size > 8 and loc.size <= 64 and !loc.isFloat and !loc.isVolatile
 			{
 				if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
 				{
@@ -1265,7 +1790,7 @@ fn sroaSmallStructs(f:Function) bool
 			{
 				off = addrOff[inst.src1]
 				sz = inst.size
-				if (sz != 1 and sz != 2 and sz != 4 and sz != 8) or off < 0 or off + sz > f.locals[li].size or (inst.isFloat and sz != 4 and sz != 8)
+				if inst.isVolatile or (sz != 1 and sz != 2 and sz != 4 and sz != 8) or off < 0 or off + sz > f.locals[li].size or (inst.isFloat and sz != 4 and sz != 8)
 				{
 					escaped[li] = true
 				}
@@ -1313,7 +1838,7 @@ fn sroaSmallStructs(f:Function) bool
 			{
 				off = addrOff[inst.src1]
 				sz = inst.size
-				if (sz != 1 and sz != 2 and sz != 4 and sz != 8) or off < 0 or off + sz > f.locals[li].size or (inst.isFloat and sz != 4 and sz != 8)
+				if inst.isVolatile or (sz != 1 and sz != 2 and sz != 4 and sz != 8) or off < 0 or off + sz > f.locals[li].size or (inst.isFloat and sz != 4 and sz != 8)
 				{
 					escaped[li] = true
 					continue
@@ -1474,7 +1999,7 @@ fn sroaSmallStructs(f:Function) bool
 			}
 			append(out, inst)
 		}
-		else if inst.op == OpStoreMem
+		else if inst.op == OpStoreMem and !inst.isVolatile
 		{
 			li, ok = addrBase[inst.src1]
 			if ok and splitStructs[li]
@@ -1539,9 +2064,20 @@ fn pruneDeadZeroBranches(f:Function) bool
 	defCount = optComputeDefCounts(f)
 	constVal = new(map[int64]uint64)
 	hasCondOrSw = false
+	for li = 0; li < nLoc; li += 1
+	{
+		if f.locals[li].isVolatile
+		{
+			localAddrTaken[li] = true
+		}
+	}
 	for inst = f.insts
 	{
 		if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			localAddrTaken[inst.localIndex] = true
+		}
+		else if (inst.op == OpLoadLocal or inst.op == OpStoreLocal) and inst.isVolatile and inst.localIndex >= 0 and inst.localIndex < nLoc
 		{
 			localAddrTaken[inst.localIndex] = true
 		}
@@ -2034,10 +2570,18 @@ fn promoteLocals(f:Function) bool
 			continue
 		}
 
-		if op == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < len(f.locals) and !addrTaken[inst.localIndex]
+		if optIsMemBarrier(op) or op == OpAddrLocal
+		{
+			for ak, _ = addrTaken
+			{
+				delete(localVal, ak)
+			}
+		}
+
+		if op == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < len(f.locals)
 		{
 			loc = f.locals[inst.localIndex]
-			if loc.size > 0 and loc.size <= 8 and inst.size == loc.size and inst.isFloat == loc.isFloat
+			if !inst.isVolatile and !loc.isVolatile and loc.size > 0 and loc.size <= 8 and inst.size == loc.size and inst.isFloat == loc.isFloat
 			{
 				localVal[inst.localIndex] = inst.src1
 			}
@@ -2049,9 +2593,15 @@ fn promoteLocals(f:Function) bool
 			continue
 		}
 
-		if op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < len(f.locals) and !addrTaken[inst.localIndex]
+		if op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < len(f.locals)
 		{
 			loc = f.locals[inst.localIndex]
+			if inst.isVolatile or loc.isVolatile
+			{
+				delete(localVal, inst.localIndex)
+				append(out, inst)
+				continue
+			}
 			v, ok = localVal[inst.localIndex]
 			if ok and loc.size > 0 and loc.size <= 8 and inst.size == loc.size and inst.isFloat == loc.isFloat and inst.isUnsigned == loc.isUnsigned
 			{
@@ -2465,13 +3015,13 @@ fn eliminateDeadCode(f:Function) bool
 		out = new([]Inst)
 		for inst = f.insts
 		{
-			if isSideEffectFree(inst.op) and inst.dst >= 0 and useCount[inst.dst] == 0
+			if !inst.isVolatile and isSideEffectFree(inst.op) and inst.dst >= 0 and useCount[inst.dst] == 0
 			{
 				iterChanged = true
 				changed = true
 				continue
 			}
-			if inst.op == OpStoreLocal and inst.localIndex >= 0 and !localLoaded[inst.localIndex] and !addrTaken[inst.localIndex]
+			if inst.op == OpStoreLocal and !inst.isVolatile and inst.localIndex >= 0 and (inst.localIndex >= len(f.locals) or !f.locals[inst.localIndex].isVolatile) and !localLoaded[inst.localIndex] and !addrTaken[inst.localIndex]
 			{
 				iterChanged = true
 				changed = true
@@ -3129,7 +3679,7 @@ fn promoteLocalsToVregs(f:Function)
 	for li = 0; li < nLoc; li += 1
 	{
 		loc = f.locals[li]
-		ok = (!loc.isFloat and loc.size > 0 and loc.size <= 8) or (loc.isFloat and (loc.size == 4 or loc.size == 8))
+		ok = !loc.isVolatile and ((!loc.isFloat and loc.size > 0 and loc.size <= 8) or (loc.isFloat and (loc.size == 4 or loc.size == 8)))
 		append(eligible, ok)
 		append(accesses, 0)
 	}
@@ -3142,7 +3692,7 @@ fn promoteLocalsToVregs(f:Function)
 		{
 			continue
 		}
-		if op == OpAddrLocal
+		if op == OpAddrLocal or inst.isVolatile
 		{
 			eligible[li] = false
 		}
@@ -3725,7 +4275,7 @@ fn cseIntraBlock(f:Function) bool
 			continue
 		}
 
-		if op == OpStoreMem
+		if op == OpStoreMem and !inst.isVolatile
 		{
 			availNarrowStore = new(map[string]int64)
 			stBase = inst.src1
@@ -3818,7 +4368,7 @@ fn cseIntraBlock(f:Function) bool
 				}
 			}
 		}
-		else if optIsMemBarrier(op)
+		else if optIsMemBarrier(op) or inst.isVolatile
 		{
 			availLoad = new(map[string]int64)
 			availLoadBase = new(map[string]int64)
@@ -3827,7 +4377,7 @@ fn cseIntraBlock(f:Function) bool
 			availNarrowStore = new(map[string]int64)
 		}
 
-		if op == OpLoadMem and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
+		if op == OpLoadMem and !inst.isVolatile and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
 		{
 			baseV = inst.src1
 			off:int64 = 0
@@ -4203,7 +4753,11 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 			}
 			if !hasOpaqueBarrier
 			{
-				if op == OpStoreMem
+				if inst.isVolatile
+				{
+					hasOpaqueBarrier = true
+				}
+				else if op == OpStoreMem
 				{
 					stBase = inst.src1
 					stOff:int64 = 0
@@ -4371,7 +4925,7 @@ fn hoistReadOnlyLoopLoads(f:Function) bool
 					}
 				}
 			}
-			else if !hasOpaqueBarrier and op == OpLoadMem and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
+			else if !hasOpaqueBarrier and op == OpLoadMem and !inst.isVolatile and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < f.vregCount
 			{
 				baseV = inst.src1
 				off:int64 = 0
@@ -4605,6 +5159,7 @@ fn cloneInstRemapVregs(src:Inst, vmap:map[int64]int64) Inst
 	dst.fromSize = src.fromSize
 	dst.isUnsigned = src.isUnsigned
 	dst.isFloat = src.isFloat
+	dst.isVolatile = src.isVolatile
 	dst.isVariadic = src.isVariadic
 	dst.fixedArgCount = src.fixedArgCount
 	dst.localIndex = src.localIndex

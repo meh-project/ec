@@ -14,7 +14,20 @@ class Options
 	frameworkDirs:[]string
 	defines:[]string
 	undefs:[]string
+	macroOps:[]string
 	std:string
+	strictAnsi:bool
+	optLevel:int64
+	optSize:bool
+	noInline:bool
+	freestanding:bool
+	generalRegsOnly:bool
+	unsignedChar:bool
+	picMode:int64
+	pieMode:int64
+	pthread:bool
+	shortWchar:bool
+	isAssembler:bool
 	dumpMacros:bool
 	noLineMarkers:bool
 	tgt:target.Target
@@ -26,7 +39,9 @@ class Options
 		self.frameworkDirs = new([]string)
 		self.defines = new([]string)
 		self.undefs = new([]string)
+		self.macroOps = new([]string)
 		self.std = "c23"
+		self.picMode = -1
 		self.tgt = target.Host()
 	}
 }
@@ -173,7 +188,42 @@ class engine
 	{
 		self.defineObject("__EC__", "1")
 		self.defineObject("__STDC__", "1")
-		self.defineObject("__STDC_HOSTED__", "1")
+		if self.opts.freestanding
+		{
+			self.defineObject("__STDC_HOSTED__", "0")
+		}
+		else
+		{
+			self.defineObject("__STDC_HOSTED__", "1")
+		}
+		if self.opts.optLevel >= 1
+		{
+			self.defineObject("__OPTIMIZE__", "1")
+		}
+		if self.opts.optSize
+		{
+			self.defineObject("__OPTIMIZE_SIZE__", "1")
+		}
+		if self.opts.optLevel == 0 or self.opts.noInline
+		{
+			self.defineObject("__NO_INLINE__", "1")
+		}
+		if self.opts.unsignedChar
+		{
+			self.defineObject("__CHAR_UNSIGNED__", "1")
+		}
+		if self.opts.strictAnsi
+		{
+			self.defineObject("__STRICT_ANSI__", "1")
+		}
+		if self.opts.pthread
+		{
+			self.defineObject("_REENTRANT", "1")
+		}
+		if self.opts.isAssembler
+		{
+			self.defineObject("__ASSEMBLER__", "1")
+		}
 		self.defineObject("__GNUC_STDC_INLINE__", "1")
 		self.defineObject("__CHAR_BIT__", "8")
 		self.defineObject("__SCHAR_MAX__", "127")
@@ -266,7 +316,10 @@ class engine
 				self.defineObject("__arm64__", "1")
 				self.defineObject("__ARM_ARCH", "8")
 				self.defineObject("__ARM_64BIT_STATE", "1")
-				self.defineObject("__ARM_NEON", "1")
+				if !self.opts.generalRegsOnly
+				{
+					self.defineObject("__ARM_NEON", "1")
+				}
 			}
 			else if self.opts.tgt.arch == target.ArchAMD64
 			{
@@ -280,7 +333,6 @@ class engine
 				self.defineObject("__PTRDIFF_TYPE__", "long")
 				self.defineObject("__INTPTR_TYPE__", "long")
 				self.defineObject("__UINTPTR_TYPE__", "unsigned long")
-				self.defineObject("__WCHAR_TYPE__", "int")
 				self.defineObject("__WINT_TYPE__", "int")
 			}
 			else
@@ -289,16 +341,44 @@ class engine
 				self.defineObject("__PTRDIFF_TYPE__", "long long")
 				self.defineObject("__INTPTR_TYPE__", "long long")
 				self.defineObject("__UINTPTR_TYPE__", "unsigned long long")
-				self.defineObject("__WCHAR_TYPE__", "unsigned short")
 				self.defineObject("__WINT_TYPE__", "unsigned short")
+			}
+			if self.opts.shortWchar or self.opts.tgt.os == target.OSWindows
+			{
+				self.defineObject("__WCHAR_TYPE__", "unsigned short")
+				self.defineObject("__SIZEOF_WCHAR_T__", "2")
+				self.defineObject("__WCHAR_MAX__", "65535U")
+				self.defineObject("__WCHAR_MIN__", "0U")
+			}
+			else
+			{
+				self.defineObject("__WCHAR_TYPE__", "int")
+				self.defineObject("__SIZEOF_WCHAR_T__", "4")
+				self.defineObject("__WCHAR_MAX__", "2147483647")
+				self.defineObject("__WCHAR_MIN__", "(-2147483647 - 1)")
+			}
+			pic = self.opts.picMode
+			if pic < 0 and self.opts.tgt.os == target.OSDarwin
+			{
+				pic = 2
+			}
+			if pic > 0
+			{
+				picStr = pic.str()
+				self.defineObject("__PIC__", picStr)
+				self.defineObject("__pic__", picStr)
+			}
+			if self.opts.pieMode > 0
+			{
+				pieStr = self.opts.pieMode.str()
+				self.defineObject("__PIE__", pieStr)
+				self.defineObject("__pie__", pieStr)
 			}
 			if self.opts.tgt.os == target.OSDarwin
 			{
 				self.defineObject("__APPLE__", "1")
 				self.defineObject("__APPLE_CC__", "6000")
 				self.defineObject("__MACH__", "1")
-				self.defineObject("__PIC__", "2")
-				self.defineObject("__pic__", "2")
 				self.defineObject("__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__", "110000")
 				self.defineObject("TARGET_OS_MAC", "1")
 				self.defineObject("TARGET_OS_OSX", "1")
@@ -330,23 +410,52 @@ class engine
 				self.defineObject("_WIN64", "1")
 			}
 		}
-		for def = self.opts.defines
+		if len(self.opts.macroOps) > 0
 		{
-			eq = strings.IndexOf(def, "=")
-			if eq >= 0
+			for op = self.opts.macroOps
 			{
-				name = strings.Trim(strings.Substring(def, 0, eq))
-				val = strings.Substring(def, eq + 1, len(def) - eq - 1)
-				self.defineObject(name, val)
-			}
-			else
-			{
-				self.defineObject(strings.Trim(def), "1")
+				if strings.HasPrefix(op, "D:")
+				{
+					def = strings.Substring(op, 2, len(op) - 2)
+					eq = strings.IndexOf(def, "=")
+					if eq >= 0
+					{
+						name = strings.Trim(strings.Substring(def, 0, eq))
+						val = strings.Substring(def, eq + 1, len(def) - eq - 1)
+						self.defineObject(name, val)
+					}
+					else
+					{
+						self.defineObject(strings.Trim(def), "1")
+					}
+				}
+				else if strings.HasPrefix(op, "U:")
+				{
+					u = strings.Substring(op, 2, len(op) - 2)
+					delete(self.macros, strings.Trim(u))
+				}
 			}
 		}
-		for u = self.opts.undefs
+		else
 		{
-			delete(self.macros, strings.Trim(u))
+			for def = self.opts.defines
+			{
+				eq = strings.IndexOf(def, "=")
+				if eq >= 0
+				{
+					name = strings.Trim(strings.Substring(def, 0, eq))
+					val = strings.Substring(def, eq + 1, len(def) - eq - 1)
+					self.defineObject(name, val)
+				}
+				else
+				{
+					self.defineObject(strings.Trim(def), "1")
+				}
+			}
+			for u = self.opts.undefs
+			{
+				delete(self.macros, strings.Trim(u))
+			}
 		}
 	}
 

@@ -90,10 +90,34 @@ fn findBundledIncludeDir(exePath:string) string
 fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 {
 	po = new preproc.Options
-	po.includeDirs = opts.includeDirs
-	po.defines = opts.defines
-	po.undefs = opts.undefs
+	for d = opts.includeDirs
+	{
+		append(po.includeDirs, d)
+	}
+	for d = opts.defines
+	{
+		append(po.defines, d)
+	}
+	for u = opts.undefs
+	{
+		append(po.undefs, u)
+	}
+	for op = opts.macroOps
+	{
+		append(po.macroOps, op)
+	}
 	po.std = opts.std
+	po.strictAnsi = opts.strictAnsi
+	po.optLevel = opts.optLevel
+	po.optSize = opts.optSize
+	po.noInline = opts.noInline
+	po.freestanding = opts.freestanding
+	po.generalRegsOnly = opts.generalRegsOnly
+	po.unsignedChar = opts.unsignedChar > 0
+	po.picMode = opts.picMode
+	po.pieMode = opts.pieMode
+	po.pthread = opts.pthread
+	po.shortWchar = opts.shortWchar
 	po.dumpMacros = opts.dumpMacros
 	po.tgt = tgt
 	for d = opts.systemDirs
@@ -188,16 +212,9 @@ fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List)
 		src = prefix + "# 1 \"" + path + "\"\n" + src
 	}
 	po = buildPreprocOptions(opts, tgt)
-	if opts.shortWchar
-	{
-		append(po.defines, "__WCHAR_TYPE__=unsigned short")
-		append(po.defines, "__SIZEOF_WCHAR_T__=2")
-		append(po.defines, "__WCHAR_MAX__=65535U")
-		append(po.defines, "__WCHAR_MIN__=0U")
-	}
 	if strings.HasSuffix(path, ".S") or opts.inputLang == "assembler-with-cpp"
 	{
-		append(po.defines, "__ASSEMBLER__=1")
+		po.isAssembler = true
 	}
 	out = preproc.Run(path, src, po, diags)
 	if diags.hasErrors()
@@ -228,7 +245,7 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 	{
 		ldSize = 16
 	}
-	tu = parser.ParseWithLongDoubleSize(path, tokens, diags, ldSize)
+	tu = parser.ParseWithOpts(path, tokens, diags, ldSize, opts.unsignedChar > 0)
 	tokens = nil
 	if diags.hasErrors()
 	{
@@ -241,13 +258,24 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 		diags.printAll()
 		ret nil, error("compilation failed")
 	}
-	irMod = ir.Lower(tu)
+	irMod = ir.LowerEx(tu, opts.optLevel, opts.optSize, opts.noInline)
 	tu = nil
 	if opts.optLevel > 0
 	{
-		ir.OptimizeEx(irMod, opts.optLevel, opts.optSize)
+		ir.OptimizeWithOpts(irMod, opts.optLevel, opts.optSize, opts.noInline)
 	}
 	ret irMod, nil
+}
+
+fn buildARM64EmitOpts(opts:Options) arm64cg.EmitOptions
+{
+	eopts = new arm64cg.EmitOptions
+	eopts.optLevel = opts.optLevel
+	eopts.optSize = opts.optSize
+	eopts.optDebug = opts.optDebug
+	eopts.generalRegsOnly = opts.generalRegsOnly
+	eopts.noOmitFramePointer = opts.noOmitFramePointer
+	ret eopts
 }
 
 fn collectDWARFFuncs(mod:ir.Module) []backend.DWARFFunc
@@ -278,7 +306,7 @@ fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj
 	{
 		ret nil, e
 	}
-	prog = arm64cg.Emit(irMod, tgt)
+	prog = arm64cg.EmitWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
 	if opts.debugInfo
 	{
 		backend.AttachMachODWARF(prog, path, "ec " + Version, collectDWARFFuncs(irMod))
@@ -337,7 +365,7 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 		{
 			eprintln("ec: emit (arm64obj -> POOKA): " + path)
 		}
-		elfProg = arm64cg.EmitELF(irMod, tgt)
+		elfProg = arm64cg.EmitELFWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
 		if opts.debugInfo
 		{
 			ret backend.EncodePOOKAObjectWithDebug(elfProg, path, "ec " + Version, collectDWARFFuncs(irMod))
@@ -371,7 +399,7 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 			{
 				eprintln("ec: emit (arm64obj -> ELF): " + path)
 			}
-			arm64Prog = arm64cg.EmitELF(irMod, tgt)
+			arm64Prog = arm64cg.EmitELFWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
 			if len(irMod.rawAsms) > 0 or len(irMod.topLevelAsms) > 0
 			{
 				asmText, fe = backend.FormatARM64ELFAssembly(arm64Prog, irMod.rawAsms, irMod.topLevelAsms)
@@ -468,10 +496,6 @@ fn Run(args:[]string) error
 	if e != nil
 	{
 		ret e
-	}
-	if len(opts.exePath) == 0 and len(args) > 0
-	{
-		opts.exePath = args[0]
 	}
 	if opts.showHelp
 	{

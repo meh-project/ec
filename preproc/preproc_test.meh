@@ -2,6 +2,7 @@
 @inc diag
 @inc os
 @inc strings
+@inc target
 @inc test
 
 fn testMacrosAndStringifyPaste(t:test.Tester)
@@ -52,4 +53,49 @@ fn testEmbedDirective(t:test.Tester)
 	os.Remove(tmpPath)
 	t.expect(!diags.hasErrors(), "no #embed errors")
 	t.expect(strings.Contains(out, "65, 66, 67, 33"), "#embed expands to byte list")
+}
+
+fn testPredefinedFlagMacrosAndOrderedOps(t:test.Tester)
+{
+	diags = new diag.List
+	opts = new Options
+	opts.optLevel = 2
+	opts.optSize = true
+	opts.noInline = true
+	opts.freestanding = true
+	opts.generalRegsOnly = true
+	opts.unsignedChar = true
+	opts.strictAnsi = true
+	opts.pthread = true
+	opts.picMode = 2
+	opts.pieMode = 2
+	tgt, _ = target.Parse("aarch64-linux-gnu")
+	opts.tgt = tgt
+	append(opts.macroOps, "D:FOO=1")
+	append(opts.macroOps, "U:FOO")
+	append(opts.macroOps, "D:FOO=7")
+
+	src = "int a = __OPTIMIZE__;\n" +
+		"int b = __OPTIMIZE_SIZE__;\n" +
+		"int c = __NO_INLINE__;\n" +
+		"int d = __STDC_HOSTED__;\n" +
+		"int e = __CHAR_UNSIGNED__;\n" +
+		"int f = __STRICT_ANSI__;\n" +
+		"int g = _REENTRANT;\n" +
+		"int h = __PIC__ + __PIE__;\n" +
+		"int v = FOO;\n" +
+		"#ifdef __ARM_NEON\nint bad_neon = 1;\n#else\nint no_neon = 1;\n#endif\n"
+	out = Run("macros.c", src, opts, diags)
+	t.expect(!diags.hasErrors(), "no errors expanding flag macros")
+	t.expect(strings.Contains(out, "int a = 1;"), "__OPTIMIZE__ defined")
+	t.expect(strings.Contains(out, "int b = 1;"), "__OPTIMIZE_SIZE__ defined")
+	t.expect(strings.Contains(out, "int c = 1;"), "__NO_INLINE__ defined")
+	t.expect(strings.Contains(out, "int d = 0;"), "__STDC_HOSTED__ is 0 for freestanding")
+	t.expect(strings.Contains(out, "int e = 1;"), "__CHAR_UNSIGNED__ defined")
+	t.expect(strings.Contains(out, "int f = 1;"), "__STRICT_ANSI__ defined")
+	t.expect(strings.Contains(out, "int g = 1;"), "_REENTRANT defined")
+	t.expect(strings.Contains(out, "int h = 2 + 2;"), "__PIC__ and __PIE__ defined")
+	t.expect(strings.Contains(out, "int v = 7;"), "ordered -D/-U/-D applied")
+	t.expect(strings.Contains(out, "int no_neon = 1;"), "__ARM_NEON suppressed under -mgeneral-regs-only")
+	t.expect(!strings.Contains(out, "bad_neon"), "__ARM_NEON not defined")
 }

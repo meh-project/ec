@@ -125,9 +125,21 @@ fn computeInLoopInsts(f:Function) []bool
 	ret inLoop
 }
 
-fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, singleCall:bool, inLoop:bool, hasAddrLocalArg:bool, optSize:bool) bool
+fn funcHasCompiletimeAssert(f:Function) bool
 {
-	if callee == nil
+	for inst = f.insts
+	{
+		if inst.op == OpCall and strings.HasPrefix(inst.callee, "__compiletime_assert_")
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, singleCall:bool, inLoop:bool, hasAddrLocalArg:bool, optSize:bool, noInline:bool) bool
+{
+	if callee == nil or callee.isNoInline
 	{
 		ret false
 	}
@@ -136,21 +148,26 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 		ret false
 	}
 	needsImmAsm = callee.isInline and funcHasImmAsmParam(callee)
+	if noInline and !callee.isAlwaysInline and !needsImmAsm
+	{
+		ret false
+	}
+	hasCTAssert = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and funcHasCompiletimeAssert(callee)
 	isSmallStaticInline = false
 	isLoopStatic = false
 	isOutParamStatic = false
 	isTinyStatic = false
 	if optSize
 	{
-		isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= 20 or (singleCall and len(callee.insts) <= 360 and len(caller.insts) < 20000))
-		isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 14 and len(caller.insts) < 30000) or (singleCall and len(callee.insts) <= 360 and len(caller.insts) < 20000))
+		isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= 40 or (singleCall and len(callee.insts) <= 360 and len(caller.insts) < 20000))
+		isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 14 and len(caller.insts) < 30000) or (singleCall and len(callee.insts) <= 360 and len(caller.insts) < 20000) or (hasCTAssert and len(callee.insts) <= 800))
 	}
 	else
 	{
 		isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= 40 or (len(callee.insts) <= 80 and len(caller.insts) < 2000) or (inLoop and len(callee.insts) <= 100 and len(caller.insts) < 30000))
 		isLoopStatic = allowSmallStatic and inLoop and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 85 and len(caller.insts) < 30000) or (len(callee.insts) <= 120 and len(caller.insts) < 6000))
 		isOutParamStatic = allowSmallStatic and hasAddrLocalArg and callee.isStatic and !callee.isConstructor and !callee.isDestructor and len(callee.insts) <= 120 and len(caller.insts) < 2000
-		isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 20 and len(caller.insts) < 30000) or (len(callee.insts) <= 45 and len(caller.insts) < 4000) or (singleCall and len(callee.insts) <= 360 and len(caller.insts) < 20000))
+		isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= 20 and len(caller.insts) < 30000) or (len(callee.insts) <= 45 and len(caller.insts) < 4000) or (singleCall and len(callee.insts) <= 360 and len(caller.insts) < 20000) or (hasCTAssert and len(callee.insts) <= 800))
 	}
 	if !callee.isAlwaysInline and !needsImmAsm and !isSmallStaticInline and !isTinyStatic and !isLoopStatic and !isOutParamStatic
 	{
@@ -164,6 +181,10 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 	if singleCall and callee.isStatic
 	{
 		maxInsts = 360
+	}
+	if hasCTAssert and maxInsts < 800
+	{
+		maxInsts = 800
 	}
 	if callee.isAlwaysInline or needsImmAsm
 	{
@@ -215,6 +236,7 @@ fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, u
 	dst.fromSize = src.fromSize
 	dst.isUnsigned = src.isUnsigned
 	dst.isFloat = src.isFloat
+	dst.isVolatile = src.isVolatile
 	if src.localIndex >= 0 and (src.op == OpLoadLocal or src.op == OpStoreLocal or src.op == OpAddrLocal)
 	{
 		dst.localIndex = src.localIndex + slotBase
@@ -301,7 +323,7 @@ fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, u
 	ret dst
 }
 
-fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allowSmallStatic:bool, optSize:bool) bool
+fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allowSmallStatic:bool, optSize:bool, noInline:bool) bool
 {
 	callCount = new(map[string]int64)
 	fnAddrTaken = new(map[string]bool)
@@ -383,7 +405,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 				{
 					maxNew = 20000
 				}
-				if ok and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize) and len(inst.args) >= callee.paramCount
+				if ok and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
@@ -397,7 +419,9 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 					for li = 0; li < len(callee.locals); li += 1
 					{
 						loc = callee.locals[li]
-						append(caller.locals, new LocalSlot(slotBase + li, loc.name, loc.size, loc.isUnsigned, loc.isFloat))
+						nloc = new LocalSlot(slotBase + li, loc.name, loc.size, loc.isUnsigned, loc.isFloat)
+						nloc.isVolatile = loc.isVolatile
+						append(caller.locals, nloc)
 					}
 					retSlot:int64 = -1
 					if inst.dst >= 0 and callee.retSize > 0
@@ -470,7 +494,7 @@ fn propagateAsmImmediates(f:Function)
 	// Promote non-address-taken locals (including inlined parameters) and fold
 	// constants so constant arguments propagate directly into OpInlineAsm "i" operands.
 	promoteLocals(f)
-	foldAndSimplify(f)
+	foldAndSimplify(f, nil)
 
 	// Find local slots that are never address-taken and written exactly once.
 	addrTaken = new(map[int64]bool)
@@ -569,7 +593,7 @@ fn pruneDeadStaticInlines(mod:Module)
 	for f = mod.functions
 	{
 		fnByName[f.name] = f
-		isPrunableStatic = f.isStatic and len(f.sectionName) == 0 and !f.isConstructor and !f.isDestructor
+		isPrunableStatic = f.isStatic and (len(f.sectionName) == 0 or strings.HasSuffix(f.sectionName, ".text")) and !f.isConstructor and !f.isDestructor
 		if !isPrunableStatic
 		{
 			liveFn[f.name] = true
@@ -856,6 +880,11 @@ fn pruneDeadExterns(mod:Module)
 
 fn inlineAndPrune(mod:Module)
 {
+	inlineAndPruneEx(mod, false, false)
+}
+
+fn inlineAndPruneEx(mod:Module, optSize:bool, noInline:bool)
+{
 	if mod == nil or len(mod.functions) == 0
 	{
 		ret
@@ -869,7 +898,7 @@ fn inlineAndPrune(mod:Module)
 	append(inlSeq, 0)
 	for round = 0; round < 4; round += 1
 	{
-		if !inlineOneRound(mod, fnByName, inlSeq, false, false)
+		if !inlineOneRound(mod, fnByName, inlSeq, false, optSize, noInline)
 		{
 			break
 		}
@@ -908,7 +937,7 @@ fn inlineSmallStaticsAtO2(mod:Module, optSize:bool)
 	append(inlSeq, 100000)
 	for round = 0; round < 2; round += 1
 	{
-		if !inlineOneRound(mod, fnByName, inlSeq, true, optSize)
+		if !inlineOneRound(mod, fnByName, inlSeq, true, optSize, false)
 		{
 			break
 		}

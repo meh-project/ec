@@ -27,9 +27,25 @@ const flagZerofill:int64 = 0x00000001
 const flagModInitFunc:int64 = 0x00000009
 const flagModTermFunc:int64 = 0x0000000a
 
+// EmitOptions configures ARM64 code generation gates from driver flags.
+class EmitOptions
+{
+	optLevel:int64
+	optSize:bool
+	optDebug:bool
+	generalRegsOnly:bool
+	noOmitFramePointer:bool
+
+	fn init()
+	{
+		self.optLevel = 2
+	}
+}
+
 class emitter
 {
 	tgt:target.Target
+	eopts:EmitOptions
 	text:arm64obj.OutputSection
 	cstr:arm64obj.OutputSection
 	constSec:arm64obj.OutputSection
@@ -78,6 +94,7 @@ class emitter
 	fn init(tgt:target.Target)
 	{
 		self.tgt = tgt
+		self.eopts = new EmitOptions
 		self.prog = new arm64obj.Program
 		self.text = new arm64obj.OutputSection("__TEXT", "__text")
 		self.text.flags = flagText
@@ -204,7 +221,8 @@ class emitter
 		{
 			ret
 		}
-		opt = peepholeArm64(self.fnItems)
+		allowNeon = !self.eopts.generalRegsOnly and !self.eopts.optSize and self.eopts.optLevel >= 2
+		opt = peepholeArm64Ex(self.fnItems, self.eopts.optLevel, allowNeon)
 		hasJT = false
 		for it = opt
 		{
@@ -1752,19 +1770,22 @@ class emitter
 			ret
 		}
 		// Fast paths using caller-saved scratch NEON registers q16/q17 (preserving v0..v7 args).
-		if size == 16
+		if !self.eopts.generalRegsOnly
 		{
-			self.emitRawInst(uint32(0x3dc00010) | (uint32(srcReg & 31) << 5)) // ldr q16, [srcReg]
-			self.emitRawInst(uint32(0x3d800010) | (uint32(dstReg & 31) << 5)) // str q16, [dstReg]
-			ret
-		}
-		if size == 32
-		{
-			self.emitRawInst(uint32(0x3dc00010) | (uint32(srcReg & 31) << 5)) // ldr q16, [srcReg]
-			self.emitRawInst(uint32(0x3dc00411) | (uint32(srcReg & 31) << 5)) // ldr q17, [srcReg, #16]
-			self.emitRawInst(uint32(0x3d800010) | (uint32(dstReg & 31) << 5)) // str q16, [dstReg]
-			self.emitRawInst(uint32(0x3d800411) | (uint32(dstReg & 31) << 5)) // str q17, [dstReg, #16]
-			ret
+			if size == 16
+			{
+				self.emitRawInst(uint32(0x3dc00010) | (uint32(srcReg & 31) << 5)) // ldr q16, [srcReg]
+				self.emitRawInst(uint32(0x3d800010) | (uint32(dstReg & 31) << 5)) // str q16, [dstReg]
+				ret
+			}
+			if size == 32
+			{
+				self.emitRawInst(uint32(0x3dc00010) | (uint32(srcReg & 31) << 5)) // ldr q16, [srcReg]
+				self.emitRawInst(uint32(0x3dc00411) | (uint32(srcReg & 31) << 5)) // ldr q17, [srcReg, #16]
+				self.emitRawInst(uint32(0x3d800010) | (uint32(dstReg & 31) << 5)) // str q16, [dstReg]
+				self.emitRawInst(uint32(0x3d800411) | (uint32(dstReg & 31) << 5)) // str q17, [dstReg, #16]
+				ret
+			}
 		}
 		// Copy ptrs into x11 (src) and x12 (dst) so x0..x8 are untouched
 		mvSrc = new arm64.Instruction
@@ -1782,39 +1803,79 @@ class emitter
 		self.emitInst(mvDst)
 
 		rem = size
-		vecs = rem / 16
-		if vecs > 0 and vecs <= 3
+		if !self.eopts.generalRegsOnly
 		{
-			for vi = 0; vi < vecs; vi += 1
+			vecs = rem / 16
+			if vecs > 0 and vecs <= 3
 			{
+				for vi = 0; vi < vecs; vi += 1
+				{
+					self.emitRawInst(uint32(0x3cc10570)) // ldr q16, [x11], #16
+					self.emitRawInst(uint32(0x3c810590)) // str q16, [x12], #16
+				}
+				rem = rem - vecs * 16
+			}
+			else if vecs >= 4
+			{
+				self.emitMovImm64(14, uint64(vecs))
+				self.condBrSeq += 1
+				loopLbl = "L_.ec.cp." + self.condBrSeq.str()
+				self.emitLabel(loopLbl)
+
 				self.emitRawInst(uint32(0x3cc10570)) // ldr q16, [x11], #16
 				self.emitRawInst(uint32(0x3c810590)) // str q16, [x12], #16
+
+				dec = new arm64.Instruction
+				dec.opcode = arm64.SUBSImm
+				dec.rd = arm64.GPR(14, 64)
+				dec.rn = arm64.GPR(14, 64)
+				dec.immediate = 1
+				self.emitInst(dec)
+
+				cbnz = new arm64.Instruction
+				cbnz.opcode = arm64.CBNZ
+				cbnz.rd = arm64.GPR(14, 64)
+				self.emitInstRef(cbnz, loopLbl)
+
+				rem = rem - vecs * 16
 			}
-			rem = rem - vecs * 16
 		}
-		else if vecs >= 4
+		else
 		{
-			self.emitMovImm64(14, uint64(vecs))
-			self.condBrSeq += 1
-			loopLbl = "L_.ec.cp." + self.condBrSeq.str()
-			self.emitLabel(loopLbl)
+			qwords = rem / 8
+			if qwords > 0 and qwords <= 4
+			{
+				for qi = 0; qi < qwords; qi += 1
+				{
+					self.emitLoadMemIdx(13, 11, 8, false, 8, true, false)  // ldr x13, [x11], #8
+					self.emitStoreMemIdx(13, 12, 8, false, 8, false)       // str x13, [x12], #8
+				}
+				rem = rem - qwords * 8
+			}
+			else if qwords >= 5
+			{
+				self.emitMovImm64(14, uint64(qwords))
+				self.condBrSeq += 1
+				loopLbl = "L_.ec.cp." + self.condBrSeq.str()
+				self.emitLabel(loopLbl)
 
-			self.emitRawInst(uint32(0x3cc10570)) // ldr q16, [x11], #16
-			self.emitRawInst(uint32(0x3c810590)) // str q16, [x12], #16
+				self.emitLoadMemIdx(13, 11, 8, false, 8, true, false)  // ldr x13, [x11], #8
+				self.emitStoreMemIdx(13, 12, 8, false, 8, false)       // str x13, [x12], #8
 
-			dec = new arm64.Instruction
-			dec.opcode = arm64.SUBSImm
-			dec.rd = arm64.GPR(14, 64)
-			dec.rn = arm64.GPR(14, 64)
-			dec.immediate = 1
-			self.emitInst(dec)
+				dec = new arm64.Instruction
+				dec.opcode = arm64.SUBSImm
+				dec.rd = arm64.GPR(14, 64)
+				dec.rn = arm64.GPR(14, 64)
+				dec.immediate = 1
+				self.emitInst(dec)
 
-			cbnz = new arm64.Instruction
-			cbnz.opcode = arm64.CBNZ
-			cbnz.rd = arm64.GPR(14, 64)
-			self.emitInstRef(cbnz, loopLbl)
+				cbnz = new arm64.Instruction
+				cbnz.opcode = arm64.CBNZ
+				cbnz.rd = arm64.GPR(14, 64)
+				self.emitInstRef(cbnz, loopLbl)
 
-			rem = rem - vecs * 16
+				rem = rem - qwords * 8
+			}
 		}
 		if rem >= 8
 		{
@@ -1956,7 +2017,8 @@ class emitter
 		{
 			append(self.isTailCall, false)
 		}
-		canTCO = !fnHasAlloca and !fnHasFrameAddr and !fnHasVaStart and !fnHasAddrLocal and !fnHasInlineAsm and f.retSize <= 8
+		preserveFP = self.eopts.noOmitFramePointer or self.eopts.optLevel == 0 or self.eopts.optDebug
+		canTCO = !preserveFP and !fnHasAlloca and !fnHasFrameAddr and !fnHasVaStart and !fnHasAddrLocal and !fnHasInlineAsm and f.retSize <= 8
 		if canTCO
 		{
 			lblPos = new(map[int64]int64)
@@ -2139,7 +2201,7 @@ class emitter
 		self.outArgArea = outArgArea
 		cursor = outArgArea
 
-		ra = allocateARM64Regs(f)
+		ra = allocateARM64RegsEx(f, self.eopts.generalRegsOnly)
 		self.vregRegs = ra.vregReg
 		self.vregFloatRegs = ra.vregFloatReg
 
@@ -2266,7 +2328,7 @@ class emitter
 		cursor = calleeSaveBase + len(ra.usedRegs) * 8
 		floatSaveBase = ((cursor + 7) / 8) * 8
 		cursor = floatSaveBase + len(ra.usedFloatRegs) * 8
-		omitFP = !fnHasCall and !fnHasAlloca and !fnHasFrameAddr and !fnHasInlineAsm and !fnHasVaStart
+		omitFP = !preserveFP and !fnHasCall and !fnHasAlloca and !fnHasFrameAddr and !fnHasInlineAsm and !fnHasVaStart
 		fpSaveOffset = ((cursor + 15) / 16) * 16
 		self.fpSaveOffset = fpSaveOffset
 		if omitFP
@@ -2909,7 +2971,16 @@ fn alignExponent(align:int64) int64
 
 fn Emit(mod:ir.Module, tgt:target.Target) arm64obj.Program
 {
+	ret EmitWithOpts(mod, tgt, new EmitOptions)
+}
+
+fn EmitWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj.Program
+{
 	em = new emitter(tgt)
+	if eopts != nil
+	{
+		em.eopts = eopts
+	}
 	em.mod = mod
 	em.aliasesByTarget = buildAliasMap(mod)
 	em.emitStrings(mod)
@@ -3008,7 +3079,17 @@ fn buildAliasMap(mod:ir.Module) map[string][]ir.SymbolAlias
 // EmitELF lowers an IR Module into an arm64obj.ELFProgram suitable for POOKA or ELF emission.
 fn EmitELF(mod:ir.Module, tgt:target.Target) arm64obj.ELFProgram
 {
+	ret EmitELFWithOpts(mod, tgt, new EmitOptions)
+}
+
+// EmitELFWithOpts lowers an IR Module into an arm64obj.ELFProgram with explicit codegen gates.
+fn EmitELFWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj.ELFProgram
+{
 	em = new emitter(tgt)
+	if eopts != nil
+	{
+		em.eopts = eopts
+	}
 	em.mod = mod
 	em.aliasesByTarget = buildAliasMap(mod)
 	em.emitStrings(mod)

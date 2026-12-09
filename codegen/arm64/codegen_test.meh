@@ -6,6 +6,7 @@
 @inc object/pooka
 @inc parser
 @inc sema
+@inc strings
 @inc target
 @inc test
 
@@ -111,4 +112,61 @@ fn testGraphColouringRegAllocAcrossBlocks(t:test.Tester)
 	prog = Emit(mod, target.Host())
 	obj, e = arm64obj.Encode(prog)
 	t.expect(e == nil and len(obj) > 64, "regalloc-compiled Mach-O encodes cleanly")
+}
+
+fn testGeneralRegsOnlyAndNoOmitFramePointer(t:test.Tester)
+{
+	diags = new diag.List
+	src = "struct Big { long a; long b; long c; long d; };\n" +
+		"void copy_big(struct Big *dst, const struct Big *src) { *dst = *src; }\n" +
+		"int leaf_add(int a, int b) { return a + b; }\n"
+	toks = lexer.Tokenise("gates.c", src, diags)
+	tu = parser.Parse("gates.c", toks, diags)
+	sema.Check(tu, diags)
+	t.expect(!diags.hasErrors(), "gates test frontend clean")
+
+	mod = ir.Lower(tu)
+	ir.Optimize(mod, 2)
+	eopts = new EmitOptions
+	eopts.generalRegsOnly = true
+	eopts.noOmitFramePointer = true
+	tgt, _ = target.Parse("aarch64-linux-gnu")
+	elfProg = EmitELFWithOpts(mod, tgt, eopts)
+
+	// Inspect emitted .text items: verify no Q/V SIMD copy instructions
+	// and verify both copy_big and leaf_add emit an x29/x30 frame prologue.
+	foundSimd = false
+	stpFpCount:int64 = 0
+	for sec = elfProg.sections
+	{
+		if sec.name == ".text"
+		{
+			for it = sec.items
+			{
+				if it.kind == arm64obj.ItemData and len(it.data) == 4
+				{
+					w = uint32(it.data[0]) | (uint32(it.data[1]) << 8) | (uint32(it.data[2]) << 16) | (uint32(it.data[3]) << 24)
+					top = w & uint32(0xffc00000)
+					if top == uint32(0x3dc00000) or top == uint32(0x3d800000) or top == uint32(0x3cc00000) or top == uint32(0x3c800000)
+					{
+						foundSimd = true
+					}
+				}
+				txt, fe = arm64obj.FormatCodeItem(it, elfProg.features)
+				if fe == nil
+				{
+					if strings.Contains(txt, "stp x29, x30")
+					{
+						stpFpCount += 1
+					}
+					if strings.Contains(txt, "q16") or strings.Contains(txt, "q17")
+					{
+						foundSimd = true
+					}
+				}
+			}
+		}
+	}
+	t.expect(!foundSimd, "-mgeneral-regs-only emits zero q16/q17 SIMD copy instructions")
+	t.expect(stpFpCount >= 2, "-fno-omit-frame-pointer preserves x29/x30 frame on all functions including leaf")
 }

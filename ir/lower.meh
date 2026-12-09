@@ -429,6 +429,7 @@ class lowerer
 		}
 		f.isInline = fnDecl.isInline
 		f.isAlwaysInline = fnDecl.isAlwaysInline
+		f.isNoInline = fnDecl.isNoInline
 		f.sectionName = fnDecl.sectionName
 		f.isConstructor = fnDecl.isConstructor
 		f.isDestructor = fnDecl.isDestructor
@@ -440,7 +441,9 @@ class lowerer
 		}
 		for loc = fnDecl.locals
 		{
-			append(f.locals, new LocalSlot(loc.index, loc.name, loc.type.size, loc.type.isUnsigned, loc.type.isFloat()))
+			slot = new LocalSlot(loc.index, loc.name, loc.type.size, loc.type.isUnsigned, loc.type.isFloat())
+			slot.isVolatile = loc.type.isVolatile
+			append(f.locals, slot)
 		}
 		self.fnCur = f
 		self.fnRetType = fnDecl.retType
@@ -675,6 +678,7 @@ class lowerer
 			inst.src1 = val
 			inst.size = target.type.size
 			inst.isFloat = target.type.isFloat()
+			inst.isVolatile = exprIsVolatile(target)
 			self.fnCur.emit(inst)
 			ret
 		}
@@ -684,12 +688,41 @@ class lowerer
 		inst.src2 = val
 		inst.size = target.type.size
 		inst.isFloat = target.type.isFloat()
+		inst.isVolatile = exprIsVolatile(target)
 		self.fnCur.emit(inst)
 	}
 
 	fn lowerExpr(e:ast.Expr) int64 { ret lowerExprImpl(self, e) }
 	fn lowerShortCircuit(e:ast.Expr) int64 { ret lowerShortCircuitImpl(self, e) }
 	fn lowerBinaryOp(op:int64, lhs:int64, rhs:int64, lt:ast.Type, rt:ast.Type, resT:ast.Type) int64 { ret lowerBinaryOpImpl(self, op, lhs, rhs, lt, rt, resT) }
+}
+
+fn exprIsVolatile(e:ast.Expr) bool
+{
+	if e == nil
+	{
+		ret false
+	}
+	if e.type != nil and e.type.isVolatile
+	{
+		ret true
+	}
+	if e.kind == ast.ExprMember and e.left != nil and e.left.type != nil
+	{
+		if e.left.type.isVolatile
+		{
+			ret true
+		}
+		if e.left.type.elem != nil and e.left.type.elem.isVolatile
+		{
+			ret true
+		}
+	}
+	if e.kind == ast.ExprUnary and e.op == ast.UnaryDeref and e.left != nil and e.left.type != nil and e.left.type.elem != nil and e.left.type.elem.isVolatile
+	{
+		ret true
+	}
+	ret false
 }
 
 fn f64BitsToF32Bits(bits:uint64) uint64
@@ -778,6 +811,12 @@ fn typeIsConstData(t:ast.Type) bool
 
 // Lower converts a semantically checked AST TranslationUnit into an IR Module.
 fn Lower(tu:ast.TranslationUnit) Module
+{
+	ret LowerEx(tu, 1, false, false)
+}
+
+// LowerEx converts a semantically checked AST TranslationUnit into an IR Module with optimisation flags.
+fn LowerEx(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool) Module
 {
 	mod = new Module(tu.file)
 	for asmStr = tu.topLevelAsms
@@ -1114,7 +1153,14 @@ fn Lower(tu:ast.TranslationUnit) Module
 			}
 		}
 	}
-	inlineAndPrune(mod)
+	inlineAndPruneEx(mod, optSize, optLevel == 0 or noInline)
+	if optLevel <= 0
+	{
+		for f = mod.functions
+		{
+			resolveRemainingIsConst(f)
+		}
+	}
 	for f = mod.functions
 	{
 		if weakSyms[f.name]
