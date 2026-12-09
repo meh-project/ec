@@ -446,6 +446,145 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 
 // peepholeArm64Once performs one pass of local machine-instruction peepholes
 // over a function's buffered items, never crossing labels, raw data, or relocs.
+fn mcIsMovZero(ins:arm64.Instruction) bool
+{
+	ret ins != nil and ins.opcode == arm64.MOVZ and mcIsGPR(ins.rd) and ins.immediate == 0 and ins.shift == 0
+}
+
+fn mcIsPureNonFlagGPRALU(ins:arm64.Instruction) bool
+{
+	if ins == nil or !mcIsGPR(ins.rd)
+	{
+		ret false
+	}
+	op = ins.opcode
+	ret op == arm64.ADDImm or op == arm64.ADDReg or op == arm64.SUBImm or op == arm64.SUBReg or op == arm64.ANDImm or op == arm64.ANDReg or op == arm64.ORRImm or op == arm64.ORRReg or op == arm64.EORImm or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV or op == arm64.UBFM or op == arm64.SBFM or op == arm64.MOVZ
+}
+
+fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
+{
+	n = len(items)
+	labelRefs = new(map[string]int64)
+	for k = 0; k < n; k += 1
+	{
+		ki = items[k]
+		if ki.kind == mcKindInst and ki.expr != nil and len(ki.expr.symbol) > 0
+		{
+			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
+		}
+		else if ki.kind == mcKindJumpTable
+		{
+			for jt = ki.jtLabels
+			{
+				labelRefs[jt] = labelRefs[jt] + 1
+			}
+		}
+	}
+	out = new([]mcItem)
+	changed = false
+	i:int64 = 0
+	for i < n
+	{
+		it = items[i]
+		// Rule 20 & 21: Branchless CSEL if-conversion (one-sided 64-bit if-then and two-arm diamond).
+		if it.kind == mcKindInst and it.ins != nil and it.ins.opcode == arm64.BCond and it.expr != nil and it.expr.addend == 0
+		{
+			targetLbl = it.expr.symbol
+			// Skip an optional unreferenced fallthrough label immediately after BCond.
+			tIdx = i + 1
+			if tIdx < n and items[tIdx].kind == mcKindLabel and labelRefs[items[tIdx].label] == 0
+			{
+				tIdx += 1
+			}
+			// Rule 20: One-sided 64-bit if-then CSEL:
+			//   b.cc Lskip ; [Lfall:] mov xD, xS (or movz xD, #0) ; Lskip: -> csel xD, xD, xS/xzr, cc ; Lskip:
+			if tIdx + 1 < n and mcIsPlainInst(items[tIdx]) and items[tIdx + 1].kind == mcKindLabel and items[tIdx + 1].label == targetLbl
+			{
+				a1 = items[tIdx].ins
+				if (mcIsMovReg(a1) or mcIsMovZero(a1)) and mcIsGPR(a1.rd) and a1.rd.width == 64
+				{
+					cs = new arm64.Instruction
+					cs.opcode = arm64.CSEL
+					cs.rd = a1.rd
+					cs.rn = a1.rd
+					if mcIsMovZero(a1)
+					{
+						cs.rm = arm64.ZR(64)
+					}
+					else
+					{
+						cs.rm = a1.rm
+					}
+					cs.condition = it.ins.condition
+					csItem = new mcItem(mcKindInst, it.origOff)
+					csItem.ins = cs
+					append(out, csItem)
+					changed = true
+					i = tIdx + 1
+					continue
+				}
+			}
+
+			// Rule 21: Two-arm diamond CSEL:
+			//   b.cc Lfalse ; [Lfall:] <pure ALU/mov rD, ...> ; b Ljoin ; Lfalse: mov rD, rAlt/#0 ; Ljoin:
+			//   -> [<pure ALU>] ; csel rD, rAlt/zr, rD, cc ; Ljoin:
+			if tIdx + 4 < n and labelRefs[targetLbl] == 1 and mcIsPlainInst(items[tIdx]) and mcIsPlainInst(items[tIdx + 3])
+			{
+				brJ = items[tIdx + 1]
+				lblF = items[tIdx + 2]
+				lblJ = items[tIdx + 4]
+				if brJ.kind == mcKindInst and brJ.ins != nil and brJ.ins.opcode == arm64.B and brJ.expr != nil and brJ.expr.addend == 0 and lblF.kind == mcKindLabel and lblF.label == targetLbl and lblJ.kind == mcKindLabel and lblJ.label == brJ.expr.symbol
+				{
+					arm1 = items[tIdx].ins
+					arm2 = items[tIdx + 3].ins
+					if mcIsPureNonFlagGPRALU(arm1) and (mcIsMovReg(arm2) or mcIsMovZero(arm2)) and mcIsGPR(arm2.rd) and arm2.rd.number == arm1.rd.number
+					{
+						w = arm1.rd.width
+						widthOK = arm2.rd.width == w or (w == 32 and mcIsMovZero(arm2))
+						clobberOK = mcIsMovZero(arm2) or (arm2.rm.number != arm1.rd.number)
+						if widthOK and clobberOK
+						{
+							rD = arm64.GPR(arm1.rd.number, w)
+							rFalse = arm64.ZR(w)
+							if !mcIsMovZero(arm2)
+							{
+								rFalse = arm64.GPR(arm2.rm.number, w)
+							}
+							cs = new arm64.Instruction
+							cs.opcode = arm64.CSEL
+							cs.rd = rD
+							cs.rn = rFalse
+							cs.condition = it.ins.condition
+							if mcIsMovReg(arm1)
+							{
+								cs.rm = arm64.GPR(arm1.rm.number, w)
+							}
+							else if mcIsMovZero(arm1)
+							{
+								cs.rm = arm64.ZR(w)
+							}
+							else
+							{
+								append(out, items[tIdx])
+								cs.rm = rD
+							}
+							csItem = new mcItem(mcKindInst, it.origOff)
+							csItem.ins = cs
+							append(out, csItem)
+							changed = true
+							i = tIdx + 4
+							continue
+						}
+					}
+				}
+			}
+		}
+		append(out, it)
+		i += 1
+	}
+	ret out, changed
+}
+
 fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 {
 	n = len(items)
@@ -1250,18 +1389,301 @@ fn relaxFarTbz(items:[]mcItem) []mcItem
 	ret cur
 }
 
+fn mcSkipDeadLabels(items:[]mcItem, k:int64, labelRefs:map[string]int64) int64
+{
+	n = len(items)
+	for k < n and items[k].kind == mcKindLabel and labelRefs[items[k].label] == 0
+	{
+		k += 1
+	}
+	ret k
+}
+
+fn mcMatchLdrhPreDec2(it:mcItem) arm64.Register, arm64.Register, bool
+{
+	if mcIsPlainInst(it) and it.ins.opcode == arm64.LDRH and it.ins.memory != nil and it.ins.memory.mode == arm64.PreIndex and it.ins.memory.offset == -2 and mcIsGPR(it.ins.rd) and mcIsGPR(it.ins.memory.base)
+	{
+		ret it.ins.rd, it.ins.memory.base, true
+	}
+	if it != nil and it.kind == mcKindRaw and len(it.raw) == 4
+	{
+		w = uint32(it.raw[0]) | (uint32(it.raw[1]) << 8) | (uint32(it.raw[2]) << 16) | (uint32(it.raw[3]) << 24)
+		// ldrh wM, [xP, #-2]! -> 0x785fec00 | (xP << 5) | wM
+		if (w & uint32(0xfffffc00)) == uint32(0x785fec00)
+		{
+			mNum = int64(w & uint32(31))
+			pNum = int64((w >> 5) & uint32(31))
+			if mNum < 31 and pNum < 31
+			{
+				ret arm64.GPR(mNum, 32), arm64.GPR(pNum, 64), true
+			}
+		}
+	}
+	ret nil, nil, false
+}
+
+fn mcMatchSubImm1_32(it:mcItem) arm64.Register, arm64.Register, bool
+{
+	if mcIsPlainInst(it) and it.ins.opcode == arm64.SUBImm and it.ins.immediate == 1 and it.ins.shift == 0 and mcIsGPR(it.ins.rd) and it.ins.rd.width == 32 and mcIsGPR(it.ins.rn)
+	{
+		ret it.ins.rd, it.ins.rn, true
+	}
+	if it != nil and it.kind == mcKindRaw and len(it.raw) == 4
+	{
+		w = uint32(it.raw[0]) | (uint32(it.raw[1]) << 8) | (uint32(it.raw[2]) << 16) | (uint32(it.raw[3]) << 24)
+		// sub wD, wN, #1 -> 0x51000400 | (wN << 5) | wD
+		if (w & uint32(0xfffffc00)) == uint32(0x51000400)
+		{
+			dNum = int64(w & uint32(31))
+			nNum = int64((w >> 5) & uint32(31))
+			if dNum < 31 and nNum < 31
+			{
+				ret arm64.GPR(dNum, 32), arm64.GPR(nNum, 32), true
+			}
+		}
+	}
+	ret nil, nil, false
+}
+
+fn mcMakeRaw32(word:uint32, origOff:int64) mcItem
+{
+	it = new mcItem(mcKindRaw, origOff)
+	b = bytes(4)
+	b[0] = byte(word & uint32(0xff))
+	b[1] = byte((word >> 8) & uint32(0xff))
+	b[2] = byte((word >> 16) & uint32(0xff))
+	b[3] = byte((word >> 24) & uint32(0xff))
+	it.raw = b
+	ret it
+}
+
+// peepholeArm64NeonSaturatingSub16 vectorises downward uint16_t saturating-subtraction
+// loops of the form:
+//   Lloop:
+//     ldrh wM, [xP, #-2]!
+//     [mov wM2, wM]
+//     cmp  wM/wM2, wW
+//     sub  wD, wM/wM2, wW
+//     csel wD, wzr, wD, lo
+//     strh wD, [xP]
+//     sub  wT, wN, #1
+//     [mov wN, wT]
+//     cbnz wT/xT, Lloop
+// into an 8-lane NEON UQSUB.8H main loop (while wN > 8) followed by the exact
+// original scalar loop for the remaining 1..8 elements (preserving all live-outs).
+fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
+{
+	n = len(items)
+	if n < 10
+	{
+		ret items
+	}
+	// Count label references across the function. We use reserved scratch SIMD
+	// registers v16/v17 (never allocated by regalloc), so no SIMD-liveness bail is needed.
+	labelRefs = new(map[string]int64)
+	for k = 0; k < n; k += 1
+	{
+		ki = items[k]
+		if ki.kind == mcKindInst and ki.ins != nil and ki.expr != nil and len(ki.expr.symbol) > 0
+		{
+			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
+		}
+		else if ki.kind == mcKindJumpTable
+		{
+			for jt = ki.jtLabels
+			{
+				labelRefs[jt] = labelRefs[jt] + 1
+			}
+		}
+	}
+
+	out = new([]mcItem)
+	vecSeq:int64 = 0
+	i:int64 = 0
+	for i < n
+	{
+		it = items[i]
+		if it.kind == mcKindLabel and labelRefs[it.label] == 1 and i + 8 < n
+		{
+			loopLbl = it.label
+			k = mcSkipDeadLabels(items, i + 1, labelRefs)
+			// 1. ldrh wM, [xP, #-2]!
+			rM:arm64.Register = nil
+			rP:arm64.Register = nil
+			okLdr = false
+			if k < n
+			{
+				rM, rP, okLdr = mcMatchLdrhPreDec2(items[k])
+			}
+			if okLdr
+			{
+				k = mcSkipDeadLabels(items, k + 1, labelRefs)
+				// 2. Optional mov wM2, wM
+				rM2 = rM
+				if k < n and mcIsPlainInst(items[k]) and mcIsMovReg(items[k].ins) and mcIsGPR(items[k].ins.rd) and items[k].ins.rd.width == 32 and mcSameRegAnyWidth(items[k].ins.rm, rM)
+				{
+					rM2 = items[k].ins.rd
+					k = mcSkipDeadLabels(items, k + 1, labelRefs)
+				}
+				// 3. cmp wM/wM2, wW (SUBSReg wzr, wM/wM2, wW)
+				if k + 5 < n and mcIsPlainInst(items[k]) and items[k].ins.opcode == arm64.SUBSReg and mcIsZR(items[k].ins.rd) and items[k].ins.rd.width == 32 and items[k].ins.shift == 0 and mcIsGPR(items[k].ins.rn) and mcIsGPR(items[k].ins.rm) and (mcSameRegAnyWidth(items[k].ins.rn, rM) or mcSameRegAnyWidth(items[k].ins.rn, rM2))
+				{
+					rW = items[k].ins.rm
+					k = mcSkipDeadLabels(items, k + 1, labelRefs)
+					// 4. sub wD, wM/wM2, wW
+					if k < n and mcIsPlainInst(items[k]) and items[k].ins.opcode == arm64.SUBReg and items[k].ins.shift == 0 and mcIsGPR(items[k].ins.rd) and items[k].ins.rd.width == 32 and mcIsGPR(items[k].ins.rn) and (mcSameRegAnyWidth(items[k].ins.rn, rM) or mcSameRegAnyWidth(items[k].ins.rn, rM2)) and mcSameRegAnyWidth(items[k].ins.rm, rW)
+					{
+						rD = items[k].ins.rd
+						k = mcSkipDeadLabels(items, k + 1, labelRefs)
+						// 5. csel wD, wzr, wD, lo (condition == 3)
+						if k < n and mcIsPlainInst(items[k]) and items[k].ins.opcode == arm64.CSEL and items[k].ins.condition == 3 and mcSameReg(items[k].ins.rd, rD) and mcIsZR(items[k].ins.rn) and mcSameReg(items[k].ins.rm, rD)
+						{
+							k = mcSkipDeadLabels(items, k + 1, labelRefs)
+							// 6. strh wD, [xP]
+							if k < n and mcIsPlainInst(items[k]) and items[k].ins.opcode == arm64.STRH and items[k].ins.memory != nil and items[k].ins.memory.mode == arm64.UnsignedOffset and items[k].ins.memory.offset == 0 and mcSameReg(items[k].ins.memory.base, rP) and mcSameRegAnyWidth(items[k].ins.rd, rD)
+							{
+								k = mcSkipDeadLabels(items, k + 1, labelRefs)
+								// 7. sub wT, wN, #1
+								rT:arm64.Register = nil
+								rN:arm64.Register = nil
+								okSub1 = false
+								if k < n
+								{
+									rT, rN, okSub1 = mcMatchSubImm1_32(items[k])
+								}
+								if okSub1
+								{
+									k = mcSkipDeadLabels(items, k + 1, labelRefs)
+									// 8. Optional mov wN, wT (required if rT != rN)
+									movOK = rT.number == rN.number
+									if !movOK and k < n and mcIsPlainInst(items[k]) and mcIsMovReg(items[k].ins) and mcSameRegAnyWidth(items[k].ins.rd, rN) and mcSameRegAnyWidth(items[k].ins.rm, rT)
+									{
+										movOK = true
+										k = mcSkipDeadLabels(items, k + 1, labelRefs)
+									}
+									// 9. cbnz rT/rN, Lloop
+									if movOK and k < n and items[k].kind == mcKindInst and items[k].ins != nil and items[k].ins.opcode == arm64.CBNZ and items[k].expr != nil and items[k].expr.symbol == loopLbl and items[k].expr.addend == 0 and mcIsGPR(items[k].ins.rd) and (items[k].ins.rd.number == rT.number or items[k].ins.rd.number == rN.number)
+									{
+										// Verify rP, rW, rN are mutually distinct and not clobbered by rM/rM2/rD.
+										pNum = rP.number
+										wNum = rW.number
+										nNum = rN.number
+										distinct = pNum != wNum and pNum != nNum and wNum != nNum
+										distinct = distinct and rM.number != pNum and rM.number != wNum and rM.number != nNum
+										distinct = distinct and rM2.number != pNum and rM2.number != wNum and rM2.number != nNum
+										distinct = distinct and rD.number != pNum and rD.number != wNum and rD.number != nNum
+										if distinct
+										{
+											vecLbl = loopLbl + "_vec_" + vecSeq.str()
+											vecSeq += 1
+											orig = it.origOff
+											// Guard 1: cmp wW, #0x10000 ; b.hs Lloop
+											append(out, mcMakeRaw32(uint32(0x7140401f) | (uint32(wNum) << 5), orig))
+											bHiW = new arm64.Instruction
+											bHiW.opcode = arm64.BCond
+											bHiW.condition = 2 // HS (CS)
+											bHiWItem = new mcItem(mcKindInst, orig)
+											bHiWItem.ins = bHiW
+											bHiWItem.expr = new arm64obj.Expression(loopLbl, 0)
+											append(out, bHiWItem)
+											// Guard 2: cmp wN, #8 ; b.ls Lloop (so vector loop runs only while wN > 8, leaving 1..8 for scalar tail)
+											cmpN = new arm64.Instruction
+											cmpN.opcode = arm64.SUBSImm
+											cmpN.rd = arm64.ZR(32)
+											cmpN.rn = arm64.GPR(nNum, 32)
+											cmpN.immediate = 8
+											cmpNItem = new mcItem(mcKindInst, orig)
+											cmpNItem.ins = cmpN
+											append(out, cmpNItem)
+											bLsN = new arm64.Instruction
+											bLsN.opcode = arm64.BCond
+											bLsN.condition = 9 // LS
+											bLsNItem = new mcItem(mcKindInst, orig)
+											bLsNItem.ins = bLsN
+											bLsNItem.expr = new arm64obj.Expression(loopLbl, 0)
+											append(out, bLsNItem)
+											// dup v16.8h, wW
+											append(out, mcMakeRaw32(uint32(0x4e020c10) | (uint32(wNum) << 5), orig))
+											// Lvec:
+											vLblItem = new mcItem(mcKindLabel, orig)
+											vLblItem.label = vecLbl
+											append(out, vLblItem)
+											// sub xP, xP, #16
+											subP = new arm64.Instruction
+											subP.opcode = arm64.SUBImm
+											subP.rd = arm64.GPR(pNum, 64)
+											subP.rn = arm64.GPR(pNum, 64)
+											subP.immediate = 16
+											subPItem = new mcItem(mcKindInst, orig)
+											subPItem.ins = subP
+											append(out, subPItem)
+											// ldr q17, [xP]
+											append(out, mcMakeRaw32(uint32(0x3dc00011) | (uint32(pNum) << 5), orig))
+											// uqsub v17.8h, v17.8h, v16.8h
+											append(out, mcMakeRaw32(uint32(0x6e702e31), orig))
+											// str q17, [xP]
+											append(out, mcMakeRaw32(uint32(0x3d800011) | (uint32(pNum) << 5), orig))
+											// sub wN, wN, #8
+											subN = new arm64.Instruction
+											subN.opcode = arm64.SUBImm
+											subN.rd = arm64.GPR(nNum, 32)
+											subN.rn = arm64.GPR(nNum, 32)
+											subN.immediate = 8
+											subNItem = new mcItem(mcKindInst, orig)
+											subNItem.ins = subN
+											append(out, subNItem)
+											// cmp wN, #8 ; b.hi Lvec
+											cmpN2 = new arm64.Instruction
+											cmpN2.opcode = arm64.SUBSImm
+											cmpN2.rd = arm64.ZR(32)
+											cmpN2.rn = arm64.GPR(nNum, 32)
+											cmpN2.immediate = 8
+											cmpN2Item = new mcItem(mcKindInst, orig)
+											cmpN2Item.ins = cmpN2
+											append(out, cmpN2Item)
+											bHiV = new arm64.Instruction
+											bHiV.opcode = arm64.BCond
+											bHiV.condition = 8 // HI
+											bHiVItem = new mcItem(mcKindInst, orig)
+											bHiVItem.ins = bHiV
+											bHiVItem.expr = new arm64obj.Expression(vecLbl, 0)
+											append(out, bHiVItem)
+											// Fall through into original Lloop scalar tail (1..8 iterations).
+											for j = i; j <= k; j += 1
+											{
+												append(out, items[j])
+											}
+											i = k + 1
+											continue
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		append(out, it)
+		i += 1
+	}
+	ret out
+}
+
 fn peepholeArm64(items:[]mcItem) []mcItem
 {
 	cur = items
 	for pass:int64 = 0; pass < 3; pass += 1
 	{
-		n1, c1 = peepholeSpForward(cur)
+		n0, c0 = peepholeArm64CSel(cur)
+		n1, c1 = peepholeSpForward(n0)
 		n2, c2 = peepholeArm64Once(n1)
 		cur = n2
-		if !c1 and !c2
+		if !c0 and !c1 and !c2
 		{
 			break
 		}
 	}
+	cur = peepholeArm64NeonSaturatingSub16(cur)
 	ret relaxFarTbz(cur)
 }
