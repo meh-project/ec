@@ -90,6 +90,8 @@ class emitter
 	fnBuffering:bool
 	fnCodeStart:int64
 	fnItems:[]mcItem
+	emitVolatile:bool
+	volatileSlots:map[int64]bool
 
 	fn init(tgt:target.Target)
 	{
@@ -132,6 +134,7 @@ class emitter
 		self.vregRegs = new([]int64)
 		self.vregFloatRegs = new([]int64)
 		self.skipEntryInst = new([]bool)
+		self.volatileSlots = new(map[int64]bool)
 	}
 
 	fn emitInst(ins:arm64.Instruction)
@@ -140,6 +143,7 @@ class emitter
 		{
 			it = new mcItem(mcKindInst, self.textBytes - self.fnCodeStart)
 			it.ins = ins
+			it.isVolatile = self.emitVolatile
 			append(self.fnItems, it)
 			self.textBytes += 4
 			ret
@@ -159,6 +163,7 @@ class emitter
 		{
 			it = new mcItem(mcKindRaw, self.textBytes - self.fnCodeStart)
 			it.raw = b
+			it.isVolatile = self.emitVolatile
 			append(self.fnItems, it)
 			self.textBytes += 4
 			ret
@@ -1335,6 +1340,23 @@ class emitter
 	// emitImm12ALU emits ARM64 immediate ADD/SUB/ADDS/SUBS (including lsl #12 and CMN/CMP).
 	fn emitImm12ALU(isSub:bool, setFlags:bool, rd:int64, rn:int64, imm12:int64, shift12:bool, w:int64)
 	{
+		if !setFlags and !shift12 and rd >= 0 and rd < 31 and rn >= 0 and rn < 31
+		{
+			ai = new arm64.Instruction
+			if isSub
+			{
+				ai.opcode = arm64.SUBImm
+			}
+			else
+			{
+				ai.opcode = arm64.ADDImm
+			}
+			ai.rd = arm64.GPR(rd, w)
+			ai.rn = arm64.GPR(rn, w)
+			ai.immediate = imm12 & 0xfff
+			self.emitInst(ai)
+			ret
+		}
 		sf:uint32 = 0
 		if w == 64
 		{
@@ -1395,6 +1417,17 @@ class emitter
 	}
 
 	fn emitLoadSlot(dstReg:int64, spOffset:int64, size:int64, isUnsigned:bool, isFloat:bool)
+	{
+		prevVol = self.emitVolatile
+		if self.volatileSlots[spOffset]
+		{
+			self.emitVolatile = true
+		}
+		self.emitLoadSlotImpl(dstReg, spOffset, size, isUnsigned, isFloat)
+		self.emitVolatile = prevVol
+	}
+
+	fn emitLoadSlotImpl(dstReg:int64, spOffset:int64, size:int64, isUnsigned:bool, isFloat:bool)
 	{
 		step:int64 = 8
 		if size == 1 or size == 2 or size == 4
@@ -1478,6 +1511,17 @@ class emitter
 	}
 
 	fn emitStoreSlot(valReg:int64, spOffset:int64, size:int64, isFloat:bool)
+	{
+		prevVol = self.emitVolatile
+		if self.volatileSlots[spOffset]
+		{
+			self.emitVolatile = true
+		}
+		self.emitStoreSlotImpl(valReg, spOffset, size, isFloat)
+		self.emitVolatile = prevVol
+	}
+
+	fn emitStoreSlotImpl(valReg:int64, spOffset:int64, size:int64, isFloat:bool)
 	{
 		step:int64 = 8
 		if size == 1 or size == 2 or size == 4
@@ -2282,6 +2326,8 @@ class emitter
 
 		// Allocate local slots (skip dead locals and direct-moved entry params)
 		self.localOffsets = new([]int64)
+		self.volatileSlots = new(map[int64]bool)
+		self.emitVolatile = false
 		for li = 0; li < len(f.locals); li += 1
 		{
 			if localRefs[li] == 0 or (li < f.paramCount and directParamInst[li] >= 0)
@@ -2297,6 +2343,10 @@ class emitter
 			}
 			sz = ((sz + 7) / 8) * 8
 			append(self.localOffsets, cursor)
+			if loc.isVolatile
+			{
+				self.volatileSlots[cursor] = true
+			}
 			cursor += sz
 		}
 		self.vregOffsets = new([]int64)

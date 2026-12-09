@@ -244,3 +244,54 @@ fn testNoInlineAttributeRespected(t:test.Tester)
 	}
 	t.equal(calls, 2, "__attribute__((noinline)) static helper must not be inlined at -O2")
 }
+
+fn testNestedVolatileAndBuiltinConstantP(t:test.Tester)
+{
+	src = "struct Inner { int x; };\n" +
+		"struct Outer { struct Inner inner; };\n" +
+		"int nested_vol(volatile struct Outer *p) {\n" +
+		"  int a = p->inner.x;\n" +
+		"  int b = p->inner.x;\n" +
+		"  return a + b;\n" +
+		"}\n" +
+		"int index_vol(volatile int *p, int i) {\n" +
+		"  return p[i] + p[i];\n" +
+		"}\n" +
+		"int bcp_vol(void) {\n" +
+		"  volatile int v = 7;\n" +
+		"  return __builtin_constant_p(v);\n" +
+		"}\n"
+
+	mod = compileIR(src)
+	Optimize(mod, 2)
+
+	nestedLoads:int64 = 0
+	for inst = mod.functions[0].insts
+	{
+		if inst.op == OpLoadMem
+		{
+			nestedLoads += 1
+		}
+	}
+	t.equal(nestedLoads, 2, "nested volatile struct member loads preserved at -O2")
+
+	indexLoads:int64 = 0
+	for inst = mod.functions[1].insts
+	{
+		if inst.op == OpLoadMem
+		{
+			indexLoads += 1
+		}
+	}
+	t.equal(indexLoads, 2, "volatile indexed pointer loads preserved at -O2")
+
+	bcpLoads:int64 = 0
+	for inst = mod.functions[2].insts
+	{
+		if inst.op == OpLoadLocal
+		{
+			bcpLoads += 1
+		}
+	}
+	t.equal(bcpLoads, 0, "__builtin_constant_p(volatile local) must not emit a live load")
+}

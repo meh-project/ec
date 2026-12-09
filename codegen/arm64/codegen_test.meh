@@ -170,3 +170,49 @@ fn testGeneralRegsOnlyAndNoOmitFramePointer(t:test.Tester)
 	t.expect(!foundSimd, "-mgeneral-regs-only emits zero q16/q17 SIMD copy instructions")
 	t.expect(stpFpCount >= 2, "-fno-omit-frame-pointer preserves x29/x30 frame on all functions including leaf")
 }
+
+fn testVolatileLocalNotForwardedByPeephole(t:test.Tester)
+{
+	diags = new diag.List
+	src = "long vol_roundtrip(long v) {\n" +
+		"  volatile long x = v;\n" +
+		"  return x;\n" +
+		"}\n"
+	toks = lexer.Tokenise("vol_peep.c", src, diags)
+	tu = parser.Parse("vol_peep.c", toks, diags)
+	sema.Check(tu, diags)
+	t.expect(!diags.hasErrors(), "volatile peephole test frontend clean")
+
+	mod = ir.Lower(tu)
+	ir.Optimize(mod, 2)
+	eopts = new EmitOptions
+	eopts.optLevel = 2
+	tgt, _ = target.Parse("aarch64-linux-gnu")
+	elfProg = EmitELFWithOpts(mod, tgt, eopts)
+
+	spStores:int64 = 0
+	spLoads:int64 = 0
+	for sec = elfProg.sections
+	{
+		if sec.name == ".text"
+		{
+			for it = sec.items
+			{
+				txt, fe = arm64obj.FormatCodeItem(it, elfProg.features)
+				if fe == nil
+				{
+					if strings.HasPrefix(txt, "str ") and strings.Contains(txt, "[sp")
+					{
+						spStores += 1
+					}
+					if strings.HasPrefix(txt, "ldr ") and strings.Contains(txt, "[sp")
+					{
+						spLoads += 1
+					}
+				}
+			}
+		}
+	}
+	t.expect(spStores >= 1, "volatile local store to [sp] survives -O2 peephole")
+	t.expect(spLoads >= 1, "volatile local reload from [sp] is not forwarded by peepholeSpForward")
+}
