@@ -355,3 +355,210 @@ fn eliminateRedundantExtendsAndMasks(f:Function) bool
 	}
 	ret changed
 }
+
+// threadConditionalJumps threads branches targeting a block whose entry tests a
+// condition already known on the incoming edge:
+//   Case A: OpCondBr(v, L, ...) -> L: OpCondBr(v, T, F)  => redirect true edge to T
+//           OpCondBr(v, ..., L) -> L: OpCondBr(v, T, F)  => redirect false edge to F
+//   Case B: OpConst(c) -> v; OpBr(L) -> L: OpCondBr(v, T, F) => redirect to T or F
+fn threadConditionalJumps(f:Function) bool
+{
+	n = len(f.insts)
+	if n < 3
+	{
+		ret false
+	}
+	// Map labelId -> (condVreg, trueLbl, falseLbl) for blocks that immediately test condVreg.
+	lblCondV = new(map[int64]int64)
+	lblTrueT = new(map[int64]int64)
+	lblFalseT = new(map[int64]int64)
+	for i = 0; i + 1 < n; i += 1
+	{
+		if f.insts[i].op == OpLabel and f.insts[i + 1].op == OpCondBr
+		{
+			lbl = f.insts[i].labelId
+			br = f.insts[i + 1]
+			if br.src1 >= 0 and br.labelId != lbl and br.falseLabel != lbl
+			{
+				lblCondV[lbl] = br.src1
+				lblTrueT[lbl] = br.labelId
+				lblFalseT[lbl] = br.falseLabel
+			}
+		}
+	}
+	if len(lblCondV) == 0
+	{
+		ret false
+	}
+
+	changed = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpCondBr and inst.src1 >= 0
+		{
+			cv1, ok1 = lblCondV[inst.labelId]
+			if ok1 and cv1 == inst.src1
+			{
+				nt = lblTrueT[inst.labelId]
+				if nt != inst.labelId
+				{
+					inst.labelId = nt
+					changed = true
+				}
+			}
+			cv2, ok2 = lblCondV[inst.falseLabel]
+			if ok2 and cv2 == inst.src1
+			{
+				nf = lblFalseT[inst.falseLabel]
+				if nf != inst.falseLabel
+				{
+					inst.falseLabel = nf
+					changed = true
+				}
+			}
+		}
+		else if inst.op == OpBr and i > 0
+		{
+			cv, ok = lblCondV[inst.labelId]
+			if ok
+			{
+				prev = f.insts[i - 1]
+				if prev.op == OpConst and prev.dst == cv
+				{
+					target = lblFalseT[inst.labelId]
+					if prev.imm != uint64(0)
+					{
+						target = lblTrueT[inst.labelId]
+					}
+					if target != inst.labelId
+					{
+						inst.labelId = target
+						changed = true
+					}
+				}
+			}
+		}
+	}
+	ret changed
+}
+
+// cseCrossBlockDominator deduplicates pure, single-def expressions computed in
+// the function entry block (which dominates all reachable blocks) across join
+// points that intra-block CSE cannot cross.
+fn cseCrossBlockDominator(f:Function) bool
+{
+	n = len(f.insts)
+	nV = f.vregCount
+	if n < 4 or nV <= 0
+	{
+		ret false
+	}
+	defCount = new([]int64)
+	for v = 0; v < nV; v += 1
+	{
+		append(defCount, 0)
+	}
+	for inst = f.insts
+	{
+		if inst.dst >= 0 and inst.dst < nV
+		{
+			defCount[inst.dst] = defCount[inst.dst] + 1
+		}
+		if inst.dst2 >= 0 and inst.dst2 < nV
+		{
+			defCount[inst.dst2] = defCount[inst.dst2] + 1
+		}
+	}
+
+	// Collect pure single-def expressions in the entry block (before the first
+	// terminator or second label).
+	entryExpr = new(map[string]int64)
+	entryEnd:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if i > 0 and op == OpLabel
+		{
+			entryEnd = i
+			break
+		}
+		if op == OpBr or op == OpCondBr or op == OpRet or op == OpSwitch or op == OpIndirectBr
+		{
+			entryEnd = i + 1
+			break
+		}
+		if inst.dst >= 0 and inst.dst < nV and defCount[inst.dst] == 1
+		{
+			k = domExprKey(inst, defCount)
+			if k != ""
+			{
+				_, exists = entryExpr[k]
+				if !exists
+				{
+					entryExpr[k] = inst.dst
+				}
+			}
+		}
+	}
+	if len(entryExpr) == 0 or entryEnd <= 0 or entryEnd >= n
+	{
+		ret false
+	}
+
+	changed = false
+	for i = entryEnd; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < nV and defCount[inst.dst] == 1
+		{
+			k = domExprKey(inst, defCount)
+			if k != ""
+			{
+				prevV, ok = entryExpr[k]
+				if ok and prevV != inst.dst
+				{
+					inst.op = OpZeroExt
+					inst.src1 = prevV
+					inst.src2 = -1
+					inst.fromSize = 8
+					inst.size = 8
+					inst.globalName = ""
+					changed = true
+				}
+			}
+		}
+	}
+	ret changed
+}
+
+fn domExprKey(inst:Inst, defCount:[]int64) string
+{
+	op = inst.op
+	if op == OpAddrGlobal and len(inst.globalName) > 0
+	{
+		ret "g:" + inst.globalName
+	}
+	if op == OpAddrString and inst.strIndex >= 0
+	{
+		ret "s:" + inst.strIndex.str()
+	}
+	if op == OpAddrLocal and inst.localIndex >= 0
+	{
+		ret "l:" + inst.localIndex.str()
+	}
+	if (op == OpAdd or op == OpSub or op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr) and inst.src1 >= 0 and inst.src2 >= 0 and inst.src1 < len(defCount) and inst.src2 < len(defCount) and defCount[inst.src1] == 1 and defCount[inst.src2] == 1
+	{
+		a = inst.src1
+		b = inst.src2
+		if (op == OpAdd or op == OpMul or op == OpAnd or op == OpOr or op == OpXor) and a > b
+		{
+			t = a
+			a = b
+			b = t
+		}
+		ret "b:" + op.str() + ":" + inst.size.str() + ":" + a.str() + ":" + b.str()
+	}
+	ret ""
+}
