@@ -473,6 +473,8 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst, nextLbl:int64, isLast:bool)
 		{
 			w = 32
 		}
+		vals = new([]int64)
+		lbls = new([]int64)
 		for si = 0; si < len(inst.switchLabels); si += 1
 		{
 			slbl = inst.switchLabels[si]
@@ -480,25 +482,22 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst, nextLbl:int64, isLast:bool)
 			{
 				continue
 			}
-			caseVal = inst.switchMin + si
-			if caseVal >= -2147483648 and caseVal <= 2147483647
-			{
-				em.emitALUImm(amd64.CMPImm, regRAX, w, caseVal)
-			}
-			else
-			{
-				em.emitMovImm64(regRCX, uint64(caseVal))
-				cmp = new amd64.Instruction
-				cmp.opcode = amd64.CMPReg
-				cmp.destination = amd64.GPR(regRAX, w)
-				cmp.source = amd64.GPR(regRCX, w)
-				em.emitInst(cmp)
-			}
+			append(vals, inst.switchMin + si)
+			append(lbls, slbl)
+		}
+		if len(vals) >= 8
+		{
+			emitSwitchBinarySearch(em, fnIdx, w, vals, lbls, 0, len(vals) - 1, inst.labelId, nextLbl)
+			ret
+		}
+		for ci = 0; ci < len(vals); ci += 1
+		{
+			emitSwitchCmp(em, w, vals[ci])
 			je = new amd64.Instruction
 			je.opcode = amd64.Jcc
 			je.condition = ccE
 			je.displacementWidth = 32
-			em.emitInstRef(je, em.irLabel(fnIdx, slbl))
+			em.emitInstRef(je, em.irLabel(fnIdx, lbls[ci]))
 		}
 		if inst.labelId != nextLbl
 		{
@@ -1063,4 +1062,60 @@ fn mapCond(op:int64) int64
 	if op == ir.OpCmpULe { ret ccBE }
 	if op == ir.OpCmpUGt { ret ccA }
 	ret ccAE
+}
+
+fn emitSwitchCmp(em:emitter, w:int64, caseVal:int64)
+{
+	if caseVal >= -2147483648 and caseVal <= 2147483647
+	{
+		em.emitALUImm(amd64.CMPImm, regRAX, w, caseVal)
+		ret
+	}
+	em.emitMovImm64(regRCX, uint64(caseVal))
+	cmp = new amd64.Instruction
+	cmp.opcode = amd64.CMPReg
+	cmp.destination = amd64.GPR(regRAX, w)
+	cmp.source = amd64.GPR(regRCX, w)
+	em.emitInst(cmp)
+}
+
+fn emitSwitchBinarySearch(em:emitter, fnIdx:int64, w:int64, vals:[]int64, lbls:[]int64, lo:int64, hi:int64, defLbl:int64, fallLbl:int64)
+{
+	if hi - lo < 4
+	{
+		for ci = lo; ci <= hi; ci += 1
+		{
+			emitSwitchCmp(em, w, vals[ci])
+			je = new amd64.Instruction
+			je.opcode = amd64.Jcc
+			je.condition = ccE
+			je.displacementWidth = 32
+			em.emitInstRef(je, em.irLabel(fnIdx, lbls[ci]))
+		}
+		if defLbl != fallLbl
+		{
+			jmp = new amd64.Instruction
+			jmp.opcode = amd64.JMP
+			jmp.displacementWidth = 32
+			em.emitInstRef(jmp, em.irLabel(fnIdx, defLbl))
+		}
+		ret
+	}
+	mid = lo + (hi - lo) / 2
+	em.switchSeq += 1
+	rightLbl = ".L.ec.sw." + fnIdx.str() + "." + em.switchSeq.str()
+	emitSwitchCmp(em, w, vals[mid])
+	je = new amd64.Instruction
+	je.opcode = amd64.Jcc
+	je.condition = ccE
+	je.displacementWidth = 32
+	em.emitInstRef(je, em.irLabel(fnIdx, lbls[mid]))
+	jg = new amd64.Instruction
+	jg.opcode = amd64.Jcc
+	jg.condition = ccG
+	jg.displacementWidth = 32
+	em.emitInstRef(jg, rightLbl)
+	emitSwitchBinarySearch(em, fnIdx, w, vals, lbls, lo, mid - 1, defLbl, -1)
+	em.emitLabel(rightLbl)
+	emitSwitchBinarySearch(em, fnIdx, w, vals, lbls, mid + 1, hi, defLbl, fallLbl)
 }

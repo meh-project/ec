@@ -1,0 +1,357 @@
+@mod ir
+
+// mergeReturnTails merges duplicate cold return-tail blocks of the form:
+//   OpLabel(L); OpRet()
+//   OpLabel(L); OpConst(c) -> v; OpRet(v)
+// redirecting all branches/switches to the canonical first block so
+// eliminateUnreachable removes the duplicates.
+fn mergeReturnTails(f:Function) bool
+{
+	n = len(f.insts)
+	if n < 4
+	{
+		ret false
+	}
+	// Collect address-taken labels so we never merge a label used by &&label.
+	addrTaken = new(map[string]bool)
+	for inst = f.insts
+	{
+		if inst.op == OpAddrLabel and inst.globalName != ""
+		{
+			addrTaken[inst.globalName] = true
+		}
+	}
+
+	canon = new(map[string]int64)
+	remap = new(map[int64]int64)
+
+	i:int64 = 0
+	for i < n
+	{
+		if f.insts[i].op != OpLabel
+		{
+			i += 1
+			continue
+		}
+		lblInst = f.insts[i]
+		lbl = lblInst.labelId
+		// Skip function-entry label or address-taken labels.
+		if i == 0 or (lblInst.globalName != "" and addrTaken[lblInst.globalName])
+		{
+			i += 1
+			continue
+		}
+		key = ""
+		if i + 1 < n and f.insts[i + 1].op == OpRet and f.insts[i + 1].src1 < 0
+		{
+			key = "void"
+		}
+		else if i + 2 < n and f.insts[i + 1].op == OpConst and f.insts[i + 2].op == OpRet and !f.insts[i + 2].isFloat and f.insts[i + 2].src1 == f.insts[i + 1].dst and f.insts[i + 2].src2 < 0
+		{
+			c = f.insts[i + 1]
+			key = "c:" + c.size.str() + ":" + int64(c.imm).str()
+		}
+		if key != ""
+		{
+			firstLbl, exists = canon[key]
+			if !exists
+			{
+				canon[key] = lbl
+			}
+			else if firstLbl != lbl
+			{
+				remap[lbl] = firstLbl
+			}
+		}
+		i += 1
+	}
+
+	if len(remap) == 0
+	{
+		ret false
+	}
+
+	changed = false
+	for inst = f.insts
+	{
+		op = inst.op
+		if op == OpBr
+		{
+			nl, ok = remap[inst.labelId]
+			if ok
+			{
+				inst.labelId = nl
+				changed = true
+			}
+		}
+		else if op == OpCondBr
+		{
+			nl1, ok1 = remap[inst.labelId]
+			if ok1
+			{
+				inst.labelId = nl1
+				changed = true
+			}
+			nl2, ok2 = remap[inst.falseLabel]
+			if ok2
+			{
+				inst.falseLabel = nl2
+				changed = true
+			}
+		}
+		else if op == OpSwitch
+		{
+			nlD, okD = remap[inst.labelId]
+			if okD
+			{
+				inst.labelId = nlD
+				changed = true
+			}
+			for si = 0; si < len(inst.switchLabels); si += 1
+			{
+				nlS, okS = remap[inst.switchLabels[si]]
+				if okS
+				{
+					inst.switchLabels[si] = nlS
+					changed = true
+				}
+			}
+		}
+	}
+	ret changed
+}
+
+// eliminateRedundantExtendsAndMasks tracks known zero-extended and sign-extended
+// byte widths for single-definition vregs (globally) and multi-def vregs (per basic
+// block), folding redundant OpZeroExt, OpSignExt, and narrow OpAnd masks into OpCopy.
+fn eliminateRedundantExtendsAndMasks(f:Function) bool
+{
+	nV = f.vregCount
+	n = len(f.insts)
+	if nV == 0 or n == 0
+	{
+		ret false
+	}
+
+	// Count definitions per vreg; single-def vregs keep their known widths across blocks.
+	defCount = new([]int64)
+	for v = 0; v < nV; v += 1
+	{
+		append(defCount, 0)
+	}
+	for inst = f.insts
+	{
+		if inst.dst >= 0 and inst.dst < nV
+		{
+			defCount[inst.dst] = defCount[inst.dst] + 1
+		}
+		if inst.dst2 >= 0 and inst.dst2 < nV
+		{
+			defCount[inst.dst2] = defCount[inst.dst2] + 1
+		}
+	}
+
+	zeroW = new([]int64)
+	signW = new([]int64)
+	constKnown = new([]bool)
+	constVal = new([]uint64)
+	for v = 0; v < nV; v += 1
+	{
+		append(zeroW, 8)
+		append(signW, 8)
+		append(constKnown, false)
+		append(constVal, uint64(0))
+	}
+
+	changed = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+
+		if op == OpLabel
+		{
+			// Reset knowledge for multi-def vregs at block boundaries.
+			for v = 0; v < nV; v += 1
+			{
+				if defCount[v] != 1
+				{
+					zeroW[v] = 8
+					signW[v] = 8
+					constKnown[v] = false
+				}
+			}
+			continue
+		}
+
+		// Fold redundant narrow OpZeroExt into a 64-bit copy (OpZeroExt 8->8).
+		if op == OpZeroExt and inst.fromSize < 8 and inst.src1 >= 0 and inst.src1 < nV and inst.dst >= 0 and inst.dst < nV
+		{
+			if zeroW[inst.src1] <= inst.fromSize
+			{
+				inst.fromSize = 8
+				inst.size = 8
+				zeroW[inst.dst] = zeroW[inst.src1]
+				signW[inst.dst] = signW[inst.src1]
+				constKnown[inst.dst] = constKnown[inst.src1]
+				constVal[inst.dst] = constVal[inst.src1]
+				changed = true
+				continue
+			}
+		}
+
+		// Fold redundant narrow OpSignExt into a 64-bit copy (OpZeroExt 8->8).
+		if op == OpSignExt and inst.fromSize < 8 and inst.src1 >= 0 and inst.src1 < nV and inst.dst >= 0 and inst.dst < nV
+		{
+			if signW[inst.src1] <= inst.fromSize
+			{
+				inst.op = OpZeroExt
+				inst.fromSize = 8
+				inst.size = 8
+				zeroW[inst.dst] = zeroW[inst.src1]
+				signW[inst.dst] = signW[inst.src1]
+				constKnown[inst.dst] = constKnown[inst.src1]
+				constVal[inst.dst] = constVal[inst.src1]
+				changed = true
+				continue
+			}
+		}
+
+		// Fold redundant narrow OpAnd(x, 0xff / 0xffff / 0xffffffff).
+		if op == OpAnd and inst.src1 >= 0 and inst.src1 < nV and inst.src2 >= 0 and inst.src2 < nV and inst.dst >= 0 and inst.dst < nV
+		{
+			otherV:int64 = -1
+			maskVal:uint64 = 0
+			if constKnown[inst.src2]
+			{
+				otherV = inst.src1
+				maskVal = constVal[inst.src2]
+			}
+			else if constKnown[inst.src1]
+			{
+				otherV = inst.src2
+				maskVal = constVal[inst.src1]
+			}
+			if otherV >= 0
+			{
+				redundant = false
+				if maskVal == uint64(0xff) and zeroW[otherV] <= 1 { redundant = true }
+				else if maskVal == uint64(0xffff) and zeroW[otherV] <= 2 { redundant = true }
+				else if maskVal == uint64(0xffffffff) and zeroW[otherV] <= 4 { redundant = true }
+				if redundant
+				{
+					inst.op = OpZeroExt
+					inst.src1 = otherV
+					inst.src2 = -1
+					inst.fromSize = 8
+					inst.size = 8
+					zeroW[inst.dst] = zeroW[otherV]
+					signW[inst.dst] = signW[otherV]
+					constKnown[inst.dst] = constKnown[otherV]
+					constVal[inst.dst] = constVal[otherV]
+					changed = true
+					continue
+				}
+			}
+		}
+
+		// Update known widths for inst.dst.
+		if inst.dst >= 0 and inst.dst < nV
+		{
+			d = inst.dst
+			zw:int64 = 8
+			sw:int64 = 8
+			ck = false
+			cv:uint64 = 0
+
+			if op == OpConst
+			{
+				ck = true
+				cv = inst.imm
+				if cv <= uint64(0xff) { zw = 1 }
+				else if cv <= uint64(0xffff) { zw = 2 }
+				else if cv <= uint64(0xffffffff) { zw = 4 }
+				sv = int64(cv)
+				if sv >= -128 and sv <= 127 { sw = 1 }
+				else if sv >= -32768 and sv <= 32767 { sw = 2 }
+				else if sv >= -2147483648 and sv <= 2147483647 { sw = 4 }
+			}
+			else if op == OpZeroExt and inst.fromSize >= 8 and inst.src1 >= 0 and inst.src1 < nV
+			{
+				zw = zeroW[inst.src1]
+				sw = signW[inst.src1]
+				ck = constKnown[inst.src1]
+				cv = constVal[inst.src1]
+			}
+			else if (op == OpLoadMem or op == OpLoadLocal) and !inst.isFloat
+			{
+				if inst.isUnsigned
+				{
+					zw = inst.size
+					if zw == 1 { sw = 2 }
+					else if zw == 2 { sw = 4 }
+				}
+				else
+				{
+					sw = inst.size
+				}
+			}
+			else if op == OpZeroExt
+			{
+				zw = inst.fromSize
+				if inst.src1 >= 0 and inst.src1 < nV and zeroW[inst.src1] < zw
+				{
+					zw = zeroW[inst.src1]
+				}
+				if zw == 1 { sw = 2 }
+				else if zw == 2 { sw = 4 }
+			}
+			else if op == OpSignExt
+			{
+				sw = inst.fromSize
+				if inst.src1 >= 0 and inst.src1 < nV and signW[inst.src1] < sw
+				{
+					sw = signW[inst.src1]
+				}
+			}
+			else if (op >= OpCmpEq and op <= OpCmpUGe) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpLogNot
+			{
+				zw = 1
+				sw = 1
+			}
+			else if op == OpAnd and inst.src1 >= 0 and inst.src1 < nV and inst.src2 >= 0 and inst.src2 < nV
+			{
+				zw = zeroW[inst.src1]
+				if zeroW[inst.src2] < zw { zw = zeroW[inst.src2] }
+				if zw == 1 { sw = 2 }
+				else if zw == 2 { sw = 4 }
+			}
+			else if (op == OpOr or op == OpXor) and inst.src1 >= 0 and inst.src1 < nV and inst.src2 >= 0 and inst.src2 < nV
+			{
+				zw = zeroW[inst.src1]
+				if zeroW[inst.src2] > zw { zw = zeroW[inst.src2] }
+				if zw == 1 { sw = 2 }
+				else if zw == 2 { sw = 4 }
+			}
+			else if op == OpLShr and inst.src1 >= 0 and inst.src1 < nV
+			{
+				zw = zeroW[inst.src1]
+				if inst.size <= 4 and zw > 4 { zw = 4 }
+				if zw == 1 { sw = 2 }
+				else if zw == 2 { sw = 4 }
+			}
+
+			zeroW[d] = zw
+			signW[d] = sw
+			constKnown[d] = ck
+			constVal[d] = cv
+		}
+		if inst.dst2 >= 0 and inst.dst2 < nV
+		{
+			zeroW[inst.dst2] = 8
+			signW[inst.dst2] = 8
+			constKnown[inst.dst2] = false
+		}
+	}
+	ret changed
+}

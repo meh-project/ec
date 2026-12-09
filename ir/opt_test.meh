@@ -295,3 +295,40 @@ fn testNestedVolatileAndBuiltinConstantP(t:test.Tester)
 	}
 	t.equal(bcpLoads, 0, "__builtin_constant_p(volatile local) must not emit a live load")
 }
+
+fn testTailMergeAndKnownWidthElimination(t:test.Tester)
+{
+	src = "int multi_err(int a, int b, int c) {\n" +
+		"  if (a < 0) return -1;\n" +
+		"  if (b < 0) return -1;\n" +
+		"  if (c < 0) return -1;\n" +
+		"  return a + b + c;\n" +
+		"}\n" +
+		"unsigned int redundant_mask(const unsigned char *p) {\n" +
+		"  unsigned int x = *p;\n" +
+		"  return (x & 0xffu) + ((unsigned char)x);\n" +
+		"}\n"
+
+	mod = compileIR(src)
+	Optimize(mod, 2)
+
+	retCount:int64 = 0
+	for inst = mod.functions[0].insts
+	{
+		if inst.op == OpRet
+		{
+			retCount += 1
+		}
+	}
+	t.equal(retCount, 2, "identical return -1 tails merged into one canonical return block")
+
+	andCount:int64 = 0
+	zextCount:int64 = 0
+	for inst = mod.functions[1].insts
+	{
+		if inst.op == OpAnd { andCount += 1 }
+		if inst.op == OpZeroExt { zextCount += 1 }
+	}
+	t.equal(andCount, 0, "redundant & 0xffu on unsigned char load eliminated")
+	t.equal(zextCount, 0, "redundant zero-extension on unsigned char load eliminated")
+}
