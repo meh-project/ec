@@ -82,6 +82,7 @@ fn optimizeFunction(f:Function, optLevel:int64)
 		{
 			eliminateDeadCode(f)
 		}
+		rotateStepBlocks(f)
 	}
 	compactLocals(f)
 	compactVregs(f)
@@ -664,6 +665,65 @@ fn foldAndSimplify(f:Function) bool
 						append(out, sc)
 						inst.op = OpShl
 						inst.src2 = sv
+						isConst[inst.dst] = false
+						zextWidth[inst.dst] = 0
+						isBool01[inst.dst] = false
+						append(out, inst)
+						changed = true
+						continue
+					}
+				}
+				if (op == OpUDiv or op == OpSDiv) and rv == uint64(1) and inst.size == 8
+				{
+					alias[inst.dst] = inst.src1
+					changed = true
+					continue
+				}
+				if (op == OpURem or op == OpSRem) and rv == uint64(1)
+				{
+					c = makeConstInst(inst.dst, 0, inst.size)
+					isConst[c.dst] = true
+					constVal[c.dst] = 0
+					append(out, c)
+					changed = true
+					continue
+				}
+				if op == OpUDiv and (inst.size == 4 or inst.size == 8)
+				{
+					sh = pow2Shift(rv, inst.size)
+					if sh > 0
+					{
+						sv = f.vregCount
+						f.vregCount += 1
+						sc = makeConstInst(sv, uint64(sh), inst.size)
+						sc.line = inst.line
+						isConst[sv] = true
+						constVal[sv] = uint64(sh)
+						append(out, sc)
+						inst.op = OpLShr
+						inst.src2 = sv
+						isConst[inst.dst] = false
+						zextWidth[inst.dst] = 0
+						isBool01[inst.dst] = false
+						append(out, inst)
+						changed = true
+						continue
+					}
+				}
+				if op == OpURem and (inst.size == 4 or inst.size == 8)
+				{
+					sh = pow2Shift(rv, inst.size)
+					if sh > 0
+					{
+						mv = f.vregCount
+						f.vregCount += 1
+						mc = makeConstInst(mv, rv - uint64(1), inst.size)
+						mc.line = inst.line
+						isConst[mv] = true
+						constVal[mv] = rv - uint64(1)
+						append(out, mc)
+						inst.op = OpAnd
+						inst.src2 = mv
 						isConst[inst.dst] = false
 						zextWidth[inst.dst] = 0
 						isBool01[inst.dst] = false
@@ -1392,15 +1452,28 @@ fn compactVregs(f:Function)
 
 	firstPos = new([]int64)
 	lastPos = new([]int64)
+	defCount = new([]int64)
+	defBB = new([]int64)
+	firstDef = new([]int64)
+	crossBB = new([]bool)
 	for v = 0; v < vc; v += 1
 	{
 		append(firstPos, -1)
 		append(lastPos, -1)
+		append(defCount, 0)
+		append(defBB, -1)
+		append(firstDef, -1)
+		append(crossBB, false)
 	}
 	order = new([]int64)
+	curBB:int64 = 0
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
+		if inst.op == OpLabel and i > 0
+		{
+			curBB += 1
+		}
 		recordVregPos(inst.dst, i, firstPos, lastPos, order)
 		recordVregPos(inst.dst2, i, firstPos, lastPos, order)
 		recordVregPos(inst.src1, i, firstPos, lastPos, order)
@@ -1409,6 +1482,70 @@ fn compactVregs(f:Function)
 		for a = inst.args
 		{
 			recordVregPos(a, i, firstPos, lastPos, order)
+		}
+		// Track whether each vreg is strictly intra-block single-def-before-use.
+		// Any vreg that is used in another block, used before its def, or multi-def
+		// may be loop-carried across a back-edge even if firstPos >= loopStart.
+		if inst.src1 >= 0 and inst.src1 < vc
+		{
+			if defBB[inst.src1] != curBB or firstDef[inst.src1] < 0 or firstDef[inst.src1] >= i
+			{
+				crossBB[inst.src1] = true
+			}
+		}
+		if inst.src2 >= 0 and inst.src2 < vc
+		{
+			if defBB[inst.src2] != curBB or firstDef[inst.src2] < 0 or firstDef[inst.src2] >= i
+			{
+				crossBB[inst.src2] = true
+			}
+		}
+		if inst.sretVreg >= 0 and inst.sretVreg < vc
+		{
+			if defBB[inst.sretVreg] != curBB or firstDef[inst.sretVreg] < 0 or firstDef[inst.sretVreg] >= i
+			{
+				crossBB[inst.sretVreg] = true
+			}
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < vc
+			{
+				if inst.op == OpInlineAsm or defBB[a] != curBB or firstDef[a] < 0 or firstDef[a] >= i
+				{
+					crossBB[a] = true
+				}
+			}
+		}
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCount[inst.dst] += 1
+			if defCount[inst.dst] > 1
+			{
+				crossBB[inst.dst] = true
+			}
+			else
+			{
+				defBB[inst.dst] = curBB
+				firstDef[inst.dst] = i
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc
+		{
+			defCount[inst.dst2] += 1
+			if defCount[inst.dst2] > 1
+			{
+				crossBB[inst.dst2] = true
+			}
+			else
+			{
+				defBB[inst.dst2] = curBB
+				firstDef[inst.dst2] = i
+			}
+		}
+		if optIsTerminatorOp(inst.op) or (inst.op == OpInlineAsm and len(inst.asmLabels) > 0)
+		{
+			curBB += 1
 		}
 	}
 
@@ -1438,6 +1575,7 @@ fn compactVregs(f:Function)
 	}
 
 	// Extend live intervals across any enclosing backward branch (loop back-edge).
+	anyLowered = false
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
@@ -1446,7 +1584,10 @@ fn compactVregs(f:Function)
 			lp, ok = labelPos[inst.labelId]
 			if ok and lp <= i
 			{
-				extendForLoop(lp, i, firstPos, lastPos, order)
+				if extendForLoop(lp, i, firstPos, lastPos, crossBB, order)
+				{
+					anyLowered = true
+				}
 			}
 		}
 		else if inst.op == OpCondBr
@@ -1454,12 +1595,18 @@ fn compactVregs(f:Function)
 			lp1, ok1 = labelPos[inst.labelId]
 			if ok1 and lp1 <= i
 			{
-				extendForLoop(lp1, i, firstPos, lastPos, order)
+				if extendForLoop(lp1, i, firstPos, lastPos, crossBB, order)
+				{
+					anyLowered = true
+				}
 			}
 			lp2, ok2 = labelPos[inst.falseLabel]
 			if ok2 and lp2 <= i
 			{
-				extendForLoop(lp2, i, firstPos, lastPos, order)
+				if extendForLoop(lp2, i, firstPos, lastPos, crossBB, order)
+				{
+					anyLowered = true
+				}
 			}
 		}
 		else if inst.op == OpSwitch
@@ -1467,14 +1614,20 @@ fn compactVregs(f:Function)
 			lpd, okd = labelPos[inst.labelId]
 			if okd and lpd <= i
 			{
-				extendForLoop(lpd, i, firstPos, lastPos, order)
+				if extendForLoop(lpd, i, firstPos, lastPos, crossBB, order)
+				{
+					anyLowered = true
+				}
 			}
 			for slbl = inst.switchLabels
 			{
 				lps, oks = labelPos[slbl]
 				if oks and lps <= i
 				{
-					extendForLoop(lps, i, firstPos, lastPos, order)
+					if extendForLoop(lps, i, firstPos, lastPos, crossBB, order)
+					{
+						anyLowered = true
+					}
 				}
 			}
 		}
@@ -1485,7 +1638,10 @@ fn compactVregs(f:Function)
 				lp, ok = labelPos[albl]
 				if ok and lp <= i
 				{
-					extendForLoop(lp, i, firstPos, lastPos, order)
+					if extendForLoop(lp, i, firstPos, lastPos, crossBB, order)
+					{
+						anyLowered = true
+					}
 				}
 			}
 		}
@@ -1518,8 +1674,60 @@ fn compactVregs(f:Function)
 				{
 					lastPos[v] = maxIndirectBr
 				}
+				else if crossBB[v] and firstPos[v] <= maxIndirectBr and lastPos[v] >= minAddrLbl
+				{
+					if firstPos[v] > minAddrLbl
+					{
+						firstPos[v] = minAddrLbl
+						anyLowered = true
+					}
+					if lastPos[v] < maxIndirectBr
+					{
+						lastPos[v] = maxIndirectBr
+					}
+				}
 			}
 		}
+	}
+	if anyLowered
+	{
+		// Re-sort order by firstPos[v] in O(n + vc) using bucket counts.
+		counts = new([]int64)
+		for i = 0; i < n; i += 1
+		{
+			append(counts, 0)
+		}
+		for v = order
+		{
+			fp = firstPos[v]
+			if fp >= 0 and fp < n
+			{
+				counts[fp] += 1
+			}
+		}
+		offsets = new([]int64)
+		acc:int64 = 0
+		for i = 0; i < n; i += 1
+		{
+			append(offsets, acc)
+			acc += counts[i]
+		}
+		sortedOrder = new([]int64)
+		for i = 0; i < len(order); i += 1
+		{
+			append(sortedOrder, 0)
+		}
+		for v = order
+		{
+			fp = firstPos[v]
+			if fp >= 0 and fp < n
+			{
+				pos = offsets[fp]
+				sortedOrder[pos] = v
+				offsets[fp] = pos + 1
+			}
+		}
+		order = sortedOrder
 	}
 
 	// Classify vregs so float/inline-asm vregs never contaminate integer vregs
@@ -1721,15 +1929,29 @@ fn recordVregPos(v:int64, pos:int64, firstPos:[]int64, lastPos:[]int64, order:[]
 	}
 }
 
-fn extendForLoop(loopStart:int64, loopEnd:int64, firstPos:[]int64, lastPos:[]int64, order:[]int64)
+fn extendForLoop(loopStart:int64, loopEnd:int64, firstPos:[]int64, lastPos:[]int64, crossBB:[]bool, order:[]int64) bool
 {
+	lowered = false
 	for v = order
 	{
 		if firstPos[v] < loopStart and lastPos[v] >= loopStart and lastPos[v] < loopEnd
 		{
 			lastPos[v] = loopEnd
 		}
+		else if crossBB[v] and firstPos[v] <= loopEnd and lastPos[v] >= loopStart
+		{
+			if firstPos[v] > loopStart
+			{
+				firstPos[v] = loopStart
+				lowered = true
+			}
+			if lastPos[v] < loopEnd
+			{
+				lastPos[v] = loopEnd
+			}
+		}
 	}
+	ret lowered
 }
 
 // compactLocals removes dead non-parameter local slots (e.g. promoted inlined
@@ -2055,14 +2277,52 @@ fn promoteLocalsToVregs(f:Function)
 					}
 				}
 			}
-			if canCoalesce and src >= 0 and src < vc and totalDefs[src] == 1 and totalUses[src] == 1 and len(out) > 0
+			if canCoalesce and src >= 0 and src < vc and totalDefs[src] == 1 and totalUses[src] >= 1 and len(out) > 0
 			{
 				prev = out[len(out) - 1]
 				pop = prev.op
 				if prev.dst == src and prev.dst2 < 0 and pop != OpCall and pop != OpCallIndirect and pop != OpInlineAsm and pop != OpAtomicLoad and pop != OpAtomicRMW and pop != OpAtomicCAS and pop != OpLoadLocal
 				{
-					prev.dst = vL
-					continue
+					if totalUses[src] == 1
+					{
+						prev.dst = vL
+						continue
+					}
+					// Also coalesce when all remaining uses of src lie in this basic block
+					// before any subsequent store to li (e.g., while (--n) or if ((x = expr) > lim)).
+					remUses = totalUses[src] - 1
+					winUses:int64 = 0
+					hasAsmUse = false
+					endJ = n
+					for j = i + 1; j < n; j += 1
+					{
+						ji = f.insts[j]
+						jop = ji.op
+						if jop == OpInlineAsm and countVregInInst(ji, src) > 0
+						{
+							hasAsmUse = true
+							break
+						}
+						winUses += countVregInInst(ji, src)
+						if winUses == remUses
+						{
+							endJ = j + 1
+							break
+						}
+						if (jop == OpStoreLocal and ji.localIndex == li) or jop == OpLabel or jop == OpBr or jop == OpCondBr or jop == OpRet or jop == OpIndirectBr or jop == OpSwitch
+						{
+							break
+						}
+					}
+					if !hasAsmUse and winUses == remUses
+					{
+						for j = i + 1; j < endJ; j += 1
+						{
+							replaceVregInInst(f.insts[j], src, vL)
+						}
+						prev.dst = vL
+						continue
+					}
 				}
 			}
 			if loc.isFloat
@@ -3451,6 +3711,166 @@ fn rotateLoops(f:Function) bool
 			continue
 		}
 		append(out, f.insts[i])
+	}
+	f.insts = out
+	ret true
+}
+
+fn optIsTerminatorOp(op:int64) bool
+{
+	ret op == OpBr or op == OpCondBr or op == OpRet or op == OpSwitch or op == OpIndirectBr
+}
+
+// rotateStepBlocks moves small loop-step latch blocks of the form:
+//   <terminator>
+//   Lstep:
+//     <1..6 straight-line insts>
+//     OpBr Lhdr   (where Lhdr appears earlier)
+// to immediately before Lhdr (dropping the trailing OpBr Lhdr), inserting an
+// OpBr Lhdr before Lstep only when the instruction before Lhdr could fall through.
+// This turns `for (init; ; step)` back-edges (such as sqlite3VdbeExec's pOp++)
+// into zero-branch fallthroughs into the loop header.
+fn rotateStepBlocks(f:Function) bool
+{
+	n = len(f.insts)
+	if n < 8
+	{
+		ret false
+	}
+	labelPos = new(map[int64]int64)
+	labelRefs = new(map[int64]int64)
+	pinned = new(map[int64]bool)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel
+		{
+			labelPos[inst.labelId] = i
+		}
+		else if inst.op == OpAddrLabel
+		{
+			pinned[inst.labelId] = true
+		}
+		else if inst.op == OpBr
+		{
+			labelRefs[inst.labelId] = labelRefs[inst.labelId] + 1
+		}
+		else if inst.op == OpCondBr
+		{
+			labelRefs[inst.labelId] = labelRefs[inst.labelId] + 1
+			labelRefs[inst.falseLabel] = labelRefs[inst.falseLabel] + 1
+		}
+		else if inst.op == OpSwitch
+		{
+			labelRefs[inst.labelId] = labelRefs[inst.labelId] + 1
+			for sl = inst.switchLabels
+			{
+				labelRefs[sl] = labelRefs[sl] + 1
+			}
+		}
+	}
+
+	moveBeforeHdr = new(map[int64][]Inst)
+	skipRange = new([]bool)
+	for i = 0; i < n; i += 1
+	{
+		append(skipRange, false)
+	}
+	changed = false
+
+	for s = 1; s < n - 1; s += 1
+	{
+		if f.insts[s].op != OpLabel
+		{
+			continue
+		}
+		if !optIsTerminatorOp(f.insts[s - 1].op)
+		{
+			continue
+		}
+		stepLbl = f.insts[s].labelId
+		if pinned[stepLbl] or labelRefs[stepLbl] == 0 or len(f.insts[s].globalName) > 0
+		{
+			continue
+		}
+		// Find OpBr Lhdr within 1..8 straight-line instructions.
+		endIdx:int64 = -1
+		okStep = true
+		limit = s + 9
+		if limit > n
+		{
+			limit = n
+		}
+		for j = s + 1; j < limit; j += 1
+		{
+			jop = f.insts[j].op
+			if jop == OpBr
+			{
+				endIdx = j
+				break
+			}
+			if jop == OpLabel or optIsTerminatorOp(jop) or jop == OpCall or jop == OpCallIndirect or jop == OpInlineAsm or jop == OpAlloca
+			{
+				okStep = false
+				break
+			}
+		}
+		if !okStep or endIdx <= s + 1
+		{
+			continue
+		}
+		hdrLbl = f.insts[endIdx].labelId
+		if hdrLbl == stepLbl
+		{
+			continue
+		}
+		hdrIdx, hasHdr = labelPos[hdrLbl]
+		if !hasHdr or hdrIdx >= s or hdrIdx == 0 or skipRange[hdrIdx]
+		{
+			continue
+		}
+		_, already = moveBeforeHdr[hdrIdx]
+		if already
+		{
+			continue
+		}
+		seq = new([]Inst)
+		if !optIsTerminatorOp(f.insts[hdrIdx - 1].op)
+		{
+			br = new Inst(OpBr)
+			br.labelId = hdrLbl
+			append(seq, br)
+		}
+		for j = s; j < endIdx; j += 1
+		{
+			append(seq, f.insts[j])
+			skipRange[j] = true
+		}
+		skipRange[endIdx] = true
+		moveBeforeHdr[hdrIdx] = seq
+		changed = true
+	}
+
+	if !changed
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		seq, hasMove = moveBeforeHdr[i]
+		if hasMove
+		{
+			for si = seq
+			{
+				append(out, si)
+			}
+		}
+		if !skipRange[i]
+		{
+			append(out, f.insts[i])
+		}
 	}
 	f.insts = out
 	ret true

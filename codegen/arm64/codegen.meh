@@ -61,6 +61,12 @@ class emitter
 	vregRegs:[]int64
 	vregFloatRegs:[]int64
 	skipEntryInst:[]bool
+	isTailCall:[]bool
+	epilogueUsedRegs:[]int64
+	epilogueUsedFloatRegs:[]int64
+	epilogueCalleeSaveBase:int64
+	epilogueFloatSaveBase:int64
+	epilogueOmitFP:bool
 	trivialEpilogue:bool
 	epilogueLabel:string
 	condBrSeq:int64
@@ -1882,10 +1888,173 @@ class emitter
 		fnHasFrameAddr = false
 		fnHasInlineAsm = false
 		fnHasVaStart = false
+		fnHasAddrLocal = false
 		for inst = f.insts
 		{
 			op = inst.op
-			if op == ir.OpCall or op == ir.OpCallIndirect
+			if op == ir.OpAlloca
+			{
+				fnHasAlloca = true
+			}
+			else if op == ir.OpFrameAddr
+			{
+				fnHasFrameAddr = true
+			}
+			else if op == ir.OpInlineAsm
+			{
+				fnHasInlineAsm = true
+			}
+			else if op == ir.OpVaStart
+			{
+				fnHasVaStart = true
+			}
+			else if op == ir.OpAddrLocal
+			{
+				fnHasAddrLocal = true
+			}
+		}
+
+		// Detect valid tail calls before computing fnHasCall/omitFP so functions
+		// whose only calls are tail calls (e.g. getCellInfo, btreeParseCellPtrIndex)
+		// can omit their stack frame and x29/x30 save entirely.
+		self.isTailCall = new([]bool)
+		for ii = 0; ii < len(f.insts); ii += 1
+		{
+			append(self.isTailCall, false)
+		}
+		canTCO = !fnHasAlloca and !fnHasFrameAddr and !fnHasVaStart and !fnHasAddrLocal and !fnHasInlineAsm and f.retSize <= 8
+		if canTCO
+		{
+			lblPos = new(map[int64]int64)
+			for ii = 0; ii < len(f.insts); ii += 1
+			{
+				if f.insts[ii].op == ir.OpLabel
+				{
+					lblPos[f.insts[ii].labelId] = ii
+				}
+			}
+			for ii = 0; ii < len(f.insts); ii += 1
+			{
+				inst = f.insts[ii]
+				if inst.op != ir.OpCall and inst.op != ir.OpCallIndirect
+				{
+					continue
+				}
+				if inst.isVariadic or inst.sretVreg >= 0 or inst.dst2 >= 0 or inst.size > 8
+				{
+					continue
+				}
+				if inst.op == ir.OpCall
+				{
+					if len(inst.callee) == 0 or isSetjmpCallee(inst.callee)
+					{
+						continue
+					}
+				}
+				else
+				{
+					// Indirect tail calls keep target in x16; require small frame so
+					// epilogue SP adjustment never clobbers x16.
+					if f.vregCount >= 256 or len(f.locals) >= 64
+					{
+						continue
+					}
+				}
+				intA:int64 = 0
+				fltA:int64 = 0
+				argsOk = true
+				for ai = 0; ai < len(inst.args); ai += 1
+				{
+					if ai < len(inst.argSizes) and inst.argSizes[ai] > 8
+					{
+						argsOk = false
+						break
+					}
+					if ai < len(inst.argIsFloat) and inst.argIsFloat[ai]
+					{
+						fltA += 1
+					}
+					else
+					{
+						intA += 1
+					}
+				}
+				if !argsOk or intA > 8 or fltA > 8
+				{
+					continue
+				}
+				// Advance past labels (and at most one unconditional branch) to check for OpRet.
+				j = ii + 1
+				for j < len(f.insts) and f.insts[j].op == ir.OpLabel
+				{
+					j += 1
+				}
+				if j < len(f.insts) and f.insts[j].op == ir.OpBr
+				{
+					tp, tok = lblPos[f.insts[j].labelId]
+					if tok
+					{
+						j = tp + 1
+						for j < len(f.insts) and f.insts[j].op == ir.OpLabel
+						{
+							j += 1
+						}
+					}
+				}
+				if j >= len(f.insts)
+				{
+					continue
+				}
+				nj = f.insts[j]
+				if f.retSize == 0
+				{
+					if nj.op == ir.OpRet and nj.src1 < 0
+					{
+						self.isTailCall[ii] = true
+					}
+				}
+				else
+				{
+					if nj.op == ir.OpRet
+					{
+						if inst.dst >= 0 and nj.src1 == inst.dst and inst.isFloat == f.retIsFloat and inst.size == f.retSize and (f.retIsFloat or f.retSize == 8 or inst.isUnsigned == f.retIsUnsigned)
+						{
+							self.isTailCall[ii] = true
+						}
+					}
+					else if (nj.op == ir.OpSignExt or nj.op == ir.OpZeroExt) and !f.retIsFloat and !inst.isFloat and inst.dst >= 0 and nj.src1 == inst.dst and nj.fromSize >= inst.size and inst.size == f.retSize and (f.retSize == 8 or (nj.op == ir.OpZeroExt) == f.retIsUnsigned)
+					{
+						k = j + 1
+						for k < len(f.insts) and f.insts[k].op == ir.OpLabel
+						{
+							k += 1
+						}
+						if k < len(f.insts) and f.insts[k].op == ir.OpBr
+						{
+							tp, tok = lblPos[f.insts[k].labelId]
+							if tok
+							{
+								k = tp + 1
+								for k < len(f.insts) and f.insts[k].op == ir.OpLabel
+								{
+									k += 1
+								}
+							}
+						}
+						if k < len(f.insts) and f.insts[k].op == ir.OpRet and f.insts[k].src1 == nj.dst
+						{
+							self.isTailCall[ii] = true
+						}
+					}
+				}
+			}
+		}
+
+		for ii = 0; ii < len(f.insts); ii += 1
+		{
+			inst = f.insts[ii]
+			op = inst.op
+			if (op == ir.OpCall or op == ir.OpCallIndirect) and !self.isTailCall[ii]
 			{
 				fnHasCall = true
 				stackNeeded:int64 = 0
@@ -1908,22 +2077,6 @@ class emitter
 				{
 					maxStackArgs = stackNeeded
 				}
-			}
-			else if op == ir.OpAlloca
-			{
-				fnHasAlloca = true
-			}
-			else if op == ir.OpFrameAddr
-			{
-				fnHasFrameAddr = true
-			}
-			else if op == ir.OpInlineAsm
-			{
-				fnHasInlineAsm = true
-			}
-			else if op == ir.OpVaStart
-			{
-				fnHasVaStart = true
 			}
 			if op == ir.OpLoadLocal or op == ir.OpStoreLocal or op == ir.OpAddrLocal
 			{
@@ -2090,6 +2243,11 @@ class emitter
 		{
 			self.frameSize = fpSaveOffset + 16
 		}
+		self.epilogueUsedRegs = ra.usedRegs
+		self.epilogueUsedFloatRegs = ra.usedFloatRegs
+		self.epilogueCalleeSaveBase = calleeSaveBase
+		self.epilogueFloatSaveBase = floatSaveBase
+		self.epilogueOmitFP = omitFP
 		self.trivialEpilogue = omitFP and self.frameSize == 0 and len(ra.usedRegs) == 0 and len(ra.usedFloatRegs) == 0
 		self.hasAlloca = false
 
@@ -2597,18 +2755,36 @@ class emitter
 			self.emitAddImmSP(arm64.SP(64), arm64.GPR(29, 64), -fpSaveOffset)
 			self.hasAlloca = false
 		}
+		self.emitEpilogueRestore()
+		retIns = new arm64.Instruction
+		retIns.opcode = arm64.RET
+		retIns.rn = arm64.GPR(30, 64)
+		self.emitInst(retIns)
+		self.flushFnItems(f)
+		f.codeSize = self.textBytes - f.codeStart
+		f.insts = nil
+	}
+
+	fn emitEpilogueRestore()
+	{
+		usedRegs = self.epilogueUsedRegs
+		usedFloatRegs = self.epilogueUsedFloatRegs
+		calleeSaveBase = self.epilogueCalleeSaveBase
+		floatSaveBase = self.epilogueFloatSaveBase
+		omitFP = self.epilogueOmitFP
+		fpSaveOffset = self.fpSaveOffset
 		ci = 0
-		for ci < len(ra.usedRegs)
+		for ci < len(usedRegs)
 		{
 			off = calleeSaveBase + ci * 8
-			if ci + 1 < len(ra.usedRegs) and (off % 8) == 0
+			if ci + 1 < len(usedRegs) and (off % 8) == 0
 			{
 				if off <= 504
 				{
 					ldp = new arm64.Instruction
 					ldp.opcode = arm64.LDP
-					ldp.rd = arm64.GPR(ra.usedRegs[ci], 64)
-					ldp.rt2 = arm64.GPR(ra.usedRegs[ci + 1], 64)
+					ldp.rd = arm64.GPR(usedRegs[ci], 64)
+					ldp.rt2 = arm64.GPR(usedRegs[ci + 1], 64)
 					ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
 					self.emitInst(ldp)
 					ci += 2
@@ -2618,29 +2794,29 @@ class emitter
 				{
 					ldp = new arm64.Instruction
 					ldp.opcode = arm64.LDP
-					ldp.rd = arm64.GPR(ra.usedRegs[ci], 64)
-					ldp.rt2 = arm64.GPR(ra.usedRegs[ci + 1], 64)
+					ldp.rd = arm64.GPR(usedRegs[ci], 64)
+					ldp.rt2 = arm64.GPR(usedRegs[ci + 1], 64)
 					ldp.memory = new arm64.MemoryOperand(arm64.GPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
 					self.emitInst(ldp)
 					ci += 2
 					continue
 				}
 			}
-			self.emitLoadSlot64(ra.usedRegs[ci], off)
+			self.emitLoadSlot64(usedRegs[ci], off)
 			ci += 1
 		}
 		fi = 0
-		for fi < len(ra.usedFloatRegs)
+		for fi < len(usedFloatRegs)
 		{
 			off = floatSaveBase + fi * 8
-			if fi + 1 < len(ra.usedFloatRegs) and (off % 8) == 0
+			if fi + 1 < len(usedFloatRegs) and (off % 8) == 0
 			{
 				if off <= 504
 				{
 					ldp = new arm64.Instruction
 					ldp.opcode = arm64.LDP
-					ldp.rd = arm64.SIMD(ra.usedFloatRegs[fi], 64)
-					ldp.rt2 = arm64.SIMD(ra.usedFloatRegs[fi + 1], 64)
+					ldp.rd = arm64.SIMD(usedFloatRegs[fi], 64)
+					ldp.rt2 = arm64.SIMD(usedFloatRegs[fi + 1], 64)
 					ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
 					self.emitInst(ldp)
 					fi += 2
@@ -2650,15 +2826,15 @@ class emitter
 				{
 					ldp = new arm64.Instruction
 					ldp.opcode = arm64.LDP
-					ldp.rd = arm64.SIMD(ra.usedFloatRegs[fi], 64)
-					ldp.rt2 = arm64.SIMD(ra.usedFloatRegs[fi + 1], 64)
+					ldp.rd = arm64.SIMD(usedFloatRegs[fi], 64)
+					ldp.rt2 = arm64.SIMD(usedFloatRegs[fi + 1], 64)
 					ldp.memory = new arm64.MemoryOperand(arm64.GPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
 					self.emitInst(ldp)
 					fi += 2
 					continue
 				}
 			}
-			self.emitLoadFloatSlot(ra.usedFloatRegs[fi], off, 64)
+			self.emitLoadFloatSlot(usedFloatRegs[fi], off, 64)
 			fi += 1
 		}
 		if !omitFP
@@ -2682,13 +2858,6 @@ class emitter
 		{
 			self.emitAddImmSP(arm64.SP(64), arm64.SP(64), self.frameSize)
 		}
-		retIns = new arm64.Instruction
-		retIns.opcode = arm64.RET
-		retIns.rn = arm64.GPR(30, 64)
-		self.emitInst(retIns)
-		self.flushFnItems(f)
-		f.codeSize = self.textBytes - f.codeStart
-		f.insts = nil
 	}
 }
 

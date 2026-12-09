@@ -535,7 +535,7 @@ fn allocateARM64Regs(f:ir.Function) regAllocResult
 		{
 			for lb = hdr; lb <= endB; lb += 1
 			{
-				if loopDepth[lb] < 5
+				if loopDepth[lb] < 3
 				{
 					loopDepth[lb] += 1
 				}
@@ -1466,19 +1466,57 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 	callerGPRPool = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15]
 	usedMask:uint64 = 0
 
-	// Phase A: prioritise the top 128 hottest vregs (loop variables / promoted locals).
+	// Phase A1: prioritise the top 64 hottest call-crossing vregs into callee-saved
+	// registers (availRegs) first, so hot promoted locals/params in giant functions
+	// (e.g. sqlite3VdbeExec, JS_CallInternal) are never starved or blocked by
+	// short-lived caller-saved temps.
 	pickedHot = new([]bool)
 	for i = 0; i < n; i += 1
 	{
 		append(pickedHot, false)
 	}
+	for k = 0; k < 64; k += 1
+	{
+		bestV:int64 = -1
+		bestW:int64 = 1
+		for v = sortedOrder
+		{
+			if !pickedHot[v] and crossesCall[v] and weight[v] > bestW
+			{
+				bestW = weight[v]
+				bestV = v
+			}
+		}
+		if bestV < 0
+		{
+			break
+		}
+		pickedHot[bestV] = true
+		vS = segStart[bestV]
+		vE = segEnd[bestV]
+		for r = availRegs
+		{
+			if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
+			{
+				res.vregReg[bestV] = r
+				hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
+				hotStart[r] = hs
+				hotEnd[r] = he
+				usedMask = usedMask | (uint64(1) << uint64(r))
+				break
+			}
+		}
+	}
+
+	// Phase A2: prioritise the top 128 hottest non-call-crossing vregs into
+	// caller-saved registers (falling back to holes in availRegs).
 	for k = 0; k < 128; k += 1
 	{
 		bestV:int64 = -1
 		bestW:int64 = 1
 		for v = sortedOrder
 		{
-			if !pickedHot[v] and weight[v] > bestW
+			if !pickedHot[v] and !crossesCall[v] and weight[v] > bestW
 			{
 				bestW = weight[v]
 				bestV = v
@@ -1492,30 +1530,27 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		vS = segStart[bestV]
 		vE = segEnd[bestV]
 		assigned = false
-		if !crossesCall[bestV]
+		ah = abiHint[bestV]
+		if ah >= 0 and !segmentsOverlapList(vS, vE, hotStart[ah], hotEnd[ah])
 		{
-			ah = abiHint[bestV]
-			if ah >= 0 and !segmentsOverlapList(vS, vE, hotStart[ah], hotEnd[ah])
+			res.vregReg[bestV] = ah
+			hs, he = mergeSegmentsIntoList(hotStart[ah], hotEnd[ah], vS, vE)
+			hotStart[ah] = hs
+			hotEnd[ah] = he
+			assigned = true
+		}
+		if !assigned
+		{
+			for r = callerGPRPool
 			{
-				res.vregReg[bestV] = ah
-				hs, he = mergeSegmentsIntoList(hotStart[ah], hotEnd[ah], vS, vE)
-				hotStart[ah] = hs
-				hotEnd[ah] = he
-				assigned = true
-			}
-			if !assigned
-			{
-				for r = callerGPRPool
+				if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
 				{
-					if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
-					{
-						res.vregReg[bestV] = r
-						hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
-						hotStart[r] = hs
-						hotEnd[r] = he
-						assigned = true
-						break
-					}
+					res.vregReg[bestV] = r
+					hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
+					hotStart[r] = hs
+					hotEnd[r] = he
+					assigned = true
+					break
 				}
 			}
 		}
