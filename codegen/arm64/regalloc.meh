@@ -1466,31 +1466,44 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 	callerGPRPool = [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15]
 	usedMask:uint64 = 0
 
-	// Phase A1: prioritise the top 64 hottest call-crossing vregs into callee-saved
-	// registers (availRegs) first, so hot promoted locals/params in giant functions
-	// (e.g. sqlite3VdbeExec, JS_CallInternal) are never starved or blocked by
-	// short-lived caller-saved temps.
+	// Phase A1: allocate all call-crossing vregs in descending weight order into
+	// callee-saved registers (availRegs) first, so hot promoted locals/params and
+	// loop variables in giant functions (e.g. sqlite3VdbeExec, JS_CallInternal)
+	// are never starved or blocked by non-call-crossing temps.
 	pickedHot = new([]bool)
 	for i = 0; i < n; i += 1
 	{
 		append(pickedHot, false)
 	}
-	for k = 0; k < 64; k += 1
+	ccVregs = new([]int64)
+	for v = sortedOrder
 	{
-		bestV:int64 = -1
-		bestW:int64 = 1
-		for v = sortedOrder
+		if crossesCall[v]
 		{
-			if !pickedHot[v] and crossesCall[v] and weight[v] > bestW
+			append(ccVregs, v)
+		}
+	}
+	// Shell-sort ccVregs by descending weight (stable-ish tie-break by smaller v).
+	ccLen = len(ccVregs)
+	gap = ccLen / 2
+	for gap > 0
+	{
+		for i = gap; i < ccLen; i += 1
+		{
+			curV = ccVregs[i]
+			curW = weight[curV]
+			j = i
+			for j >= gap and (weight[ccVregs[j - gap]] < curW or (weight[ccVregs[j - gap]] == curW and ccVregs[j - gap] > curV))
 			{
-				bestW = weight[v]
-				bestV = v
+				ccVregs[j] = ccVregs[j - gap]
+				j -= gap
 			}
+			ccVregs[j] = curV
 		}
-		if bestV < 0
-		{
-			break
-		}
+		gap = gap / 2
+	}
+	for bestV = ccVregs
+	{
 		pickedHot[bestV] = true
 		vS = segStart[bestV]
 		vE = segEnd[bestV]
