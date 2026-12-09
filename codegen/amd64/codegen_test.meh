@@ -1,4 +1,5 @@
 @mod amd64cg
+@inc asm/amd64
 @inc asm/amd64obj
 @inc diag
 @inc object/elfobj
@@ -86,4 +87,72 @@ fn testEmitAMD64COFFAndLinkPE(t:test.Tester)
 	t.expect(le == nil and len(peBytes) > 128, "pelink.Link succeeds")
 	// DOS MZ magic: 'M', 'Z'
 	t.expect(peBytes[0] == 77 and peBytes[1] == 90, "PE MZ header present")
+}
+
+fn testAMD64OptFusionAndFrameGates(t:test.Tester)
+{
+	diags = new diag.List
+	src = "int leaf_const(void) { return 42; }\n" +
+		"long cmp_shift(long x) { return (x > 10) ? (x << 3) : (x + 5); }\n"
+	toks = lexer.Tokenise("opt_amd64.c", src, diags)
+	tu = parser.Parse("opt_amd64.c", toks, diags)
+	sema.Check(tu, diags)
+	t.expect(!diags.hasErrors(), "AMD64 opt test frontend clean")
+
+	mod = ir.Lower(tu)
+	ir.Optimize(mod, 2)
+	tgt, _ = target.Parse("x86_64-linux-gnu")
+
+	o2 = new EmitOptions
+	o2.optLevel = 2
+	p2 = EmitELFWithOpts(mod, tgt, o2)
+
+	cmpImmCount:int64 = 0
+	shlImmCount:int64 = 0
+	pushRbpO2:int64 = 0
+	for sec = p2.sections
+	{
+		if sec.name == ".text"
+		{
+			for it = sec.items
+			{
+				if it.kind == amd64obj.ItemInstruction and it.instruction != nil
+				{
+					op = it.instruction.opcode
+					if op == amd64.CMPImm { cmpImmCount += 1 }
+					if op == amd64.SHLImm { shlImmCount += 1 }
+					if op == amd64.PUSH and it.instruction.destination != nil and it.instruction.destination.number == regRBP
+					{
+						pushRbpO2 += 1
+					}
+				}
+			}
+		}
+	}
+	t.expect(cmpImmCount >= 1, "OpConst + OpCmp fuses to AMD64 CMPImm")
+	t.expect(shlImmCount >= 1, "OpConst + OpShl fuses to AMD64 SHLImm")
+	t.equal(pushRbpO2, 1, "leaf_const omits frame pointer at -O2 while cmp_shift keeps frame")
+
+	obj2, e2 = amd64obj.EncodeELF(p2)
+	t.expect(e2 == nil and len(obj2) > 64, "AMD64 -O2 ELF encodes cleanly")
+
+	oFp = new EmitOptions
+	oFp.optLevel = 2
+	oFp.noOmitFramePointer = true
+	pFp = EmitELFWithOpts(mod, tgt, oFp)
+	pushRbpFp:int64 = 0
+	for sec = pFp.sections
+	{
+		if sec.name == ".text"
+		{
+			for it = sec.items
+			{
+				if it.kind == amd64obj.ItemInstruction and it.instruction != nil and it.instruction.opcode == amd64.PUSH and it.instruction.destination != nil and it.instruction.destination.number == regRBP
+				{
+					pushRbpFp += 1
+				}
+			}
+		}
+	}
+	t.equal(pushRbpFp, 2, "-fno-omit-frame-pointer preserves push rbp on all AMD64 functions")
 }

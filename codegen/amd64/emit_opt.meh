@@ -1,0 +1,578 @@
+@mod amd64cg
+@inc asm/amd64
+@inc ir
+
+// countVregUses counts total reads of each vreg across the function.
+fn countVregUses(f:ir.Function) []int64
+{
+	uses = new([]int64)
+	for v = 0; v < f.vregCount; v += 1
+	{
+		append(uses, 0)
+	}
+	for inst = f.insts
+	{
+		if inst.src1 >= 0 and inst.src1 < f.vregCount { uses[inst.src1] = uses[inst.src1] + 1 }
+		if inst.src2 >= 0 and inst.src2 < f.vregCount { uses[inst.src2] = uses[inst.src2] + 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < f.vregCount { uses[inst.sretVreg] = uses[inst.sretVreg] + 1 }
+		for a = inst.args
+		{
+			if a >= 0 and a < f.vregCount { uses[a] = uses[a] + 1 }
+		}
+	}
+	ret uses
+}
+
+// isDeadAfter returns true if v is never read after instruction index idx.
+fn isDeadAfter(insts:[]ir.Inst, liveOut:[][]uint64, instBB:[]int64, idx:int64, v:int64, vregUses:[]int64) bool
+{
+	if v < 0 or v >= len(vregUses)
+	{
+		ret false
+	}
+	if insts[idx].op == ir.OpRet
+	{
+		ret true
+	}
+	if vregUses[v] == 1
+	{
+		ret true
+	}
+	n = len(insts)
+	for k = idx + 1; k < n; k += 1
+	{
+		ins = insts[k]
+		if ins.op == ir.OpLabel
+		{
+			break
+		}
+		if ins.src1 == v or ins.src2 == v or ins.sretVreg == v
+		{
+			ret false
+		}
+		for a = ins.args
+		{
+			if a == v { ret false }
+		}
+		if ins.dst == v or ins.dst2 == v
+		{
+			ret true
+		}
+		if ins.op == ir.OpRet
+		{
+			ret true
+		}
+		if ins.op == ir.OpBr or ins.op == ir.OpCondBr or ins.op == ir.OpIndirectBr or ins.op == ir.OpSwitch
+		{
+			break
+		}
+	}
+	bb = instBB[idx]
+	if bb >= 0 and bb < len(liveOut)
+	{
+		ret (liveOut[bb][v / 64] & (uint64(1) << uint64(v % 64))) == uint64(0)
+	}
+	ret false
+}
+
+fn fitsImm32(val:uint64, w:int64) int64, bool
+{
+	if w <= 32
+	{
+		s = int64(int32(uint32(val)))
+		ret s, true
+	}
+	s = int64(val)
+	if s >= -2147483648 and s <= 2147483647
+	{
+		ret s, true
+	}
+	ret 0, false
+}
+
+fn swapCmpOp(op:int64) int64
+{
+	if op == ir.OpCmpSLt { ret ir.OpCmpSGt }
+	if op == ir.OpCmpSLe { ret ir.OpCmpSGe }
+	if op == ir.OpCmpSGt { ret ir.OpCmpSLt }
+	if op == ir.OpCmpSGe { ret ir.OpCmpSLe }
+	if op == ir.OpCmpULt { ret ir.OpCmpUGt }
+	if op == ir.OpCmpULe { ret ir.OpCmpUGe }
+	if op == ir.OpCmpUGt { ret ir.OpCmpULt }
+	if op == ir.OpCmpUGe { ret ir.OpCmpULe }
+	ret op
+}
+
+fn emitCmpImm(em:emitter, cmpOp:int64, lhsV:int64, imm:int64, w:int64)
+{
+	r1 = em.vregReg(lhsV)
+	if r1 < 0
+	{
+		em.emitLoadSlot64(regRAX, em.vregOffsets[lhsV])
+		r1 = regRAX
+	}
+	if imm == 0 and (cmpOp == ir.OpCmpEq or cmpOp == ir.OpCmpNe)
+	{
+		tst = new amd64.Instruction
+		tst.opcode = amd64.TESTReg
+		tst.destination = amd64.GPR(r1, w)
+		tst.source = amd64.GPR(r1, w)
+		em.emitInst(tst)
+		ret
+	}
+	em.emitALUImm(amd64.CMPImm, r1, w, imm)
+}
+
+fn emitCondBranchCC(em:emitter, fnIdx:int64, cc:int64, brInst:ir.Inst, nextLbl:int64)
+{
+	if brInst.labelId == nextLbl
+	{
+		jcc = new amd64.Instruction
+		jcc.opcode = amd64.Jcc
+		jcc.condition = cc ^ 1
+		jcc.displacementWidth = 32
+		em.emitInstRef(jcc, em.irLabel(fnIdx, brInst.falseLabel))
+		ret
+	}
+	jcc = new amd64.Instruction
+	jcc.opcode = amd64.Jcc
+	jcc.condition = cc
+	jcc.displacementWidth = 32
+	em.emitInstRef(jcc, em.irLabel(fnIdx, brInst.labelId))
+	if brInst.falseLabel != nextLbl
+	{
+		jmp = new amd64.Instruction
+		jmp.opcode = amd64.JMP
+		jmp.displacementWidth = 32
+		em.emitInstRef(jmp, em.irLabel(fnIdx, brInst.falseLabel))
+	}
+}
+
+fn nextLabelAt(insts:[]ir.Inst, idx:int64) int64
+{
+	if idx < len(insts) and insts[idx].op == ir.OpLabel
+	{
+		ret insts[idx].labelId
+	}
+	ret -1
+}
+
+// emitFunctionOpt emits f.insts with AMD64 instruction selection & fusion at -O1+.
+fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, instBB:[]int64, lastDebugLine:int64)
+{
+	insts = f.insts
+	n = len(insts)
+	vregUses = countVregUses(f)
+	i:int64 = 0
+	for i < n
+	{
+		inst = insts[i]
+		if inst.line > 0 and inst.line != lastDebugLine
+		{
+			append(f.debugLines, new ir.DebugLineEntry(em.textBytes - f.codeStart, inst.line))
+			lastDebugLine = inst.line
+		}
+		op = inst.op
+
+		// 1. Redundant OpZeroExt/OpSignExt after narrow OpLoadMem/OpLoadLocal
+		//    (emitLoadMemDisp already zero-extends unsigned and sign-extends signed loads).
+		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.size < 8 and inst.dst >= 0 and i + 1 < n
+		{
+			nxt = insts[i + 1]
+			if ((inst.isUnsigned and nxt.op == ir.OpZeroExt) or (!inst.isUnsigned and nxt.op == ir.OpSignExt)) and nxt.src1 == inst.dst and nxt.fromSize >= inst.size and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+			{
+				dstReg = em.vregReg(nxt.dst)
+				targetReg = regRAX
+				if dstReg >= 0 { targetReg = dstReg }
+				if op == ir.OpLoadLocal
+				{
+					em.emitLoadMemDisp(targetReg, regRBP, em.localOffsets[inst.localIndex], inst.size, inst.isUnsigned)
+				}
+				else
+				{
+					addrReg = em.vregReg(inst.src1)
+					if addrReg < 0
+					{
+						em.emitLoadSlot64(regR10, em.vregOffsets[inst.src1])
+						addrReg = regR10
+					}
+					em.emitLoadMem(targetReg, addrReg, inst.size, inst.isUnsigned)
+				}
+				if dstReg < 0
+				{
+					em.emitStoreSlot64(regRAX, em.vregOffsets[nxt.dst])
+				}
+				i += 2
+				continue
+			}
+		}
+
+		// 2. Fold local struct field access: OpAddrLocal + OpConst(off) + OpAdd + OpLoadMem/OpStoreMem
+		//    directly into [rbp + localOffset + off].
+		if op == ir.OpAddrLocal and inst.dst >= 0 and i + 3 < n
+		{
+			cInst = insts[i + 1]
+			aInst = insts[i + 2]
+			mInst = insts[i + 3]
+			if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst != inst.dst and aInst.op == ir.OpAdd and ((aInst.src1 == inst.dst and aInst.src2 == cInst.dst) or (aInst.src2 == inst.dst and aInst.src1 == cInst.dst)) and aInst.dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 2, inst.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 2, cInst.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 3, aInst.dst, vregUses)
+			{
+				disp = em.localOffsets[inst.localIndex] + int64(cInst.imm)
+				if disp >= -2147483648 and disp <= 2147483647
+				{
+					if mInst.op == ir.OpLoadMem and !mInst.isFloat and mInst.src1 == aInst.dst
+					{
+						dstReg = em.vregReg(mInst.dst)
+						targetReg = regRAX
+						if dstReg >= 0 { targetReg = dstReg }
+						em.emitLoadMemDisp(targetReg, regRBP, disp, mInst.size, mInst.isUnsigned)
+						if dstReg < 0
+						{
+							em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+						}
+						i += 4
+						continue
+					}
+					if mInst.op == ir.OpStoreMem and !mInst.isFloat and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst
+					{
+						valReg = em.vregReg(mInst.src2)
+						if valReg < 0
+						{
+							em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+							valReg = regRAX
+						}
+						em.emitStoreMemDisp(valReg, regRBP, disp, mInst.size)
+						i += 4
+						continue
+					}
+				}
+			}
+		}
+
+		// 3. Fold OpAdd(base, idx) + OpLoadMem/OpStoreMem -> [base + idx*1].
+		if op == ir.OpAdd and inst.size == 8 and inst.dst >= 0 and i + 1 < n and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+		{
+			mInst = insts[i + 1]
+			if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
+			{
+				rbase = em.vregReg(inst.src1)
+				if rbase < 0
+				{
+					em.emitLoadSlot64(regR10, em.vregOffsets[inst.src1])
+					rbase = regR10
+				}
+				ridx = em.vregReg(inst.src2)
+				if ridx < 0
+				{
+					em.emitLoadSlot64(regR11, em.vregOffsets[inst.src2])
+					ridx = regR11
+				}
+				if mInst.op == ir.OpLoadMem
+				{
+					dstReg = em.vregReg(mInst.dst)
+					targetReg = regRAX
+					if dstReg >= 0 and dstReg != rbase and dstReg != ridx
+					{
+						targetReg = dstReg
+					}
+					em.emitLoadMemBaseIdx(targetReg, rbase, ridx, 1, 0, mInst.size, mInst.isUnsigned)
+					if dstReg < 0 or targetReg != dstReg
+					{
+						em.emitStoreVreg(targetReg, mInst.dst)
+					}
+					i += 2
+					continue
+				}
+				valReg = em.vregReg(mInst.src2)
+				if valReg < 0
+				{
+					em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+					valReg = regRAX
+				}
+				em.emitStoreMemBaseIdx(valReg, rbase, ridx, 1, 0, mInst.size)
+				i += 2
+				continue
+			}
+		}
+
+		// 4. OpConst(...) fusions
+		if op == ir.OpConst and inst.dst >= 0 and i + 1 < n and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+		{
+			nxt = insts[i + 1]
+			nop = nxt.op
+
+			// 4z. OpConst(imm) + OpRet(v) -> load imm directly into RAX and return.
+			if nop == ir.OpRet and !nxt.isFloat and nxt.src1 == inst.dst and nxt.src2 < 0
+			{
+				em.emitMovImm64(regRAX, inst.imm)
+				if i + 2 < n
+				{
+					em.emitReturnJump()
+				}
+				i += 2
+				continue
+			}
+
+			// 4a. Scaled index addressing: OpConst(k) + OpShl(idx, k) + OpAdd(base, shifted) + OpLoadMem/OpStoreMem
+			if nop == ir.OpShl and nxt.size == 8 and nxt.src2 == inst.dst and nxt.src1 != inst.dst and inst.imm <= uint64(3) and nxt.dst >= 0 and i + 3 < n and isDeadAfter(insts, liveOut, instBB, i + 2, nxt.dst, vregUses)
+			{
+				aInst = insts[i + 2]
+				mInst = insts[i + 3]
+				if aInst.op == ir.OpAdd and aInst.size == 8 and aInst.dst >= 0 and (aInst.src1 == nxt.dst or aInst.src2 == nxt.dst) and aInst.src1 != aInst.src2 and isDeadAfter(insts, liveOut, instBB, i + 3, aInst.dst, vregUses)
+				{
+					baseV = aInst.src1
+					if aInst.src1 == nxt.dst { baseV = aInst.src2 }
+					if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst))
+					{
+						scale = int64(1) << int64(inst.imm)
+						rbase = em.vregReg(baseV)
+						if rbase < 0
+						{
+							em.emitLoadSlot64(regR10, em.vregOffsets[baseV])
+							rbase = regR10
+						}
+						ridx = em.vregReg(nxt.src1)
+						if ridx < 0
+						{
+							em.emitLoadSlot64(regR11, em.vregOffsets[nxt.src1])
+							ridx = regR11
+						}
+						if mInst.op == ir.OpLoadMem
+						{
+							dstReg = em.vregReg(mInst.dst)
+							targetReg = regRAX
+							if dstReg >= 0 and dstReg != rbase and dstReg != ridx
+							{
+								targetReg = dstReg
+							}
+							em.emitLoadMemBaseIdx(targetReg, rbase, ridx, scale, 0, mInst.size, mInst.isUnsigned)
+							if dstReg < 0 or targetReg != dstReg
+							{
+								em.emitStoreVreg(targetReg, mInst.dst)
+							}
+							i += 4
+							continue
+						}
+						valReg = em.vregReg(mInst.src2)
+						if valReg < 0
+						{
+							em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+							valReg = regRAX
+						}
+						em.emitStoreMemBaseIdx(valReg, rbase, ridx, scale, 0, mInst.size)
+						i += 4
+						continue
+					}
+				}
+			}
+
+			// 4b. Shift by immediate: OpConst(k) + OpShl/OpLShr/OpAShr(x, k)
+			if (nop == ir.OpShl or nop == ir.OpLShr or nop == ir.OpAShr) and nxt.src2 == inst.dst and nxt.src1 != inst.dst
+			{
+				w = widthBits(nxt.size)
+				shAmt = int64(inst.imm) & 63
+				if w <= 32 { shAmt = shAmt & 31 }
+				dstReg = em.vregReg(nxt.dst)
+				targetReg = regRAX
+				if dstReg >= 0 { targetReg = dstReg }
+				em.emitLoadVreg(targetReg, nxt.src1)
+				if shAmt != 0
+				{
+					sh = new amd64.Instruction
+					if nop == ir.OpShl { sh.opcode = amd64.SHLImm }
+					else if nop == ir.OpLShr { sh.opcode = amd64.SHRImm }
+					else { sh.opcode = amd64.SARImm }
+					sh.destination = amd64.GPR(targetReg, w)
+					sh.immediate = shAmt
+					sh.immediateWidth = 8
+					em.emitInst(sh)
+				}
+				if nxt.size < 4
+				{
+					em.emitExtend(targetReg, nxt.size, !nxt.isUnsigned)
+				}
+				if dstReg < 0
+				{
+					em.emitStoreSlot64(regRAX, em.vregOffsets[nxt.dst])
+				}
+				i += 2
+				continue
+			}
+
+			constOnRight = nxt.src2 == inst.dst and nxt.src1 != inst.dst
+			constOnLeft = nxt.src1 == inst.dst and nxt.src2 != inst.dst and (nop == ir.OpAdd or nop == ir.OpAnd or nop == ir.OpOr or nop == ir.OpXor or (nop >= ir.OpCmpEq and nop <= ir.OpCmpUGe))
+			if constOnRight or constOnLeft
+			{
+				otherSrc = nxt.src1
+				if constOnLeft { otherSrc = nxt.src2 }
+
+				// 4c. OpConst(off) + OpAdd/OpSub(base, off) + OpLoadMem/OpStoreMem -> [base + off]
+				if (nop == ir.OpAdd or (nop == ir.OpSub and constOnRight)) and nxt.size == 8 and nxt.dst >= 0 and i + 2 < n and isDeadAfter(insts, liveOut, instBB, i + 2, nxt.dst, vregUses)
+				{
+					disp = int64(inst.imm)
+					if nop == ir.OpSub { disp = -disp }
+					if disp >= -2147483648 and disp <= 2147483647
+					{
+						mInst = insts[i + 2]
+						if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == nxt.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == nxt.dst and mInst.src2 != nxt.dst))
+						{
+							rbase = em.vregReg(otherSrc)
+							if rbase < 0
+							{
+								em.emitLoadSlot64(regR10, em.vregOffsets[otherSrc])
+								rbase = regR10
+							}
+							if mInst.op == ir.OpLoadMem
+							{
+								dstReg = em.vregReg(mInst.dst)
+								targetReg = regRAX
+								if dstReg >= 0 { targetReg = dstReg }
+								em.emitLoadMemDisp(targetReg, rbase, disp, mInst.size, mInst.isUnsigned)
+								if dstReg < 0
+								{
+									em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+								}
+								i += 3
+								continue
+							}
+							valReg = em.vregReg(mInst.src2)
+							if valReg < 0
+							{
+								em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+								valReg = regRAX
+							}
+							em.emitStoreMemDisp(valReg, rbase, disp, mInst.size)
+							i += 3
+							continue
+						}
+					}
+				}
+
+				// 4d. OpConst(imm) + OpAdd/Sub/And/Or/Xor(x, imm) -> LEA / ALUImm
+				if nop == ir.OpAdd or (nop == ir.OpSub and constOnRight) or nop == ir.OpAnd or nop == ir.OpOr or nop == ir.OpXor
+				{
+					w = widthBits(nxt.size)
+					sImm, okImm = fitsImm32(inst.imm, w)
+					if okImm
+					{
+						dstReg = em.vregReg(nxt.dst)
+						srcReg = em.vregReg(otherSrc)
+						// 3-address LEA for 64-bit add/sub when dst != src and src is in a register.
+						if (nop == ir.OpAdd or nop == ir.OpSub) and w == 64 and srcReg >= 0 and dstReg != srcReg
+						{
+							disp = sImm
+							if nop == ir.OpSub { disp = -sImm }
+							if disp >= -2147483648 and disp <= 2147483647
+							{
+								targetReg = regRAX
+								if dstReg >= 0 { targetReg = dstReg }
+								lea = new amd64.Instruction
+								lea.opcode = amd64.LEA
+								lea.destination = amd64.GPR(targetReg, 64)
+								lea.memory = em.memDisp(srcReg, disp)
+								em.emitInst(lea)
+								if dstReg < 0
+								{
+									em.emitStoreSlot64(regRAX, em.vregOffsets[nxt.dst])
+								}
+								i += 2
+								continue
+							}
+						}
+						targetReg = regRAX
+						if dstReg >= 0 { targetReg = dstReg }
+						em.emitLoadVreg(targetReg, otherSrc)
+						aluOp = amd64.ADDImm
+						if nop == ir.OpSub { aluOp = amd64.SUBImm }
+						else if nop == ir.OpAnd { aluOp = amd64.ANDImm }
+						else if nop == ir.OpOr { aluOp = amd64.ORImm }
+						else if nop == ir.OpXor { aluOp = amd64.XORImm }
+						em.emitALUImm(aluOp, targetReg, w, sImm)
+						if nxt.size < 4
+						{
+							em.emitExtend(targetReg, nxt.size, !nxt.isUnsigned)
+						}
+						if dstReg < 0
+						{
+							em.emitStoreSlot64(regRAX, em.vregOffsets[nxt.dst])
+						}
+						i += 2
+						continue
+					}
+				}
+
+				// 4e. OpConst(imm) + OpCmp*(x, imm) [+ OpCondBr] -> CMPImm/TEST + Jcc/SETcc
+				if nop >= ir.OpCmpEq and nop <= ir.OpCmpUGe
+				{
+					w = widthBits(nxt.size)
+					sImm, okImm = fitsImm32(inst.imm, w)
+					if okImm
+					{
+						cmpOp = nop
+						if constOnLeft { cmpOp = swapCmpOp(nop) }
+						if i + 2 < n and insts[i + 2].op == ir.OpCondBr and insts[i + 2].src1 == nxt.dst and nxt.dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 2, nxt.dst, vregUses)
+						{
+							brInst = insts[i + 2]
+							emitCmpImm(em, cmpOp, otherSrc, sImm, w)
+							emitCondBranchCC(em, fnIdx, mapCond(cmpOp), brInst, nextLabelAt(insts, i + 3))
+							i += 3
+							continue
+						}
+						emitCmpImm(em, cmpOp, otherSrc, sImm, w)
+						em.emitZeroReg(regRAX)
+						set = new amd64.Instruction
+						set.opcode = amd64.SETcc
+						set.destination = amd64.GPR(regRAX, 8)
+						set.condition = mapCond(cmpOp)
+						em.emitInst(set)
+						em.emitStoreVreg(regRAX, nxt.dst)
+						i += 2
+						continue
+					}
+				}
+			}
+		}
+
+		// 5. Fuse OpLogNot + OpCondBr -> inverted test + jz/jnz
+		if op == ir.OpLogNot and inst.dst >= 0 and i + 1 < n
+		{
+			nxt = insts[i + 1]
+			if nxt.op == ir.OpCondBr and nxt.src1 == inst.dst and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+			{
+				srcReg = em.vregReg(inst.src1)
+				testReg = regRAX
+				if srcReg >= 0
+				{
+					testReg = srcReg
+				}
+				else
+				{
+					em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+				}
+				tst = new amd64.Instruction
+				tst.opcode = amd64.TESTReg
+				tst.destination = amd64.GPR(testReg, 64)
+				tst.source = amd64.GPR(testReg, 64)
+				em.emitInst(tst)
+				emitCondBranchCC(em, fnIdx, ccE, nxt, nextLabelAt(insts, i + 2))
+				i += 2
+				continue
+			}
+		}
+
+		// 6. Fuse OpCmp* + OpCondBr -> CMPReg + Jcc
+		if op >= ir.OpCmpEq and op <= ir.OpCmpUGe and i + 1 < n
+		{
+			nxt = insts[i + 1]
+			if nxt.op == ir.OpCondBr and nxt.src1 == inst.dst and inst.dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+			{
+				emitFusedCmpCondBr(em, fnIdx, inst, nxt, nextLabelAt(insts, i + 2))
+				i += 2
+				continue
+			}
+		}
+
+		isLast = i + 1 == n
+		emitIRInst(em, fnIdx, inst, nextLabelAt(insts, i + 1), isLast)
+		i += 1
+	}
+}

@@ -38,9 +38,24 @@ const ccGE:int64 = 13
 const ccLE:int64 = 14
 const ccG:int64 = 15
 
+// EmitOptions configures AMD64 codegen gates and optimisation level.
+class EmitOptions
+{
+	optLevel:int64
+	optSize:bool
+	generalRegsOnly:bool
+	noOmitFramePointer:bool
+
+	fn init()
+	{
+		self.optLevel = 2
+	}
+}
+
 class emitter
 {
 	tgt:target.Target
+	opts:EmitOptions
 	text:amd64obj.ELFOutputSection
 	rodata:amd64obj.ELFOutputSection
 	dataSec:amd64obj.ELFOutputSection
@@ -50,7 +65,9 @@ class emitter
 
 	// Per-function frame state (RBP-relative negative offsets)
 	frameSize:int64
+	omitFrame:bool
 	localOffsets:[]int64
+	volatileSlots:map[int64]bool
 	vregOffsets:[]int64
 	vregRegs:[]int64
 	savedRegs:[]int64
@@ -61,6 +78,7 @@ class emitter
 	fn init(tgt:target.Target)
 	{
 		self.tgt = tgt
+		self.opts = new EmitOptions
 		self.prog = new amd64obj.ELFProgram
 		if tgt.os == target.OSFreeBSD
 		{
@@ -286,36 +304,227 @@ class emitter
 		self.emitInst(ins)
 	}
 
+	fn memBaseIdx(baseReg:int64, idxReg:int64, scale:int64, disp:int64) amd64.MemoryOperand
+	{
+		m = new amd64.MemoryOperand
+		m.mode = amd64.BaseIndex
+		m.base = amd64.GPR(baseReg, 64)
+		m.index = amd64.GPR(idxReg, 64)
+		m.scale = scale
+		m.displacement = disp
+		ret m
+	}
+
+	fn emitALUImm(opcode:int64, reg:int64, w:int64, imm:int64)
+	{
+		ins = new amd64.Instruction
+		ins.opcode = opcode
+		ins.destination = amd64.GPR(reg, w)
+		ins.immediate = imm
+		if w == 8
+		{
+			ins.immediateWidth = 8
+		}
+		else if opcode != amd64.TESTImm and imm >= -128 and imm <= 127
+		{
+			ins.immediateWidth = 8
+		}
+		else if w == 16
+		{
+			ins.immediateWidth = 16
+		}
+		else
+		{
+			ins.immediateWidth = 32
+		}
+		self.emitInst(ins)
+	}
+
+	fn emitNegReg(reg:int64, w:int64)
+	{
+		bs = new([]byte)
+		rex:int64 = 0x40
+		if w == 64 { rex |= 0x08 }
+		if reg >= 8 { rex |= 0x01 }
+		if w == 16 { append(bs, byte(0x66)) }
+		if rex != 0x40 { append(bs, byte(rex)) }
+		if w == 8
+		{
+			append(bs, byte(0xf6))
+		}
+		else
+		{
+			append(bs, byte(0xf7))
+		}
+		append(bs, byte(0xd8 | (reg & 7)))
+		self.emitRawBytes(bs)
+	}
+
+	fn emitReturnJump()
+	{
+		if self.omitFrame
+		{
+			retIns = new amd64.Instruction
+			retIns.opcode = amd64.RET
+			self.emitInst(retIns)
+			ret
+		}
+		if len(self.savedRegs) == 0
+		{
+			leaveIns = new amd64.Instruction
+			leaveIns.opcode = amd64.LEAVE
+			self.emitInst(leaveIns)
+			retIns = new amd64.Instruction
+			retIns.opcode = amd64.RET
+			self.emitInst(retIns)
+			ret
+		}
+		jmp = new amd64.Instruction
+		jmp.opcode = amd64.JMP
+		jmp.displacementWidth = 32
+		self.emitInstRef(jmp, self.epilogueLabel)
+	}
+
 	fn emitExtend(reg:int64, fromSize:int64, isSigned:bool)
 	{
 		if fromSize >= 8 or fromSize <= 0
 		{
 			ret
 		}
-		shiftAmt = 64 - fromSize * 8
-		shl = new amd64.Instruction
-		shl.opcode = amd64.SHLImm
-		shl.destination = amd64.GPR(reg, 64)
-		shl.immediate = shiftAmt
-		shl.immediateWidth = 8
-		self.emitInst(shl)
-
-		shr = new amd64.Instruction
+		if !isSigned and fromSize == 4
+		{
+			mv = new amd64.Instruction
+			mv.opcode = amd64.MOVReg
+			mv.destination = amd64.GPR(reg, 32)
+			mv.source = amd64.GPR(reg, 32)
+			self.emitInst(mv)
+			ret
+		}
+		r = reg & 7
+		modrm = byte(0xc0 | (r << 3) | r)
+		bs = new([]byte)
 		if isSigned
 		{
-			shr.opcode = amd64.SARImm
+			rex:int64 = 0x48
+			if reg >= 8 { rex |= 0x05 }
+			append(bs, byte(rex))
+			if fromSize == 4
+			{
+				append(bs, byte(0x63))
+			}
+			else if fromSize == 2
+			{
+				append(bs, byte(0x0f))
+				append(bs, byte(0xbf))
+			}
+			else
+			{
+				append(bs, byte(0x0f))
+				append(bs, byte(0xbe))
+			}
+			append(bs, modrm)
+			self.emitRawBytes(bs)
+			ret
+		}
+		// Unsigned 1- or 2-byte zero-extension: movzx r32, r8/r16 (auto zero-extends to 64-bit).
+		if reg >= 8
+		{
+			append(bs, byte(0x45))
+		}
+		else if fromSize == 1 and reg >= 4
+		{
+			append(bs, byte(0x40))
+		}
+		append(bs, byte(0x0f))
+		if fromSize == 2
+		{
+			append(bs, byte(0xb7))
 		}
 		else
 		{
-			shr.opcode = amd64.SHRImm
+			append(bs, byte(0xb6))
 		}
-		shr.destination = amd64.GPR(reg, 64)
-		shr.immediate = shiftAmt
-		shr.immediateWidth = 8
-		self.emitInst(shr)
+		append(bs, modrm)
+		self.emitRawBytes(bs)
+	}
+
+	fn emitMovExtendMem(dstReg:int64, baseReg:int64, disp:int64, size:int64, isUnsigned:bool)
+	{
+		r = dstReg & 7
+		b = baseReg & 7
+		rex:int64 = 0x40
+		if !isUnsigned { rex |= 0x08 }
+		if dstReg >= 8 { rex |= 0x04 }
+		if baseReg >= 8 { rex |= 0x01 }
+		bs = new([]byte)
+		if rex != 0x40 { append(bs, byte(rex)) }
+		if size == 4 and !isUnsigned
+		{
+			append(bs, byte(0x63))
+		}
+		else
+		{
+			append(bs, byte(0x0f))
+			if isUnsigned
+			{
+				if size == 1 { append(bs, byte(0xb6)) }
+				else { append(bs, byte(0xb7)) }
+			}
+			else
+			{
+				if size == 1 { append(bs, byte(0xbe)) }
+				else { append(bs, byte(0xbf)) }
+			}
+		}
+		mod:int64 = 0
+		if disp == 0 and b != 5
+		{
+			mod = 0
+		}
+		else if disp >= -128 and disp <= 127
+		{
+			mod = 1
+		}
+		else
+		{
+			mod = 2
+		}
+		append(bs, byte((mod << 6) | (r << 3) | b))
+		if b == 4
+		{
+			append(bs, byte(0x24))
+		}
+		if mod == 1
+		{
+			append(bs, byte(disp & 0xff))
+		}
+		else if mod == 2
+		{
+			d = uint32(disp)
+			append(bs, byte(d & uint32(0xff)))
+			append(bs, byte((d >> 8) & uint32(0xff)))
+			append(bs, byte((d >> 16) & uint32(0xff)))
+			append(bs, byte((d >> 24) & uint32(0xff)))
+		}
+		self.emitRawBytes(bs)
 	}
 
 	fn emitLoadMemDisp(dstReg:int64, baseReg:int64, disp:int64, size:int64, isUnsigned:bool)
+	{
+		if (size == 1 or size == 2 or (size == 4 and !isUnsigned)) and disp >= -2147483648 and disp <= 2147483647
+		{
+			self.emitMovExtendMem(dstReg, baseReg, disp, size, isUnsigned)
+			ret
+		}
+		w = widthBits(size)
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVLoad
+		ins.destination = amd64.GPR(dstReg, w)
+		ins.memory = self.memDisp(baseReg, disp)
+		self.emitInst(ins)
+	}
+
+	fn emitLoadMemBaseIdx(dstReg:int64, baseReg:int64, idxReg:int64, scale:int64, disp:int64, size:int64, isUnsigned:bool)
 	{
 		w = widthBits(size)
 		if w < 32
@@ -325,12 +534,21 @@ class emitter
 		ins = new amd64.Instruction
 		ins.opcode = amd64.MOVLoad
 		ins.destination = amd64.GPR(dstReg, w)
-		ins.memory = self.memDisp(baseReg, disp)
+		ins.memory = self.memBaseIdx(baseReg, idxReg, scale, disp)
 		self.emitInst(ins)
 		if !isUnsigned and size < 8
 		{
 			self.emitExtend(dstReg, size, true)
 		}
+	}
+
+	fn emitStoreMemBaseIdx(valReg:int64, baseReg:int64, idxReg:int64, scale:int64, disp:int64, size:int64)
+	{
+		ins = new amd64.Instruction
+		ins.opcode = amd64.MOVStore
+		ins.destination = amd64.GPR(valReg, widthBits(size))
+		ins.memory = self.memBaseIdx(baseReg, idxReg, scale, disp)
+		self.emitInst(ins)
 	}
 
 	fn emitLoadMem(dstReg:int64, addrReg:int64, size:int64, isUnsigned:bool)
@@ -462,7 +680,7 @@ class emitter
 		}
 	}
 
-	fn allocateAMD64Regs(f:ir.Function) []bool
+	fn allocateAMD64Regs(f:ir.Function) [][]uint64, []int64
 	{
 		nV = f.vregCount
 		self.vregRegs = new([]int64)
@@ -471,28 +689,25 @@ class emitter
 		firstPos = new([]int64)
 		lastPos = new([]int64)
 		weight = new([]int64)
-		useCount = new([]int64)
 		isFloatV = new([]bool)
-		blockLocal = new([]bool)
-		defInCurBB = new([]bool)
 		for v = 0; v < nV; v += 1
 		{
 			append(self.vregRegs, -1)
 			append(firstPos, -1)
 			append(lastPos, -1)
 			append(weight, 0)
-			append(useCount, 0)
 			append(isFloatV, false)
-			append(blockLocal, true)
-			append(defInCurBB, false)
 		}
 		nInst = len(f.insts)
+		instBB = new([]int64)
+		liveOut = new([][]uint64)
 		if nV == 0 or nInst == 0
 		{
-			ret blockLocal
+			ret liveOut, instBB
 		}
 
 		lblPos = new(map[int64]int64)
+		callPos = new([]int64)
 		hasIndirectBr = false
 		for i = 0; i < nInst; i += 1
 		{
@@ -504,6 +719,10 @@ class emitter
 			else if inst.op == ir.OpIndirectBr
 			{
 				hasIndirectBr = true
+			}
+			else if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect or inst.op == ir.OpHwCrypto or inst.op == ir.OpInlineAsm
+			{
+				append(callPos, i)
 			}
 		}
 
@@ -560,16 +779,96 @@ class emitter
 			}
 		}
 
-		// Track block-local vregs (never read before being defined in the same basic block),
-		// which are guaranteed dead across block boundaries (so OpCmp*+OpCondBr always fuses).
+		// Partition f.insts into basic blocks for exact per-block liveOut dataflow.
+		lblBB = new(map[int64]int64)
+		bbStart = new([]int64)
+		bbEnd = new([]int64)
+		curBB:int64 = -1
+		for i = 0; i < nInst; i += 1
+		{
+			op = f.insts[i].op
+			if curBB < 0 or op == ir.OpLabel
+			{
+				curBB = len(bbStart)
+				append(bbStart, i)
+				append(bbEnd, i)
+				if op == ir.OpLabel
+				{
+					lblBB[f.insts[i].labelId] = curBB
+				}
+			}
+			else
+			{
+				bbEnd[curBB] = i
+			}
+			append(instBB, curBB)
+			if op == ir.OpBr or op == ir.OpCondBr or op == ir.OpRet or op == ir.OpIndirectBr or op == ir.OpSwitch
+			{
+				curBB = -1
+			}
+		}
+		numBB = len(bbStart)
+		words = (nV + 63) / 64
+		bbUse = new([][]uint64)
+		bbDef = new([][]uint64)
+		liveIn = new([][]uint64)
+		bbSuccs = new([][]int64)
+		for b = 0; b < numBB; b += 1
+		{
+			u = new([]uint64)
+			d = new([]uint64)
+			li = new([]uint64)
+			lo = new([]uint64)
+			for wIdx = 0; wIdx < words; wIdx += 1
+			{
+				append(u, uint64(0))
+				append(d, uint64(0))
+				append(li, uint64(0))
+				append(lo, uint64(0))
+			}
+			append(bbUse, u)
+			append(bbDef, d)
+			append(liveIn, li)
+			append(liveOut, lo)
+			append(bbSuccs, new([]int64))
+		}
+		for b = 0; b < numBB; b += 1
+		{
+			lastI = f.insts[bbEnd[b]]
+			lop = lastI.op
+			if lop == ir.OpBr
+			{
+				sb, ok = lblBB[lastI.labelId]
+				if ok { append(bbSuccs[b], sb) }
+			}
+			else if lop == ir.OpCondBr
+			{
+				sb1, ok1 = lblBB[lastI.labelId]
+				if ok1 { append(bbSuccs[b], sb1) }
+				sb2, ok2 = lblBB[lastI.falseLabel]
+				if ok2 { append(bbSuccs[b], sb2) }
+			}
+			else if lop == ir.OpSwitch
+			{
+				sbD, okD = lblBB[lastI.labelId]
+				if okD { append(bbSuccs[b], sbD) }
+				for sl = lastI.switchLabels
+				{
+					sbs, oks = lblBB[sl]
+					if oks { append(bbSuccs[b], sbs) }
+				}
+			}
+			else if lop != ir.OpRet and lop != ir.OpIndirectBr
+			{
+				if b + 1 < numBB { append(bbSuccs[b], b + 1) }
+			}
+		}
+
 		for i = 0; i < nInst; i += 1
 		{
 			inst = f.insts[i]
 			op = inst.op
-			if op == ir.OpLabel
-			{
-				for v = 0; v < nV; v += 1 { defInCurBB[v] = false }
-			}
+			b = instBB[i]
 			w:int64 = 1
 			if inLoop[i]
 			{
@@ -604,49 +903,57 @@ class emitter
 				}
 			}
 
-			// Record uses before defs (for accurate blockLocal detection).
+			// Record uses before defs.
 			if inst.src1 >= 0
 			{
 				v = inst.src1
-				if !defInCurBB[v] { blockLocal[v] = false }
+				if (bbDef[b][v / 64] & (uint64(1) << uint64(v % 64))) == uint64(0)
+				{
+					bbUse[b][v / 64] = bbUse[b][v / 64] | (uint64(1) << uint64(v % 64))
+				}
 				if firstPos[v] < 0 { firstPos[v] = i }
 				if i > lastPos[v] { lastPos[v] = i }
 				weight[v] = weight[v] + w
-				useCount[v] = useCount[v] + 1
 			}
 			if inst.src2 >= 0
 			{
 				v = inst.src2
-				if !defInCurBB[v] { blockLocal[v] = false }
+				if (bbDef[b][v / 64] & (uint64(1) << uint64(v % 64))) == uint64(0)
+				{
+					bbUse[b][v / 64] = bbUse[b][v / 64] | (uint64(1) << uint64(v % 64))
+				}
 				if firstPos[v] < 0 { firstPos[v] = i }
 				if i > lastPos[v] { lastPos[v] = i }
 				weight[v] = weight[v] + w
-				useCount[v] = useCount[v] + 1
 			}
 			if inst.sretVreg >= 0
 			{
 				v = inst.sretVreg
-				if !defInCurBB[v] { blockLocal[v] = false }
+				if (bbDef[b][v / 64] & (uint64(1) << uint64(v % 64))) == uint64(0)
+				{
+					bbUse[b][v / 64] = bbUse[b][v / 64] | (uint64(1) << uint64(v % 64))
+				}
 				if firstPos[v] < 0 { firstPos[v] = i }
 				if i > lastPos[v] { lastPos[v] = i }
 				weight[v] = weight[v] + w
-				useCount[v] = useCount[v] + 1
 			}
 			for a = inst.args
 			{
 				if a >= 0
 				{
-					if !defInCurBB[a] { blockLocal[a] = false }
+					if (bbDef[b][a / 64] & (uint64(1) << uint64(a % 64))) == uint64(0)
+					{
+						bbUse[b][a / 64] = bbUse[b][a / 64] | (uint64(1) << uint64(a % 64))
+					}
 					if firstPos[a] < 0 { firstPos[a] = i }
 					if i > lastPos[a] { lastPos[a] = i }
 					weight[a] = weight[a] + w
-					useCount[a] = useCount[a] + 1
 				}
 			}
 			if inst.dst >= 0
 			{
 				v = inst.dst
-				defInCurBB[v] = true
+				bbDef[b][v / 64] = bbDef[b][v / 64] | (uint64(1) << uint64(v % 64))
 				if firstPos[v] < 0 { firstPos[v] = i }
 				if i > lastPos[v] { lastPos[v] = i }
 				weight[v] = weight[v] + w
@@ -654,14 +961,62 @@ class emitter
 			if inst.dst2 >= 0
 			{
 				v = inst.dst2
-				defInCurBB[v] = true
+				bbDef[b][v / 64] = bbDef[b][v / 64] | (uint64(1) << uint64(v % 64))
 				if firstPos[v] < 0 { firstPos[v] = i }
 				if i > lastPos[v] { lastPos[v] = i }
 				weight[v] = weight[v] + w
 			}
-			if op == ir.OpBr or op == ir.OpCondBr or op == ir.OpRet or op == ir.OpIndirectBr or op == ir.OpSwitch
+		}
+
+		// Fixed-point backward liveness over basic blocks.
+		changedL = true
+		for changedL
+		{
+			changedL = false
+			for b = numBB - 1; b >= 0; b -= 1
 			{
-				for v = 0; v < nV; v += 1 { defInCurBB[v] = false }
+				lo = liveOut[b]
+				for s = bbSuccs[b]
+				{
+					sIn = liveIn[s]
+					for wIdx = 0; wIdx < words; wIdx += 1
+					{
+						nv = lo[wIdx] | sIn[wIdx]
+						if nv != lo[wIdx]
+						{
+							lo[wIdx] = nv
+							changedL = true
+						}
+					}
+				}
+				if hasIndirectBr and f.insts[bbEnd[b]].op == ir.OpIndirectBr
+				{
+					for ob = 0; ob < numBB; ob += 1
+					{
+						sIn = liveIn[ob]
+						for wIdx = 0; wIdx < words; wIdx += 1
+						{
+							nv = lo[wIdx] | sIn[wIdx]
+							if nv != lo[wIdx]
+							{
+								lo[wIdx] = nv
+								changedL = true
+							}
+						}
+					}
+				}
+				li = liveIn[b]
+				u = bbUse[b]
+				d = bbDef[b]
+				for wIdx = 0; wIdx < words; wIdx += 1
+				{
+					nv = u[wIdx] | (lo[wIdx] & ~d[wIdx])
+					if nv != li[wIdx]
+					{
+						li[wIdx] = nv
+						changedL = true
+					}
+				}
 			}
 		}
 
@@ -698,9 +1053,30 @@ class emitter
 			}
 		}
 
-		// Greedy priority allocation over the 5 callee-saved GPRs (rbx, r12..r15).
-		// Callee-saved regs survive OpCall and never conflict with scratch regs (rax..r11).
-		pool = [regRBX, regR12, regR13, regR14, regR15]
+		// Greedy priority allocation: non-call-crossing vregs prefer caller-saved regs
+		// (zero prologue/epilogue save cost), falling back to callee-saved regs.
+		// Call-crossing vregs use callee-saved regs only.
+		callerPool = [regR8, regR9, regRDI, regRSI]
+		calleePool = [regRBX, regR12, regR13, regR14, regR15]
+		if self.tgt.os == target.OSWindows
+		{
+			callerPool = [regR8, regR9]
+			calleePool = [regRBX, regR12, regR13, regR14, regR15, regRDI, regRSI]
+		}
+		pool = new([]int64)
+		isCalleeSaved = new([]bool)
+		for r = callerPool
+		{
+			append(pool, r)
+			append(isCalleeSaved, false)
+		}
+		calleeStart = len(pool)
+		for r = calleePool
+		{
+			append(pool, r)
+			append(isCalleeSaved, true)
+		}
+
 		cands = new([]int64)
 		for v = 0; v < nV; v += 1
 		{
@@ -709,7 +1085,7 @@ class emitter
 				append(cands, v)
 			}
 		}
-		// Insertion sort candidates by descending weight (small list).
+		// Insertion sort candidates by descending weight.
 		for i = 1; i < len(cands); i += 1
 		{
 			key = cands[i]
@@ -737,7 +1113,24 @@ class emitter
 		{
 			vs = firstPos[v]
 			ve = lastPos[v]
-			for p = 0; p < len(pool); p += 1
+			crossesCall = hasIndirectBr
+			if !crossesCall
+			{
+				for cp = callPos
+				{
+					if vs <= cp and ve >= cp
+					{
+						crossesCall = true
+						break
+					}
+				}
+			}
+			startIdx:int64 = 0
+			if crossesCall
+			{
+				startIdx = calleeStart
+			}
+			for p = startIdx; p < len(pool); p += 1
 			{
 				conflict = false
 				starts = slotStarts[p]
@@ -760,27 +1153,45 @@ class emitter
 				}
 			}
 		}
-		for p = 0; p < len(pool); p += 1
+		for p = calleeStart; p < len(pool); p += 1
 		{
 			if slotUsed[p]
 			{
 				append(self.savedRegs, pool[p])
 			}
 		}
-		ret blockLocal
+		ret liveOut, instBB
 	}
 
 	fn emitFunction(fnIdx:int64, f:ir.Function)
 	{
 		mangled = self.tgt.mangle(f.name)
 		self.epilogueLabel = ".L.ec.epilogue." + fnIdx.str()
+		funcItemStart = len(self.text.items)
 
-		blockLocal = self.allocateAMD64Regs(f)
+		liveOut, instBB = self.allocateAMD64Regs(f)
 
-		// Allocate RBP-relative negative offsets for locals, callee-saved regs, and spilled vregs
+		hasCall = false
+		hasAllocaOrFrame = false
+		for inst = f.insts
+		{
+			if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect
+			{
+				hasCall = true
+			}
+			if inst.op == ir.OpAlloca or inst.op == ir.OpVaStart or inst.op == ir.OpFrameAddr
+			{
+				hasAllocaOrFrame = true
+			}
+		}
+
+		// Allocate RBP-relative negative offsets: pushed savedRegs occupy [rbp-8 .. rbp-savedBytes],
+		// followed by locals and spilled vregs.
+		savedBytes = len(self.savedRegs) * 8
 		self.localOffsets = new([]int64)
+		self.volatileSlots = new(map[int64]bool)
 		self.vregOffsets = new([]int64)
-		cursor:int64 = 0
+		cursor = savedBytes
 		for loc = f.locals
 		{
 			sz = loc.size
@@ -790,13 +1201,14 @@ class emitter
 			}
 			sz = ((sz + 7) / 8) * 8
 			cursor += sz
-			append(self.localOffsets, -cursor)
+			off = -cursor
+			append(self.localOffsets, off)
+			if loc.isVolatile
+			{
+				self.volatileSlots[off] = true
+			}
 		}
-		for sr = self.savedRegs
-		{
-			cursor += 8
-			append(self.savedRegOffsets, -cursor)
-		}
+		spilledCount:int64 = 0
 		for v = 0; v < f.vregCount; v += 1
 		{
 			if self.vregRegs[v] >= 0
@@ -805,11 +1217,14 @@ class emitter
 			}
 			else
 			{
+				spilledCount += 1
 				cursor += 8
 				append(self.vregOffsets, -cursor)
 			}
 		}
-		self.frameSize = ((cursor + 15) / 16) * 16
+		alignedCursor = ((cursor + 15) / 16) * 16
+		self.frameSize = alignedCursor - savedBytes
+		self.omitFrame = !self.opts.noOmitFramePointer and self.opts.optLevel > 0 and len(f.locals) == 0 and len(self.savedRegs) == 0 and spilledCount == 0 and !hasCall and !hasAllocaOrFrame
 
 		self.emitLabel(mangled)
 		als, hasAl = self.aliasesByTarget[f.name]
@@ -821,24 +1236,25 @@ class emitter
 			}
 		}
 
-		// Standard SysV prologue: push rbp; mov rbp, rsp; sub rsp, frameSize
-		pushRbp = new amd64.Instruction
-		pushRbp.opcode = amd64.PUSH
-		pushRbp.destination = amd64.GPR(regRBP, 64)
-		self.emitInst(pushRbp)
-		self.emitMovReg64(regRBP, regRSP)
-		if self.frameSize > 0
+		if !self.omitFrame
 		{
-			subRsp = new amd64.Instruction
-			subRsp.opcode = amd64.SUBImm
-			subRsp.destination = amd64.GPR(regRSP, 64)
-			subRsp.immediate = self.frameSize
-			subRsp.immediateWidth = 32
-			self.emitInst(subRsp)
-		}
-		for si = 0; si < len(self.savedRegs); si += 1
-		{
-			self.emitStoreSlot64(self.savedRegs[si], self.savedRegOffsets[si])
+			// Standard prologue: push rbp; mov rbp, rsp; push savedRegs...; sub rsp, frameSize
+			pushRbp = new amd64.Instruction
+			pushRbp.opcode = amd64.PUSH
+			pushRbp.destination = amd64.GPR(regRBP, 64)
+			self.emitInst(pushRbp)
+			self.emitMovReg64(regRBP, regRSP)
+			for sr = self.savedRegs
+			{
+				ps = new amd64.Instruction
+				ps.opcode = amd64.PUSH
+				ps.destination = amd64.GPR(sr, 64)
+				self.emitInst(ps)
+			}
+			if self.frameSize > 0
+			{
+				self.emitALUImm(amd64.SUBImm, regRSP, 64, self.frameSize)
+			}
 		}
 
 		// Store incoming ABI parameters into their local slots.
@@ -957,50 +1373,69 @@ class emitter
 			append(f.debugLines, new ir.DebugLineEntry(0, f.declLine))
 			lastDebugLine = f.declLine
 		}
-		for idx = 0; idx < len(f.insts); idx += 1
+		if self.opts.optLevel > 0
 		{
-			inst = f.insts[idx]
-			if inst.line > 0 and inst.line != lastDebugLine
+			emitFunctionOpt(self, fnIdx, f, liveOut, instBB, lastDebugLine)
+		}
+		else
+		{
+			for idx = 0; idx < len(f.insts); idx += 1
 			{
-				append(f.debugLines, new ir.DebugLineEntry(self.textBytes - f.codeStart, inst.line))
-				lastDebugLine = inst.line
-			}
-			// Fuse OpCmp* + OpCondBr when cmp dst is block-local (dead across block boundaries).
-			if inst.op >= ir.OpCmpEq and inst.op <= ir.OpCmpUGe and idx + 1 < len(f.insts)
-			{
-				nxt = f.insts[idx + 1]
-				if nxt.op == ir.OpCondBr and nxt.src1 == inst.dst and inst.dst >= 0 and blockLocal[inst.dst]
+				inst = f.insts[idx]
+				if inst.line > 0 and inst.line != lastDebugLine
 				{
-					nextLbl:int64 = -1
-					if idx + 2 < len(f.insts) and f.insts[idx + 2].op == ir.OpLabel
-					{
-						nextLbl = f.insts[idx + 2].labelId
-					}
-					emitFusedCmpCondBr(self, fnIdx, inst, nxt, nextLbl)
-					idx += 1
-					continue
+					append(f.debugLines, new ir.DebugLineEntry(self.textBytes - f.codeStart, inst.line))
+					lastDebugLine = inst.line
 				}
+				nextLbl:int64 = -1
+				if idx + 1 < len(f.insts) and f.insts[idx + 1].op == ir.OpLabel
+				{
+					nextLbl = f.insts[idx + 1].labelId
+				}
+				isLast = idx + 1 == len(f.insts)
+				emitIRInst(self, fnIdx, inst, nextLbl, isLast)
 			}
-			nextLbl:int64 = -1
-			if idx + 1 < len(f.insts) and f.insts[idx + 1].op == ir.OpLabel
-			{
-				nextLbl = f.insts[idx + 1].labelId
-			}
-			isLast = idx + 1 == len(f.insts)
-			emitIRInst(self, fnIdx, inst, nextLbl, isLast)
 		}
 
 		self.emitLabel(self.epilogueLabel)
-		for si = 0; si < len(self.savedRegs); si += 1
+		if !self.omitFrame
 		{
-			self.emitLoadSlot64(self.savedRegs[si], self.savedRegOffsets[si])
+			if len(self.savedRegs) > 0
+			{
+				if self.frameSize > 0 or hasAllocaOrFrame
+				{
+					leaRsp = new amd64.Instruction
+					leaRsp.opcode = amd64.LEA
+					leaRsp.destination = amd64.GPR(regRSP, 64)
+					leaRsp.memory = self.memDisp(regRBP, -savedBytes)
+					self.emitInst(leaRsp)
+				}
+				for si = len(self.savedRegs) - 1; si >= 0; si -= 1
+				{
+					pp = new amd64.Instruction
+					pp.opcode = amd64.POP
+					pp.destination = amd64.GPR(self.savedRegs[si], 64)
+					self.emitInst(pp)
+				}
+				popRbp = new amd64.Instruction
+				popRbp.opcode = amd64.POP
+				popRbp.destination = amd64.GPR(regRBP, 64)
+				self.emitInst(popRbp)
+			}
+			else
+			{
+				leaveIns = new amd64.Instruction
+				leaveIns.opcode = amd64.LEAVE
+				self.emitInst(leaveIns)
+			}
 		}
-		leaveIns = new amd64.Instruction
-		leaveIns.opcode = amd64.LEAVE
-		self.emitInst(leaveIns)
 		retIns = new amd64.Instruction
 		retIns.opcode = amd64.RET
 		self.emitInst(retIns)
+		if self.opts.optLevel > 0
+		{
+			self.text.items = peepholeAMD64(self.text.items, funcItemStart, self.volatileSlots)
+		}
 		f.codeSize = self.textBytes - f.codeStart
 	}
 }
@@ -1077,7 +1512,17 @@ fn buildAliasMap(mod:ir.Module) map[string][]ir.SymbolAlias
 // EmitELF lowers an IR Module into an amd64obj.ELFProgram for Linux or FreeBSD x86-64.
 fn EmitELF(mod:ir.Module, tgt:target.Target) amd64obj.ELFProgram
 {
+	ret EmitELFWithOpts(mod, tgt, new EmitOptions)
+}
+
+// EmitELFWithOpts lowers an IR Module into an amd64obj.ELFProgram with explicit codegen options.
+fn EmitELFWithOpts(mod:ir.Module, tgt:target.Target, opts:EmitOptions) amd64obj.ELFProgram
+{
 	em = new emitter(tgt)
+	if opts != nil
+	{
+		em.opts = opts
+	}
 	em.aliasesByTarget = buildAliasMap(mod)
 	em.emitStrings(mod)
 	em.emitGlobals(mod)

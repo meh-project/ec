@@ -1,0 +1,177 @@
+@mod amd64cg
+@inc asm/amd64
+@inc asm/amd64obj
+
+fn amd64InstWritesReg(ins:amd64.Instruction, reg:int64) bool
+{
+	op = ins.opcode
+	if op == amd64.CALL or op == amd64.CALLReg
+	{
+		ret true
+	}
+	if op == amd64.CQO
+	{
+		ret reg == regRDX
+	}
+	if op == amd64.DIVReg or op == amd64.IDIVReg or op == amd64.MULReg
+	{
+		ret reg == regRAX or reg == regRDX
+	}
+	if op == amd64.MOVStore or op == amd64.CMPReg or op == amd64.CMPImm or op == amd64.TESTReg or op == amd64.TESTImm or op == amd64.PUSH or op == amd64.JMP or op == amd64.Jcc or op == amd64.RET or op == amd64.NOP
+	{
+		ret false
+	}
+	if ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.number == reg
+	{
+		ret true
+	}
+	ret false
+}
+
+// peepholeAMD64 runs lightweight local cleanups on the emitted AMD64 items for
+// a single function starting at startIdx.
+fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]bool) []amd64obj.Item
+{
+	n = len(items)
+	if startIdx >= n
+	{
+		ret items
+	}
+	out = new([]amd64obj.Item)
+	for k = 0; k < startIdx; k += 1
+	{
+		append(out, items[k])
+	}
+
+	// Track known 64-bit register contents stored into [rbp + disp] within a basic block.
+	slotReg = new(map[int64]int64)
+
+	for i = startIdx; i < n; i += 1
+	{
+		it = items[i]
+		if it.kind != amd64obj.ItemInstruction
+		{
+			// Labels and raw-byte sequences reset slot tracking.
+			slotReg = new(map[int64]int64)
+			append(out, it)
+			continue
+		}
+		ins = it.instruction
+		op = ins.opcode
+
+		// 1. Delete JMP directly to the immediately following label.
+		if op == amd64.JMP and it.expression != nil and i + 1 < n and items[i + 1].kind == amd64obj.ItemLabel and items[i + 1].name == it.expression.symbol
+		{
+			slotReg = new(map[int64]int64)
+			continue
+		}
+
+		// 2. Delete 64-bit self-move: mov r, r.
+		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and ins.destination.number == ins.source.number
+		{
+			continue
+		}
+
+		// 3. Store-to-load forward on [rbp + disp] for non-volatile 64-bit slots.
+		if op == amd64.MOVLoad and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number == regRBP and ins.memory.index == nil
+		{
+			disp = ins.memory.displacement
+			if !volatileSlots[disp]
+			{
+				srcR, ok = slotReg[disp]
+				if ok
+				{
+					dstR = ins.destination.number
+					if dstR == srcR
+					{
+						continue
+					}
+					mv = new amd64.Instruction
+					mv.opcode = amd64.MOVReg
+					mv.destination = amd64.GPR(dstR, 64)
+					mv.source = amd64.GPR(srcR, 64)
+					// Invalidate any slots previously backed by dstR.
+					newSlot = new(map[int64]int64)
+					for kDisp, kReg = slotReg
+					{
+						if kReg != dstR
+						{
+							newSlot[kDisp] = kReg
+						}
+					}
+					newSlot[disp] = dstR
+					slotReg = newSlot
+					append(out, amd64obj.Instruction(mv, nil))
+					continue
+				}
+			}
+		}
+
+		// 4. Delete immediately redundant reverse move: mov rA, rB; mov rB, rA.
+		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and len(out) > startIdx
+		{
+			prev = out[len(out) - 1]
+			if prev.kind == amd64obj.ItemInstruction and prev.instruction.opcode == amd64.MOVReg and prev.instruction.destination != nil and prev.instruction.source != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.source.kind == amd64.RegisterGPR and prev.instruction.destination.width == 64 and prev.instruction.source.width == 64
+			{
+				if prev.instruction.destination.number == ins.source.number and prev.instruction.source.number == ins.destination.number
+				{
+					continue
+				}
+			}
+		}
+
+		// Update slot tracking for this instruction.
+		if op == amd64.CALL or op == amd64.CALLReg or op == amd64.JMP or op == amd64.Jcc or op == amd64.RET or op == amd64.LEAVE
+		{
+			slotReg = new(map[int64]int64)
+		}
+		else if op == amd64.MOVStore
+		{
+			if ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number == regRBP and ins.memory.index == nil
+			{
+				disp = ins.memory.displacement
+				if !volatileSlots[disp] and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.width == 64
+				{
+					slotReg[disp] = ins.destination.number
+				}
+				else
+				{
+					delete(slotReg, disp)
+				}
+			}
+			else
+			{
+				// Unknown pointer store might alias an address-taken local slot.
+				slotReg = new(map[int64]int64)
+			}
+		}
+		else
+		{
+			// Any instruction writing a GPR invalidates slots mapped to that GPR.
+			if len(slotReg) > 0
+			{
+				newSlot = new(map[int64]int64)
+				for kDisp, kReg = slotReg
+				{
+					if !amd64InstWritesReg(ins, kReg)
+					{
+						newSlot[kDisp] = kReg
+					}
+				}
+				slotReg = newSlot
+			}
+			// Also record 64-bit loads from [rbp + disp] so a second load forwards.
+			if op == amd64.MOVLoad and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number == regRBP and ins.memory.index == nil
+			{
+				disp = ins.memory.displacement
+				if !volatileSlots[disp]
+				{
+					slotReg[disp] = ins.destination.number
+				}
+			}
+		}
+
+		append(out, it)
+	}
+	ret out
+}
