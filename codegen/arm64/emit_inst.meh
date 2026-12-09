@@ -775,6 +775,92 @@ fn emitGOTAddrSymbol(em:emitter, sym:string, dstVreg:int64)
 	em.commitVreg(rd, dstVreg)
 }
 
+// emitParallelIntMoves moves each srcVregs[k] into its corresponding distinct
+// dstRegs[k] (x0..x7, x8, x16) without clobbering any source register still
+// needed by another move. Cycles are broken via scratch x9; spilled sources
+// are loaded from the stack after all register-to-register moves complete.
+fn emitParallelIntMoves(em:emitter, dstRegs:[]int64, srcVregs:[]int64)
+{
+	regDst = new([]int64)
+	regSrc = new([]int64)
+	regDone = new([]bool)
+	spillDst = new([]int64)
+	spillVreg = new([]int64)
+	for k = 0; k < len(dstRegs); k += 1
+	{
+		d = dstRegs[k]
+		v = srcVregs[k]
+		sr = em.vregReg(v)
+		if sr >= 0
+		{
+			if sr != d
+			{
+				append(regDst, d)
+				append(regSrc, sr)
+				append(regDone, false)
+			}
+		}
+		else
+		{
+			append(spillDst, d)
+			append(spillVreg, v)
+		}
+	}
+	remaining = len(regDst)
+	for remaining > 0
+	{
+		progressed = false
+		for j = 0; j < len(regDst); j += 1
+		{
+			if regDone[j]
+			{
+				continue
+			}
+			d = regDst[j]
+			blocked = false
+			for m = 0; m < len(regDst); m += 1
+			{
+				if m != j and !regDone[m] and regSrc[m] == d
+				{
+					blocked = true
+					break
+				}
+			}
+			if !blocked
+			{
+				em.emitMovReg64(d, regSrc[j])
+				regDone[j] = true
+				remaining -= 1
+				progressed = true
+			}
+		}
+		if !progressed
+		{
+			// Break a permutation cycle using scratch register x9.
+			for j = 0; j < len(regDst); j += 1
+			{
+				if !regDone[j]
+				{
+					oldSrc = regSrc[j]
+					em.emitMovReg64(9, oldSrc)
+					for m = 0; m < len(regDst); m += 1
+					{
+						if !regDone[m] and regSrc[m] == oldSrc
+						{
+							regSrc[m] = 9
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	for k = 0; k < len(spillDst); k += 1
+	{
+		em.emitLoadVreg(spillDst[k], spillVreg[k])
+	}
+}
+
 fn emitCall(em:emitter, inst:ir.Inst)
 {
 	fixedLimit = len(inst.args)
@@ -841,6 +927,8 @@ fn emitCall(em:emitter, inst:ir.Inst)
 	}
 	intReg:int64 = 0
 	fpReg:int64 = 0
+	intDsts = new([]int64)
+	intSrcs = new([]int64)
 	for i = 0; i < regLimit; i += 1
 	{
 		if inst.argIsFloat[i]
@@ -855,7 +943,8 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		{
 			if intReg < 8
 			{
-				em.emitLoadVreg(intReg, inst.args[i])
+				append(intDsts, intReg)
+				append(intSrcs, inst.args[i])
 				intReg += 1
 			}
 		}
@@ -863,12 +952,20 @@ fn emitCall(em:emitter, inst:ir.Inst)
 
 	if inst.sretVreg >= 0
 	{
-		em.emitLoadVreg(8, inst.sretVreg)
+		append(intDsts, 8)
+		append(intSrcs, inst.sretVreg)
 	}
 
 	if inst.op == ir.OpCallIndirect
 	{
-		em.emitLoadVreg(16, inst.src1)
+		append(intDsts, 16)
+		append(intSrcs, inst.src1)
+	}
+
+	emitParallelIntMoves(em, intDsts, intSrcs)
+
+	if inst.op == ir.OpCallIndirect
+	{
 		blr = new arm64.Instruction
 		blr.opcode = arm64.BLR
 		blr.rn = arm64.GPR(16, 64)
