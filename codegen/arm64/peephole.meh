@@ -488,6 +488,25 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					i += 2
 					continue
 				}
+				// Chained 64-bit mov: mov xA, xB ; mov xC, xA -> [mov xA, xB ;] mov xC, xB
+				// Drop mov xA, xB completely when the next instruction clobbers xA without reading it.
+				if a.rd.width == 64 and b.rd.width == 64 and mcSameReg(a.rd, b.rm) and !mcSameReg(a.rd, b.rd) and !mcSameReg(a.rd, a.rm)
+				{
+					mv = new mcItem(mcKindInst, it2.origOff)
+					mv.ins = mcMakeMovReg(b.rd, a.rm)
+					if i + 2 < n and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
+					{
+						append(out, mv)
+						changed = true
+						i += 2
+						continue
+					}
+					append(out, it)
+					append(out, mv)
+					changed = true
+					i += 2
+					continue
+				}
 			}
 
 			// Rule 3: SP-relative STR + LDR to the exact same slot and width.
@@ -733,8 +752,44 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				continue
 			}
 
-			// Rule 13: Redundant UBFX xD, xR, #0, #32 after a 32-bit zero-extending write to wR:
+			// Rule 12b: Dead-register MOV-into-base-address fold:
+			//   mov xTmp, xSrc ; ldr*/str* rVal, [xTmp, #off]
+			//   -> ldr*/str* rVal, [xSrc, #off]
+			//   when ldr* overwrites xTmp itself, or the following instruction clobbers xTmp without reading it.
+			if mcIsMovReg(a) and a.rd.width == 64 and mcIsGPR(a.rm) and !mcSameReg(a.rd, a.rm) and b.memory != nil and b.memory.mode == arm64.UnsignedOffset and b.rd != nil and mcSameReg(b.memory.base, a.rd)
+			{
+				bop = b.opcode
+				isLoadOp = bop == arm64.LDR or bop == arm64.LDRB or bop == arm64.LDRH or bop == arm64.LDRSW
+				isStoreOp = bop == arm64.STR or bop == arm64.STRB or bop == arm64.STRH
+				if isLoadOp or isStoreOp
+				{
+					deadAfter = (isLoadOp and mcSameRegAnyWidth(b.rd, a.rd)) or (!mcSameRegAnyWidth(b.rd, a.rd) and i + 2 < n and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd))
+					if deadAfter
+					{
+						mi = new arm64.Instruction
+						mi.opcode = bop
+						mi.rd = b.rd
+						mi.memory = new arm64.MemoryOperand(a.rm, b.memory.mode, b.memory.offset)
+						ni = new mcItem(mcKindInst, it2.origOff)
+						ni.ins = mi
+						append(out, ni)
+						changed = true
+						i += 2
+						continue
+					}
+				}
+			}
+
+			// Rule 13: Redundant UBFX xD, xR, #0, #32 (or mov wR, wR) after a 32-bit zero-extending write to wR:
 			//   <32-bit write to wR> ; ubfx xD, xR, #0, #32 -> <32-bit write to wR> [; mov xD, xR]
+			//   <32-bit write to wR> ; mov wR, wR -> <32-bit write to wR>
+			if mcWritesZeroExt32(a) and mcIsMovReg(b) and b.rd.width == 32 and b.rd.number == a.rd.number and b.rm.number == a.rd.number
+			{
+				append(out, it)
+				changed = true
+				i += 2
+				continue
+			}
 			if mcWritesZeroExt32(a) and b.opcode == arm64.UBFM and mcIsGPR(b.rd) and b.rd.width == 64 and mcIsGPR(b.rn) and b.shift == 0 and b.bit == 31 and mcSameRegAnyWidth(a.rd, b.rn)
 			{
 				append(out, it)

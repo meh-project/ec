@@ -32,6 +32,7 @@ class emitter
 	tgt:target.Target
 	text:arm64obj.OutputSection
 	cstr:arm64obj.OutputSection
+	constSec:arm64obj.OutputSection
 	dataSec:arm64obj.OutputSection
 	bssSec:arm64obj.OutputSection
 	initSec:arm64obj.OutputSection
@@ -77,6 +78,9 @@ class emitter
 		self.cstr = new arm64obj.OutputSection("__TEXT", "__cstring")
 		self.cstr.flags = flagCString
 		self.cstr.alignment = 0
+		self.constSec = new arm64obj.OutputSection("__TEXT", "__const")
+		self.constSec.flags = flagData
+		self.constSec.alignment = 0
 		self.dataSec = new arm64obj.OutputSection("__DATA", "__data")
 		self.dataSec.flags = flagData
 		self.dataSec.alignment = 3
@@ -1482,6 +1486,16 @@ class emitter
 			self.emitMovReg64(dstReg, srcReg)
 			ret
 		}
+		if isUnsigned and fromSize == 4
+		{
+			ins = new arm64.Instruction
+			ins.opcode = arm64.ORRReg
+			ins.rd = arm64.GPR(dstReg, 32)
+			ins.rn = arm64.ZR(32)
+			ins.rm = arm64.GPR(srcReg, 32)
+			self.emitInst(ins)
+			ret
+		}
 		ins = new arm64.Instruction
 		if isUnsigned
 		{
@@ -1535,10 +1549,14 @@ class emitter
 					{
 						alignExp = 1
 					}
-					append(self.dataSec.items, arm64obj.Align(alignExp))
+					if alignExp > self.constSec.alignment
+					{
+						self.constSec.alignment = alignExp
+					}
+					append(self.constSec.items, arm64obj.Align(alignExp))
 				}
-				append(self.dataSec.items, arm64obj.Label(lbl))
-				append(self.dataSec.items, arm64obj.Data(s.data))
+				append(self.constSec.items, arm64obj.Label(lbl))
+				append(self.constSec.items, arm64obj.Data(s.data))
 			}
 			else
 			{
@@ -1589,6 +1607,10 @@ class emitter
 				if useCustom
 				{
 					dstSec = self.getCustomSection(g.sectionName, false, false)
+				}
+				else if g.isConst and len(g.relocs) == 0
+				{
+					dstSec = self.constSec
 				}
 				if alignExp > dstSec.alignment
 				{
@@ -2705,6 +2727,10 @@ fn Emit(mod:ir.Module, tgt:target.Target) arm64obj.Program
 	{
 		append(em.prog.sections, em.cstr)
 	}
+	if len(em.constSec.items) > 0
+	{
+		append(em.prog.sections, em.constSec)
+	}
 	if len(em.dataSec.items) > 0
 	{
 		append(em.prog.sections, em.dataSec)
@@ -2804,13 +2830,20 @@ fn EmitELF(mod:ir.Module, tgt:target.Target) arm64obj.ELFProgram
 	textSec.items = em.text.items
 	append(prog.sections, textSec)
 
-	if len(em.cstr.items) > 0
+	if len(em.cstr.items) > 0 or len(em.constSec.items) > 0
 	{
 		roSec = new arm64obj.ELFOutputSection(".rodata")
 		roSec.type = elfobj.Progbits
 		roSec.flags = elfobj.Alloc
-		roSec.alignment = 0
-		roSec.items = em.cstr.items
+		roSec.alignment = em.constSec.alignment
+		for it = em.cstr.items
+		{
+			append(roSec.items, it)
+		}
+		for it = em.constSec.items
+		{
+			append(roSec.items, it)
+		}
 		append(prog.sections, roSec)
 	}
 	if len(em.dataSec.items) > 0
