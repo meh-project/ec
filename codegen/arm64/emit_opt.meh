@@ -351,7 +351,125 @@ fn lowBitMaskWidth(mask:uint64) int64
 // isCopy64 reports whether inst is a plain 64-bit vreg-to-vreg copy.
 fn isCopy64(inst:ir.Inst) bool
 {
-	ret (inst.op == ir.OpZeroExt or inst.op == ir.OpSignExt) and inst.fromSize == 8
+	ret (inst.op == ir.OpZeroExt or inst.op == ir.OpSignExt) and inst.fromSize == 8 and !inst.isFloat
+}
+
+// foldTrailingCopy64 checks whether insts[idx+1] is a 64-bit integer copy
+// consuming dstV as its last use, returning (finalDst, extraInstsToSkip).
+fn foldTrailingCopy64(insts:[]ir.Inst, ra:regAllocResult, vregUses:[]int64, idx:int64, dstV:int64) int64, int64
+{
+	if idx + 1 < len(insts)
+	{
+		mv = insts[idx + 1]
+		if isCopy64(mv) and mv.src1 == dstV and mv.dst >= 0 and isDeadAfter(insts, ra, idx + 1, dstV, vregUses)
+		{
+			ret mv.dst, 1
+		}
+	}
+	ret dstV, 0
+}
+
+// arm64ValidMemOff reports whether off can be encoded directly in an ARM64
+// unsigned-scaled or unscaled load/store of the given byte size.
+fn arm64ValidMemOff(off:int64, size:int64) bool
+{
+	if size != 1 and size != 2 and size != 4 and size != 8
+	{
+		ret false
+	}
+	if off >= 0 and (off % size) == 0 and (off / size) <= 4095
+	{
+		ret true
+	}
+	ret off >= -256 and off <= 255
+}
+
+// tryFoldIntraBlockAddrARM64 folds OpConst(off) + OpAdd/OpSub(base, off) into
+// em.bbAddrBase/bbAddrOff when every use of dstV in the current basic block is
+// a direct OpLoadMem/OpStoreMem whose size accepts off and baseV is preserved.
+fn tryFoldIntraBlockAddrARM64(em:emitter, insts:[]ir.Inst, ra:regAllocResult, i:int64, baseV:int64, off:int64, dstV:int64) bool
+{
+	if !ra.hasLiveness or dstV < 0 or baseV < 0 or baseV == dstV
+	{
+		ret false
+	}
+	if dstV < len(ra.excluded) and ra.excluded[dstV]
+	{
+		ret false
+	}
+	b = ra.instToBB[i]
+	end = ra.bbEnd[b]
+	lastUseK:int64 = -1
+	redefined = false
+	for k = i + 2; k < end; k += 1
+	{
+		ins = insts[k]
+		if instUsesVreg(ins, dstV)
+		{
+			okU = false
+			if ins.op == ir.OpLoadMem and ins.src1 == dstV and arm64ValidMemOff(off, ins.size)
+			{
+				okU = true
+			}
+			else if ins.op == ir.OpStoreMem and ins.src1 == dstV and ins.src2 != dstV and arm64ValidMemOff(off, ins.size)
+			{
+				okU = true
+			}
+			if !okU { ret false }
+			lastUseK = k
+		}
+		if instDefinesVreg(ins, dstV)
+		{
+			redefined = true
+			break
+		}
+	}
+	if lastUseK < i + 2 { ret false }
+	if !redefined
+	{
+		if dstV >= len(ra.vregReg)
+		{
+			ret false
+		}
+		if (ra.bbLiveOut[b][dstV / 64] & (uint64(1) << uint64(dstV % 64))) != uint64(0)
+		{
+			ret false
+		}
+	}
+	// Verify baseV's physical register or stack slot is not clobbered in [i+2 .. lastUseK].
+	baseReg = em.vregReg(baseV)
+	baseOff:int64 = 0
+	if baseReg < 0
+	{
+		if baseV >= len(em.vregOffsets) { ret false }
+		baseOff = em.vregOffsets[baseV]
+	}
+	baseCallerSaved = baseReg >= 0 and baseReg < 19
+	for k = i + 2; k <= lastUseK; k += 1
+	{
+		ins = insts[k]
+		kop = ins.op
+		if baseReg >= 0
+		{
+			if baseCallerSaved and (kop == ir.OpCall or kop == ir.OpCallIndirect or kop == ir.OpHwCrypto or kop == ir.OpInlineAsm)
+			{
+				ret false
+			}
+			if k < lastUseK
+			{
+				if ins.dst >= 0 and em.vregReg(ins.dst) == baseReg { ret false }
+				if ins.dst2 >= 0 and em.vregReg(ins.dst2) == baseReg { ret false }
+			}
+		}
+		else if k < lastUseK
+		{
+			if ins.dst >= 0 and em.vregReg(ins.dst) < 0 and ins.dst < len(em.vregOffsets) and em.vregOffsets[ins.dst] == baseOff { ret false }
+			if ins.dst2 >= 0 and em.vregReg(ins.dst2) < 0 and ins.dst2 < len(em.vregOffsets) and em.vregOffsets[ins.dst2] == baseOff { ret false }
+		}
+	}
+	em.bbAddrBase[dstV] = baseV
+	em.bbAddrOff[dstV] = off
+	ret true
 }
 
 // mulPow2Plus1Shift returns k (1..6) if imm == (1 << k) + 1 (3, 5, 9, 17, 33, 65), or 0 otherwise.
@@ -1036,9 +1154,32 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 		lastDebugLine = f.declLine
 	}
 
+	em.clearFoldedAddrs()
+	prevBB:int64 = -1
+	prevI:int64 = 0
+	justFolded = false
 	i:int64 = 0
 	for i < n
 	{
+		if ra.hasLiveness
+		{
+			curBB = ra.instToBB[i]
+			if curBB != prevBB
+			{
+				em.clearFoldedAddrs()
+				prevBB = curBB
+			}
+			else if !justFolded and len(em.bbAddrBase) > 0 and i > prevI
+			{
+				for k = prevI; k < i; k += 1
+				{
+					em.invalidateFoldedAddr(f.insts[k].dst)
+					em.invalidateFoldedAddr(f.insts[k].dst2)
+				}
+			}
+		}
+		justFolded = false
+		prevI = i
 		if i < len(em.skipEntryInst) and em.skipEntryInst[i]
 		{
 			i += 1
@@ -1116,14 +1257,24 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			continue
 		}
 
-		// Redundant zero/sign-extension after narrow load (LDRB/LDRH/LDR W already
-		// zero-extend to 64 bits; LDRSB/LDRSH/LDRSW already sign-extend to 64 bits).
-		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.size < 8 and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
+		// Redundant zero/sign-extension or trailing 64-bit copy after load (LDRB/LDRH/LDR W
+		// already zero-extend to 64 bits; LDRSB/LDRSH/LDRSW already sign-extend to 64 bits).
+		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
 		{
 			next = f.insts[i + 1]
-			if ((inst.isUnsigned and next.op == ir.OpZeroExt) or (!inst.isUnsigned and next.op == ir.OpSignExt)) and next.src1 == inst.dst and next.fromSize >= inst.size and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+			isRedundExt = inst.size < 8 and ((inst.isUnsigned and next.op == ir.OpZeroExt) or (!inst.isUnsigned and next.op == ir.OpSignExt)) and next.src1 == inst.dst and next.fromSize >= inst.size and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+			isTrailCopy = isCopy64(next) and next.src1 == inst.dst and next.dst >= 0 and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+			if isRedundExt or isTrailCopy
 			{
-				rd = em.dstVregReg(next.dst, 9)
+				finalDst = next.dst
+				skip:int64 = 2
+				if isRedundExt
+				{
+					fDst, extra = foldTrailingCopy64(f.insts, ra, vregUses, i + 1, next.dst)
+					finalDst = fDst
+					skip = 2 + extra
+				}
+				rd = em.dstVregReg(finalDst, 9)
 				if op == ir.OpLoadLocal
 				{
 					em.emitVolatile = inst.isVolatile
@@ -1132,13 +1283,32 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 				}
 				else
 				{
-					raddr = em.loadVregReg(inst.src1, 10)
+					addrV, addrOff = em.unwrapAddr(inst.src1)
+					raddr = em.loadVregReg(addrV, 10)
 					em.emitVolatile = inst.isVolatile
-					em.emitLoadMem(rd, raddr, inst.size, inst.isUnsigned, false)
+					em.emitLoadMemAnyOff(rd, raddr, addrOff, inst.size, inst.isUnsigned, false)
 					em.emitVolatile = false
 				}
-				em.commitVreg(rd, next.dst)
-				i += 2
+				em.commitVreg(rd, finalDst)
+				i += skip
+				continue
+			}
+		}
+
+		// Fold OpZeroExt(fromSize=2) + OpConst(0xff) + OpAnd -> single `and wDst, wSrc, #0xff`
+		// (eliminates redundant ubfx before byte mask in put_short/send_bits).
+		if op == ir.OpZeroExt and inst.fromSize == 2 and inst.dst >= 0 and inst.dst < f.vregCount and i + 2 < n
+		{
+			cInst = f.insts[i + 1]
+			aInst = f.insts[i + 2]
+			if cInst.op == ir.OpConst and cInst.imm == uint64(0xff) and cInst.dst >= 0 and aInst.op == ir.OpAnd and aInst.dst >= 0 and ((aInst.src1 == inst.dst and aInst.src2 == cInst.dst) or (aInst.src2 == inst.dst and aInst.src1 == cInst.dst)) and isDeadAfter(f.insts, ra, i + 2, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, cInst.dst, vregUses)
+			{
+				finalDst, extra = foldTrailingCopy64(f.insts, ra, vregUses, i + 2, aInst.dst)
+				rsrc = em.loadVregReg(inst.src1, 9)
+				rd = em.dstVregReg(finalDst, 9)
+				em.emitExtendReg(rd, rsrc, 1, true)
+				em.commitVreg(rd, finalDst)
+				i += 3 + extra
 				continue
 			}
 		}
@@ -1419,14 +1589,41 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 		{
 			next = f.insts[i + 1]
 			nop = next.op
+			// Fold OpConst(imm) + OpSignExt/OpZeroExt (including 64-bit copy) -> materialise directly into dst.
+			if (nop == ir.OpZeroExt or nop == ir.OpSignExt) and !next.isFloat and next.src1 == inst.dst and next.dst >= 0
+			{
+				immVal = inst.imm
+				if next.fromSize == 1
+				{
+					if nop == ir.OpSignExt { immVal = uint64(int64(int8(uint8(immVal)))) }
+					else { immVal = immVal & uint64(0xff) }
+				}
+				else if next.fromSize == 2
+				{
+					if nop == ir.OpSignExt { immVal = uint64(int64(int16(uint16(immVal)))) }
+					else { immVal = immVal & uint64(0xffff) }
+				}
+				else if next.fromSize == 4
+				{
+					if nop == ir.OpSignExt { immVal = uint64(int64(int32(uint32(immVal)))) }
+					else { immVal = immVal & uint64(0xffffffff) }
+				}
+				finalDst, extra = foldTrailingCopy64(f.insts, ra, vregUses, i + 1, next.dst)
+				rd = em.dstVregReg(finalDst, 9)
+				em.emitMovImm64(rd, immVal)
+				em.commitVreg(rd, finalDst)
+				i += 2 + extra
+				continue
+			}
 			// Fold OpConst(0) + OpStoreMem / OpStoreLocal -> STR* XZR/WZR.
 			if inst.imm == uint64(0) and !next.isFloat
 			{
 				if nop == ir.OpStoreMem and next.src2 == inst.dst and next.src1 != inst.dst and next.src1 >= 0 and next.src1 < f.vregCount
 				{
-					raddr = em.loadVregReg(next.src1, 10)
+					addrV, addrOff = em.unwrapAddr(next.src1)
+					raddr = em.loadVregReg(addrV, 10)
 					em.emitVolatile = next.isVolatile
-					em.emitStoreMem(31, raddr, next.size, false)
+					em.emitStoreMemAnyOff(31, raddr, addrOff, next.size, false)
 					em.emitVolatile = false
 					i += 2
 					continue
@@ -1616,7 +1813,8 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 										continue
 									}
 								}
-								rd = em.dstVregReg(mInst.dst, 9)
+								finalDst, extra = foldTrailingCopy64(f.insts, ra, vregUses, i + 2, mInst.dst)
+								rd = em.dstVregReg(finalDst, 9)
 								em.emitVolatile = mInst.isVolatile
 								if useUnsigned
 								{
@@ -1627,8 +1825,8 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 									em.emitLoadUnscaled(rd, raddr, off, mInst.size, mInst.isUnsigned, false)
 								}
 								em.emitVolatile = false
-								em.commitVreg(rd, mInst.dst)
-								i += 3
+								em.commitVreg(rd, finalDst)
+								i += 3 + extra
 								continue
 							}
 							if mInst.isFloat
@@ -1666,6 +1864,19 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 				}
 				if nop == ir.OpAdd or (nop == ir.OpSub and constOnRight)
 				{
+					// Intra-block base+off address folding: skip mov+add completely when all uses
+					// in this block are direct OpLoadMem/OpStoreMem accepting off.
+					if next.size == 8 and next.dst >= 0 and next.dst < f.vregCount
+					{
+						fOff = int64(inst.imm)
+						if nop == ir.OpSub { fOff = -fOff }
+						if fOff >= -256 and fOff <= 32760 and tryFoldIntraBlockAddrARM64(em, f.insts, ra, i, otherSrc, fOff, next.dst)
+						{
+							justFolded = true
+							i += 2
+							continue
+						}
+					}
 					w = widthBits(next.size)
 					immEnc = splitImm12(inst.imm, w)
 					if immEnc >= 0

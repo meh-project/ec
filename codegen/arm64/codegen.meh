@@ -92,6 +92,8 @@ class emitter
 	fnItems:[]mcItem
 	emitVolatile:bool
 	volatileSlots:map[int64]bool
+	bbAddrBase:map[int64]int64
+	bbAddrOff:map[int64]int64
 
 	fn init(tgt:target.Target)
 	{
@@ -128,6 +130,8 @@ class emitter
 		self.customSecs = new(map[string]arm64obj.OutputSection)
 		self.customSecOrder = new([]string)
 		self.customSecIsCode = new(map[string]bool)
+		self.bbAddrBase = new(map[int64]int64)
+		self.bbAddrOff = new(map[int64]int64)
 		self.customSecIsBss = new(map[string]bool)
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
@@ -918,6 +922,66 @@ class emitter
 		ins.rd = arm64.SIMD(srcReg, bits)
 		ins.memory = new arm64.MemoryOperand(arm64.GPR(17, 64), arm64.UnsignedOffset, 0)
 		self.emitInst(ins)
+	}
+
+	fn clearFoldedAddrs()
+	{
+		if len(self.bbAddrBase) > 0
+		{
+			self.bbAddrBase = new(map[int64]int64)
+			self.bbAddrOff = new(map[int64]int64)
+		}
+	}
+
+	fn invalidateFoldedAddr(v:int64)
+	{
+		if v < 0 or len(self.bbAddrBase) == 0 { ret }
+		delete(self.bbAddrBase, v)
+		delete(self.bbAddrOff, v)
+		if len(self.bbAddrBase) == 0 { ret }
+		toDrop = new([]int64)
+		for k, b = self.bbAddrBase
+		{
+			if b == v { append(toDrop, k) }
+		}
+		for k = toDrop
+		{
+			delete(self.bbAddrBase, k)
+			delete(self.bbAddrOff, k)
+		}
+	}
+
+	fn unwrapAddr(v:int64) int64, int64
+	{
+		if v >= 0
+		{
+			baseV, ok = self.bbAddrBase[v]
+			if ok
+			{
+				ret baseV, self.bbAddrOff[v]
+			}
+		}
+		ret v, 0
+	}
+
+	fn emitLoadMemAnyOff(dstReg:int64, addrReg:int64, offset:int64, size:int64, isUnsigned:bool, isFloat:bool)
+	{
+		if offset == 0 or (offset > 0 and size > 0 and (offset % size) == 0 and (offset / size) <= 4095)
+		{
+			self.emitLoadMemOff(dstReg, addrReg, offset, size, isUnsigned, isFloat)
+			ret
+		}
+		self.emitLoadUnscaled(dstReg, addrReg, offset, size, isUnsigned, isFloat)
+	}
+
+	fn emitStoreMemAnyOff(valReg:int64, addrReg:int64, offset:int64, size:int64, isFloat:bool)
+	{
+		if offset == 0 or (offset > 0 and size > 0 and (offset % size) == 0 and (offset / size) <= 4095)
+		{
+			self.emitStoreMemOff(valReg, addrReg, offset, size, isFloat)
+			ret
+		}
+		self.emitStoreUnscaled(valReg, addrReg, offset, size, isFloat)
 	}
 
 	fn emitLoadMem(dstReg:int64, addrReg:int64, size:int64, isUnsigned:bool, isFloat:bool)
