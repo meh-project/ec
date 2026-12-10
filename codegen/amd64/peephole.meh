@@ -28,6 +28,68 @@ fn amd64InstWritesReg(ins:amd64.Instruction, reg:int64) bool
 	ret false
 }
 
+fn amd64ConstLoad(ins:amd64.Instruction) int64, uint64, bool
+{
+	op = ins.opcode
+	if op == amd64.XORReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and (ins.destination.width == 32 or ins.destination.width == 64) and ins.destination.number == ins.source.number
+	{
+		ret ins.destination.number, uint64(0), true
+	}
+	if op == amd64.MOVImm and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR
+	{
+		if ins.destination.width == 32
+		{
+			ret ins.destination.number, uint64(uint32(ins.immediate)), true
+		}
+		if ins.destination.width == 64
+		{
+			ret ins.destination.number, uint64(ins.immediate), true
+		}
+	}
+	ret -1, uint64(0), false
+}
+
+fn amd64NextOverwritesRegOnly(items:[]amd64obj.Item, idx:int64, reg:int64) bool
+{
+	if idx >= len(items) or items[idx].kind != amd64obj.ItemInstruction
+	{
+		ret false
+	}
+	ni = items[idx].instruction
+	nop = ni.opcode
+	if ni.destination == nil or ni.destination.kind != amd64.RegisterGPR or ni.destination.number != reg
+	{
+		ret false
+	}
+	if nop == amd64.MOVImm
+	{
+		ret true
+	}
+	if nop == amd64.XORReg and ni.source != nil and ni.source.kind == amd64.RegisterGPR and ni.source.number == reg
+	{
+		ret true
+	}
+	if nop == amd64.MOVReg and ni.source != nil and ni.source.kind == amd64.RegisterGPR and ni.source.number != reg
+	{
+		ret true
+	}
+	if nop == amd64.MOVLoad and ni.memory != nil and ni.memory.mode == amd64.BaseIndex and ni.memory.base != nil and ni.memory.base.number != reg and (ni.memory.index == nil or ni.memory.index.number != reg)
+	{
+		ret true
+	}
+	ret false
+}
+
+fn amd64NextReadsFlags(items:[]amd64obj.Item, idx:int64) bool
+{
+	if idx >= len(items) or items[idx].kind != amd64obj.ItemInstruction
+	{
+		ret false
+	}
+	nop = items[idx].instruction.opcode
+	ret nop == amd64.Jcc or nop == amd64.SETcc
+}
+
 // peepholeAMD64 runs lightweight local cleanups on the emitted AMD64 items for
 // a single function starting at startIdx.
 fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]bool, spillSlots:map[int64]bool) []amd64obj.Item
@@ -43,16 +105,19 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		append(out, items[k])
 	}
 
-	// Track known 64-bit register contents stored into [rbp + disp] within a basic block.
+	// Track known 64-bit register contents stored into [rbp + disp] and known
+	// constant GPR values within a basic block.
 	slotReg = new(map[int64]int64)
+	regConst = new(map[int64]uint64)
 
 	for i = startIdx; i < n; i += 1
 	{
 		it = items[i]
 		if it.kind != amd64obj.ItemInstruction
 		{
-			// Labels and raw-byte sequences reset slot tracking.
+			// Labels and raw-byte sequences reset slot and constant tracking.
 			slotReg = new(map[int64]int64)
+			regConst = new(map[int64]uint64)
 			append(out, it)
 			continue
 		}
@@ -63,6 +128,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		if op == amd64.JMP and it.expression != nil and i + 1 < n and items[i + 1].kind == amd64obj.ItemLabel and items[i + 1].name == it.expression.symbol
 		{
 			slotReg = new(map[int64]int64)
+			regConst = new(map[int64]uint64)
 			continue
 		}
 
@@ -70,6 +136,17 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and ins.destination.number == ins.source.number
 		{
 			continue
+		}
+
+		// 2b. Delete redundant constant materialisation (e.g. repeated xorl %r8d, %r8d).
+		cReg, cVal, isConstLd = amd64ConstLoad(ins)
+		if isConstLd
+		{
+			curC, hasC = regConst[cReg]
+			if hasC and curC == cVal and (op != amd64.XORReg or !amd64NextReadsFlags(items, i + 1))
+			{
+				continue
+			}
 		}
 
 		// 3. Store-to-load forward on [rbp + disp] for non-volatile 64-bit slots.
@@ -101,6 +178,9 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 					}
 					newSlot[disp] = dstR
 					slotReg = newSlot
+					scv, hasScv = regConst[srcR]
+					if hasScv { regConst[dstR] = scv }
+					else { delete(regConst, dstR) }
 					append(out, amd64obj.Instruction(mv, nil))
 					continue
 				}
@@ -120,10 +200,37 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 			}
 		}
 
-		// Update slot tracking for this instruction.
+		// 4b. Fold `movq %rA, %rax; movq %rax, disp(%rbp)` -> `movq %rA, disp(%rbp)`
+		// when the next instruction overwrites %rax without reading it.
+		if op == amd64.MOVStore and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.destination.number == regRAX and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number == regRBP and ins.memory.index == nil and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, regRAX)
+		{
+			prev = out[len(out) - 1]
+			if prev.kind == amd64obj.ItemInstruction and prev.instruction.opcode == amd64.MOVReg and prev.instruction.destination != nil and prev.instruction.source != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.source.kind == amd64.RegisterGPR and prev.instruction.destination.width == 64 and prev.instruction.source.width == 64 and prev.instruction.destination.number == regRAX and prev.instruction.source.number != regRAX
+			{
+				rA = prev.instruction.source.number
+				st = new amd64.Instruction
+				st.opcode = amd64.MOVStore
+				st.destination = amd64.GPR(rA, 64)
+				st.memory = ins.memory
+				out[len(out) - 1] = amd64obj.Instruction(st, nil)
+				disp = ins.memory.displacement
+				if !volatileSlots[disp]
+				{
+					slotReg[disp] = rA
+				}
+				else
+				{
+					delete(slotReg, disp)
+				}
+				continue
+			}
+		}
+
+		// Update slot and constant tracking for this instruction.
 		if op == amd64.CALL or op == amd64.CALLReg or op == amd64.JMP or op == amd64.Jcc or op == amd64.RET or op == amd64.LEAVE
 		{
 			slotReg = new(map[int64]int64)
+			regConst = new(map[int64]uint64)
 		}
 		else if op == amd64.MOVStore
 		{
@@ -171,6 +278,29 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 					}
 				}
 				slotReg = newSlot
+			}
+			// Update constant tracking.
+			if isConstLd
+			{
+				regConst[cReg] = cVal
+			}
+			else if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64
+			{
+				scv, hasScv = regConst[ins.source.number]
+				if hasScv { regConst[ins.destination.number] = scv }
+				else { delete(regConst, ins.destination.number) }
+			}
+			else if len(regConst) > 0
+			{
+				newConst = new(map[int64]uint64)
+				for kReg, kVal = regConst
+				{
+					if !amd64InstWritesReg(ins, kReg)
+					{
+						newConst[kReg] = kVal
+					}
+				}
+				regConst = newConst
 			}
 			// Also record 64-bit loads from [rbp + disp] so a second load forwards.
 			if op == amd64.MOVLoad and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number == regRBP and ins.memory.index == nil

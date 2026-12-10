@@ -71,6 +71,10 @@ class emitter
 	spillSlots:map[int64]bool
 	vregOffsets:[]int64
 	vregRegs:[]int64
+	vregFirst:[]int64
+	vregLast:[]int64
+	vregWeight:[]int64
+	hasIndirectBr:bool
 	savedRegs:[]int64
 	savedRegOffsets:[]int64
 	epilogueLabel:string
@@ -537,22 +541,83 @@ class emitter
 		self.emitInst(ins)
 	}
 
+	fn emitMovExtendBaseIdx(dstReg:int64, baseReg:int64, idxReg:int64, scale:int64, disp:int64, size:int64, isUnsigned:bool)
+	{
+		r = dstReg & 7
+		x = idxReg & 7
+		b = baseReg & 7
+		rex:int64 = 0x40
+		if !isUnsigned { rex |= 0x08 }
+		if dstReg >= 8 { rex |= 0x04 }
+		if idxReg >= 8 { rex |= 0x02 }
+		if baseReg >= 8 { rex |= 0x01 }
+		bs = new([]byte)
+		if rex != 0x40 { append(bs, byte(rex)) }
+		if size == 4 and !isUnsigned
+		{
+			append(bs, byte(0x63))
+		}
+		else
+		{
+			append(bs, byte(0x0f))
+			if isUnsigned
+			{
+				if size == 1 { append(bs, byte(0xb6)) }
+				else { append(bs, byte(0xb7)) }
+			}
+			else
+			{
+				if size == 1 { append(bs, byte(0xbe)) }
+				else { append(bs, byte(0xbf)) }
+			}
+		}
+		mod:int64 = 0
+		if disp == 0 and b != 5
+		{
+			mod = 0
+		}
+		else if disp >= -128 and disp <= 127
+		{
+			mod = 1
+		}
+		else
+		{
+			mod = 2
+		}
+		append(bs, byte((mod << 6) | (r << 3) | 4))
+		scaleBits:int64 = 0
+		if scale == 2 { scaleBits = 1 }
+		else if scale == 4 { scaleBits = 2 }
+		else if scale == 8 { scaleBits = 3 }
+		append(bs, byte((scaleBits << 6) | (x << 3) | b))
+		if mod == 1
+		{
+			append(bs, byte(disp & 0xff))
+		}
+		else if mod == 2
+		{
+			d = uint32(disp)
+			append(bs, byte(d & uint32(0xff)))
+			append(bs, byte((d >> 8) & uint32(0xff)))
+			append(bs, byte((d >> 16) & uint32(0xff)))
+			append(bs, byte((d >> 24) & uint32(0xff)))
+		}
+		self.emitRawBytes(bs)
+	}
+
 	fn emitLoadMemBaseIdx(dstReg:int64, baseReg:int64, idxReg:int64, scale:int64, disp:int64, size:int64, isUnsigned:bool)
 	{
-		w = widthBits(size)
-		if w < 32
+		if (size == 1 or size == 2 or (size == 4 and !isUnsigned)) and idxReg != regRSP and disp >= -2147483648 and disp <= 2147483647
 		{
-			self.emitZeroReg(dstReg)
+			self.emitMovExtendBaseIdx(dstReg, baseReg, idxReg, scale, disp, size, isUnsigned)
+			ret
 		}
+		w = widthBits(size)
 		ins = new amd64.Instruction
 		ins.opcode = amd64.MOVLoad
 		ins.destination = amd64.GPR(dstReg, w)
 		ins.memory = self.memBaseIdx(baseReg, idxReg, scale, disp)
 		self.emitInst(ins)
-		if !isUnsigned and size < 8
-		{
-			self.emitExtend(dstReg, size, true)
-		}
 	}
 
 	fn emitStoreMemBaseIdx(valReg:int64, baseReg:int64, idxReg:int64, scale:int64, disp:int64, size:int64)
@@ -723,6 +788,10 @@ class emitter
 		nInst = len(f.insts)
 		instBB = new([]int64)
 		liveOut = new([][]uint64)
+		self.vregFirst = firstPos
+		self.vregLast = lastPos
+		self.vregWeight = weight
+		self.hasIndirectBr = false
 		if nV == 0 or nInst == 0
 		{
 			ret liveOut, instBB
@@ -748,6 +817,7 @@ class emitter
 			}
 		}
 
+		self.hasIndirectBr = hasIndirectBr
 		// Compute loop depth (0 or 1) and back-edges for conservative live-range extension.
 		backStart = new([]int64)
 		backEnd = new([]int64)
@@ -1209,6 +1279,12 @@ class emitter
 
 		hasCall = false
 		hasAllocaOrFrame = false
+		nLoc = len(f.locals)
+		localUsed = new([]bool)
+		for li = 0; li < nLoc; li += 1
+		{
+			append(localUsed, false)
+		}
 		for inst = f.insts
 		{
 			if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect
@@ -1219,51 +1295,142 @@ class emitter
 			{
 				hasAllocaOrFrame = true
 			}
+			if (inst.op == ir.OpLoadLocal or inst.op == ir.OpStoreLocal or inst.op == ir.OpAddrLocal) and inst.localIndex >= 0 and inst.localIndex < nLoc
+			{
+				localUsed[inst.localIndex] = true
+			}
 		}
 
 		// Allocate RBP-relative negative offsets: pushed savedRegs occupy [rbp-8 .. rbp-savedBytes],
-		// followed by locals and spilled vregs.
+		// followed by hot scalar locals and frequency-ordered (and interval-packed) spill slots in
+		// the disp8 range (-128..-1), with larger aggregate locals placed deeper.
 		savedBytes = len(self.savedRegs) * 8
 		self.localOffsets = new([]int64)
+		for li = 0; li < nLoc; li += 1
+		{
+			append(self.localOffsets, 0)
+		}
 		self.volatileSlots = new(map[int64]bool)
 		self.spillSlots = new(map[int64]bool)
 		self.vregOffsets = new([]int64)
-		cursor = savedBytes
-		for loc = f.locals
+		for v = 0; v < f.vregCount; v += 1
 		{
-			sz = loc.size
-			if sz < 8
-			{
-				sz = 8
-			}
-			sz = ((sz + 7) / 8) * 8
-			cursor += sz
+			append(self.vregOffsets, 0)
+		}
+		cursor = savedBytes
+		usedLocalCount:int64 = 0
+		// 1. Used scalar locals (<= 8 bytes) close to RBP.
+		for li = 0; li < nLoc; li += 1
+		{
+			if !localUsed[li] { continue }
+			loc = f.locals[li]
+			if loc.size > 8 { continue }
+			usedLocalCount += 1
+			cursor += 8
 			off = -cursor
-			append(self.localOffsets, off)
+			self.localOffsets[li] = off
 			if loc.isVolatile
 			{
 				self.volatileSlots[off] = true
 			}
 		}
-		spilledCount:int64 = 0
+		// 2. Spilled vregs ordered by descending weight, with interval-based slot reuse at -O1+.
+		spilledVregs = new([]int64)
 		for v = 0; v < f.vregCount; v += 1
 		{
-			if self.vregRegs[v] >= 0
+			if self.vregRegs[v] < 0 and v < len(self.vregFirst) and self.vregFirst[v] >= 0
 			{
-				append(self.vregOffsets, 0)
+				append(spilledVregs, v)
+			}
+		}
+		for i = 1; i < len(spilledVregs); i += 1
+		{
+			key = spilledVregs[i]
+			kw = self.vregWeight[key]
+			j = i - 1
+			for j >= 0 and self.vregWeight[spilledVregs[j]] < kw
+			{
+				spilledVregs[j + 1] = spilledVregs[j]
+				j -= 1
+			}
+			spilledVregs[j + 1] = key
+		}
+		spilledCount:int64 = 0
+		canReuseSpills = self.opts.optLevel > 0 and !self.hasIndirectBr
+		spillSlotOffs = new([]int64)
+		spillSlotStarts = new([][]int64)
+		spillSlotEnds = new([][]int64)
+		for v = spilledVregs
+		{
+			vs = self.vregFirst[v]
+			ve = self.vregLast[v]
+			reusedOff:int64 = 0
+			if canReuseSpills
+			{
+				for si = 0; si < len(spillSlotOffs); si += 1
+				{
+					conflict = false
+					starts = spillSlotStarts[si]
+					ends = spillSlotEnds[si]
+					for k = 0; k < len(starts); k += 1
+					{
+						if !(ve < starts[k] or ends[k] < vs)
+						{
+							conflict = true
+							break
+						}
+					}
+					if !conflict
+					{
+						reusedOff = spillSlotOffs[si]
+						append(spillSlotStarts[si], vs)
+						append(spillSlotEnds[si], ve)
+						break
+					}
+				}
+			}
+			if reusedOff != 0
+			{
+				self.vregOffsets[v] = reusedOff
 			}
 			else
 			{
 				spilledCount += 1
 				cursor += 8
 				soff = -cursor
-				append(self.vregOffsets, soff)
+				self.vregOffsets[v] = soff
 				self.spillSlots[soff] = true
+				if canReuseSpills
+				{
+					append(spillSlotOffs, soff)
+					st = new([]int64)
+					en = new([]int64)
+					append(st, vs)
+					append(en, ve)
+					append(spillSlotStarts, st)
+					append(spillSlotEnds, en)
+				}
+			}
+		}
+		// 3. Used aggregate/array locals (> 8 bytes) deeper in the frame.
+		for li = 0; li < nLoc; li += 1
+		{
+			if !localUsed[li] { continue }
+			loc = f.locals[li]
+			if loc.size <= 8 { continue }
+			usedLocalCount += 1
+			sz = ((loc.size + 7) / 8) * 8
+			cursor += sz
+			off = -cursor
+			self.localOffsets[li] = off
+			if loc.isVolatile
+			{
+				self.volatileSlots[off] = true
 			}
 		}
 		alignedCursor = ((cursor + 15) / 16) * 16
 		self.frameSize = alignedCursor - savedBytes
-		self.omitFrame = !self.opts.noOmitFramePointer and self.opts.optLevel > 0 and len(f.locals) == 0 and len(self.savedRegs) == 0 and spilledCount == 0 and !hasCall and !hasAllocaOrFrame
+		self.omitFrame = !self.opts.noOmitFramePointer and self.opts.optLevel > 0 and usedLocalCount == 0 and len(self.savedRegs) == 0 and spilledCount == 0 and !hasCall and !hasAllocaOrFrame
 
 		self.emitLabel(mangled)
 		als, hasAl = self.aliasesByTarget[f.name]
@@ -1304,6 +1471,7 @@ class emitter
 			winRegs = [regRCX, regRDX, regR8, regR9]
 			for pi = 0; pi < f.paramCount; pi += 1
 			{
+				if pi < nLoc and !localUsed[pi] { continue }
 				isF = pi < len(f.paramIsFloat) and f.paramIsFloat[pi]
 				if pi < 4
 				{
@@ -1340,23 +1508,30 @@ class emitter
 			stackIdx:int64 = 0
 			for pi = 0; pi < f.paramCount; pi += 1
 			{
+				needStore = pi < nLoc and localUsed[pi]
 				isF = pi < len(f.paramIsFloat) and f.paramIsFloat[pi]
 				if isF
 				{
 					if fpIdx < 8
 					{
-						mv = new amd64.Instruction
-						mv.opcode = amd64.MOVQFromXMM
-						mv.destination = amd64.GPR(regRAX, 64)
-						mv.source = amd64.XMM(fpIdx)
-						self.emitInst(mv)
-						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						if needStore
+						{
+							mv = new amd64.Instruction
+							mv.opcode = amd64.MOVQFromXMM
+							mv.destination = amd64.GPR(regRAX, 64)
+							mv.source = amd64.XMM(fpIdx)
+							self.emitInst(mv)
+							self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						}
 						fpIdx += 1
 					}
 					else
 					{
-						self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
-						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						if needStore
+						{
+							self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
+							self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						}
 						stackIdx += 1
 					}
 				}
@@ -1364,17 +1539,23 @@ class emitter
 				{
 					if intIdx + 1 < 6
 					{
-						self.emitStoreSlot64(intRegs[intIdx], self.localOffsets[pi])
-						self.emitStoreSlot64(intRegs[intIdx + 1], self.localOffsets[pi] + 8)
+						if needStore
+						{
+							self.emitStoreSlot64(intRegs[intIdx], self.localOffsets[pi])
+							self.emitStoreSlot64(intRegs[intIdx + 1], self.localOffsets[pi] + 8)
+						}
 						intIdx += 2
 					}
 					else
 					{
 						intIdx = 6
-						self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
-						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
-						self.emitLoadSlot64(regRAX, 16 + (stackIdx + 1) * 8)
-						self.emitStoreSlot64(regRAX, self.localOffsets[pi] + 8)
+						if needStore
+						{
+							self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
+							self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+							self.emitLoadSlot64(regRAX, 16 + (stackIdx + 1) * 8)
+							self.emitStoreSlot64(regRAX, self.localOffsets[pi] + 8)
+						}
 						stackIdx += 2
 					}
 				}
@@ -1382,13 +1563,19 @@ class emitter
 				{
 					if intIdx < 6
 					{
-						self.emitStoreSlot64(intRegs[intIdx], self.localOffsets[pi])
+						if needStore
+						{
+							self.emitStoreSlot64(intRegs[intIdx], self.localOffsets[pi])
+						}
 						intIdx += 1
 					}
 					else
 					{
-						self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
-						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						if needStore
+						{
+							self.emitLoadSlot64(regRAX, 16 + stackIdx * 8)
+							self.emitStoreSlot64(regRAX, self.localOffsets[pi])
+						}
 						stackIdx += 1
 					}
 				}
