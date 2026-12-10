@@ -468,6 +468,100 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 					if nop == ir.OpSub { disp = -disp }
 					if disp >= -2147483648 and disp <= 2147483647
 					{
+						// 4c-arr-scaled: OpConst(disp) + OpAdd/Sub(base, disp) + OpConst(k) + OpShl(idx, k) + OpAdd(arr, shifted) + OpLoadMem/OpStoreMem
+						if i + 5 < n and insts[i + 2].op == ir.OpConst and insts[i + 2].dst >= 0 and insts[i + 2].imm <= uint64(3) and isDeadAfter(insts, liveOut, instBB, i + 3, insts[i + 2].dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 4, nxt.dst, vregUses)
+						{
+							kInst = insts[i + 2]
+							shInst = insts[i + 3]
+							aInst = insts[i + 4]
+							mInst = insts[i + 5]
+							if shInst.op == ir.OpShl and shInst.size == 8 and shInst.dst >= 0 and shInst.src2 == kInst.dst and shInst.src1 != kInst.dst and shInst.src1 != nxt.dst and isDeadAfter(insts, liveOut, instBB, i + 4, shInst.dst, vregUses) and aInst.op == ir.OpAdd and aInst.size == 8 and aInst.dst >= 0 and ((aInst.src1 == nxt.dst and aInst.src2 == shInst.dst) or (aInst.src2 == nxt.dst and aInst.src1 == shInst.dst)) and isDeadAfter(insts, liveOut, instBB, i + 5, aInst.dst, vregUses)
+							{
+								if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst))
+								{
+									scale = int64(1) << int64(kInst.imm)
+									rbase = em.vregReg(otherSrc)
+									if rbase < 0
+									{
+										em.emitLoadSlot64(regR10, em.vregOffsets[otherSrc])
+										rbase = regR10
+									}
+									ridx = em.vregReg(shInst.src1)
+									if ridx < 0
+									{
+										em.emitLoadSlot64(regR11, em.vregOffsets[shInst.src1])
+										ridx = regR11
+									}
+									if mInst.op == ir.OpLoadMem
+									{
+										dstReg = em.vregReg(mInst.dst)
+										targetReg = regRAX
+										if dstReg >= 0 { targetReg = dstReg }
+										em.emitLoadMemBaseIdx(targetReg, rbase, ridx, scale, disp, mInst.size, mInst.isUnsigned)
+										if dstReg < 0
+										{
+											em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+										}
+										i += 6
+										continue
+									}
+									valReg = em.vregReg(mInst.src2)
+									if valReg < 0
+									{
+										em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+										valReg = regRAX
+									}
+									em.emitStoreMemBaseIdx(valReg, rbase, ridx, scale, disp, mInst.size)
+									i += 6
+									continue
+								}
+							}
+						}
+						// 4c-arr-byte: OpConst(disp) + OpAdd/Sub(base, disp) + OpAdd(arr, idx) + OpLoadMem/OpStoreMem
+						if i + 3 < n and insts[i + 2].op == ir.OpAdd and insts[i + 2].size == 8 and insts[i + 2].dst >= 0 and (insts[i + 2].src1 == nxt.dst or insts[i + 2].src2 == nxt.dst) and insts[i + 2].src1 != insts[i + 2].src2 and isDeadAfter(insts, liveOut, instBB, i + 2, nxt.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 3, insts[i + 2].dst, vregUses)
+						{
+							aInst = insts[i + 2]
+							mInst = insts[i + 3]
+							idxV = aInst.src1
+							if aInst.src1 == nxt.dst { idxV = aInst.src2 }
+							if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst))
+							{
+								rbase = em.vregReg(otherSrc)
+								if rbase < 0
+								{
+									em.emitLoadSlot64(regR10, em.vregOffsets[otherSrc])
+									rbase = regR10
+								}
+								ridx = em.vregReg(idxV)
+								if ridx < 0
+								{
+									em.emitLoadSlot64(regR11, em.vregOffsets[idxV])
+									ridx = regR11
+								}
+								if mInst.op == ir.OpLoadMem
+								{
+									dstReg = em.vregReg(mInst.dst)
+									targetReg = regRAX
+									if dstReg >= 0 { targetReg = dstReg }
+									em.emitLoadMemBaseIdx(targetReg, rbase, ridx, 1, disp, mInst.size, mInst.isUnsigned)
+									if dstReg < 0
+									{
+										em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+									}
+									i += 4
+									continue
+								}
+								valReg = em.vregReg(mInst.src2)
+								if valReg < 0
+								{
+									em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+									valReg = regRAX
+								}
+								em.emitStoreMemBaseIdx(valReg, rbase, ridx, 1, disp, mInst.size)
+								i += 4
+								continue
+							}
+						}
 						// 4c-imm: OpConst(off) + OpAdd/Sub(base, off) + OpConst(val) + OpStoreMem(ptr, val)
 						if i + 3 < n and insts[i + 2].op == ir.OpConst and insts[i + 2].dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 3, insts[i + 2].dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 3, nxt.dst, vregUses)
 						{

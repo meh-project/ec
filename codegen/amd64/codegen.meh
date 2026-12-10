@@ -69,6 +69,7 @@ class emitter
 	localOffsets:[]int64
 	volatileSlots:map[int64]bool
 	spillSlots:map[int64]bool
+	rbpRawReads:map[int64]bool
 	vregOffsets:[]int64
 	vregRegs:[]int64
 	vregFirst:[]int64
@@ -85,6 +86,7 @@ class emitter
 	{
 		self.tgt = tgt
 		self.opts = new EmitOptions
+		self.rbpRawReads = new(map[int64]bool)
 		self.prog = new amd64obj.ELFProgram
 		if tgt.os == target.OSFreeBSD
 		{
@@ -404,26 +406,37 @@ class emitter
 
 	fn emitExtend(reg:int64, fromSize:int64, isSigned:bool)
 	{
+		self.emitExtendReg(reg, reg, fromSize, isSigned)
+	}
+
+	fn emitExtendReg(dstReg:int64, srcReg:int64, fromSize:int64, isSigned:bool)
+	{
 		if fromSize >= 8 or fromSize <= 0
 		{
+			if dstReg != srcReg
+			{
+				self.emitMovReg64(dstReg, srcReg)
+			}
 			ret
 		}
 		if !isSigned and fromSize == 4
 		{
 			mv = new amd64.Instruction
 			mv.opcode = amd64.MOVReg
-			mv.destination = amd64.GPR(reg, 32)
-			mv.source = amd64.GPR(reg, 32)
+			mv.destination = amd64.GPR(dstReg, 32)
+			mv.source = amd64.GPR(srcReg, 32)
 			self.emitInst(mv)
 			ret
 		}
-		r = reg & 7
-		modrm = byte(0xc0 | (r << 3) | r)
+		d = dstReg & 7
+		s = srcReg & 7
+		modrm = byte(0xc0 | (d << 3) | s)
 		bs = new([]byte)
 		if isSigned
 		{
 			rex:int64 = 0x48
-			if reg >= 8 { rex |= 0x05 }
+			if dstReg >= 8 { rex |= 0x04 }
+			if srcReg >= 8 { rex |= 0x01 }
 			append(bs, byte(rex))
 			if fromSize == 4
 			{
@@ -444,13 +457,12 @@ class emitter
 			ret
 		}
 		// Unsigned 1- or 2-byte zero-extension: movzx r32, r8/r16 (auto zero-extends to 64-bit).
-		if reg >= 8
+		rex:int64 = 0x40
+		if dstReg >= 8 { rex |= 0x04 }
+		if srcReg >= 8 { rex |= 0x01 }
+		if rex != 0x40 or (fromSize == 1 and srcReg >= 4)
 		{
-			append(bs, byte(0x45))
-		}
-		else if fromSize == 1 and reg >= 4
-		{
-			append(bs, byte(0x40))
+			append(bs, byte(rex))
 		}
 		append(bs, byte(0x0f))
 		if fromSize == 2
@@ -467,6 +479,10 @@ class emitter
 
 	fn emitMovExtendMem(dstReg:int64, baseReg:int64, disp:int64, size:int64, isUnsigned:bool)
 	{
+		if baseReg == regRBP
+		{
+			self.rbpRawReads[disp] = true
+		}
 		r = dstReg & 7
 		b = baseReg & 7
 		rex:int64 = 0x40
@@ -707,8 +723,77 @@ class emitter
 		self.emitRawBytes(bs)
 	}
 
+	// Emits `op reg, [base + disp]` for ADD/SUB/AND/OR/XOR/CMP/IMUL.
+	fn emitALUMemDisp(irOp:int64, dstReg:int64, baseReg:int64, disp:int64, w:int64)
+	{
+		if baseReg == regRBP
+		{
+			self.rbpRawReads[disp] = true
+		}
+		r = dstReg & 7
+		b = baseReg & 7
+		bs = new([]byte)
+		if w == 16 { append(bs, byte(0x66)) }
+		rex:int64 = 0x40
+		if w == 64 { rex |= 0x08 }
+		if dstReg >= 8 { rex |= 0x04 }
+		if baseReg >= 8 { rex |= 0x01 }
+		if rex != 0x40 or (w == 8 and dstReg >= 4)
+		{
+			append(bs, byte(rex))
+		}
+		if irOp == ir.OpMul
+		{
+			append(bs, byte(0x0f))
+			append(bs, byte(0xaf))
+		}
+		else
+		{
+			opc:int64 = 0x3b
+			if irOp == ir.OpAdd { opc = 0x03 }
+			else if irOp == ir.OpSub { opc = 0x2b }
+			else if irOp == ir.OpAnd { opc = 0x23 }
+			else if irOp == ir.OpOr { opc = 0x0b }
+			else if irOp == ir.OpXor { opc = 0x33 }
+			if w == 8 { opc -= 1 }
+			append(bs, byte(opc))
+		}
+		mod:int64 = 0
+		if disp == 0 and b != 5
+		{
+			mod = 0
+		}
+		else if disp >= -128 and disp <= 127
+		{
+			mod = 1
+		}
+		else
+		{
+			mod = 2
+		}
+		append(bs, byte((mod << 6) | (r << 3) | b))
+		if b == 4 { append(bs, byte(0x24)) }
+		if mod == 1
+		{
+			append(bs, byte(disp & 0xff))
+		}
+		else if mod == 2
+		{
+			d = uint32(disp)
+			append(bs, byte(d & uint32(0xff)))
+			append(bs, byte((d >> 8) & uint32(0xff)))
+			append(bs, byte((d >> 16) & uint32(0xff)))
+			append(bs, byte((d >> 24) & uint32(0xff)))
+		}
+		self.emitRawBytes(bs)
+	}
+
 	fn emitCmpImmMemDisp(baseReg:int64, disp:int64, w:int64, imm:int64)
 	{
+		if baseReg == regRBP
+		{
+			self.rbpRawReads[disp] = true
+		}
 		b = baseReg & 7
 		bs = new([]byte)
 		if w == 16 { append(bs, byte(0x66)) }
@@ -933,6 +1018,7 @@ class emitter
 		lblPos = new(map[int64]int64)
 		callPos = new([]int64)
 		rdxClobberPos = new([]int64)
+		rcxClobberPos = new([]int64)
 		hasIndirectBr = false
 		for i = 0; i < nInst; i += 1
 		{
@@ -949,9 +1035,18 @@ class emitter
 			{
 				append(callPos, i)
 			}
-			else if inst.op == ir.OpSDiv or inst.op == ir.OpUDiv or inst.op == ir.OpSRem or inst.op == ir.OpURem or inst.op == ir.OpFCmpEq or inst.op == ir.OpFCmpNe
+			else if inst.op == ir.OpSDiv or inst.op == ir.OpUDiv or inst.op == ir.OpSRem or inst.op == ir.OpURem
 			{
 				append(rdxClobberPos, i)
+				append(rcxClobberPos, i)
+			}
+			else if inst.op == ir.OpFCmpEq or inst.op == ir.OpFCmpNe
+			{
+				append(rdxClobberPos, i)
+			}
+			else if inst.op == ir.OpShl or inst.op == ir.OpLShr or inst.op == ir.OpAShr or inst.op == ir.OpSwitch or inst.op == ir.OpAtomicLoad or inst.op == ir.OpAtomicStore or inst.op == ir.OpAtomicRMW or inst.op == ir.OpAtomicCAS
+			{
+				append(rcxClobberPos, i)
 			}
 		}
 
@@ -1296,11 +1391,11 @@ class emitter
 		// caller-saved regs (zero prologue/epilogue save cost and no REX prefix
 		// on 32-bit ops), falling back to callee-saved regs.
 		// Call-crossing vregs use callee-saved regs only.
-		callerPool = [regRDI, regRSI, regRDX, regR8, regR9]
+		callerPool = [regRDI, regRSI, regRDX, regRCX, regR8, regR9]
 		calleePool = [regRBX, regR12, regR13, regR14, regR15]
 		if self.tgt.os == target.OSWindows
 		{
-			callerPool = [regRDX, regR8, regR9]
+			callerPool = [regRDX, regRCX, regR8, regR9]
 			calleePool = [regRBX, regR12, regR13, regR14, regR15, regRDI, regRSI]
 		}
 		pool = new([]int64)
@@ -1428,6 +1523,18 @@ class emitter
 						}
 					}
 				}
+				crossesRCX = false
+				if pass == 1 and len(rcxClobberPos) > 0
+				{
+					for rp = rcxClobberPos
+					{
+						if vs <= rp and ve >= rp
+						{
+							crossesRCX = true
+							break
+						}
+					}
+				}
 				// Try coalesced partner's register first if already assigned in valid pool.
 				prefSlot:int64 = -1
 				pv, hasPv = prefVreg[v]
@@ -1436,7 +1543,7 @@ class emitter
 					pr = self.vregRegs[pv]
 					for p = startIdx; p < len(pool); p += 1
 					{
-						if pool[p] == pr and !(crossesRDX and pr == regRDX)
+						if pool[p] == pr and !(crossesRDX and pr == regRDX) and !(crossesRCX and pr == regRCX)
 						{
 							prefSlot = p
 							break
@@ -1451,7 +1558,7 @@ class emitter
 						pr = self.vregRegs[rv]
 						for p = startIdx; p < len(pool); p += 1
 						{
-							if pool[p] == pr and !(crossesRDX and pr == regRDX)
+							if pool[p] == pr and !(crossesRDX and pr == regRDX) and !(crossesRCX and pr == regRCX)
 							{
 								prefSlot = p
 								break
@@ -1488,7 +1595,7 @@ class emitter
 				if assigned { continue }
 				for p = startIdx; p < len(pool); p += 1
 				{
-					if crossesRDX and pool[p] == regRDX
+					if (crossesRDX and pool[p] == regRDX) or (crossesRCX and pool[p] == regRCX)
 					{
 						continue
 					}
@@ -1570,6 +1677,7 @@ class emitter
 		}
 		self.volatileSlots = new(map[int64]bool)
 		self.spillSlots = new(map[int64]bool)
+		self.rbpRawReads = new(map[int64]bool)
 		self.vregOffsets = new([]int64)
 		for v = 0; v < f.vregCount; v += 1
 		{
@@ -1918,7 +2026,27 @@ class emitter
 		self.emitInst(retIns)
 		if self.opts.optLevel > 0
 		{
-			self.text.items = peepholeAMD64(self.text.items, funcItemStart, self.volatileSlots, self.spillSlots)
+			// Pin address-taken and aggregate (> 8 B) local slots so dead-store
+			// pruning never deletes writes observed through pointers.
+			for inst = f.insts
+			{
+				if inst.op == ir.OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+				{
+					self.rbpRawReads[self.localOffsets[inst.localIndex]] = true
+				}
+			}
+			for li = 0; li < nLoc; li += 1
+			{
+				if localUsed[li] and f.locals[li].size > 8
+				{
+					sz = ((f.locals[li].size + 7) / 8) * 8
+					for o = int64(0); o < sz; o += 8
+					{
+						self.rbpRawReads[self.localOffsets[li] + o] = true
+					}
+				}
+			}
+			self.text.items = peepholeAMD64(self.text.items, funcItemStart, self.volatileSlots, self.spillSlots, self.rbpRawReads)
 		}
 		f.codeSize = self.textBytes - f.codeStart
 	}

@@ -92,7 +92,7 @@ fn amd64NextReadsFlags(items:[]amd64obj.Item, idx:int64) bool
 
 // peepholeAMD64 runs lightweight local cleanups on the emitted AMD64 items for
 // a single function starting at startIdx.
-fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]bool, spillSlots:map[int64]bool) []amd64obj.Item
+fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]bool, spillSlots:map[int64]bool, pinnedSlots:map[int64]bool) []amd64obj.Item
 {
 	n = len(items)
 	if startIdx >= n
@@ -371,5 +371,38 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 
 		append(out, it)
 	}
-	ret out
+
+	// Second quick pass: delete dead stores to non-volatile, non-pinned [rbp + disp]
+	// slots (disp < 0) that are never loaded or LEA'd anywhere in the function
+	// (e.g. prologue parameter home-slot saves whose only load was forwarded above).
+	rbpUsed = new(map[int64]bool)
+	for i = startIdx; i < len(out); i += 1
+	{
+		it = out[i]
+		if it.kind == amd64obj.ItemInstruction and it.instruction != nil and it.instruction.memory != nil and it.instruction.memory.mode == amd64.BaseIndex and it.instruction.memory.base != nil and it.instruction.memory.base.number == regRBP
+		{
+			if it.instruction.opcode != amd64.MOVStore
+			{
+				rbpUsed[it.instruction.memory.displacement] = true
+			}
+		}
+	}
+	pruned = new([]amd64obj.Item)
+	for i = 0; i < len(out); i += 1
+	{
+		if i >= startIdx
+		{
+			it = out[i]
+			if it.kind == amd64obj.ItemInstruction and it.instruction != nil and it.instruction.opcode == amd64.MOVStore and it.instruction.memory != nil and it.instruction.memory.mode == amd64.BaseIndex and it.instruction.memory.base != nil and it.instruction.memory.base.number == regRBP and it.instruction.memory.index == nil
+			{
+				disp = it.instruction.memory.displacement
+				if disp < 0 and !volatileSlots[disp] and !pinnedSlots[disp] and !rbpUsed[disp]
+				{
+					continue
+				}
+			}
+		}
+		append(pruned, out[i])
+	}
+	ret pruned
 }
