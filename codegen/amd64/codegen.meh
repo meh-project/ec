@@ -1576,6 +1576,10 @@ class emitter
 					if !isConstShift
 					{
 						clobRCX = true
+						if d1 >= 0 and d1 < nV
+						{
+							crossRCXV[d1] = true
+						}
 					}
 				}
 				if isCallI or clobRDX or clobRCX
@@ -1682,18 +1686,34 @@ class emitter
 			append(slotMembers, new([]int64))
 			append(slotUsed, false)
 		}
-		// Record copy / two-address coalescing preferences (dst prefers src1's register).
-		prefVreg = new(map[int64]int64)
-		revPref = new(map[int64]int64)
+		// Record non-interfering copy / two-address coalescing partners for each vreg.
+		prefPartners = new([][]int64)
+		for v = 0; v < nV; v += 1
+		{
+			append(prefPartners, new([]int64))
+		}
 		for inst = f.insts
 		{
 			op = inst.op
-			if inst.dst >= 0 and inst.src1 >= 0 and inst.dst != inst.src1
+			if inst.dst >= 0 and inst.dst < nV
 			{
-				if op == ir.OpZeroExt or op == ir.OpSignExt or op == ir.OpAdd or op == ir.OpSub or op == ir.OpAnd or op == ir.OpOr or op == ir.OpXor or op == ir.OpShl or op == ir.OpLShr or op == ir.OpAShr or op == ir.OpMul or op == ir.OpNeg or op == ir.OpBitNot
+				isTwoAddr = op == ir.OpZeroExt or op == ir.OpSignExt or op == ir.OpAdd or op == ir.OpSub or op == ir.OpAnd or op == ir.OpOr or op == ir.OpXor or op == ir.OpShl or op == ir.OpLShr or op == ir.OpAShr or op == ir.OpMul or op == ir.OpNeg or op == ir.OpBitNot
+				if isTwoAddr and inst.src1 >= 0 and inst.src1 < nV and inst.dst != inst.src1
 				{
-					prefVreg[inst.dst] = inst.src1
-					revPref[inst.src1] = inst.dst
+					if (adj[inst.dst][inst.src1 / 64] & (uint64(1) << uint64(inst.src1 % 64))) == uint64(0)
+					{
+						if len(prefPartners[inst.dst]) < 8 { append(prefPartners[inst.dst], inst.src1) }
+						if len(prefPartners[inst.src1]) < 8 { append(prefPartners[inst.src1], inst.dst) }
+					}
+				}
+				isComm = op == ir.OpAdd or op == ir.OpAnd or op == ir.OpOr or op == ir.OpXor or op == ir.OpMul
+				if isComm and inst.src2 >= 0 and inst.src2 < nV and inst.dst != inst.src2 and inst.src2 != inst.src1
+				{
+					if (adj[inst.dst][inst.src2 / 64] & (uint64(1) << uint64(inst.src2 % 64))) == uint64(0)
+					{
+						if len(prefPartners[inst.dst]) < 8 { append(prefPartners[inst.dst], inst.src2) }
+						if len(prefPartners[inst.src2]) < 8 { append(prefPartners[inst.src2], inst.dst) }
+					}
 				}
 			}
 		}
@@ -1733,12 +1753,13 @@ class emitter
 				crossesRDX = pass == 1 and crossRDXV[v]
 				crossesRCX = pass == 1 and crossRCXV[v]
 				vAdj = adj[v]
-				// Try coalesced partner's register first if already assigned in valid pool.
-				prefSlot:int64 = -1
-				pv, hasPv = prefVreg[v]
-				if hasPv and self.vregRegs[pv] >= 0
+				// Try coalesced partners' registers first if already assigned in valid pool.
+				assigned = false
+				for pv = prefPartners[v]
 				{
 					pr = self.vregRegs[pv]
+					if pr < 0 { continue }
+					prefSlot:int64 = -1
 					for p = startIdx; p < len(pool); p += 1
 					{
 						if pool[p] == pr and !(crossesRDX and pr == regRDX) and !(crossesRCX and pr == regRCX)
@@ -1747,26 +1768,7 @@ class emitter
 							break
 						}
 					}
-				}
-				if prefSlot < 0
-				{
-					rv, hasRv = revPref[v]
-					if hasRv and self.vregRegs[rv] >= 0
-					{
-						pr = self.vregRegs[rv]
-						for p = startIdx; p < len(pool); p += 1
-						{
-							if pool[p] == pr and !(crossesRDX and pr == regRDX) and !(crossesRCX and pr == regRCX)
-							{
-								prefSlot = p
-								break
-							}
-						}
-					}
-				}
-				assigned = false
-				if prefSlot >= 0
-				{
+					if prefSlot < 0 { continue }
 					conflict = false
 					for m = slotMembers[prefSlot]
 					{
@@ -1782,6 +1784,7 @@ class emitter
 						append(slotMembers[prefSlot], v)
 						slotUsed[prefSlot] = true
 						assigned = true
+						break
 					}
 				}
 				if assigned { continue }

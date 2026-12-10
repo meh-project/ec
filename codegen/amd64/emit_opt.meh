@@ -75,6 +75,28 @@ fn isDeadAfter(insts:[]ir.Inst, liveOut:[][]uint64, instBB:[]int64, idx:int64, v
 	ret false
 }
 
+// isCopyInst returns true if inst is a pure 64-bit vreg-to-vreg copy
+// (represented in EC's IR as OpZeroExt/OpSignExt with fromSize >= 8 or <= 0).
+fn isCopyInst(inst:ir.Inst) bool
+{
+	ret (inst.op == ir.OpZeroExt or inst.op == ir.OpSignExt) and (inst.fromSize >= 8 or inst.fromSize <= 0) and !inst.isFloat
+}
+
+// foldTrailingMove checks whether insts[idx+1] is an integer vreg copy consuming
+// dstV as its last use, returning (finalDst, extraInstsToSkip).
+fn foldTrailingMove(insts:[]ir.Inst, liveOut:[][]uint64, instBB:[]int64, vregUses:[]int64, idx:int64, dstV:int64) int64, int64
+{
+	if idx + 1 < len(insts)
+	{
+		mv = insts[idx + 1]
+		if isCopyInst(mv) and mv.src1 == dstV and mv.dst >= 0 and isDeadAfter(insts, liveOut, instBB, idx + 1, dstV, vregUses)
+		{
+			ret mv.dst, 1
+		}
+	}
+	ret dstV, 0
+}
+
 fn fitsImm32(val:uint64, w:int64) int64, bool
 {
 	if w <= 32
@@ -356,14 +378,24 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 		}
 		op = inst.op
 
-		// 1. Redundant OpZeroExt/OpSignExt after narrow OpLoadMem/OpLoadLocal
+		// 1. Redundant OpZeroExt/OpSignExt (or trailing OpMove) after OpLoadMem/OpLoadLocal
 		//    (emitLoadMemDisp already zero-extends unsigned and sign-extends signed loads).
-		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.size < 8 and inst.dst >= 0 and i + 1 < n
+		if (op == ir.OpLoadMem or op == ir.OpLoadLocal) and !inst.isFloat and inst.dst >= 0 and i + 1 < n
 		{
 			nxt = insts[i + 1]
-			if ((inst.isUnsigned and nxt.op == ir.OpZeroExt) or (!inst.isUnsigned and nxt.op == ir.OpSignExt)) and nxt.src1 == inst.dst and nxt.fromSize >= inst.size and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+			isRedundExt = inst.size < 8 and ((inst.isUnsigned and nxt.op == ir.OpZeroExt) or (!inst.isUnsigned and nxt.op == ir.OpSignExt)) and nxt.src1 == inst.dst and nxt.fromSize >= inst.size and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+			isTrailMove = isCopyInst(nxt) and nxt.src1 == inst.dst and nxt.dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+			if isRedundExt or isTrailMove
 			{
-				dstReg = em.vregReg(nxt.dst)
+				finalDst = nxt.dst
+				skip:int64 = 2
+				if isRedundExt
+				{
+					fDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 1, nxt.dst)
+					finalDst = fDst
+					skip = 2 + extra
+				}
+				dstReg = em.vregReg(finalDst)
 				targetReg = regRAX
 				if dstReg >= 0 { targetReg = dstReg }
 				if op == ir.OpLoadLocal
@@ -391,7 +423,75 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				}
 				if dstReg < 0
 				{
-					em.emitStoreSlot64(regRAX, em.vregOffsets[nxt.dst])
+					em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
+				}
+				i += skip
+				continue
+			}
+		}
+
+		// 1b. OpZeroExt(fromSize=2) + OpConst(0xff) + OpAnd -> single movzbl from src1
+		//     (eliminates redundant movzwl before byte mask in put_short/send_bits).
+		if op == ir.OpZeroExt and inst.fromSize == 2 and inst.dst >= 0 and i + 2 < n
+		{
+			cInst = insts[i + 1]
+			aInst = insts[i + 2]
+			if cInst.op == ir.OpConst and cInst.imm == uint64(0xff) and cInst.dst >= 0 and aInst.op == ir.OpAnd and aInst.dst >= 0 and ((aInst.src1 == inst.dst and aInst.src2 == cInst.dst) or (aInst.src2 == inst.dst and aInst.src1 == cInst.dst)) and isDeadAfter(insts, liveOut, instBB, i + 2, inst.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 2, cInst.dst, vregUses)
+			{
+				finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 2, aInst.dst)
+				dstReg = em.vregReg(finalDst)
+				targetReg = regRAX
+				if dstReg >= 0 { targetReg = dstReg }
+				srcReg = em.vregReg(inst.src1)
+				if srcReg >= 0
+				{
+					em.emitExtendReg(targetReg, srcReg, 1, false)
+				}
+				else if em.vregHasSlot(inst.src1)
+				{
+					em.emitLoadMemDisp(targetReg, regRBP, em.vregOffsets[inst.src1], 1, true)
+				}
+				else
+				{
+					em.emitLoadVreg(targetReg, inst.src1)
+					em.emitExtendReg(targetReg, targetReg, 1, false)
+				}
+				if dstReg < 0
+				{
+					em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
+				}
+				i += 3 + extra
+				continue
+			}
+		}
+
+		// 1c. OpSignExt/OpZeroExt + OpMove -> extend directly into finalDst.
+		if (op == ir.OpSignExt or op == ir.OpZeroExt) and inst.dst >= 0 and i + 1 < n
+		{
+			mv = insts[i + 1]
+			if isCopyInst(mv) and mv.src1 == inst.dst and mv.dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 1, inst.dst, vregUses)
+			{
+				signed = op == ir.OpSignExt
+				dstReg = em.vregReg(mv.dst)
+				targetReg = regRAX
+				if dstReg >= 0 { targetReg = dstReg }
+				srcReg = em.vregReg(inst.src1)
+				if srcReg >= 0
+				{
+					em.emitExtendReg(targetReg, srcReg, inst.fromSize, signed)
+				}
+				else if em.vregHasSlot(inst.src1)
+				{
+					em.emitLoadMemDisp(targetReg, regRBP, em.vregOffsets[inst.src1], inst.fromSize, !signed)
+				}
+				else
+				{
+					em.emitLoadVreg(targetReg, inst.src1)
+					em.emitExtendReg(targetReg, targetReg, inst.fromSize, signed)
+				}
+				if dstReg < 0
+				{
+					em.emitStoreSlot64(regRAX, em.vregOffsets[mv.dst])
 				}
 				i += 2
 				continue
@@ -412,15 +512,16 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				{
 					if mInst.op == ir.OpLoadMem and !mInst.isFloat and mInst.src1 == aInst.dst
 					{
-						dstReg = em.vregReg(mInst.dst)
+						finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 3, mInst.dst)
+						dstReg = em.vregReg(finalDst)
 						targetReg = regRAX
 						if dstReg >= 0 { targetReg = dstReg }
 						em.emitLoadMemDisp(targetReg, regRBP, disp, mInst.size, mInst.isUnsigned)
 						if dstReg < 0
 						{
-							em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+							em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
 						}
-						i += 4
+						i += 4 + extra
 						continue
 					}
 					if mInst.op == ir.OpStoreMem and !mInst.isFloat and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst
@@ -481,7 +582,8 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				}
 				if mInst.op == ir.OpLoadMem
 				{
-					dstReg = em.vregReg(mInst.dst)
+					finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 1, mInst.dst)
+					dstReg = em.vregReg(finalDst)
 					targetReg = regRAX
 					if dstReg >= 0
 					{
@@ -490,9 +592,9 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 					em.emitLoadMemBaseIdx(targetReg, rbase, ridx, 1, disp, mInst.size, mInst.isUnsigned)
 					if dstReg < 0
 					{
-						em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+						em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
 					}
-					i += 2
+					i += 2 + extra
 					continue
 				}
 				valReg = em.vregReg(mInst.src2)
@@ -522,6 +624,47 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 					em.emitReturnJump()
 				}
 				i += 2
+				continue
+			}
+
+			// 4z2. OpConst(imm) + OpSignExt/OpZeroExt (including 64-bit copy) -> materialise extended imm directly into dst.
+			if (nop == ir.OpZeroExt or nop == ir.OpSignExt) and !nxt.isFloat and nxt.src1 == inst.dst and nxt.dst >= 0
+			{
+				immVal = inst.imm
+				if nxt.fromSize == 1
+				{
+					if nop == ir.OpSignExt { immVal = uint64(int64(int8(uint8(immVal)))) }
+					else { immVal = immVal & uint64(0xff) }
+				}
+				else if nxt.fromSize == 2
+				{
+					if nop == ir.OpSignExt { immVal = uint64(int64(int16(uint16(immVal)))) }
+					else { immVal = immVal & uint64(0xffff) }
+				}
+				else if nxt.fromSize == 4
+				{
+					if nop == ir.OpSignExt { immVal = uint64(int64(int32(uint32(immVal)))) }
+					else { immVal = immVal & uint64(0xffffffff) }
+				}
+				finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 1, nxt.dst)
+				dstReg = em.vregReg(finalDst)
+				if dstReg >= 0
+				{
+					em.emitMovImm64(dstReg, immVal)
+				}
+				else if em.vregHasSlot(finalDst)
+				{
+					if int64(immVal) >= -2147483648 and int64(immVal) <= 2147483647
+					{
+						em.emitStoreImmMemDisp(regRBP, em.vregOffsets[finalDst], 8, immVal)
+					}
+					else
+					{
+						em.emitMovImm64(regRAX, immVal)
+						em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
+					}
+				}
+				i += 2 + extra
 				continue
 			}
 
@@ -629,7 +772,8 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 							}
 							if mInst.op == ir.OpLoadMem
 							{
-								dstReg = em.vregReg(mInst.dst)
+								finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, mIdx, mInst.dst)
+								dstReg = em.vregReg(finalDst)
 								targetReg = regRAX
 								if dstReg >= 0
 								{
@@ -638,9 +782,9 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 								em.emitLoadMemBaseIdx(targetReg, rbase, ridx, scale, disp, mInst.size, mInst.isUnsigned)
 								if dstReg < 0
 								{
-									em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+									em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
 								}
-								i += consumed
+								i += consumed + extra
 								continue
 							}
 							valReg = em.vregReg(mInst.src2)
@@ -664,6 +808,24 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				shAmt = int64(inst.imm) & 63
 				if w <= 32 { shAmt = shAmt & 31 }
 				dstReg = em.vregReg(nxt.dst)
+				srcReg = em.vregReg(nxt.src1)
+				// 3-address `leaq/leal (%src, %src, 1), %dst` (4 B) for x << 1 when dst != src.
+				if nop == ir.OpShl and shAmt == 1 and (w == 64 or w == 32) and srcReg >= 0 and srcReg != regRSP and (dstReg < 0 or dstReg != srcReg)
+				{
+					targetReg = regRAX
+					if dstReg >= 0 { targetReg = dstReg }
+					lea = new amd64.Instruction
+					lea.opcode = amd64.LEA
+					lea.destination = amd64.GPR(targetReg, w)
+					lea.memory = em.memBaseIdx(srcReg, srcReg, 1, 0)
+					em.emitInst(lea)
+					if dstReg < 0
+					{
+						em.emitStoreSlot64(regRAX, em.vregOffsets[nxt.dst])
+					}
+					i += 2
+					continue
+				}
 				targetReg = regRAX
 				if dstReg >= 0 { targetReg = dstReg }
 				em.emitLoadVreg(targetReg, nxt.src1)
@@ -691,7 +853,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 			}
 
 			constOnRight = nxt.src2 == inst.dst and nxt.src1 != inst.dst
-			constOnLeft = nxt.src1 == inst.dst and nxt.src2 != inst.dst and (nop == ir.OpAdd or nop == ir.OpAnd or nop == ir.OpOr or nop == ir.OpXor or (nop >= ir.OpCmpEq and nop <= ir.OpCmpUGe))
+			constOnLeft = nxt.src1 == inst.dst and nxt.src2 != inst.dst and (nop == ir.OpAdd or nop == ir.OpSub or nop == ir.OpAnd or nop == ir.OpOr or nop == ir.OpXor or (nop >= ir.OpCmpEq and nop <= ir.OpCmpUGe))
 			if constOnRight or constOnLeft
 			{
 				otherSrc = nxt.src1
@@ -730,15 +892,16 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 									}
 									if mInst.op == ir.OpLoadMem
 									{
-										dstReg = em.vregReg(mInst.dst)
+										finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 5, mInst.dst)
+										dstReg = em.vregReg(finalDst)
 										targetReg = regRAX
 										if dstReg >= 0 { targetReg = dstReg }
 										em.emitLoadMemBaseIdx(targetReg, rbase, ridx, scale, disp, mInst.size, mInst.isUnsigned)
 										if dstReg < 0
 										{
-											em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+											em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
 										}
-										i += 6
+										i += 6 + extra
 										continue
 									}
 									valReg = em.vregReg(mInst.src2)
@@ -776,15 +939,16 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 								}
 								if mInst.op == ir.OpLoadMem
 								{
-									dstReg = em.vregReg(mInst.dst)
+									finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 3, mInst.dst)
+									dstReg = em.vregReg(finalDst)
 									targetReg = regRAX
 									if dstReg >= 0 { targetReg = dstReg }
 									em.emitLoadMemBaseIdx(targetReg, rbase, ridx, 1, disp, mInst.size, mInst.isUnsigned)
 									if dstReg < 0
 									{
-										em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+										em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
 									}
-									i += 4
+									i += 4 + extra
 									continue
 								}
 								valReg = em.vregReg(mInst.src2)
@@ -827,15 +991,16 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 							}
 							if mInst.op == ir.OpLoadMem
 							{
-								dstReg = em.vregReg(mInst.dst)
+								finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 2, mInst.dst)
+								dstReg = em.vregReg(finalDst)
 								targetReg = regRAX
 								if dstReg >= 0 { targetReg = dstReg }
 								em.emitLoadMemDisp(targetReg, rbase, disp, mInst.size, mInst.isUnsigned)
 								if dstReg < 0
 								{
-									em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+									em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
 								}
-								i += 3
+								i += 3 + extra
 								continue
 							}
 							valReg = em.vregReg(mInst.src2)
@@ -921,7 +1086,8 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 						{
 							extSz:int64 = 1
 							if inst.imm == uint64(0xffff) { extSz = 2 }
-							dstReg = em.vregReg(nxt.dst)
+							finalDst, extra = foldTrailingMove(insts, liveOut, instBB, vregUses, i + 1, nxt.dst)
+							dstReg = em.vregReg(finalDst)
 							targetReg = regRAX
 							if dstReg >= 0 { targetReg = dstReg }
 							srcReg = em.vregReg(otherSrc)
@@ -940,9 +1106,9 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 							}
 							if dstReg < 0
 							{
-								em.emitStoreSlot64(regRAX, em.vregOffsets[nxt.dst])
+								em.emitStoreSlot64(regRAX, em.vregOffsets[finalDst])
 							}
-							i += 2
+							i += 2 + extra
 							continue
 						}
 						dstReg = em.vregReg(nxt.dst)

@@ -231,13 +231,14 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 			}
 		}
 
-		// 4b. Fold `movq %rA, %rax; mov{b,w,l,q} %rax, mem` -> `mov{b,w,l,q} %rA, mem`
-		// when mem doesn't address via %rax and the next instruction overwrites %rax
+		// 4b. Fold `movq %rA, %rB; mov{b,w,l,q} %rB, mem` -> `mov{b,w,l,q} %rA, mem`
+		// when mem doesn't address via %rB and the next instruction overwrites %rB
 		// without reading it.
-		if op == amd64.MOVStore and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.number == regRAX and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number != regRAX and (ins.memory.index == nil or ins.memory.index.number != regRAX) and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, regRAX)
+		if op == amd64.MOVStore and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number != ins.destination.number and (ins.memory.index == nil or ins.memory.index.number != ins.destination.number) and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, ins.destination.number)
 		{
+			rB = ins.destination.number
 			prev = out[len(out) - 1]
-			if prev.kind == amd64obj.ItemInstruction and prev.instruction.opcode == amd64.MOVReg and prev.instruction.destination != nil and prev.instruction.source != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.source.kind == amd64.RegisterGPR and prev.instruction.destination.width == 64 and prev.instruction.source.width == 64 and prev.instruction.destination.number == regRAX and prev.instruction.source.number != regRAX
+			if prev.kind == amd64obj.ItemInstruction and prev.instruction.opcode == amd64.MOVReg and prev.instruction.destination != nil and prev.instruction.source != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.source.kind == amd64.RegisterGPR and prev.instruction.destination.width == 64 and prev.instruction.source.width == 64 and prev.instruction.destination.number == rB and prev.instruction.source.number != rB
 			{
 				rA = prev.instruction.source.number
 				st = new amd64.Instruction
@@ -245,14 +246,14 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 				st.destination = amd64.GPR(rA, ins.destination.width)
 				st.memory = ins.memory
 				out[len(out) - 1] = amd64obj.Instruction(st, nil)
-				// Erasing the write to %rax invalidates tracked constant/slot state for %rax.
-				delete(regConst, regRAX)
+				// Erasing the write to %rB invalidates tracked constant/slot state for %rB.
+				delete(regConst, rB)
 				if ins.memory.base.number == regRBP and ins.memory.index == nil
 				{
 					newSlot = new(map[int64]int64)
 					for kDisp, kReg = slotReg
 					{
-						if kReg != regRAX
+						if kReg != rB
 						{
 							newSlot[kDisp] = kReg
 						}
@@ -273,7 +274,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 					kept = new(map[int64]int64)
 					for kDisp, kReg = slotReg
 					{
-						if spillSlots[kDisp] and kReg != regRAX
+						if spillSlots[kDisp] and kReg != rB
 						{
 							kept[kDisp] = kReg
 						}
@@ -354,14 +355,16 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 
 		// 4d. Narrow `movq %rA, %rB` (3 B) -> `movl %rA32, %rB32` (2 B) on low-REX regs
 		// when the immediately following instruction is a 32-bit ALU/shift writing %rB
-		// (which only reads the low 32 bits and zero-extends its 32-bit result into 64 bits).
+		// (which only reads the low 32 bits and zero-extends its 32-bit result into 64 bits),
+		// or when loading %rcx for a variable shift and %rcx is overwritten right after.
 		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and ins.destination.number < 8 and ins.source.number < 8 and i + 1 < len(items) and items[i + 1].kind == amd64obj.ItemInstruction
 		{
 			ni = items[i + 1].instruction
 			nop = ni.opcode
 			rB = ins.destination.number
 			is32WriteB = ni.destination != nil and ni.destination.kind == amd64.RegisterGPR and ni.destination.number == rB and ni.destination.width == 32 and (nop == amd64.ADDReg or nop == amd64.SUBReg or nop == amd64.ANDReg or nop == amd64.ORReg or nop == amd64.XORReg or nop == amd64.ADDImm or nop == amd64.SUBImm or nop == amd64.ANDImm or nop == amd64.ORImm or nop == amd64.XORImm or nop == amd64.SHLImm or nop == amd64.SHRImm or nop == amd64.SARImm or nop == amd64.SHLCL or nop == amd64.SHRCL or nop == amd64.SARCL)
-			if is32WriteB
+			isShiftCount = rB == regRCX and (nop == amd64.SHLCL or nop == amd64.SHRCL or nop == amd64.SARCL) and (ni.destination == nil or ni.destination.number != regRCX) and amd64NextOverwritesRegOnly(items, i + 2, regRCX)
+			if is32WriteB or isShiftCount
 			{
 				mv = new amd64.Instruction
 				mv.opcode = amd64.MOVReg
@@ -382,6 +385,88 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 				}
 				append(out, amd64obj.Instruction(mv, nil))
 				continue
+			}
+		}
+
+		// 4e. Forward dead `movq %rA, %rB; alu/cmp/test %rB, %rC` -> `alu/cmp/test %rA, %rC`
+		// when %rB != %rC and the next instruction overwrites %rB without reading it.
+		if (op == amd64.ADDReg or op == amd64.SUBReg or op == amd64.ANDReg or op == amd64.ORReg or op == amd64.XORReg or op == amd64.CMPReg or op == amd64.TESTReg) and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.number != ins.source.number and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, ins.source.number)
+		{
+			rB = ins.source.number
+			prev = out[len(out) - 1]
+			if prev.kind == amd64obj.ItemInstruction and prev.instruction.opcode == amd64.MOVReg and prev.instruction.destination != nil and prev.instruction.source != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.source.kind == amd64.RegisterGPR and prev.instruction.destination.width == 64 and prev.instruction.source.width == 64 and prev.instruction.destination.number == rB
+			{
+				rA = prev.instruction.source.number
+				ni = new amd64.Instruction
+				ni.opcode = op
+				ni.destination = ins.destination
+				ni.source = amd64.GPR(rA, ins.source.width)
+				out[len(out) - 1] = amd64obj.Instruction(ni, nil)
+				delete(regConst, rB)
+				if op != amd64.CMPReg and op != amd64.TESTReg
+				{
+					rC = ins.destination.number
+					delete(regConst, rC)
+					if len(slotReg) > 0
+					{
+						newSlot = new(map[int64]int64)
+						for kDisp, kReg = slotReg
+						{
+							if kReg != rB and kReg != rC
+							{
+								newSlot[kDisp] = kReg
+							}
+						}
+						slotReg = newSlot
+					}
+				}
+				else if len(slotReg) > 0
+				{
+					newSlot = new(map[int64]int64)
+					for kDisp, kReg = slotReg
+					{
+						if kReg != rB
+						{
+							newSlot[kDisp] = kReg
+						}
+					}
+					slotReg = newSlot
+				}
+				continue
+			}
+		}
+
+		// 4f. Delete redundant `test %r, %r` after ALU writing %r (or narrow `testq %r, %r`
+		// -> `testl %r32, %r32` after a 32-bit zero-extending write to %r < 8) when the
+		// immediately following instruction only checks ZF (Jcc/SETcc with ccE or ccNE).
+		if op == amd64.TESTReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.number == ins.source.number and len(out) > startIdx and i + 1 < len(items) and items[i + 1].kind == amd64obj.ItemInstruction
+		{
+			ni = items[i + 1].instruction
+			isZFOnly = (ni.opcode == amd64.Jcc or ni.opcode == amd64.SETcc) and (ni.condition == ccE or ni.condition == ccNE)
+			if isZFOnly
+			{
+				rT = ins.destination.number
+				prev = out[len(out) - 1]
+				if prev.kind == amd64obj.ItemInstruction and prev.instruction.destination != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.destination.number == rT
+				{
+					pi = prev.instruction
+					pop = pi.opcode
+					pw = pi.destination.width
+					setsZF = pop == amd64.ADDReg or pop == amd64.SUBReg or pop == amd64.ANDReg or pop == amd64.ORReg or pop == amd64.XORReg or pop == amd64.ADDImm or pop == amd64.SUBImm or pop == amd64.ANDImm or pop == amd64.ORImm or pop == amd64.XORImm or ((pop == amd64.SHLImm or pop == amd64.SHRImm or pop == amd64.SARImm) and pi.immediate != 0)
+					if setsZF and (pw == 32 or pw == ins.destination.width)
+					{
+						continue
+					}
+					if ins.destination.width == 64 and rT < 8 and pw == 32 and (pop == amd64.MOVLoad or pop == amd64.MOVImm or pop == amd64.MOVReg)
+					{
+						t32 = new amd64.Instruction
+						t32.opcode = amd64.TESTReg
+						t32.destination = amd64.GPR(rT, 32)
+						t32.source = amd64.GPR(rT, 32)
+						append(out, amd64obj.Instruction(t32, nil))
+						continue
+					}
+				}
 			}
 		}
 
