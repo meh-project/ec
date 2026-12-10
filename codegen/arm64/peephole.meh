@@ -663,7 +663,7 @@ fn mcIsPureNonFlagGPRALU(ins:arm64.Instruction) bool
 		ret false
 	}
 	op = ins.opcode
-	ret op == arm64.ADDImm or op == arm64.ADDReg or op == arm64.SUBImm or op == arm64.SUBReg or op == arm64.ANDImm or op == arm64.ANDReg or op == arm64.ORRImm or op == arm64.ORRReg or op == arm64.EORImm or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV or op == arm64.UBFM or op == arm64.SBFM or op == arm64.MOVZ
+	ret op == arm64.ADDImm or op == arm64.ADDReg or op == arm64.SUBImm or op == arm64.SUBReg or op == arm64.ANDImm or op == arm64.ANDReg or op == arm64.ORRImm or op == arm64.ORRReg or op == arm64.EORImm or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV or op == arm64.UBFM or op == arm64.SBFM or op == arm64.MOVZ or op == arm64.MOVN
 }
 
 fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
@@ -773,6 +773,134 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 								append(out, items[tIdx])
 								cs.rm = rD
 							}
+							csItem = new mcItem(mcKindInst, it.origOff)
+							csItem.ins = cs
+							append(out, csItem)
+							changed = true
+							i = tIdx + 4
+							continue
+						}
+					}
+					// Swapped arms: arm1 is mov #0 / mov reg, arm2 is pure ALU (e.g. movz #k / movn).
+					if (mcIsMovReg(arm1) or mcIsMovZero(arm1)) and mcIsPureNonFlagGPRALU(arm2) and mcIsGPR(arm1.rd) and arm1.rd.number == arm2.rd.number
+					{
+						w = arm2.rd.width
+						widthOK = arm1.rd.width == w or (w == 32 and mcIsMovZero(arm1))
+						clobberOK = mcIsMovZero(arm1) or (arm1.rm.number != arm2.rd.number)
+						if widthOK and clobberOK
+						{
+							rD = arm64.GPR(arm2.rd.number, w)
+							rTrue = arm64.ZR(w)
+							if !mcIsMovZero(arm1)
+							{
+								rTrue = arm64.GPR(arm1.rm.number, w)
+							}
+							append(out, items[tIdx + 3])
+							cs = new arm64.Instruction
+							cs.opcode = arm64.CSEL
+							cs.rd = rD
+							cs.rn = rD
+							cs.rm = rTrue
+							cs.condition = it.ins.condition
+							csItem = new mcItem(mcKindInst, it.origOff)
+							csItem.ins = cs
+							append(out, csItem)
+							changed = true
+							i = tIdx + 4
+							continue
+						}
+					}
+				}
+			}
+		}
+		// Rule 21b: CBZ/CBNZ two-arm diamond CSEL:
+		//   cbz/cbnz rTest, Lfalse ; [Lfall:] mov rD, #0/rA ; b Ljoin ; Lfalse: movz/movn/mov rD, ... ; Ljoin:
+		//   -> cmp rTest, #0 ; [arm2] ; csel rD, rFalse, rTrue, eq/ne ; Ljoin:
+		if it.kind == mcKindInst and it.ins != nil and (it.ins.opcode == arm64.CBZ or it.ins.opcode == arm64.CBNZ) and it.expr != nil and it.expr.addend == 0 and mcIsGPR(it.ins.rd)
+		{
+			targetLbl = it.expr.symbol
+			tIdx = i + 1
+			if tIdx < n and items[tIdx].kind == mcKindLabel and labelRefs[items[tIdx].label] == 0
+			{
+				tIdx += 1
+			}
+			if tIdx + 4 < n and labelRefs[targetLbl] == 1 and mcIsPlainInst(items[tIdx]) and mcIsPlainInst(items[tIdx + 3])
+			{
+				brJ = items[tIdx + 1]
+				lblF = items[tIdx + 2]
+				lblJ = items[tIdx + 4]
+				if brJ.kind == mcKindInst and brJ.ins != nil and brJ.ins.opcode == arm64.B and brJ.expr != nil and brJ.expr.addend == 0 and lblF.kind == mcKindLabel and lblF.label == targetLbl and lblJ.kind == mcKindLabel and lblJ.label == brJ.expr.symbol
+				{
+					arm1 = items[tIdx].ins
+					arm2 = items[tIdx + 3].ins
+					rTest = it.ins.rd
+					cbCond:int64 = condEQ
+					if it.ins.opcode == arm64.CBNZ { cbCond = condNE }
+					// Case A: arm1 is pure ALU (not clobbering rTest if needed? cmp runs first!), arm2 is mov reg / mov #0
+					if mcIsPureNonFlagGPRALU(arm1) and (mcIsMovReg(arm2) or mcIsMovZero(arm2)) and mcIsGPR(arm2.rd) and arm2.rd.number == arm1.rd.number
+					{
+						w = arm1.rd.width
+						widthOK = arm2.rd.width == w or (w == 32 and mcIsMovZero(arm2))
+						clobberOK = mcIsMovZero(arm2) or (arm2.rm.number != arm1.rd.number)
+						if widthOK and clobberOK
+						{
+							cmp = new arm64.Instruction
+							cmp.opcode = arm64.SUBSImm
+							cmp.rd = arm64.ZR(rTest.width)
+							cmp.rn = rTest
+							cmp.immediate = 0
+							cmpItem = new mcItem(mcKindInst, it.origOff)
+							cmpItem.ins = cmp
+							append(out, cmpItem)
+							rD = arm64.GPR(arm1.rd.number, w)
+							rFalse = arm64.ZR(w)
+							if !mcIsMovZero(arm2) { rFalse = arm64.GPR(arm2.rm.number, w) }
+							cs = new arm64.Instruction
+							cs.opcode = arm64.CSEL
+							cs.rd = rD
+							cs.rn = rFalse
+							cs.condition = cbCond
+							if mcIsMovReg(arm1) { cs.rm = arm64.GPR(arm1.rm.number, w) }
+							else if mcIsMovZero(arm1) { cs.rm = arm64.ZR(w) }
+							else
+							{
+								append(out, items[tIdx])
+								cs.rm = rD
+							}
+							csItem = new mcItem(mcKindInst, it.origOff)
+							csItem.ins = cs
+							append(out, csItem)
+							changed = true
+							i = tIdx + 4
+							continue
+						}
+					}
+					// Case B: arm1 is mov reg / mov #0, arm2 is pure ALU (e.g. mov x1, #0 / mov x1, #4)
+					if (mcIsMovReg(arm1) or mcIsMovZero(arm1)) and mcIsPureNonFlagGPRALU(arm2) and mcIsGPR(arm1.rd) and arm1.rd.number == arm2.rd.number
+					{
+						w = arm2.rd.width
+						widthOK = arm1.rd.width == w or (w == 32 and mcIsMovZero(arm1))
+						clobberOK = mcIsMovZero(arm1) or (arm1.rm.number != arm2.rd.number)
+						if widthOK and clobberOK
+						{
+							cmp = new arm64.Instruction
+							cmp.opcode = arm64.SUBSImm
+							cmp.rd = arm64.ZR(rTest.width)
+							cmp.rn = rTest
+							cmp.immediate = 0
+							cmpItem = new mcItem(mcKindInst, it.origOff)
+							cmpItem.ins = cmp
+							append(out, cmpItem)
+							rD = arm64.GPR(arm2.rd.number, w)
+							rTrue = arm64.ZR(w)
+							if !mcIsMovZero(arm1) { rTrue = arm64.GPR(arm1.rm.number, w) }
+							append(out, items[tIdx + 3])
+							cs = new arm64.Instruction
+							cs.opcode = arm64.CSEL
+							cs.rd = rD
+							cs.rn = rD
+							cs.rm = rTrue
+							cs.condition = cbCond
 							csItem = new mcItem(mcKindInst, it.origOff)
 							csItem.ins = cs
 							append(out, csItem)
@@ -2108,12 +2236,72 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 	ret out
 }
 
+// peepholeDeadSpStores deletes non-volatile SP-relative stores to slots in
+// deadableSlots that are never loaded anywhere in the function.
+fn peepholeDeadSpStores(items:[]mcItem, deadableSlots:map[int64]bool) []mcItem, bool
+{
+	if len(deadableSlots) == 0
+	{
+		ret items, false
+	}
+	loadedSp = new(map[int64]bool)
+	for it = items
+	{
+		if it.kind != mcKindInst or it.ins == nil
+		{
+			continue
+		}
+		ins = it.ins
+		op = ins.opcode
+		if ins.memory != nil and mcIsSP(ins.memory.base)
+		{
+			if op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.LDRSW or op == arm64.LDRSB or op == arm64.LDRSH or op == arm64.LDUR or op == arm64.LDURB or op == arm64.LDURH or op == arm64.LDURSW or op == arm64.LDURSB or op == arm64.LDURSH
+			{
+				off = ins.memory.offset
+				loadedSp[off] = true
+				loadedSp[off - (off & 7)] = true
+			}
+			else if op == arm64.LDP
+			{
+				off = ins.memory.offset
+				loadedSp[off] = true
+				loadedSp[off + 8] = true
+			}
+		}
+	}
+	out = new([]mcItem)
+	changed = false
+	for it = items
+	{
+		if !it.isVolatile and mcIsPlainInst(it) and it.ins.memory != nil and it.ins.memory.mode == arm64.UnsignedOffset and mcIsSP(it.ins.memory.base)
+		{
+			op = it.ins.opcode
+			if op == arm64.STR or op == arm64.STRH or op == arm64.STRB
+			{
+				off = it.ins.memory.offset
+				if deadableSlots[off] and !loadedSp[off]
+				{
+					changed = true
+					continue
+				}
+			}
+		}
+		append(out, it)
+	}
+	ret out, changed
+}
+
 fn peepholeArm64(items:[]mcItem) []mcItem
 {
 	ret peepholeArm64Ex(items, 2, true)
 }
 
 fn peepholeArm64Ex(items:[]mcItem, optLevel:int64, allowNeon:bool) []mcItem
+{
+	ret peepholeArm64Full(items, optLevel, allowNeon, new(map[int64]bool))
+}
+
+fn peepholeArm64Full(items:[]mcItem, optLevel:int64, allowNeon:bool, deadableSlots:map[int64]bool) []mcItem
 {
 	cur = items
 	if optLevel >= 1
@@ -2122,9 +2310,10 @@ fn peepholeArm64Ex(items:[]mcItem, optLevel:int64, allowNeon:bool) []mcItem
 		{
 			n0, c0 = peepholeArm64CSel(cur)
 			n1, c1 = peepholeSpForward(n0)
-			n2, c2 = peepholeArm64Once(n1)
+			n1b, c1b = peepholeDeadSpStores(n1, deadableSlots)
+			n2, c2 = peepholeArm64Once(n1b)
 			cur = n2
-			if !c0 and !c1 and !c2
+			if !c0 and !c1 and !c1b and !c2
 			{
 				break
 			}
