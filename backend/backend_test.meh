@@ -2,6 +2,7 @@
 @inc asm/arm64obj
 @inc object/elfobj
 @inc object/pooka
+@inc os
 @inc test
 
 fn padRight(s:string, width:int64) string
@@ -136,4 +137,89 @@ fn testEncodePOOKAWithDebug(t:test.Tester)
 	t.expect(linkErr == nil and len(encl) > 32, "debug POOKA links cleanly into ENCL rev 3")
 	enbuData, bErr = PackageENBU("app", "_start", encl)
 	t.expect(bErr == nil and len(enbuData) > len(encl), "ENCL packages cleanly into ENBU")
+}
+
+fn makeTinyARM64ELFObject(symName:string, secName:string) []byte, error
+{
+	prog = new arm64obj.ELFProgram
+	text = new arm64obj.ELFOutputSection(secName)
+	text.type = elfobj.Progbits
+	text.flags = elfobj.Alloc | elfobj.Exec
+	text.alignment = 2
+	append(text.items, arm64obj.Label(symName))
+	append(text.items, arm64obj.Data([byte(0xc0), byte(0x03), byte(0x5f), byte(0xd6)]))
+	append(prog.sections, text)
+	sym = new elfobj.Symbol
+	sym.name = symName
+	sym.binding = elfobj.Global
+	sym.type = elfobj.Function
+	append(prog.symbols, new arm64obj.ELFDeclaration(sym, true))
+	ret EncodeARM64ELF(prog)
+}
+
+fn testMergeAndRelocatableELFLink(t:test.Tester)
+{
+	obj1, e1 = makeTinyARM64ELFObject("fn_one", ".text.fn_one")
+	t.expect(e1 == nil and len(obj1) > 0, "encode first ARM64 ELF object")
+	obj2, e2 = makeTinyARM64ELFObject("fn_two", ".text.fn_two")
+	t.expect(e2 == nil and len(obj2) > 0, "encode second ARM64 ELF object")
+
+	merged, mErr = MergeELFObjects(obj1, obj2, false)
+	t.expect(mErr == nil and len(merged) > 0, "MergeELFObjects merges in memory without external ld")
+	mObj, mMach, dErr = elfobj.DecodeRelocatable(merged)
+	t.expect(dErr == nil and mMach == elfobj.MachineARM64, "merged object decodes as ARM64 ET_REL")
+	t.expect(hasELFGlobalSymbol([mObj], "fn_one"), "merged object defines fn_one")
+	t.expect(hasELFGlobalSymbol([mObj], "fn_two"), "merged object defines fn_two")
+
+	// Also verify LinkELFExecutable -r (relocatable) and --gc-sections paths.
+	f1, p1, te1 = os.CreateTemp(os.Tempdir(), "ec-rel1-*.o", 0600)
+	t.expect(te1 == nil, "create temp obj1")
+	f1.close()
+	f2, p2, te2 = os.CreateTemp(os.Tempdir(), "ec-rel2-*.o", 0600)
+	t.expect(te2 == nil, "create temp obj2")
+	f2.close()
+	fOut, pOut, te3 = os.CreateTemp(os.Tempdir(), "ec-rel-out-*.o", 0600)
+	t.expect(te3 == nil, "create temp relocatable out")
+	fOut.close()
+	fExe, pExe, te4 = os.CreateTemp(os.Tempdir(), "ec-gc-exe-*", 0600)
+	t.expect(te4 == nil, "create temp gc exe out")
+	fExe.close()
+
+	WriteBytes(p1, obj1, 0600)
+	WriteBytes(p2, obj2, 0600)
+
+	relOpts = new ELFLinkOptions
+	relOpts.outputPath = pOut
+	relOpts.objectPaths = [p1, p2]
+	relOpts.machine = elfobj.MachineARM64
+	relOpts.osABI = 0
+	relOpts.isLinux = true
+	relOpts.relocatable = true
+	rErr = LinkELFExecutable(relOpts)
+	t.expect(rErr == nil, "LinkELFExecutable relocatable (-r) succeeds")
+	relRaw, rrErr = os.ReadfileBytes(pOut)
+	t.expect(rrErr == nil and len(relRaw) > 0, "read relocatable output")
+	relObj, relMach, rdErr = elfobj.DecodeRelocatable(relRaw)
+	t.expect(rdErr == nil and relMach == elfobj.MachineARM64, "relocatable output decodes as ARM64 ET_REL")
+	t.expect(hasELFGlobalSymbol([relObj], "fn_one") and hasELFGlobalSymbol([relObj], "fn_two"), "relocatable output defines both symbols")
+
+	gcOpts = new ELFLinkOptions
+	gcOpts.outputPath = pExe
+	gcOpts.objectPaths = [p1, p2]
+	gcOpts.entry = "fn_one"
+	gcOpts.machine = elfobj.MachineARM64
+	gcOpts.osABI = 0
+	gcOpts.isLinux = true
+	gcOpts.isStatic = true
+	gcOpts.noStdLib = true
+	gcOpts.gcSections = true
+	gErr = LinkELFExecutable(gcOpts)
+	t.expect(gErr == nil, "LinkELFExecutable with gcSections succeeds")
+	exeRaw, exErr = os.ReadfileBytes(pExe)
+	t.expect(exErr == nil and len(exeRaw) > 64, "gc-sections ELF executable written")
+
+	os.Remove(p1)
+	os.Remove(p2)
+	os.Remove(pOut)
+	os.Remove(pExe)
 }

@@ -138,70 +138,28 @@ fn AssembleELFAssembly(sourcePath:string, asmText:string, triple:string, assembl
 // MergeELFObjects combines two ELF64 relocatable objects via relocatable link (-r).
 fn MergeELFObjects(cObjBytes:[]byte, asmObjBytes:[]byte, verbose:bool) []byte, error
 {
-	f1, p1, e = os.CreateTemp(os.Tempdir(), "ec-elf-c-*.o", 0600)
-	if e != nil
+	_, machine, decErr = elfobj.DecodeRelocatable(cObjBytes)
+	if decErr != nil
 	{
-		ret nil, error("ec: create temp object: " + e.str())
+		ret nil, error("ec: decode ELF object for merge: " + decErr.str())
 	}
-	f1.close()
-	f2, p2, e = os.CreateTemp(os.Tempdir(), "ec-elf-a-*.o", 0600)
-	if e != nil
-	{
-		os.Remove(p1)
-		ret nil, error("ec: create temp object: " + e.str())
-	}
-	f2.close()
-	f3, p3, e = os.CreateTemp(os.Tempdir(), "ec-elf-m-*.o", 0600)
-	if e != nil
-	{
-		os.Remove(p1)
-		os.Remove(p2)
-		ret nil, error("ec: create temp object: " + e.str())
-	}
-	f3.close()
-	e = WriteBytes(p1, cObjBytes, 0600)
-	if e != nil
-	{
-		os.Remove(p1)
-		os.Remove(p2)
-		os.Remove(p3)
-		ret nil, e
-	}
-	e = WriteBytes(p2, asmObjBytes, 0600)
-	if e != nil
-	{
-		os.Remove(p1)
-		os.Remove(p2)
-		os.Remove(p3)
-		ret nil, e
-	}
-	lld = "ld.lld"
-	if os.Exists("/opt/homebrew/bin/ld.lld")
-	{
-		lld = "/opt/homebrew/bin/ld.lld"
-	}
-	else if os.Exists("/opt/homebrew/opt/llvm/bin/ld.lld")
-	{
-		lld = "/opt/homebrew/opt/llvm/bin/ld.lld"
-	}
-	args = [lld, "-r", p1, p2, "-o", p3]
+	inputs = new([]elfobj.LinuxLinkInput)
+	cInp = new elfobj.LinuxLinkInput
+	cInp.path = "c.o"
+	cInp.data = cObjBytes
+	append(inputs, cInp)
+	aInp = new elfobj.LinuxLinkInput
+	aInp.path = "asm.o"
+	aInp.data = asmObjBytes
+	append(inputs, aInp)
 	if verbose
 	{
-		eprintln("ec: exec: " + strings.Join(args, " "))
+		eprintln("ec: ld -r (elfobj.LinkRelocatable): machine=" + machine.str())
 	}
-	e = runTool(args)
-	os.Remove(p1)
-	os.Remove(p2)
-	if e != nil
+	merged, err = elfobj.LinkRelocatable(machine, inputs)
+	if err != nil
 	{
-		os.Remove(p3)
-		ret nil, e
-	}
-	merged, e = os.ReadfileBytes(p3)
-	os.Remove(p3)
-	if e != nil
-	{
-		ret nil, error("ec: read merged object: " + e.str())
+		ret nil, error("ec: merge ELF objects: " + err.str())
 	}
 	ret merged, nil
 }
@@ -362,6 +320,14 @@ class ELFLinkOptions
 	osABI:int64
 	isLinux:bool
 	isStatic:bool
+	isShared:bool
+	relocatable:bool
+	gcSections:bool
+	wholeArchive:bool
+	noStdLib:bool
+	sysroot:string
+	soname:string
+	runpath:string
 	interpreter:string
 	linker:string
 	verbose:bool
@@ -389,28 +355,73 @@ fn hasELFGlobalSymbol(objs:[]elfobj.Object, name:string) bool
 	ret false
 }
 
-fn defaultELFInterpreter(machine:int64, isLinux:bool) string
+fn collectDecodedELFObjects(inp:elfobj.LinuxLinkInput, decoded:[]elfobj.Object)
 {
-	if !isLinux
+	if inp == nil
 	{
-		ret "/libexec/ld-elf.so.1"
+		ret
 	}
-	if machine == elfobj.MachineARM64
+	if len(inp.data) > 0
 	{
-		ret "/lib/ld-linux-aarch64.so.1"
+		obj, _, decErr = elfobj.DecodeRelocatable(inp.data)
+		if decErr == nil and obj != nil
+		{
+			append(decoded, obj)
+		}
 	}
-	ret "/lib64/ld-linux-x86-64.so.2"
+	for child = inp.group
+	{
+		collectDecodedELFObjects(child, decoded)
+	}
 }
 
-// LinkELFExecutable links ELF64 objects into a Linux or FreeBSD executable.
+fn elfHasLib(libs:[]string, target:string) bool
+{
+	for lib = libs
+	{
+		if lib == target
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+// LinkELFExecutable links ELF64 objects into a Linux or FreeBSD executable or relocatable object.
 fn LinkELFExecutable(opts:ELFLinkOptions) error
 {
 	if len(opts.linker) > 0 and opts.linker != "internal" and opts.linker != "elfobj"
 	{
 		ldArgs = new([]string)
+		if opts.relocatable
+		{
+			append(ldArgs, "-r")
+		}
+		if opts.isShared
+		{
+			append(ldArgs, "-shared")
+		}
 		if opts.isStatic
 		{
 			append(ldArgs, "-static")
+		}
+		if opts.gcSections
+		{
+			append(ldArgs, "--gc-sections")
+		}
+		if len(opts.sysroot) > 0
+		{
+			append(ldArgs, "--sysroot=" + opts.sysroot)
+		}
+		if len(opts.soname) > 0
+		{
+			append(ldArgs, "-soname")
+			append(ldArgs, opts.soname)
+		}
+		if len(opts.runpath) > 0
+		{
+			append(ldArgs, "-rpath")
+			append(ldArgs, opts.runpath)
 		}
 		if len(opts.interpreter) > 0
 		{
@@ -426,6 +437,10 @@ fn LinkELFExecutable(opts:ELFLinkOptions) error
 		{
 			append(ldArgs, "-L" + dir)
 		}
+		if opts.wholeArchive
+		{
+			append(ldArgs, "--whole-archive")
+		}
 		for obj = opts.objectPaths
 		{
 			append(ldArgs, obj)
@@ -433,6 +448,10 @@ fn LinkELFExecutable(opts:ELFLinkOptions) error
 		for lib = opts.libs
 		{
 			append(ldArgs, "-l" + lib)
+		}
+		if opts.wholeArchive
+		{
+			append(ldArgs, "--no-whole-archive")
 		}
 		append(ldArgs, "-o")
 		append(ldArgs, opts.outputPath)
@@ -449,86 +468,131 @@ fn LinkELFExecutable(opts:ELFLinkOptions) error
 		ret runTool(execArgs)
 	}
 
+	env = elfobj.DiscoverHostedELFEnv(opts.machine, opts.osABI, opts.sysroot, opts.isStatic, !opts.isStatic and !opts.isShared)
+
+	if opts.relocatable
+	{
+		relInputs = new([]elfobj.LinuxLinkInput)
+		for path = opts.objectPaths
+		{
+			inp, err = elfobj.LoadLinuxInput(path, opts.libDirs, env, opts.isStatic, false, opts.wholeArchive)
+			if err != nil
+			{
+				ret error("ec: load ELF input '" + path + "': " + err.str())
+			}
+			append(relInputs, inp)
+		}
+		for lib = opts.libs
+		{
+			resolved, rErr = elfobj.ResolveLinuxLibrary(lib, opts.libDirs, env, opts.isStatic)
+			if rErr != nil
+			{
+				ret error("ec: resolve library '-l" + lib + "': " + rErr.str())
+			}
+			inp, err = elfobj.LoadLinuxInput(resolved, opts.libDirs, env, opts.isStatic, false, opts.wholeArchive)
+			if err != nil
+			{
+				ret error("ec: load library '" + resolved + "': " + err.str())
+			}
+			append(relInputs, inp)
+		}
+		if opts.verbose
+		{
+			eprintln("ec: ld -r (elfobj.LinkRelocatable): machine=" + opts.machine.str() + " inputs=" + len(relInputs).str())
+		}
+		relBytes, err = elfobj.LinkRelocatable(opts.machine, relInputs)
+		if err != nil
+		{
+			ret error("ec: ELF relocatable link failed: " + err.str())
+		}
+		ret WriteBytes(opts.outputPath, relBytes, 0644)
+	}
+
 	req = new elfobj.LinuxLinkRequest
 	req.machine = opts.machine
 	req.osABI = opts.osABI
 	req.linux = opts.isLinux
+	req.gcSections = opts.gcSections
+	req.soname = opts.soname
+	req.runpath = opts.runpath
+
+	userInputs = new([]elfobj.LinuxLinkInput)
 	decoded = new([]elfobj.Object)
 	for path = opts.objectPaths
 	{
-		raw, err = os.ReadfileBytes(path)
+		inp, err = elfobj.LoadLinuxInput(path, opts.libDirs, env, opts.isStatic, false, opts.wholeArchive)
 		if err != nil
 		{
-			ret error("ec: read ELF object '" + path + "': " + err.str())
+			ret error("ec: load ELF input '" + path + "': " + err.str())
 		}
-		if IsArchive(raw)
-		{
-			members, arErr = ExtractArchiveMembers(raw)
-			if arErr != nil
-			{
-				ret error("ec: read ELF archive '" + path + "': " + arErr.str())
-			}
-			for m = members
-			{
-				inp = new elfobj.LinuxLinkInput
-				inp.path = path + "(" + m.name + ")"
-				inp.data = m.data
-				append(req.inputs, inp)
-
-				obj, _, decErr = elfobj.DecodeRelocatable(m.data)
-				if decErr == nil and obj != nil
-				{
-					append(decoded, obj)
-				}
-			}
-			continue
-		}
-		inp = new elfobj.LinuxLinkInput
-		inp.path = path
-		inp.data = raw
-		append(req.inputs, inp)
-
-		obj, _, decErr = elfobj.DecodeRelocatable(raw)
-		if decErr == nil and obj != nil
-		{
-			append(decoded, obj)
-		}
+		append(userInputs, inp)
+		collectDecodedELFObjects(inp, decoded)
 	}
 	for lib = opts.libs
 	{
-		for dir = opts.libDirs
+		resolved, rErr = elfobj.ResolveLinuxLibrary(lib, opts.libDirs, env, opts.isStatic)
+		if rErr != nil
 		{
-			cand = os.PathJoin(dir, "lib" + lib + ".a")
-			raw, rErr = os.ReadfileBytes(cand)
-			if rErr == nil and IsArchive(raw)
-			{
-				members, arErr = ExtractArchiveMembers(raw)
-				if arErr != nil
-				{
-					ret error("ec: read ELF archive '" + cand + "': " + arErr.str())
-				}
-				for m = members
-				{
-					inp = new elfobj.LinuxLinkInput
-					inp.path = cand + "(" + m.name + ")"
-					inp.data = m.data
-					append(req.inputs, inp)
+			ret error("ec: resolve library '-l" + lib + "': " + rErr.str())
+		}
+		inp, err = elfobj.LoadLinuxInput(resolved, opts.libDirs, env, opts.isStatic, false, opts.wholeArchive)
+		if err != nil
+		{
+			ret error("ec: load library '" + resolved + "': " + err.str())
+		}
+		append(userInputs, inp)
+		collectDecodedELFObjects(inp, decoded)
+	}
 
-					obj, _, decErr = elfobj.DecodeRelocatable(m.data)
-					if decErr == nil and obj != nil
-					{
-						append(decoded, obj)
-					}
-				}
-				break
+	userHasStart = hasELFGlobalSymbol(decoded, "_start")
+	addedCRT = false
+	if !opts.noStdLib and !opts.isShared and !userHasStart and len(env.crtBefore) > 0
+	{
+		for crtPath = env.crtBefore
+		{
+			crtInp, cErr = elfobj.LoadLinuxInput(crtPath, opts.libDirs, env, opts.isStatic, false, false)
+			if cErr != nil
+			{
+				ret error("ec: load CRT object '" + crtPath + "': " + cErr.str())
 			}
+			append(req.inputs, crtInp)
+		}
+		addedCRT = true
+	}
+	for inp = userInputs
+	{
+		append(req.inputs, inp)
+	}
+	if addedCRT
+	{
+		if !elfHasLib(opts.libs, "c")
+		{
+			libcPath, lcErr = elfobj.ResolveLinuxLibrary("c", opts.libDirs, env, opts.isStatic)
+			if lcErr == nil and len(libcPath) > 0
+			{
+				libcInp, lErr = elfobj.LoadLinuxInput(libcPath, opts.libDirs, env, opts.isStatic, false, false)
+				if lErr != nil
+				{
+					ret error("ec: load libc '" + libcPath + "': " + lErr.str())
+				}
+				append(req.inputs, libcInp)
+			}
+		}
+		for crtPath = env.crtAfter
+		{
+			crtInp, cErr = elfobj.LoadLinuxInput(crtPath, opts.libDirs, env, opts.isStatic, false, false)
+			if cErr != nil
+			{
+				ret error("ec: load CRT object '" + crtPath + "': " + cErr.str())
+			}
+			append(req.inputs, crtInp)
 		}
 	}
 
 	entry = opts.entry
 	if len(entry) == 0
 	{
-		if hasELFGlobalSymbol(decoded, "_start")
+		if userHasStart or addedCRT
 		{
 			entry = "_start"
 		}
@@ -539,7 +603,7 @@ fn LinkELFExecutable(opts:ELFLinkOptions) error
 	}
 	req.entry = entry
 
-	if opts.isLinux and (opts.isStatic or len(opts.libs) == 0)
+	if opts.isLinux and (opts.isStatic or (len(opts.libs) == 0 and !addedCRT))
 	{
 		req.staticExecutable = true
 	}
@@ -548,7 +612,7 @@ fn LinkELFExecutable(opts:ELFLinkOptions) error
 		interp = opts.interpreter
 		if len(interp) == 0
 		{
-			interp = defaultELFInterpreter(opts.machine, opts.isLinux)
+			interp = env.interpreter
 		}
 		req.interpreter = interp
 	}
