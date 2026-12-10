@@ -162,15 +162,192 @@ fn nextLabelAt(insts:[]ir.Inst, idx:int64) int64
 	ret -1
 }
 
+// tryFoldIntraBlockAddr checks whether v = baseV + disp (defined at i+1) can be
+// folded into all subsequent uses in the current basic block without emitting leaq.
+fn tryFoldIntraBlockAddr(em:emitter, insts:[]ir.Inst, liveOut:[][]uint64, instBB:[]int64, vregUses:[]int64, i:int64, baseV:int64, disp:int64, dstV:int64) bool
+{
+	if dstV < 0 or baseV < 0 or dstV == baseV { ret false }
+	// Unwrap chained folded address if baseV is already folded.
+	if em.hasFoldedAddr(baseV)
+	{
+		rb, ro = em.unwrapAddr(baseV)
+		nd = ro + disp
+		if nd < -2147483648 or nd > 2147483647 { ret false }
+		baseV = rb
+		disp = nd
+	}
+	n = len(insts)
+	curBB = instBB[i + 1]
+	lastUseK:int64 = -1
+	redefined = false
+	for k = i + 2; k < n and instBB[k] == curBB; k += 1
+	{
+		ins = insts[k]
+		kop = ins.op
+		usesDst = ins.src1 == dstV or ins.src2 == dstV or ins.sretVreg == dstV
+		if !usesDst
+		{
+			for a = ins.args
+			{
+				if a == dstV
+				{
+					usesDst = true
+					break
+				}
+			}
+		}
+		if usesDst
+		{
+			okU = false
+			if kop == ir.OpLoadMem and ins.src1 == dstV
+			{
+				okU = true
+			}
+			else if kop == ir.OpStoreMem and ins.src1 == dstV and ins.src2 != dstV
+			{
+				okU = true
+			}
+			else if kop == ir.OpAdd and ins.size == 8 and ins.dst >= 0 and ins.src1 != ins.src2 and (ins.src1 == dstV or ins.src2 == dstV) and k + 1 < n and instBB[k + 1] == curBB
+			{
+				otherV = ins.src1
+				if ins.src1 == dstV { otherV = ins.src2 }
+				m = insts[k + 1]
+				if !em.hasFoldedAddr(otherV) and !m.isFloat and ((m.op == ir.OpLoadMem and m.src1 == ins.dst) or (m.op == ir.OpStoreMem and m.src1 == ins.dst and m.src2 != ins.dst)) and isDeadAfter(insts, liveOut, instBB, k + 1, ins.dst, vregUses)
+				{
+					okU = true
+				}
+				// Also allow 6-inst scaled-index + field-disp pattern (rule 4a):
+				// OpConst(<=3) + OpShl(idx, k) + OpAdd(dstV, sh) + OpConst(off) + OpAdd/Sub + Load/Store
+				if !okU and !em.hasFoldedAddr(otherV) and k >= i + 4 and k + 3 < n and instBB[k + 3] == curBB and insts[k - 2].op == ir.OpConst and insts[k - 2].imm <= uint64(3) and insts[k - 1].op == ir.OpShl and insts[k - 1].size == 8 and insts[k - 1].dst == otherV and insts[k - 1].src2 == insts[k - 2].dst and insts[k + 1].op == ir.OpConst and insts[k + 1].dst >= 0
+				{
+					cOff = insts[k + 1]
+					dAdd = insts[k + 2]
+					m3 = insts[k + 3]
+					cR = dAdd.src2 == cOff.dst and dAdd.src1 == ins.dst
+					cL = dAdd.src1 == cOff.dst and dAdd.src2 == ins.dst and dAdd.op == ir.OpAdd
+					if (dAdd.op == ir.OpAdd or (dAdd.op == ir.OpSub and cR)) and dAdd.size == 8 and dAdd.dst >= 0 and (cR or cL) and !m3.isFloat and ((m3.op == ir.OpLoadMem and m3.src1 == dAdd.dst) or (m3.op == ir.OpStoreMem and m3.src1 == dAdd.dst and m3.src2 != dAdd.dst)) and isDeadAfter(insts, liveOut, instBB, k + 2, cOff.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, k + 2, ins.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, k + 3, dAdd.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, k, otherV, vregUses) and isDeadAfter(insts, liveOut, instBB, k - 1, insts[k - 2].dst, vregUses)
+					{
+						candDisp = int64(cOff.imm)
+						if dAdd.op == ir.OpSub { candDisp = -candDisp }
+						totDisp = disp + candDisp
+						if totDisp >= -2147483648 and totDisp <= 2147483647
+						{
+							okU = true
+						}
+					}
+				}
+			}
+			if !okU { ret false }
+			lastUseK = k
+		}
+		if ins.dst == dstV or ins.dst2 == dstV
+		{
+			redefined = true
+			break
+		}
+	}
+	if lastUseK < i + 2 { ret false }
+	if !redefined
+	{
+		if curBB >= 0 and curBB < len(liveOut)
+		{
+			if (liveOut[curBB][dstV / 64] & (uint64(1) << uint64(dstV % 64))) != uint64(0)
+			{
+				ret false
+			}
+		}
+		else
+		{
+			ret false
+		}
+	}
+	// Verify baseV's physical register or stack slot is not clobbered in [i+2 .. lastUseK].
+	baseReg = em.vregReg(baseV)
+	baseOff:int64 = 0
+	baseIsRematLocal = false
+	if baseReg < 0
+	{
+		if em.vregIsRemat(baseV) and em.rematKind[baseV] == 3
+		{
+			baseIsRematLocal = true
+		}
+		else if em.vregHasSlot(baseV)
+		{
+			baseOff = em.vregOffsets[baseV]
+		}
+		else
+		{
+			ret false
+		}
+	}
+	baseCallerSaved = baseReg >= 0 and baseReg != regRBX and baseReg != regR12 and baseReg != regR13 and baseReg != regR14 and baseReg != regR15
+	for k = i + 2; k <= lastUseK; k += 1
+	{
+		ins = insts[k]
+		kop = ins.op
+		if baseReg >= 0
+		{
+			if baseCallerSaved and (kop == ir.OpCall or kop == ir.OpCallIndirect or kop == ir.OpHwCrypto or kop == ir.OpInlineAsm)
+			{
+				ret false
+			}
+			if baseReg == regRDX and (kop == ir.OpSDiv or kop == ir.OpUDiv or kop == ir.OpSRem or kop == ir.OpURem or kop == ir.OpFCmpEq or kop == ir.OpFCmpNe)
+			{
+				ret false
+			}
+			if baseReg == regRCX and (kop == ir.OpShl or kop == ir.OpLShr or kop == ir.OpAShr or kop == ir.OpAtomicLoad or kop == ir.OpAtomicStore or kop == ir.OpAtomicRMW or kop == ir.OpAtomicCAS)
+			{
+				ret false
+			}
+			if k < lastUseK
+			{
+				if ins.dst >= 0 and em.vregReg(ins.dst) == baseReg { ret false }
+				if ins.dst2 >= 0 and em.vregReg(ins.dst2) == baseReg { ret false }
+			}
+		}
+		else if !baseIsRematLocal
+		{
+			if k < lastUseK
+			{
+				if ins.dst >= 0 and em.vregHasSlot(ins.dst) and em.vregOffsets[ins.dst] == baseOff { ret false }
+				if ins.dst2 >= 0 and em.vregHasSlot(ins.dst2) and em.vregOffsets[ins.dst2] == baseOff { ret false }
+			}
+		}
+	}
+	em.bbAddrBase[dstV] = baseV
+	em.bbAddrOff[dstV] = disp
+	ret true
+}
+
 // emitFunctionOpt emits f.insts with AMD64 instruction selection & fusion at -O1+.
 fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, instBB:[]int64, lastDebugLine:int64)
 {
 	insts = f.insts
 	n = len(insts)
 	vregUses = countVregUses(f)
+	em.clearFoldedAddrs()
+	prevBB:int64 = -1
+	prevI:int64 = 0
+	justFolded = false
 	i:int64 = 0
 	for i < n
 	{
+		curBB = instBB[i]
+		if curBB != prevBB
+		{
+			em.clearFoldedAddrs()
+			prevBB = curBB
+		}
+		else if !justFolded and len(em.bbAddrBase) > 0 and i > prevI
+		{
+			for k = prevI; k < i; k += 1
+			{
+				em.invalidateFoldedAddr(insts[k].dst)
+				em.invalidateFoldedAddr(insts[k].dst2)
+			}
+		}
+		justFolded = false
+		prevI = i
 		inst = insts[i]
 		if inst.line > 0 and inst.line != lastDebugLine
 		{
@@ -178,11 +355,6 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 			lastDebugLine = inst.line
 		}
 		op = inst.op
-		if inst.dst >= 0 and inst.dst < len(em.foldedAddrBase) and (em.foldedAddrBase[inst.dst] >= 0 or em.foldedConstDead[inst.dst])
-		{
-			i += 1
-			continue
-		}
 
 		// 1. Redundant OpZeroExt/OpSignExt after narrow OpLoadMem/OpLoadLocal
 		//    (emitLoadMemDisp already zero-extends unsigned and sign-extends signed loads).
@@ -276,15 +448,14 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				baseV = inst.src1
 				idxV = inst.src2
 				disp:int64 = 0
-				if em.foldedAddrBase[baseV] >= 0
+				if em.hasFoldedAddr(baseV)
 				{
-					disp = em.foldedAddrOff[baseV]
-					baseV = em.foldedAddrBase[baseV]
+					baseV, disp = em.unwrapAddr(baseV)
 				}
-				else if em.foldedAddrBase[idxV] >= 0
+				else if em.hasFoldedAddr(idxV)
 				{
-					disp = em.foldedAddrOff[idxV]
-					tmpB = em.foldedAddrBase[idxV]
+					tmpB, d2 = em.unwrapAddr(idxV)
+					disp = d2
 					idxV = baseV
 					baseV = tmpB
 				}
@@ -430,10 +601,11 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 						if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == ptrV) or (mInst.op == ir.OpStoreMem and mInst.src1 == ptrV and mInst.src2 != ptrV))
 						{
 							scale = int64(1) << int64(inst.imm)
-							if em.foldedAddrBase[baseV] >= 0
+							if em.hasFoldedAddr(baseV)
 							{
-								disp = disp + em.foldedAddrOff[baseV]
-								baseV = em.foldedAddrBase[baseV]
+								ub, uo = em.unwrapAddr(baseV)
+								disp = disp + uo
+								baseV = ub
 							}
 							rbase = em.vregReg(baseV)
 							if rbase < 0
@@ -679,13 +851,100 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 					}
 				}
 
-				// 4d. OpConst(imm) + OpAdd/Sub/And/Or/Xor(x, imm) -> LEA / ALUImm
+				// 4d0. OpConst(imm) + OpSub(imm, x) (constOnLeft) -> mov $imm, dst; sub x, dst
+				if nop == ir.OpSub and !constOnRight
+				{
+					w = widthBits(nxt.size)
+					dstReg = em.vregReg(nxt.dst)
+					r2 = em.vregReg(otherSrc)
+					targetReg = regRAX
+					if dstReg >= 0 and dstReg != r2
+					{
+						targetReg = dstReg
+					}
+					em.emitMovImm64(targetReg, inst.imm)
+					if r2 >= 0
+					{
+						sub = new amd64.Instruction
+						sub.opcode = amd64.SUBReg
+						sub.destination = amd64.GPR(targetReg, w)
+						sub.source = amd64.GPR(r2, w)
+						em.emitInst(sub)
+					}
+					else if em.vregHasSlot(otherSrc)
+					{
+						em.emitALUMemDisp(ir.OpSub, targetReg, regRBP, em.vregOffsets[otherSrc], w)
+					}
+					else
+					{
+						em.emitLoadVreg(regR10, otherSrc)
+						sub = new amd64.Instruction
+						sub.opcode = amd64.SUBReg
+						sub.destination = amd64.GPR(targetReg, w)
+						sub.source = amd64.GPR(regR10, w)
+						em.emitInst(sub)
+					}
+					if nxt.size < 4
+					{
+						em.emitExtend(targetReg, nxt.size, !nxt.isUnsigned)
+					}
+					if dstReg < 0 or dstReg != targetReg
+					{
+						em.emitStoreVreg(targetReg, nxt.dst)
+					}
+					i += 2
+					continue
+				}
+
+				// 4d. OpConst(imm) + OpAdd/Sub/And/Or/Xor(x, imm) -> folded addr / MOVZX / LEA / ALUImm
 				if nop == ir.OpAdd or (nop == ir.OpSub and constOnRight) or nop == ir.OpAnd or nop == ir.OpOr or nop == ir.OpXor
 				{
 					w = widthBits(nxt.size)
 					sImm, okImm = fitsImm32(inst.imm, w)
 					if okImm
 					{
+						// Intra-block base+disp address folding: skip leaq completely when all uses
+						// in this block are memory ops (LoadMem/StoreMem/Add+Load/Store).
+						if (nop == ir.OpAdd or nop == ir.OpSub) and nxt.size == 8
+						{
+							fDisp = sImm
+							if nop == ir.OpSub { fDisp = -sImm }
+							if fDisp >= -2147483648 and fDisp <= 2147483647 and tryFoldIntraBlockAddr(em, insts, liveOut, instBB, vregUses, i, otherSrc, fDisp, nxt.dst)
+							{
+								justFolded = true
+								i += 2
+								continue
+							}
+						}
+						// Compact byte/word zero-extend: x & 0xff -> movzbl, x & 0xffff -> movzwl (3-4 B vs 9-10 B).
+						if nop == ir.OpAnd and (inst.imm == uint64(0xff) or inst.imm == uint64(0xffff))
+						{
+							extSz:int64 = 1
+							if inst.imm == uint64(0xffff) { extSz = 2 }
+							dstReg = em.vregReg(nxt.dst)
+							targetReg = regRAX
+							if dstReg >= 0 { targetReg = dstReg }
+							srcReg = em.vregReg(otherSrc)
+							if srcReg >= 0
+							{
+								em.emitExtendReg(targetReg, srcReg, extSz, false)
+							}
+							else if em.vregHasSlot(otherSrc)
+							{
+								em.emitLoadMemDisp(targetReg, regRBP, em.vregOffsets[otherSrc], extSz, true)
+							}
+							else
+							{
+								em.emitLoadVreg(targetReg, otherSrc)
+								em.emitExtendReg(targetReg, targetReg, extSz, false)
+							}
+							if dstReg < 0
+							{
+								em.emitStoreSlot64(regRAX, em.vregOffsets[nxt.dst])
+							}
+							i += 2
+							continue
+						}
 						dstReg = em.vregReg(nxt.dst)
 						srcReg = em.vregReg(otherSrc)
 						// 3-address LEA for 32/64-bit add/sub when dst != src and src is in a register.

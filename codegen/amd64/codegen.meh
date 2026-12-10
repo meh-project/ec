@@ -80,9 +80,8 @@ class emitter
 	rematImm:[]uint64
 	rematSym:[]string
 	rematLocal:[]int64
-	foldedAddrBase:[]int64
-	foldedAddrOff:[]int64
-	foldedConstDead:[]bool
+	bbAddrBase:map[int64]int64
+	bbAddrOff:map[int64]int64
 	hasIndirectBr:bool
 	savedRegs:[]int64
 	savedRegOffsets:[]int64
@@ -132,9 +131,8 @@ class emitter
 		self.rematImm = new([]uint64)
 		self.rematSym = new([]string)
 		self.rematLocal = new([]int64)
-		self.foldedAddrBase = new([]int64)
-		self.foldedAddrOff = new([]int64)
-		self.foldedConstDead = new([]bool)
+		self.bbAddrBase = new(map[int64]int64)
+		self.bbAddrOff = new(map[int64]int64)
 		self.savedRegs = new([]int64)
 		self.savedRegOffsets = new([]int64)
 		self.aliasesByTarget = new(map[string][]ir.SymbolAlias)
@@ -236,19 +234,53 @@ class emitter
 
 	fn unwrapAddr(v:int64) int64, int64
 	{
-		if v >= 0 and v < len(self.foldedAddrBase) and self.foldedAddrBase[v] >= 0
+		bv, ok = self.bbAddrBase[v]
+		if ok
 		{
-			ret self.foldedAddrBase[v], self.foldedAddrOff[v]
+			ret bv, self.bbAddrOff[v]
 		}
 		ret v, 0
 	}
 
+	fn hasFoldedAddr(v:int64) bool
+	{
+		_, ok = self.bbAddrBase[v]
+		ret ok
+	}
+
+	fn clearFoldedAddrs()
+	{
+		self.bbAddrBase = new(map[int64]int64)
+		self.bbAddrOff = new(map[int64]int64)
+	}
+
+	fn invalidateFoldedAddr(v:int64)
+	{
+		if v < 0 { ret }
+		delete(self.bbAddrBase, v)
+		delete(self.bbAddrOff, v)
+		if len(self.bbAddrBase) == 0 { ret }
+		toDel = new([]int64)
+		for k, bv = self.bbAddrBase
+		{
+			if bv == v
+			{
+				append(toDel, k)
+			}
+		}
+		for k = toDel
+		{
+			delete(self.bbAddrBase, k)
+			delete(self.bbAddrOff, k)
+		}
+	}
+
 	fn emitLoadVreg(reg:int64, v:int64)
 	{
-		if v >= 0 and v < len(self.foldedAddrBase) and self.foldedAddrBase[v] >= 0
+		bv, hasF = self.bbAddrBase[v]
+		if hasF
 		{
-			bv = self.foldedAddrBase[v]
-			bo = self.foldedAddrOff[v]
+			bo = self.bbAddrOff[v]
 			br = self.vregReg(bv)
 			if br < 0
 			{
@@ -1064,9 +1096,6 @@ class emitter
 	{
 		nV = f.vregCount
 		self.vregRegs = new([]int64)
-		self.foldedAddrBase = new([]int64)
-		self.foldedAddrOff = new([]int64)
-		self.foldedConstDead = new([]bool)
 		self.savedRegs = new([]int64)
 		self.savedRegOffsets = new([]int64)
 		firstPos = new([]int64)
@@ -1078,9 +1107,6 @@ class emitter
 		for v = 0; v < nV; v += 1
 		{
 			append(self.vregRegs, -1)
-			append(self.foldedAddrBase, -1)
-			append(self.foldedAddrOff, 0)
-			append(self.foldedConstDead, false)
 			append(firstPos, -1)
 			append(lastPos, -1)
 			append(weight, 0)
@@ -1274,195 +1300,8 @@ class emitter
 			}
 		}
 
-		// Discover foldable base+disp address vregs (v = base + imm32) used only by
-		// OpLoadMem/OpStoreMem (or adjacent OpAdd+Load/Store) so they never emit leaq,
-		// never consume a register, and propagate their displacement directly.
-		foldedDefInst = new([]bool)
 		for i = 0; i < nInst; i += 1
 		{
-			append(foldedDefInst, false)
-		}
-		if self.opts.optLevel > 0 and !hasIndirectBr
-		{
-			preDefCnt = new([]int64)
-			preDefIdx = new([]int64)
-			preUseCnt = new([]int64)
-			preConstOk = new([]bool)
-			preConstVal = new([]int64)
-			candBase = new([]int64)
-			candOff = new([]int64)
-			candConstV = new([]int64)
-			candOk = new([]bool)
-			for v = 0; v < nV; v += 1
-			{
-				append(preDefCnt, 0)
-				append(preDefIdx, -1)
-				append(preUseCnt, 0)
-				append(preConstOk, false)
-				append(preConstVal, 0)
-				append(candBase, -1)
-				append(candOff, 0)
-				append(candConstV, -1)
-				append(candOk, false)
-			}
-			for i = 0; i < nInst; i += 1
-			{
-				inst = f.insts[i]
-				if inst.dst >= 0 and inst.dst < nV
-				{
-					preDefCnt[inst.dst] = preDefCnt[inst.dst] + 1
-					preDefIdx[inst.dst] = i
-				}
-				if inst.dst2 >= 0 and inst.dst2 < nV
-				{
-					preDefCnt[inst.dst2] = preDefCnt[inst.dst2] + 1
-					preDefIdx[inst.dst2] = i
-				}
-				if inst.src1 >= 0 and inst.src1 < nV { preUseCnt[inst.src1] = preUseCnt[inst.src1] + 1 }
-				if inst.src2 >= 0 and inst.src2 < nV { preUseCnt[inst.src2] = preUseCnt[inst.src2] + 1 }
-				if inst.sretVreg >= 0 and inst.sretVreg < nV { preUseCnt[inst.sretVreg] = preUseCnt[inst.sretVreg] + 1 }
-				for a = inst.args
-				{
-					if a >= 0 and a < nV { preUseCnt[a] = preUseCnt[a] + 1 }
-				}
-			}
-			for i = 0; i < nInst; i += 1
-			{
-				inst = f.insts[i]
-				if inst.op == ir.OpConst and inst.dst >= 0 and inst.dst < nV and preDefCnt[inst.dst] == 1
-				{
-					sv = int64(inst.imm)
-					if sv >= -2147483647 and sv <= 2147483647
-					{
-						preConstOk[inst.dst] = true
-						preConstVal[inst.dst] = sv
-					}
-				}
-			}
-			for i = 0; i < nInst; i += 1
-			{
-				inst = f.insts[i]
-				op = inst.op
-				if (op == ir.OpAdd or op == ir.OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < nV and preDefCnt[inst.dst] == 1 and preUseCnt[inst.dst] > 0 and inst.src1 >= 0 and inst.src2 >= 0 and inst.src1 != inst.src2
-				{
-					bv:int64 = -1
-					cv:int64 = -1
-					disp:int64 = 0
-					if preConstOk[inst.src2] and preDefCnt[inst.src1] == 1
-					{
-						bv = inst.src1
-						cv = inst.src2
-						disp = preConstVal[inst.src2]
-						if op == ir.OpSub { disp = -disp }
-					}
-					else if op == ir.OpAdd and preConstOk[inst.src1] and preDefCnt[inst.src2] == 1
-					{
-						bv = inst.src2
-						cv = inst.src1
-						disp = preConstVal[inst.src1]
-					}
-					if bv >= 0 and bv != inst.dst and preDefIdx[bv] >= 0 and preDefIdx[bv] < i
-					{
-						candBase[inst.dst] = bv
-						candOff[inst.dst] = disp
-						candConstV[inst.dst] = cv
-						candOk[inst.dst] = true
-					}
-				}
-			}
-			// Reject candidates with any non-foldable use or unsafe cross-block base.
-			for i = 0; i < nInst; i += 1
-			{
-				inst = f.insts[i]
-				op = inst.op
-				if inst.sretVreg >= 0 and inst.sretVreg < nV { candOk[inst.sretVreg] = false }
-				for a = inst.args
-				{
-					if a >= 0 and a < nV { candOk[a] = false }
-				}
-				if inst.src2 >= 0 and inst.src2 < nV and candOk[inst.src2]
-				{
-					v = inst.src2
-					okU = false
-					if op == ir.OpAdd and inst.size == 8 and inst.dst >= 0 and inst.src1 != inst.src2 and !candOk[inst.src1] and i + 1 < nInst
-					{
-						m = f.insts[i + 1]
-						if !m.isFloat and preUseCnt[inst.dst] == 1 and ((m.op == ir.OpLoadMem and m.src1 == inst.dst) or (m.op == ir.OpStoreMem and m.src1 == inst.dst and m.src2 != inst.dst))
-						{
-							okU = true
-						}
-					}
-					if !okU or (inLoop[preDefIdx[candBase[v]]] and instBB[i] != instBB[preDefIdx[v]])
-					{
-						candOk[v] = false
-					}
-				}
-				if inst.src1 >= 0 and inst.src1 < nV and candOk[inst.src1]
-				{
-					v = inst.src1
-					okU = false
-					if op == ir.OpLoadMem
-					{
-						okU = true
-					}
-					else if op == ir.OpStoreMem and inst.src2 != v
-					{
-						okU = true
-					}
-					else if op == ir.OpAdd and inst.size == 8 and inst.dst >= 0 and inst.src1 != inst.src2 and !candOk[inst.src2] and i + 1 < nInst
-					{
-						m = f.insts[i + 1]
-						if !m.isFloat and preUseCnt[inst.dst] == 1 and ((m.op == ir.OpLoadMem and m.src1 == inst.dst) or (m.op == ir.OpStoreMem and m.src1 == inst.dst and m.src2 != inst.dst))
-						{
-							okU = true
-						}
-					}
-					if !okU or (inLoop[preDefIdx[candBase[v]]] and instBB[i] != instBB[preDefIdx[v]])
-					{
-						candOk[v] = false
-					}
-				}
-			}
-			// Don't fold chained candidates (keep base non-folded so resolution is 1-step & exact).
-			for v = 0; v < nV; v += 1
-			{
-				if candOk[v] and candOk[candBase[v]]
-				{
-					candOk[v] = false
-				}
-			}
-			foldedConstUses = new([]int64)
-			for v = 0; v < nV; v += 1
-			{
-				append(foldedConstUses, 0)
-			}
-			for v = 0; v < nV; v += 1
-			{
-				if candOk[v]
-				{
-					self.foldedAddrBase[v] = candBase[v]
-					self.foldedAddrOff[v] = candOff[v]
-					foldedDefInst[preDefIdx[v]] = true
-					cv = candConstV[v]
-					if cv >= 0 { foldedConstUses[cv] = foldedConstUses[cv] + 1 }
-				}
-			}
-			for v = 0; v < nV; v += 1
-			{
-				if preConstOk[v] and foldedConstUses[v] > 0 and foldedConstUses[v] == preUseCnt[v]
-				{
-					self.foldedConstDead[v] = true
-					foldedDefInst[preDefIdx[v]] = true
-				}
-			}
-		}
-
-		for i = 0; i < nInst; i += 1
-		{
-			if foldedDefInst[i]
-			{
-				continue
-			}
 			inst = f.insts[i]
 			op = inst.op
 			b = instBB[i]
@@ -1500,11 +1339,10 @@ class emitter
 				}
 			}
 
-			// Record uses before defs (unwrapping folded base+disp addresses onto their base).
+			// Record uses before defs.
 			if inst.src1 >= 0
 			{
 				v = inst.src1
-				if self.foldedAddrBase[v] >= 0 { v = self.foldedAddrBase[v] }
 				if (bbDef[b][v / 64] & (uint64(1) << uint64(v % 64))) == uint64(0)
 				{
 					bbUse[b][v / 64] = bbUse[b][v / 64] | (uint64(1) << uint64(v % 64))
@@ -1516,7 +1354,6 @@ class emitter
 			if inst.src2 >= 0
 			{
 				v = inst.src2
-				if self.foldedAddrBase[v] >= 0 { v = self.foldedAddrBase[v] }
 				if (bbDef[b][v / 64] & (uint64(1) << uint64(v % 64))) == uint64(0)
 				{
 					bbUse[b][v / 64] = bbUse[b][v / 64] | (uint64(1) << uint64(v % 64))
@@ -1660,10 +1497,6 @@ class emitter
 			}
 			for i = bbEnd[b]; i >= bbStart[b]; i -= 1
 			{
-				if foldedDefInst[i]
-				{
-					continue
-				}
 				inst = f.insts[i]
 				op = inst.op
 				d1 = inst.dst
@@ -1768,17 +1601,15 @@ class emitter
 					}
 				}
 
-				// Record uses into live set (unwrapping folded base+disp addresses).
+				// Record uses into live set.
 				if inst.src1 >= 0 and inst.src1 < nV
 				{
 					u = inst.src1
-					if self.foldedAddrBase[u] >= 0 { u = self.foldedAddrBase[u] }
 					live[u / 64] = live[u / 64] | (uint64(1) << uint64(u % 64))
 				}
 				if inst.src2 >= 0 and inst.src2 < nV
 				{
 					u = inst.src2
-					if self.foldedAddrBase[u] >= 0 { u = self.foldedAddrBase[u] }
 					live[u / 64] = live[u / 64] | (uint64(1) << uint64(u % 64))
 				}
 				if inst.sretVreg >= 0 and inst.sretVreg < nV
