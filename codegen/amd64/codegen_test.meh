@@ -92,7 +92,8 @@ fn testEmitAMD64COFFAndLinkPE(t:test.Tester)
 fn testAMD64OptFusionAndFrameGates(t:test.Tester)
 {
 	diags = new diag.List
-	src = "int leaf_const(void) { return 42; }\n" +
+	src = "const int ro_tbl[2] = { 1, 2 };\n" +
+		"int leaf_const(void) { return 42; }\n" +
 		"long cmp_shift(long x) { return (x > 10) ? (x << 3) : (x + 5); }\n"
 	toks = lexer.Tokenise("opt_amd64.c", src, diags)
 	tu = parser.Parse("opt_amd64.c", toks, diags)
@@ -110,6 +111,8 @@ fn testAMD64OptFusionAndFrameGates(t:test.Tester)
 	cmpImmCount:int64 = 0
 	shlImmCount:int64 = 0
 	pushRbpO2:int64 = 0
+	roTblInRodata = false
+	roTblInData = false
 	for sec = p2.sections
 	{
 		if sec.name == ".text"
@@ -128,10 +131,31 @@ fn testAMD64OptFusionAndFrameGates(t:test.Tester)
 				}
 			}
 		}
+		else if sec.name == ".rodata"
+		{
+			for it = sec.items
+			{
+				if it.kind == amd64obj.ItemLabel and it.name == "ro_tbl"
+				{
+					roTblInRodata = true
+				}
+			}
+		}
+		else if sec.name == ".data"
+		{
+			for it = sec.items
+			{
+				if it.kind == amd64obj.ItemLabel and it.name == "ro_tbl"
+				{
+					roTblInData = true
+				}
+			}
+		}
 	}
 	t.expect(cmpImmCount >= 1, "OpConst + OpCmp fuses to AMD64 CMPImm")
 	t.expect(shlImmCount >= 1, "OpConst + OpShl fuses to AMD64 SHLImm")
 	t.equal(pushRbpO2, 1, "leaf_const omits frame pointer at -O2 while cmp_shift keeps frame")
+	t.expect(roTblInRodata and !roTblInData, "const global table emitted in .rodata rather than .data")
 
 	obj2, e2 = amd64obj.EncodeELF(p2)
 	t.expect(e2 == nil and len(obj2) > 64, "AMD64 -O2 ELF encodes cleanly")
