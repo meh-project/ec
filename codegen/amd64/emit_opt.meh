@@ -108,10 +108,10 @@ fn emitCmpImm(em:emitter, cmpOp:int64, lhsV:int64, imm:int64, w:int64)
 	r1 = em.vregReg(lhsV)
 	if r1 < 0
 	{
-		em.emitLoadSlot64(regRAX, em.vregOffsets[lhsV])
-		r1 = regRAX
+		em.emitCmpImmMemDisp(regRBP, em.vregOffsets[lhsV], w, imm)
+		ret
 	}
-	if imm == 0 and (cmpOp == ir.OpCmpEq or cmpOp == ir.OpCmpNe)
+	if imm == 0 and cmpOp >= ir.OpCmpEq and cmpOp <= ir.OpCmpSGe
 	{
 		tst = new amd64.Instruction
 		tst.opcode = amd64.TESTReg
@@ -270,14 +270,14 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				{
 					dstReg = em.vregReg(mInst.dst)
 					targetReg = regRAX
-					if dstReg >= 0 and dstReg != rbase and dstReg != ridx
+					if dstReg >= 0
 					{
 						targetReg = dstReg
 					}
 					em.emitLoadMemBaseIdx(targetReg, rbase, ridx, 1, 0, mInst.size, mInst.isUnsigned)
-					if dstReg < 0 or targetReg != dstReg
+					if dstReg < 0
 					{
-						em.emitStoreVreg(targetReg, mInst.dst)
+						em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
 					}
 					i += 2
 					continue
@@ -312,55 +312,111 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				continue
 			}
 
-			// 4a. Scaled index addressing: OpConst(k) + OpShl(idx, k) + OpAdd(base, shifted) + OpLoadMem/OpStoreMem
+			// 4y. OpConst(imm) + OpStoreMem(ptr, imm) -> mov{b,w,l,q} $imm, (%base)
+			if nop == ir.OpStoreMem and !nxt.isFloat and nxt.src2 == inst.dst and nxt.src1 != inst.dst and (nxt.size == 1 or nxt.size == 2 or nxt.size == 4 or (nxt.size == 8 and int64(inst.imm) >= -2147483648 and int64(inst.imm) <= 2147483647))
+			{
+				rbase = em.vregReg(nxt.src1)
+				if rbase < 0
+				{
+					em.emitLoadSlot64(regR10, em.vregOffsets[nxt.src1])
+					rbase = regR10
+				}
+				em.emitStoreImmMemDisp(rbase, 0, nxt.size, inst.imm)
+				i += 2
+				continue
+			}
+
+			// 4y2. OpConst(imm) + OpStoreLocal(slot, imm) -> mov{b,w,l,q} $imm, disp(%rbp)
+			if nop == ir.OpStoreLocal and !nxt.isFloat and nxt.src1 == inst.dst and (nxt.size == 1 or nxt.size == 2 or nxt.size == 4 or (nxt.size == 8 and int64(inst.imm) >= -2147483648 and int64(inst.imm) <= 2147483647))
+			{
+				em.emitStoreImmMemDisp(regRBP, em.localOffsets[nxt.localIndex], nxt.size, inst.imm)
+				i += 2
+				continue
+			}
+
+			// 4a. Scaled index addressing (with optional struct-field displacement):
+			//     OpConst(k) + OpShl(idx, k) + OpAdd(base, shifted) [+ OpConst(off) + OpAdd/OpSub] + OpLoadMem/OpStoreMem
 			if nop == ir.OpShl and nxt.size == 8 and nxt.src2 == inst.dst and nxt.src1 != inst.dst and inst.imm <= uint64(3) and nxt.dst >= 0 and i + 3 < n and isDeadAfter(insts, liveOut, instBB, i + 2, nxt.dst, vregUses)
 			{
 				aInst = insts[i + 2]
-				mInst = insts[i + 3]
-				if aInst.op == ir.OpAdd and aInst.size == 8 and aInst.dst >= 0 and (aInst.src1 == nxt.dst or aInst.src2 == nxt.dst) and aInst.src1 != aInst.src2 and isDeadAfter(insts, liveOut, instBB, i + 3, aInst.dst, vregUses)
+				if aInst.op == ir.OpAdd and aInst.size == 8 and aInst.dst >= 0 and (aInst.src1 == nxt.dst or aInst.src2 == nxt.dst) and aInst.src1 != aInst.src2
 				{
 					baseV = aInst.src1
 					if aInst.src1 == nxt.dst { baseV = aInst.src2 }
-					if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst))
+					disp:int64 = 0
+					ptrV = aInst.dst
+					mIdx = i + 3
+					consumed:int64 = 4
+					okAddr = false
+					// Check 6-instruction form: ... + OpConst(off) + OpAdd/OpSub(ptr, off) + OpLoadMem/OpStoreMem
+					if i + 5 < n and insts[i + 3].op == ir.OpConst and insts[i + 3].dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 4, insts[i + 3].dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 4, aInst.dst, vregUses)
 					{
-						scale = int64(1) << int64(inst.imm)
-						rbase = em.vregReg(baseV)
-						if rbase < 0
+						cOff = insts[i + 3]
+						dAdd = insts[i + 4]
+						cRight = dAdd.src2 == cOff.dst and dAdd.src1 == aInst.dst
+						cLeft = dAdd.src1 == cOff.dst and dAdd.src2 == aInst.dst and dAdd.op == ir.OpAdd
+						if (dAdd.op == ir.OpAdd or (dAdd.op == ir.OpSub and cRight)) and dAdd.size == 8 and dAdd.dst >= 0 and (cRight or cLeft) and isDeadAfter(insts, liveOut, instBB, i + 5, dAdd.dst, vregUses)
 						{
-							em.emitLoadSlot64(regR10, em.vregOffsets[baseV])
-							rbase = regR10
-						}
-						ridx = em.vregReg(nxt.src1)
-						if ridx < 0
-						{
-							em.emitLoadSlot64(regR11, em.vregOffsets[nxt.src1])
-							ridx = regR11
-						}
-						if mInst.op == ir.OpLoadMem
-						{
-							dstReg = em.vregReg(mInst.dst)
-							targetReg = regRAX
-							if dstReg >= 0
+							candDisp = int64(cOff.imm)
+							if dAdd.op == ir.OpSub { candDisp = -candDisp }
+							if candDisp >= -2147483648 and candDisp <= 2147483647
 							{
-								targetReg = dstReg
+								disp = candDisp
+								ptrV = dAdd.dst
+								mIdx = i + 5
+								consumed = 6
+								okAddr = true
 							}
-							em.emitLoadMemBaseIdx(targetReg, rbase, ridx, scale, 0, mInst.size, mInst.isUnsigned)
-							if dstReg < 0
+						}
+					}
+					if !okAddr and isDeadAfter(insts, liveOut, instBB, i + 3, aInst.dst, vregUses)
+					{
+						okAddr = true
+					}
+					if okAddr
+					{
+						mInst = insts[mIdx]
+						if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == ptrV) or (mInst.op == ir.OpStoreMem and mInst.src1 == ptrV and mInst.src2 != ptrV))
+						{
+							scale = int64(1) << int64(inst.imm)
+							rbase = em.vregReg(baseV)
+							if rbase < 0
 							{
-								em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+								em.emitLoadSlot64(regR10, em.vregOffsets[baseV])
+								rbase = regR10
 							}
-							i += 4
+							ridx = em.vregReg(nxt.src1)
+							if ridx < 0
+							{
+								em.emitLoadSlot64(regR11, em.vregOffsets[nxt.src1])
+								ridx = regR11
+							}
+							if mInst.op == ir.OpLoadMem
+							{
+								dstReg = em.vregReg(mInst.dst)
+								targetReg = regRAX
+								if dstReg >= 0
+								{
+									targetReg = dstReg
+								}
+								em.emitLoadMemBaseIdx(targetReg, rbase, ridx, scale, disp, mInst.size, mInst.isUnsigned)
+								if dstReg < 0
+								{
+									em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
+								}
+								i += consumed
+								continue
+							}
+							valReg = em.vregReg(mInst.src2)
+							if valReg < 0
+							{
+								em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+								valReg = regRAX
+							}
+							em.emitStoreMemBaseIdx(valReg, rbase, ridx, scale, disp, mInst.size)
+							i += consumed
 							continue
 						}
-						valReg = em.vregReg(mInst.src2)
-						if valReg < 0
-						{
-							em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
-							valReg = regRAX
-						}
-						em.emitStoreMemBaseIdx(valReg, rbase, ridx, scale, 0, mInst.size)
-						i += 4
-						continue
 					}
 				}
 			}
@@ -405,15 +461,33 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				otherSrc = nxt.src1
 				if constOnLeft { otherSrc = nxt.src2 }
 
-				// 4c. OpConst(off) + OpAdd/OpSub(base, off) + OpLoadMem/OpStoreMem -> [base + off]
-				if (nop == ir.OpAdd or (nop == ir.OpSub and constOnRight)) and nxt.size == 8 and nxt.dst >= 0 and i + 2 < n and isDeadAfter(insts, liveOut, instBB, i + 2, nxt.dst, vregUses)
+				// 4c. OpConst(off) + OpAdd/OpSub(base, off) + [OpConst(val) +] OpLoadMem/OpStoreMem -> [base + off]
+				if (nop == ir.OpAdd or (nop == ir.OpSub and constOnRight)) and nxt.size == 8 and nxt.dst >= 0 and i + 2 < n
 				{
 					disp = int64(inst.imm)
 					if nop == ir.OpSub { disp = -disp }
 					if disp >= -2147483648 and disp <= 2147483647
 					{
+						// 4c-imm: OpConst(off) + OpAdd/Sub(base, off) + OpConst(val) + OpStoreMem(ptr, val)
+						if i + 3 < n and insts[i + 2].op == ir.OpConst and insts[i + 2].dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 3, insts[i + 2].dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 3, nxt.dst, vregUses)
+						{
+							cVal = insts[i + 2]
+							sInst = insts[i + 3]
+							if sInst.op == ir.OpStoreMem and !sInst.isFloat and sInst.src1 == nxt.dst and sInst.src2 == cVal.dst and (sInst.size == 1 or sInst.size == 2 or sInst.size == 4 or (sInst.size == 8 and int64(cVal.imm) >= -2147483648 and int64(cVal.imm) <= 2147483647))
+							{
+								rbase = em.vregReg(otherSrc)
+								if rbase < 0
+								{
+									em.emitLoadSlot64(regR10, em.vregOffsets[otherSrc])
+									rbase = regR10
+								}
+								em.emitStoreImmMemDisp(rbase, disp, sInst.size, cVal.imm)
+								i += 4
+								continue
+							}
+						}
 						mInst = insts[i + 2]
-						if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == nxt.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == nxt.dst and mInst.src2 != nxt.dst))
+						if isDeadAfter(insts, liveOut, instBB, i + 2, nxt.dst, vregUses) and !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == nxt.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == nxt.dst and mInst.src2 != nxt.dst))
 						{
 							rbase = em.vregReg(otherSrc)
 							if rbase < 0

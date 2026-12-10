@@ -105,6 +105,18 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		append(out, items[k])
 	}
 
+	// Pre-scan referenced label targets so fall-through-only labels (emitted
+	// after OpCondBr when the false branch falls through) don't unnecessarily
+	// flush register/slot tracking.
+	refLabels = new(map[string]bool)
+	for k = startIdx; k < n; k += 1
+	{
+		if items[k].expression != nil and len(items[k].expression.symbol) > 0
+		{
+			refLabels[items[k].expression.symbol] = true
+		}
+	}
+
 	// Track known 64-bit register contents stored into [rbp + disp] and known
 	// constant GPR values within a basic block.
 	slotReg = new(map[int64]int64)
@@ -115,9 +127,12 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		it = items[i]
 		if it.kind != amd64obj.ItemInstruction
 		{
-			// Labels and raw-byte sequences reset slot and constant tracking.
-			slotReg = new(map[int64]int64)
-			regConst = new(map[int64]uint64)
+			// Only reset tracking on referenced labels or non-label items (raw bytes).
+			if it.kind != amd64obj.ItemLabel or i == startIdx or refLabels[it.name]
+			{
+				slotReg = new(map[int64]int64)
+				regConst = new(map[int64]uint64)
+			}
 			append(out, it)
 			continue
 		}
@@ -132,10 +147,22 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 			continue
 		}
 
-		// 2. Delete 64-bit self-move: mov r, r.
-		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and ins.destination.number == ins.source.number
+		// 2. Delete 64-bit self-move: movq r, r, and redundant 32-bit zero-extending
+		//    self-move `movl r, r` right after a 32-bit write to the same register.
+		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.number == ins.source.number
 		{
-			continue
+			if ins.destination.width == 64 and ins.source.width == 64
+			{
+				continue
+			}
+			if ins.destination.width == 32 and ins.source.width == 32 and len(out) > startIdx
+			{
+				prev = out[len(out) - 1]
+				if prev.kind == amd64obj.ItemInstruction and prev.instruction.destination != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.destination.width == 32 and prev.instruction.destination.number == ins.destination.number and amd64InstWritesReg(prev.instruction, ins.destination.number)
+				{
+					continue
+				}
+			}
 		}
 
 		// 2b. Delete redundant constant materialisation (e.g. repeated xorl %r8d, %r8d).
@@ -200,9 +227,10 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 			}
 		}
 
-		// 4b. Fold `movq %rA, %rax; movq %rax, disp(%rbp)` -> `movq %rA, disp(%rbp)`
-		// when the next instruction overwrites %rax without reading it.
-		if op == amd64.MOVStore and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.destination.number == regRAX and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number == regRBP and ins.memory.index == nil and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, regRAX)
+		// 4b. Fold `movq %rA, %rax; mov{b,w,l,q} %rax, mem` -> `mov{b,w,l,q} %rA, mem`
+		// when mem doesn't address via %rax and the next instruction overwrites %rax
+		// without reading it.
+		if op == amd64.MOVStore and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.number == regRAX and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number != regRAX and (ins.memory.index == nil or ins.memory.index.number != regRAX) and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, regRAX)
 		{
 			prev = out[len(out) - 1]
 			if prev.kind == amd64obj.ItemInstruction and prev.instruction.opcode == amd64.MOVReg and prev.instruction.destination != nil and prev.instruction.source != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.source.kind == amd64.RegisterGPR and prev.instruction.destination.width == 64 and prev.instruction.source.width == 64 and prev.instruction.destination.number == regRAX and prev.instruction.source.number != regRAX
@@ -210,24 +238,52 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 				rA = prev.instruction.source.number
 				st = new amd64.Instruction
 				st.opcode = amd64.MOVStore
-				st.destination = amd64.GPR(rA, 64)
+				st.destination = amd64.GPR(rA, ins.destination.width)
 				st.memory = ins.memory
 				out[len(out) - 1] = amd64obj.Instruction(st, nil)
-				disp = ins.memory.displacement
-				if !volatileSlots[disp]
+				// Erasing the write to %rax invalidates tracked constant/slot state for %rax.
+				delete(regConst, regRAX)
+				if ins.memory.base.number == regRBP and ins.memory.index == nil
 				{
-					slotReg[disp] = rA
+					newSlot = new(map[int64]int64)
+					for kDisp, kReg = slotReg
+					{
+						if kReg != regRAX
+						{
+							newSlot[kDisp] = kReg
+						}
+					}
+					disp = ins.memory.displacement
+					if !volatileSlots[disp] and ins.destination.width == 64
+					{
+						newSlot[disp] = rA
+					}
+					else
+					{
+						delete(newSlot, disp)
+					}
+					slotReg = newSlot
 				}
 				else
 				{
-					delete(slotReg, disp)
+					kept = new(map[int64]int64)
+					for kDisp, kReg = slotReg
+					{
+						if spillSlots[kDisp] and kReg != regRAX
+						{
+							kept[kDisp] = kReg
+						}
+					}
+					slotReg = kept
 				}
 				continue
 			}
 		}
 
 		// Update slot and constant tracking for this instruction.
-		if op == amd64.CALL or op == amd64.CALLReg or op == amd64.JMP or op == amd64.Jcc or op == amd64.RET or op == amd64.LEAVE
+		// Note: Jcc fall-through preserves all registers and stack slots (the taken
+		// branch target is a label which resets tracking).
+		if op == amd64.CALL or op == amd64.CALLReg or op == amd64.JMP or op == amd64.RET or op == amd64.LEAVE
 		{
 			slotReg = new(map[int64]int64)
 			regConst = new(map[int64]uint64)

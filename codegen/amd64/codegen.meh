@@ -643,6 +643,139 @@ class emitter
 		self.emitInst(ins)
 	}
 
+	fn emitStoreImmMemDisp(baseReg:int64, disp:int64, size:int64, val:uint64)
+	{
+		b = baseReg & 7
+		bs = new([]byte)
+		if size == 2 { append(bs, byte(0x66)) }
+		rex:int64 = 0x40
+		if size == 8 { rex |= 0x08 }
+		if baseReg >= 8 { rex |= 0x01 }
+		if rex != 0x40 { append(bs, byte(rex)) }
+		if size == 1
+		{
+			append(bs, byte(0xc6))
+		}
+		else
+		{
+			append(bs, byte(0xc7))
+		}
+		mod:int64 = 0
+		if disp == 0 and b != 5
+		{
+			mod = 0
+		}
+		else if disp >= -128 and disp <= 127
+		{
+			mod = 1
+		}
+		else
+		{
+			mod = 2
+		}
+		append(bs, byte((mod << 6) | b))
+		if b == 4 { append(bs, byte(0x24)) }
+		if mod == 1
+		{
+			append(bs, byte(disp & 0xff))
+		}
+		else if mod == 2
+		{
+			d = uint32(disp)
+			append(bs, byte(d & uint32(0xff)))
+			append(bs, byte((d >> 8) & uint32(0xff)))
+			append(bs, byte((d >> 16) & uint32(0xff)))
+			append(bs, byte((d >> 24) & uint32(0xff)))
+		}
+		if size == 1
+		{
+			append(bs, byte(val & uint64(0xff)))
+		}
+		else if size == 2
+		{
+			append(bs, byte(val & uint64(0xff)))
+			append(bs, byte((val >> 8) & uint64(0xff)))
+		}
+		else
+		{
+			v32 = uint32(val)
+			append(bs, byte(v32 & uint32(0xff)))
+			append(bs, byte((v32 >> 8) & uint32(0xff)))
+			append(bs, byte((v32 >> 16) & uint32(0xff)))
+			append(bs, byte((v32 >> 24) & uint32(0xff)))
+		}
+		self.emitRawBytes(bs)
+	}
+
+	fn emitCmpImmMemDisp(baseReg:int64, disp:int64, w:int64, imm:int64)
+	{
+		b = baseReg & 7
+		bs = new([]byte)
+		if w == 16 { append(bs, byte(0x66)) }
+		rex:int64 = 0x40
+		if w == 64 { rex |= 0x08 }
+		if baseReg >= 8 { rex |= 0x01 }
+		if rex != 0x40 { append(bs, byte(rex)) }
+		useImm8 = w == 8 or (imm >= -128 and imm <= 127)
+		if w == 8
+		{
+			append(bs, byte(0x80))
+		}
+		else if useImm8
+		{
+			append(bs, byte(0x83))
+		}
+		else
+		{
+			append(bs, byte(0x81))
+		}
+		mod:int64 = 0
+		if disp == 0 and b != 5
+		{
+			mod = 0
+		}
+		else if disp >= -128 and disp <= 127
+		{
+			mod = 1
+		}
+		else
+		{
+			mod = 2
+		}
+		append(bs, byte((mod << 6) | (7 << 3) | b))
+		if b == 4 { append(bs, byte(0x24)) }
+		if mod == 1
+		{
+			append(bs, byte(disp & 0xff))
+		}
+		else if mod == 2
+		{
+			d = uint32(disp)
+			append(bs, byte(d & uint32(0xff)))
+			append(bs, byte((d >> 8) & uint32(0xff)))
+			append(bs, byte((d >> 16) & uint32(0xff)))
+			append(bs, byte((d >> 24) & uint32(0xff)))
+		}
+		if useImm8
+		{
+			append(bs, byte(imm & 0xff))
+		}
+		else if w == 16
+		{
+			append(bs, byte(imm & 0xff))
+			append(bs, byte((imm >> 8) & 0xff))
+		}
+		else
+		{
+			v32 = uint32(imm)
+			append(bs, byte(v32 & uint32(0xff)))
+			append(bs, byte((v32 >> 8) & uint32(0xff)))
+			append(bs, byte((v32 >> 16) & uint32(0xff)))
+			append(bs, byte((v32 >> 24) & uint32(0xff)))
+		}
+		self.emitRawBytes(bs)
+	}
+
 	fn emitStoreMem(valReg:int64, addrReg:int64, size:int64)
 	{
 		self.emitStoreMemDisp(valReg, addrReg, 0, size)
@@ -799,6 +932,7 @@ class emitter
 
 		lblPos = new(map[int64]int64)
 		callPos = new([]int64)
+		rdxClobberPos = new([]int64)
 		hasIndirectBr = false
 		for i = 0; i < nInst; i += 1
 		{
@@ -814,6 +948,10 @@ class emitter
 			else if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect or inst.op == ir.OpHwCrypto or inst.op == ir.OpInlineAsm
 			{
 				append(callPos, i)
+			}
+			else if inst.op == ir.OpSDiv or inst.op == ir.OpUDiv or inst.op == ir.OpSRem or inst.op == ir.OpURem or inst.op == ir.OpFCmpEq or inst.op == ir.OpFCmpNe
+			{
+				append(rdxClobberPos, i)
 			}
 		}
 
@@ -1154,14 +1292,15 @@ class emitter
 			}
 		}
 
-		// Greedy priority allocation: non-call-crossing vregs prefer caller-saved regs
-		// (zero prologue/epilogue save cost), falling back to callee-saved regs.
+		// Greedy priority allocation: non-call-crossing vregs prefer low-REX
+		// caller-saved regs (zero prologue/epilogue save cost and no REX prefix
+		// on 32-bit ops), falling back to callee-saved regs.
 		// Call-crossing vregs use callee-saved regs only.
-		callerPool = [regR8, regR9, regRDI, regRSI]
+		callerPool = [regRDI, regRSI, regRDX, regR8, regR9]
 		calleePool = [regRBX, regR12, regR13, regR14, regR15]
 		if self.tgt.os == target.OSWindows
 		{
-			callerPool = [regR8, regR9]
+			callerPool = [regRDX, regR8, regR9]
 			calleePool = [regRBX, regR12, regR13, regR14, regR15, regRDI, regRSI]
 		}
 		pool = new([]int64)
@@ -1210,6 +1349,14 @@ class emitter
 			append(slotEnds, new([]int64))
 			append(slotUsed, false)
 		}
+		// Two-pass greedy allocation:
+		// Pass 1 allocates call-crossing candidates to callee-saved regs first so
+		// long-lived pointers/parameters (e.g. strm, s, flush) aren't displaced by
+		// short-lived non-call-crossing loop temps.
+		// Pass 2 allocates non-call-crossing candidates to caller-saved regs first,
+		// overflowing into any remaining free callee-saved intervals.
+		callCands = new([]int64)
+		nonCallCands = new([]int64)
 		for v = cands
 		{
 			vs = firstPos[v]
@@ -1226,7 +1373,6 @@ class emitter
 					}
 				}
 			}
-			startIdx:int64 = 0
 			if crossesCall
 			{
 				// Don't waste scarce callee-saved registers on single-use non-loop OpConst temps.
@@ -1234,28 +1380,63 @@ class emitter
 				{
 					continue
 				}
-				startIdx = calleeStart
+				append(callCands, v)
 			}
-			for p = startIdx; p < len(pool); p += 1
+			else
 			{
-				conflict = false
-				starts = slotStarts[p]
-				ends = slotEnds[p]
-				for k = 0; k < len(starts); k += 1
+				append(nonCallCands, v)
+			}
+		}
+		for pass = 0; pass < 2; pass += 1
+		{
+			list = callCands
+			startIdx = calleeStart
+			if pass == 1
+			{
+				list = nonCallCands
+				startIdx = 0
+			}
+			for v = list
+			{
+				vs = firstPos[v]
+				ve = lastPos[v]
+				crossesRDX = false
+				if pass == 1 and len(rdxClobberPos) > 0
 				{
-					if !(ve < starts[k] or ends[k] < vs)
+					for rp = rdxClobberPos
 					{
-						conflict = true
-						break
+						if vs <= rp and ve >= rp
+						{
+							crossesRDX = true
+							break
+						}
 					}
 				}
-				if !conflict
+				for p = startIdx; p < len(pool); p += 1
 				{
-					self.vregRegs[v] = pool[p]
-					append(slotStarts[p], vs)
-					append(slotEnds[p], ve)
-					slotUsed[p] = true
-					break
+					if crossesRDX and pool[p] == regRDX
+					{
+						continue
+					}
+					conflict = false
+					starts = slotStarts[p]
+					ends = slotEnds[p]
+					for k = 0; k < len(starts); k += 1
+					{
+						if !(ve < starts[k] or ends[k] < vs)
+						{
+							conflict = true
+							break
+						}
+					}
+					if !conflict
+					{
+						self.vregRegs[v] = pool[p]
+						append(slotStarts[p], vs)
+						append(slotEnds[p], ve)
+						slotUsed[p] = true
+						break
+					}
 				}
 			}
 		}
