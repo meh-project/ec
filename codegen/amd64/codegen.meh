@@ -75,6 +75,14 @@ class emitter
 	vregFirst:[]int64
 	vregLast:[]int64
 	vregWeight:[]int64
+	vregAdj:[][]uint64
+	rematKind:[]int64
+	rematImm:[]uint64
+	rematSym:[]string
+	rematLocal:[]int64
+	foldedAddrBase:[]int64
+	foldedAddrOff:[]int64
+	foldedConstDead:[]bool
 	hasIndirectBr:bool
 	savedRegs:[]int64
 	savedRegOffsets:[]int64
@@ -120,6 +128,13 @@ class emitter
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
 		self.vregRegs = new([]int64)
+		self.rematKind = new([]int64)
+		self.rematImm = new([]uint64)
+		self.rematSym = new([]string)
+		self.rematLocal = new([]int64)
+		self.foldedAddrBase = new([]int64)
+		self.foldedAddrOff = new([]int64)
+		self.foldedConstDead = new([]bool)
 		self.savedRegs = new([]int64)
 		self.savedRegOffsets = new([]int64)
 		self.aliasesByTarget = new(map[string][]ir.SymbolAlias)
@@ -209,8 +224,44 @@ class emitter
 		ret -1
 	}
 
+	fn vregIsRemat(v:int64) bool
+	{
+		ret v >= 0 and v < len(self.rematKind) and self.rematKind[v] > 0
+	}
+
+	fn vregHasSlot(v:int64) bool
+	{
+		ret v >= 0 and v < len(self.vregRegs) and self.vregRegs[v] < 0 and !self.vregIsRemat(v)
+	}
+
+	fn unwrapAddr(v:int64) int64, int64
+	{
+		if v >= 0 and v < len(self.foldedAddrBase) and self.foldedAddrBase[v] >= 0
+		{
+			ret self.foldedAddrBase[v], self.foldedAddrOff[v]
+		}
+		ret v, 0
+	}
+
 	fn emitLoadVreg(reg:int64, v:int64)
 	{
+		if v >= 0 and v < len(self.foldedAddrBase) and self.foldedAddrBase[v] >= 0
+		{
+			bv = self.foldedAddrBase[v]
+			bo = self.foldedAddrOff[v]
+			br = self.vregReg(bv)
+			if br < 0
+			{
+				self.emitLoadVreg(reg, bv)
+				br = reg
+			}
+			lea = new amd64.Instruction
+			lea.opcode = amd64.LEA
+			lea.destination = amd64.GPR(reg, 64)
+			lea.memory = self.memDisp(br, bo)
+			self.emitInst(lea)
+			ret
+		}
 		pr = self.vregReg(v)
 		if pr >= 0
 		{
@@ -219,6 +270,29 @@ class emitter
 				self.emitMovReg64(reg, pr)
 			}
 			ret
+		}
+		if self.vregIsRemat(v)
+		{
+			rk = self.rematKind[v]
+			if rk == 1
+			{
+				self.emitMovImm64(reg, self.rematImm[v])
+				ret
+			}
+			if rk == 2
+			{
+				self.emitAddrSymbolToReg(self.rematSym[v], reg)
+				ret
+			}
+			if rk == 3
+			{
+				lea = new amd64.Instruction
+				lea.opcode = amd64.LEA
+				lea.destination = amd64.GPR(reg, 64)
+				lea.memory = self.memDisp(regRBP, self.localOffsets[self.rematLocal[v]])
+				self.emitInst(lea)
+				ret
+			}
 		}
 		self.emitLoadSlot64(reg, self.vregOffsets[v])
 	}
@@ -866,6 +940,17 @@ class emitter
 		self.emitStoreMemDisp(valReg, addrReg, 0, size)
 	}
 
+	fn emitAddrSymbolToReg(sym:string, targetReg:int64)
+	{
+		mem = new amd64.MemoryOperand
+		mem.mode = amd64.RIPRelative
+		lea = new amd64.Instruction
+		lea.opcode = amd64.LEA
+		lea.destination = amd64.GPR(targetReg, 64)
+		lea.memory = mem
+		self.emitInstRef(lea, sym)
+	}
+
 	fn emitAddrSymbol(sym:string, dstVreg:int64)
 	{
 		dstReg = self.vregReg(dstVreg)
@@ -874,13 +959,7 @@ class emitter
 		{
 			targetReg = dstReg
 		}
-		mem = new amd64.MemoryOperand
-		mem.mode = amd64.RIPRelative
-		lea = new amd64.Instruction
-		lea.opcode = amd64.LEA
-		lea.destination = amd64.GPR(targetReg, 64)
-		lea.memory = mem
-		self.emitInstRef(lea, sym)
+		self.emitAddrSymbolToReg(sym, targetReg)
 		if dstReg < 0
 		{
 			self.emitStoreSlot64(regRAX, self.vregOffsets[dstVreg])
@@ -985,6 +1064,9 @@ class emitter
 	{
 		nV = f.vregCount
 		self.vregRegs = new([]int64)
+		self.foldedAddrBase = new([]int64)
+		self.foldedAddrOff = new([]int64)
+		self.foldedConstDead = new([]bool)
 		self.savedRegs = new([]int64)
 		self.savedRegOffsets = new([]int64)
 		firstPos = new([]int64)
@@ -996,6 +1078,9 @@ class emitter
 		for v = 0; v < nV; v += 1
 		{
 			append(self.vregRegs, -1)
+			append(self.foldedAddrBase, -1)
+			append(self.foldedAddrOff, 0)
+			append(self.foldedConstDead, false)
 			append(firstPos, -1)
 			append(lastPos, -1)
 			append(weight, 0)
@@ -1189,8 +1274,195 @@ class emitter
 			}
 		}
 
+		// Discover foldable base+disp address vregs (v = base + imm32) used only by
+		// OpLoadMem/OpStoreMem (or adjacent OpAdd+Load/Store) so they never emit leaq,
+		// never consume a register, and propagate their displacement directly.
+		foldedDefInst = new([]bool)
 		for i = 0; i < nInst; i += 1
 		{
+			append(foldedDefInst, false)
+		}
+		if self.opts.optLevel > 0 and !hasIndirectBr
+		{
+			preDefCnt = new([]int64)
+			preDefIdx = new([]int64)
+			preUseCnt = new([]int64)
+			preConstOk = new([]bool)
+			preConstVal = new([]int64)
+			candBase = new([]int64)
+			candOff = new([]int64)
+			candConstV = new([]int64)
+			candOk = new([]bool)
+			for v = 0; v < nV; v += 1
+			{
+				append(preDefCnt, 0)
+				append(preDefIdx, -1)
+				append(preUseCnt, 0)
+				append(preConstOk, false)
+				append(preConstVal, 0)
+				append(candBase, -1)
+				append(candOff, 0)
+				append(candConstV, -1)
+				append(candOk, false)
+			}
+			for i = 0; i < nInst; i += 1
+			{
+				inst = f.insts[i]
+				if inst.dst >= 0 and inst.dst < nV
+				{
+					preDefCnt[inst.dst] = preDefCnt[inst.dst] + 1
+					preDefIdx[inst.dst] = i
+				}
+				if inst.dst2 >= 0 and inst.dst2 < nV
+				{
+					preDefCnt[inst.dst2] = preDefCnt[inst.dst2] + 1
+					preDefIdx[inst.dst2] = i
+				}
+				if inst.src1 >= 0 and inst.src1 < nV { preUseCnt[inst.src1] = preUseCnt[inst.src1] + 1 }
+				if inst.src2 >= 0 and inst.src2 < nV { preUseCnt[inst.src2] = preUseCnt[inst.src2] + 1 }
+				if inst.sretVreg >= 0 and inst.sretVreg < nV { preUseCnt[inst.sretVreg] = preUseCnt[inst.sretVreg] + 1 }
+				for a = inst.args
+				{
+					if a >= 0 and a < nV { preUseCnt[a] = preUseCnt[a] + 1 }
+				}
+			}
+			for i = 0; i < nInst; i += 1
+			{
+				inst = f.insts[i]
+				if inst.op == ir.OpConst and inst.dst >= 0 and inst.dst < nV and preDefCnt[inst.dst] == 1
+				{
+					sv = int64(inst.imm)
+					if sv >= -2147483647 and sv <= 2147483647
+					{
+						preConstOk[inst.dst] = true
+						preConstVal[inst.dst] = sv
+					}
+				}
+			}
+			for i = 0; i < nInst; i += 1
+			{
+				inst = f.insts[i]
+				op = inst.op
+				if (op == ir.OpAdd or op == ir.OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < nV and preDefCnt[inst.dst] == 1 and preUseCnt[inst.dst] > 0 and inst.src1 >= 0 and inst.src2 >= 0 and inst.src1 != inst.src2
+				{
+					bv:int64 = -1
+					cv:int64 = -1
+					disp:int64 = 0
+					if preConstOk[inst.src2] and preDefCnt[inst.src1] == 1
+					{
+						bv = inst.src1
+						cv = inst.src2
+						disp = preConstVal[inst.src2]
+						if op == ir.OpSub { disp = -disp }
+					}
+					else if op == ir.OpAdd and preConstOk[inst.src1] and preDefCnt[inst.src2] == 1
+					{
+						bv = inst.src2
+						cv = inst.src1
+						disp = preConstVal[inst.src1]
+					}
+					if bv >= 0 and bv != inst.dst and preDefIdx[bv] >= 0 and preDefIdx[bv] < i
+					{
+						candBase[inst.dst] = bv
+						candOff[inst.dst] = disp
+						candConstV[inst.dst] = cv
+						candOk[inst.dst] = true
+					}
+				}
+			}
+			// Reject candidates with any non-foldable use or unsafe cross-block base.
+			for i = 0; i < nInst; i += 1
+			{
+				inst = f.insts[i]
+				op = inst.op
+				if inst.sretVreg >= 0 and inst.sretVreg < nV { candOk[inst.sretVreg] = false }
+				for a = inst.args
+				{
+					if a >= 0 and a < nV { candOk[a] = false }
+				}
+				if inst.src2 >= 0 and inst.src2 < nV and candOk[inst.src2]
+				{
+					v = inst.src2
+					okU = false
+					if op == ir.OpAdd and inst.size == 8 and inst.dst >= 0 and inst.src1 != inst.src2 and !candOk[inst.src1] and i + 1 < nInst
+					{
+						m = f.insts[i + 1]
+						if !m.isFloat and preUseCnt[inst.dst] == 1 and ((m.op == ir.OpLoadMem and m.src1 == inst.dst) or (m.op == ir.OpStoreMem and m.src1 == inst.dst and m.src2 != inst.dst))
+						{
+							okU = true
+						}
+					}
+					if !okU or (inLoop[preDefIdx[candBase[v]]] and instBB[i] != instBB[preDefIdx[v]])
+					{
+						candOk[v] = false
+					}
+				}
+				if inst.src1 >= 0 and inst.src1 < nV and candOk[inst.src1]
+				{
+					v = inst.src1
+					okU = false
+					if op == ir.OpLoadMem
+					{
+						okU = true
+					}
+					else if op == ir.OpStoreMem and inst.src2 != v
+					{
+						okU = true
+					}
+					else if op == ir.OpAdd and inst.size == 8 and inst.dst >= 0 and inst.src1 != inst.src2 and !candOk[inst.src2] and i + 1 < nInst
+					{
+						m = f.insts[i + 1]
+						if !m.isFloat and preUseCnt[inst.dst] == 1 and ((m.op == ir.OpLoadMem and m.src1 == inst.dst) or (m.op == ir.OpStoreMem and m.src1 == inst.dst and m.src2 != inst.dst))
+						{
+							okU = true
+						}
+					}
+					if !okU or (inLoop[preDefIdx[candBase[v]]] and instBB[i] != instBB[preDefIdx[v]])
+					{
+						candOk[v] = false
+					}
+				}
+			}
+			// Don't fold chained candidates (keep base non-folded so resolution is 1-step & exact).
+			for v = 0; v < nV; v += 1
+			{
+				if candOk[v] and candOk[candBase[v]]
+				{
+					candOk[v] = false
+				}
+			}
+			foldedConstUses = new([]int64)
+			for v = 0; v < nV; v += 1
+			{
+				append(foldedConstUses, 0)
+			}
+			for v = 0; v < nV; v += 1
+			{
+				if candOk[v]
+				{
+					self.foldedAddrBase[v] = candBase[v]
+					self.foldedAddrOff[v] = candOff[v]
+					foldedDefInst[preDefIdx[v]] = true
+					cv = candConstV[v]
+					if cv >= 0 { foldedConstUses[cv] = foldedConstUses[cv] + 1 }
+				}
+			}
+			for v = 0; v < nV; v += 1
+			{
+				if preConstOk[v] and foldedConstUses[v] > 0 and foldedConstUses[v] == preUseCnt[v]
+				{
+					self.foldedConstDead[v] = true
+					foldedDefInst[preDefIdx[v]] = true
+				}
+			}
+		}
+
+		for i = 0; i < nInst; i += 1
+		{
+			if foldedDefInst[i]
+			{
+				continue
+			}
 			inst = f.insts[i]
 			op = inst.op
 			b = instBB[i]
@@ -1228,10 +1500,11 @@ class emitter
 				}
 			}
 
-			// Record uses before defs.
+			// Record uses before defs (unwrapping folded base+disp addresses onto their base).
 			if inst.src1 >= 0
 			{
 				v = inst.src1
+				if self.foldedAddrBase[v] >= 0 { v = self.foldedAddrBase[v] }
 				if (bbDef[b][v / 64] & (uint64(1) << uint64(v % 64))) == uint64(0)
 				{
 					bbUse[b][v / 64] = bbUse[b][v / 64] | (uint64(1) << uint64(v % 64))
@@ -1243,6 +1516,7 @@ class emitter
 			if inst.src2 >= 0
 			{
 				v = inst.src2
+				if self.foldedAddrBase[v] >= 0 { v = self.foldedAddrBase[v] }
 				if (bbDef[b][v / 64] & (uint64(1) << uint64(v % 64))) == uint64(0)
 				{
 					bbUse[b][v / 64] = bbUse[b][v / 64] | (uint64(1) << uint64(v % 64))
@@ -1354,42 +1628,177 @@ class emitter
 			}
 		}
 
-		// Extend intervals across loops (and conservatively across the whole function if indirectbr is present).
+		// Build exact per-vreg interference bitsets and exact call/RDX/RCX clobber sets
+		// via backward instruction-level liveness over each basic block.
+		adj = new([][]uint64)
+		crossCallV = new([]bool)
+		crossRDXV = new([]bool)
+		crossRCXV = new([]bool)
 		for v = 0; v < nV; v += 1
 		{
-			if firstPos[v] < 0
+			row = new([]uint64)
+			for wIdx = 0; wIdx < words; wIdx += 1
 			{
-				continue
+				append(row, uint64(0))
 			}
-			if hasIndirectBr
+			append(adj, row)
+			append(crossCallV, hasIndirectBr and len(callPos) > 0)
+			append(crossRDXV, false)
+			append(crossRCXV, false)
+		}
+		live = new([]uint64)
+		for wIdx = 0; wIdx < words; wIdx += 1
+		{
+			append(live, uint64(0))
+		}
+		for b = 0; b < numBB; b += 1
+		{
+			lo = liveOut[b]
+			for wIdx = 0; wIdx < words; wIdx += 1
 			{
-				firstPos[v] = 0
-				lastPos[v] = nInst - 1
-				continue
+				live[wIdx] = lo[wIdx]
 			}
-			changed = true
-			for changed
+			for i = bbEnd[b]; i >= bbStart[b]; i -= 1
 			{
-				changed = false
-				for bi = 0; bi < len(backStart); bi += 1
+				if foldedDefInst[i]
 				{
-					bs = backStart[bi]
-					be = backEnd[bi]
-					if firstPos[v] <= be and lastPos[v] >= bs
+					continue
+				}
+				inst = f.insts[i]
+				op = inst.op
+				d1 = inst.dst
+				d2 = inst.dst2
+				if d1 >= 0 and d1 < nV
+				{
+					d1w = d1 / 64
+					d1b = uint64(1) << uint64(d1 % 64)
+					for wIdx = 0; wIdx < words; wIdx += 1
 					{
-						if firstPos[v] < bs and lastPos[v] < be
+						lw = live[wIdx]
+						if lw == uint64(0) { continue }
+						adj[d1][wIdx] = adj[d1][wIdx] | lw
+						tmp = lw
+						baseU = wIdx * 64
+						for tmp != uint64(0)
 						{
-							lastPos[v] = be
-							changed = true
+							for bit:int64 = 0; bit < 64; bit += 1
+							{
+								if (tmp & (uint64(1) << uint64(bit))) != uint64(0)
+								{
+									u = baseU + bit
+									if u < nV
+									{
+										adj[u][d1w] = adj[u][d1w] | d1b
+									}
+									tmp = tmp & ~(uint64(1) << uint64(bit))
+								}
+							}
 						}
+					}
+					adj[d1][d1w] = adj[d1][d1w] & ~d1b
+					live[d1w] = live[d1w] & ~d1b
+				}
+				if d2 >= 0 and d2 < nV
+				{
+					d2w = d2 / 64
+					d2b = uint64(1) << uint64(d2 % 64)
+					for wIdx = 0; wIdx < words; wIdx += 1
+					{
+						lw = live[wIdx]
+						if lw == uint64(0) { continue }
+						adj[d2][wIdx] = adj[d2][wIdx] | lw
+						tmp = lw
+						baseU = wIdx * 64
+						for tmp != uint64(0)
+						{
+							for bit:int64 = 0; bit < 64; bit += 1
+							{
+								if (tmp & (uint64(1) << uint64(bit))) != uint64(0)
+								{
+									u = baseU + bit
+									if u < nV
+									{
+										adj[u][d2w] = adj[u][d2w] | d2b
+									}
+									tmp = tmp & ~(uint64(1) << uint64(bit))
+								}
+							}
+						}
+					}
+					if d1 >= 0 and d1 < nV and d1 != d2
+					{
+						adj[d1][d2w] = adj[d1][d2w] | d2b
+						adj[d2][d1 / 64] = adj[d2][d1 / 64] | (uint64(1) << uint64(d1 % 64))
+					}
+					adj[d2][d2w] = adj[d2][d2w] & ~d2b
+					live[d2w] = live[d2w] & ~d2b
+				}
+
+				isCallI = op == ir.OpCall or op == ir.OpCallIndirect or op == ir.OpHwCrypto or op == ir.OpInlineAsm
+				clobRDX = op == ir.OpSDiv or op == ir.OpUDiv or op == ir.OpSRem or op == ir.OpURem or op == ir.OpFCmpEq or op == ir.OpFCmpNe
+				clobRCX = op == ir.OpAtomicLoad or op == ir.OpAtomicStore or op == ir.OpAtomicRMW or op == ir.OpAtomicCAS
+				if op == ir.OpShl or op == ir.OpLShr or op == ir.OpAShr
+				{
+					isConstShift = self.opts.optLevel > 0 and i > bbStart[b] and f.insts[i - 1].op == ir.OpConst and f.insts[i - 1].dst == inst.src2 and inst.src1 != inst.src2 and inst.src2 >= 0 and inst.src2 < nV and (live[inst.src2 / 64] & (uint64(1) << uint64(inst.src2 % 64))) == uint64(0)
+					if !isConstShift
+					{
+						clobRCX = true
+					}
+				}
+				if isCallI or clobRDX or clobRCX
+				{
+					for wIdx = 0; wIdx < words; wIdx += 1
+					{
+						lw = live[wIdx]
+						if lw == uint64(0) { continue }
+						baseU = wIdx * 64
+						for bit:int64 = 0; bit < 64; bit += 1
+						{
+							if (lw & (uint64(1) << uint64(bit))) != uint64(0)
+							{
+								u = baseU + bit
+								if u < nV
+								{
+									if isCallI { crossCallV[u] = true }
+									if clobRDX { crossRDXV[u] = true }
+									if clobRCX { crossRCXV[u] = true }
+								}
+							}
+						}
+					}
+				}
+
+				// Record uses into live set (unwrapping folded base+disp addresses).
+				if inst.src1 >= 0 and inst.src1 < nV
+				{
+					u = inst.src1
+					if self.foldedAddrBase[u] >= 0 { u = self.foldedAddrBase[u] }
+					live[u / 64] = live[u / 64] | (uint64(1) << uint64(u % 64))
+				}
+				if inst.src2 >= 0 and inst.src2 < nV
+				{
+					u = inst.src2
+					if self.foldedAddrBase[u] >= 0 { u = self.foldedAddrBase[u] }
+					live[u / 64] = live[u / 64] | (uint64(1) << uint64(u % 64))
+				}
+				if inst.sretVreg >= 0 and inst.sretVreg < nV
+				{
+					u = inst.sretVreg
+					live[u / 64] = live[u / 64] | (uint64(1) << uint64(u % 64))
+				}
+				for a = inst.args
+				{
+					if a >= 0 and a < nV
+					{
+						live[a / 64] = live[a / 64] | (uint64(1) << uint64(a % 64))
 					}
 				}
 			}
 		}
+		self.vregAdj = adj
 
-		// Greedy priority allocation: non-call-crossing vregs prefer low-REX
-		// caller-saved regs (zero prologue/epilogue save cost and no REX prefix
-		// on 32-bit ops), falling back to callee-saved regs.
+		// Greedy priority graph-colouring allocation: non-call-crossing vregs prefer
+		// low-REX caller-saved regs, falling back to callee-saved regs.
 		// Call-crossing vregs use callee-saved regs only.
 		callerPool = [regRDI, regRSI, regRDX, regRCX, regR8, regR9]
 		calleePool = [regRBX, regR12, regR13, regR14, regR15]
@@ -1434,14 +1843,12 @@ class emitter
 			cands[j + 1] = key
 		}
 
-		// Track assigned intervals per pool slot.
-		slotStarts = new([][]int64)
-		slotEnds = new([][]int64)
+		// Track assigned vregs per pool slot.
+		slotMembers = new([][]int64)
 		slotUsed = new([]bool)
 		for p = 0; p < len(pool); p += 1
 		{
-			append(slotStarts, new([]int64))
-			append(slotEnds, new([]int64))
+			append(slotMembers, new([]int64))
 			append(slotUsed, false)
 		}
 		// Record copy / two-address coalescing preferences (dst prefers src1's register).
@@ -1460,33 +1867,16 @@ class emitter
 			}
 		}
 
-		// Two-pass greedy allocation:
-		// Pass 1 allocates call-crossing candidates to callee-saved regs first so
-		// long-lived pointers/parameters (e.g. strm, s, flush) aren't displaced by
-		// short-lived non-call-crossing loop temps.
+		// Two-pass greedy colouring:
+		// Pass 1 allocates call-crossing candidates to callee-saved regs first.
 		// Pass 2 allocates non-call-crossing candidates to caller-saved regs first,
-		// overflowing into any remaining free callee-saved intervals.
+		// overflowing into any remaining free callee-saved regs.
 		callCands = new([]int64)
 		nonCallCands = new([]int64)
 		for v = cands
 		{
-			vs = firstPos[v]
-			ve = lastPos[v]
-			crossesCall = hasIndirectBr
-			if !crossesCall
+			if crossCallV[v]
 			{
-				for cp = callPos
-				{
-					if vs < cp and ve > cp
-					{
-						crossesCall = true
-						break
-					}
-				}
-			}
-			if crossesCall
-			{
-				// Don't waste scarce callee-saved registers on single-use non-loop OpConst temps.
 				if isSmallConstV[v] and defCntV[v] == 1 and weight[v] <= 2
 				{
 					continue
@@ -1509,32 +1899,9 @@ class emitter
 			}
 			for v = list
 			{
-				vs = firstPos[v]
-				ve = lastPos[v]
-				crossesRDX = false
-				if pass == 1 and len(rdxClobberPos) > 0
-				{
-					for rp = rdxClobberPos
-					{
-						if vs < rp and ve > rp
-						{
-							crossesRDX = true
-							break
-						}
-					}
-				}
-				crossesRCX = false
-				if pass == 1 and len(rcxClobberPos) > 0
-				{
-					for rp = rcxClobberPos
-					{
-						if vs <= rp and ve >= rp
-						{
-							crossesRCX = true
-							break
-						}
-					}
-				}
+				crossesRDX = pass == 1 and crossRDXV[v]
+				crossesRCX = pass == 1 and crossRCXV[v]
+				vAdj = adj[v]
 				// Try coalesced partner's register first if already assigned in valid pool.
 				prefSlot:int64 = -1
 				pv, hasPv = prefVreg[v]
@@ -1570,14 +1937,9 @@ class emitter
 				if prefSlot >= 0
 				{
 					conflict = false
-					starts = slotStarts[prefSlot]
-					ends = slotEnds[prefSlot]
-					for k = 0; k < len(starts); k += 1
+					for m = slotMembers[prefSlot]
 					{
-						ks = starts[k]
-						ke = ends[k]
-						disjoint = ve < ks or ke < vs or (ve == ks and vs < ve and ks < ke) or (ke == vs and ks < ke and vs < ve)
-						if !disjoint
+						if (vAdj[m / 64] & (uint64(1) << uint64(m % 64))) != uint64(0)
 						{
 							conflict = true
 							break
@@ -1586,8 +1948,7 @@ class emitter
 					if !conflict
 					{
 						self.vregRegs[v] = pool[prefSlot]
-						append(slotStarts[prefSlot], vs)
-						append(slotEnds[prefSlot], ve)
+						append(slotMembers[prefSlot], v)
 						slotUsed[prefSlot] = true
 						assigned = true
 					}
@@ -1600,14 +1961,9 @@ class emitter
 						continue
 					}
 					conflict = false
-					starts = slotStarts[p]
-					ends = slotEnds[p]
-					for k = 0; k < len(starts); k += 1
+					for m = slotMembers[p]
 					{
-						ks = starts[k]
-						ke = ends[k]
-						disjoint = ve < ks or ke < vs or (ve == ks and vs < ve and ks < ke) or (ke == vs and ks < ke and vs < ve)
-						if !disjoint
+						if (vAdj[m / 64] & (uint64(1) << uint64(m % 64))) != uint64(0)
 						{
 							conflict = true
 							break
@@ -1616,8 +1972,7 @@ class emitter
 					if !conflict
 					{
 						self.vregRegs[v] = pool[p]
-						append(slotStarts[p], vs)
-						append(slotEnds[p], ve)
+						append(slotMembers[p], v)
 						slotUsed[p] = true
 						break
 					}
@@ -1679,9 +2034,66 @@ class emitter
 		self.spillSlots = new(map[int64]bool)
 		self.rbpRawReads = new(map[int64]bool)
 		self.vregOffsets = new([]int64)
+		self.rematKind = new([]int64)
+		self.rematImm = new([]uint64)
+		self.rematSym = new([]string)
+		self.rematLocal = new([]int64)
+		defCnt = new([]int64)
 		for v = 0; v < f.vregCount; v += 1
 		{
 			append(self.vregOffsets, 0)
+			append(self.rematKind, 0)
+			append(self.rematImm, uint64(0))
+			append(self.rematSym, "")
+			append(self.rematLocal, 0)
+			append(defCnt, 0)
+		}
+		for inst = f.insts
+		{
+			if inst.dst >= 0 and inst.dst < f.vregCount
+			{
+				defCnt[inst.dst] = defCnt[inst.dst] + 1
+			}
+			if inst.dst2 >= 0 and inst.dst2 < f.vregCount
+			{
+				defCnt[inst.dst2] = defCnt[inst.dst2] + 1
+			}
+		}
+		if self.opts.optLevel > 0
+		{
+			for inst = f.insts
+			{
+				d = inst.dst
+				if d < 0 or d >= f.vregCount or defCnt[d] != 1 or self.vregRegs[d] >= 0
+				{
+					continue
+				}
+				op = inst.op
+				if op == ir.OpConst
+				{
+					sv = int64(inst.imm)
+					if inst.imm <= uint64(0xffffffff) or (sv >= -2147483648 and sv < 0)
+					{
+						self.rematKind[d] = 1
+						self.rematImm[d] = inst.imm
+					}
+				}
+				else if op == ir.OpAddrString
+				{
+					self.rematKind[d] = 2
+					self.rematSym[d] = self.strLabel(inst.strIndex)
+				}
+				else if op == ir.OpAddrGlobal or op == ir.OpAddrLabel
+				{
+					self.rematKind[d] = 2
+					self.rematSym[d] = self.tgt.mangle(inst.globalName)
+				}
+				else if op == ir.OpAddrLocal
+				{
+					self.rematKind[d] = 3
+					self.rematLocal[d] = inst.localIndex
+				}
+			}
 		}
 		cursor = savedBytes
 		usedLocalCount:int64 = 0
@@ -1704,7 +2116,7 @@ class emitter
 		spilledVregs = new([]int64)
 		for v = 0; v < f.vregCount; v += 1
 		{
-			if self.vregRegs[v] < 0 and v < len(self.vregFirst) and self.vregFirst[v] >= 0
+			if self.vregRegs[v] < 0 and !self.vregIsRemat(v) and v < len(self.vregFirst) and self.vregFirst[v] >= 0
 			{
 				append(spilledVregs, v)
 			}
@@ -1722,25 +2134,21 @@ class emitter
 			spilledVregs[j + 1] = key
 		}
 		spilledCount:int64 = 0
-		canReuseSpills = self.opts.optLevel > 0 and !self.hasIndirectBr
+		canReuseSpills = self.opts.optLevel > 0 and !self.hasIndirectBr and len(self.vregAdj) == f.vregCount
 		spillSlotOffs = new([]int64)
-		spillSlotStarts = new([][]int64)
-		spillSlotEnds = new([][]int64)
+		spillSlotMembers = new([][]int64)
 		for v = spilledVregs
 		{
-			vs = self.vregFirst[v]
-			ve = self.vregLast[v]
 			reusedOff:int64 = 0
 			if canReuseSpills
 			{
+				vAdj = self.vregAdj[v]
 				for si = 0; si < len(spillSlotOffs); si += 1
 				{
 					conflict = false
-					starts = spillSlotStarts[si]
-					ends = spillSlotEnds[si]
-					for k = 0; k < len(starts); k += 1
+					for m = spillSlotMembers[si]
 					{
-						if !(ve < starts[k] or ends[k] < vs)
+						if (vAdj[m / 64] & (uint64(1) << uint64(m % 64))) != uint64(0)
 						{
 							conflict = true
 							break
@@ -1749,8 +2157,7 @@ class emitter
 					if !conflict
 					{
 						reusedOff = spillSlotOffs[si]
-						append(spillSlotStarts[si], vs)
-						append(spillSlotEnds[si], ve)
+						append(spillSlotMembers[si], v)
 						break
 					}
 				}
@@ -1769,12 +2176,9 @@ class emitter
 				if canReuseSpills
 				{
 					append(spillSlotOffs, soff)
-					st = new([]int64)
-					en = new([]int64)
-					append(st, vs)
-					append(en, ve)
-					append(spillSlotStarts, st)
-					append(spillSlotEnds, en)
+					ms = new([]int64)
+					append(ms, v)
+					append(spillSlotMembers, ms)
 				}
 			}
 		}

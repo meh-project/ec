@@ -108,8 +108,13 @@ fn emitCmpImm(em:emitter, cmpOp:int64, lhsV:int64, imm:int64, w:int64)
 	r1 = em.vregReg(lhsV)
 	if r1 < 0
 	{
-		em.emitCmpImmMemDisp(regRBP, em.vregOffsets[lhsV], w, imm)
-		ret
+		if em.vregHasSlot(lhsV)
+		{
+			em.emitCmpImmMemDisp(regRBP, em.vregOffsets[lhsV], w, imm)
+			ret
+		}
+		em.emitLoadVreg(regRAX, lhsV)
+		r1 = regRAX
 	}
 	if imm == 0 and cmpOp >= ir.OpCmpEq and cmpOp <= ir.OpCmpSGe
 	{
@@ -173,6 +178,11 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 			lastDebugLine = inst.line
 		}
 		op = inst.op
+		if inst.dst >= 0 and inst.dst < len(em.foldedAddrBase) and (em.foldedAddrBase[inst.dst] >= 0 or em.foldedConstDead[inst.dst])
+		{
+			i += 1
+			continue
+		}
 
 		// 1. Redundant OpZeroExt/OpSignExt after narrow OpLoadMem/OpLoadLocal
 		//    (emitLoadMemDisp already zero-extends unsigned and sign-extends signed loads).
@@ -190,13 +200,22 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				}
 				else
 				{
-					addrReg = em.vregReg(inst.src1)
+					addrV, addrDisp = em.unwrapAddr(inst.src1)
+					addrReg = em.vregReg(addrV)
 					if addrReg < 0
 					{
-						em.emitLoadSlot64(regR10, em.vregOffsets[inst.src1])
-						addrReg = regR10
+						if em.vregIsRemat(addrV) and em.rematKind[addrV] == 3
+						{
+							addrReg = regRBP
+							addrDisp = addrDisp + em.localOffsets[em.rematLocal[addrV]]
+						}
+						else
+						{
+							em.emitLoadVreg(regR10, addrV)
+							addrReg = regR10
+						}
 					}
-					em.emitLoadMem(targetReg, addrReg, inst.size, inst.isUnsigned)
+					em.emitLoadMemDisp(targetReg, addrReg, addrDisp, inst.size, inst.isUnsigned)
 				}
 				if dstReg < 0
 				{
@@ -237,7 +256,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 						valReg = em.vregReg(mInst.src2)
 						if valReg < 0
 						{
-							em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+							em.emitLoadVreg(regRAX, mInst.src2)
 							valReg = regRAX
 						}
 						em.emitStoreMemDisp(valReg, regRBP, disp, mInst.size)
@@ -254,16 +273,39 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 			mInst = insts[i + 1]
 			if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
 			{
-				rbase = em.vregReg(inst.src1)
+				baseV = inst.src1
+				idxV = inst.src2
+				disp:int64 = 0
+				if em.foldedAddrBase[baseV] >= 0
+				{
+					disp = em.foldedAddrOff[baseV]
+					baseV = em.foldedAddrBase[baseV]
+				}
+				else if em.foldedAddrBase[idxV] >= 0
+				{
+					disp = em.foldedAddrOff[idxV]
+					tmpB = em.foldedAddrBase[idxV]
+					idxV = baseV
+					baseV = tmpB
+				}
+				rbase = em.vregReg(baseV)
 				if rbase < 0
 				{
-					em.emitLoadSlot64(regR10, em.vregOffsets[inst.src1])
-					rbase = regR10
+					if em.vregIsRemat(baseV) and em.rematKind[baseV] == 3
+					{
+						rbase = regRBP
+						disp = disp + em.localOffsets[em.rematLocal[baseV]]
+					}
+					else
+					{
+						em.emitLoadVreg(regR10, baseV)
+						rbase = regR10
+					}
 				}
-				ridx = em.vregReg(inst.src2)
+				ridx = em.vregReg(idxV)
 				if ridx < 0
 				{
-					em.emitLoadSlot64(regR11, em.vregOffsets[inst.src2])
+					em.emitLoadVreg(regR11, idxV)
 					ridx = regR11
 				}
 				if mInst.op == ir.OpLoadMem
@@ -274,7 +316,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 					{
 						targetReg = dstReg
 					}
-					em.emitLoadMemBaseIdx(targetReg, rbase, ridx, 1, 0, mInst.size, mInst.isUnsigned)
+					em.emitLoadMemBaseIdx(targetReg, rbase, ridx, 1, disp, mInst.size, mInst.isUnsigned)
 					if dstReg < 0
 					{
 						em.emitStoreSlot64(regRAX, em.vregOffsets[mInst.dst])
@@ -285,10 +327,10 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				valReg = em.vregReg(mInst.src2)
 				if valReg < 0
 				{
-					em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+					em.emitLoadVreg(regRAX, mInst.src2)
 					valReg = regRAX
 				}
-				em.emitStoreMemBaseIdx(valReg, rbase, ridx, 1, 0, mInst.size)
+				em.emitStoreMemBaseIdx(valReg, rbase, ridx, 1, disp, mInst.size)
 				i += 2
 				continue
 			}
@@ -312,16 +354,25 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				continue
 			}
 
-			// 4y. OpConst(imm) + OpStoreMem(ptr, imm) -> mov{b,w,l,q} $imm, (%base)
+			// 4y. OpConst(imm) + OpStoreMem(ptr, imm) -> mov{b,w,l,q} $imm, disp(%base)
 			if nop == ir.OpStoreMem and !nxt.isFloat and nxt.src2 == inst.dst and nxt.src1 != inst.dst and (nxt.size == 1 or nxt.size == 2 or nxt.size == 4 or (nxt.size == 8 and int64(inst.imm) >= -2147483648 and int64(inst.imm) <= 2147483647))
 			{
-				rbase = em.vregReg(nxt.src1)
+				addrV, addrDisp = em.unwrapAddr(nxt.src1)
+				rbase = em.vregReg(addrV)
 				if rbase < 0
 				{
-					em.emitLoadSlot64(regR10, em.vregOffsets[nxt.src1])
-					rbase = regR10
+					if em.vregIsRemat(addrV) and em.rematKind[addrV] == 3
+					{
+						rbase = regRBP
+						addrDisp = addrDisp + em.localOffsets[em.rematLocal[addrV]]
+					}
+					else
+					{
+						em.emitLoadVreg(regR10, addrV)
+						rbase = regR10
+					}
 				}
-				em.emitStoreImmMemDisp(rbase, 0, nxt.size, inst.imm)
+				em.emitStoreImmMemDisp(rbase, addrDisp, nxt.size, inst.imm)
 				i += 2
 				continue
 			}
@@ -379,16 +430,29 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 						if !mInst.isFloat and ((mInst.op == ir.OpLoadMem and mInst.src1 == ptrV) or (mInst.op == ir.OpStoreMem and mInst.src1 == ptrV and mInst.src2 != ptrV))
 						{
 							scale = int64(1) << int64(inst.imm)
+							if em.foldedAddrBase[baseV] >= 0
+							{
+								disp = disp + em.foldedAddrOff[baseV]
+								baseV = em.foldedAddrBase[baseV]
+							}
 							rbase = em.vregReg(baseV)
 							if rbase < 0
 							{
-								em.emitLoadSlot64(regR10, em.vregOffsets[baseV])
-								rbase = regR10
+								if em.vregIsRemat(baseV) and em.rematKind[baseV] == 3
+								{
+									rbase = regRBP
+									disp = disp + em.localOffsets[em.rematLocal[baseV]]
+								}
+								else
+								{
+									em.emitLoadVreg(regR10, baseV)
+									rbase = regR10
+								}
 							}
 							ridx = em.vregReg(nxt.src1)
 							if ridx < 0
 							{
-								em.emitLoadSlot64(regR11, em.vregOffsets[nxt.src1])
+								em.emitLoadVreg(regR11, nxt.src1)
 								ridx = regR11
 							}
 							if mInst.op == ir.OpLoadMem
@@ -410,7 +474,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 							valReg = em.vregReg(mInst.src2)
 							if valReg < 0
 							{
-								em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+								em.emitLoadVreg(regRAX, mInst.src2)
 								valReg = regRAX
 							}
 							em.emitStoreMemBaseIdx(valReg, rbase, ridx, scale, disp, mInst.size)
@@ -483,13 +547,13 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 									rbase = em.vregReg(otherSrc)
 									if rbase < 0
 									{
-										em.emitLoadSlot64(regR10, em.vregOffsets[otherSrc])
+										em.emitLoadVreg(regR10, otherSrc)
 										rbase = regR10
 									}
 									ridx = em.vregReg(shInst.src1)
 									if ridx < 0
 									{
-										em.emitLoadSlot64(regR11, em.vregOffsets[shInst.src1])
+										em.emitLoadVreg(regR11, shInst.src1)
 										ridx = regR11
 									}
 									if mInst.op == ir.OpLoadMem
@@ -508,7 +572,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 									valReg = em.vregReg(mInst.src2)
 									if valReg < 0
 									{
-										em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+										em.emitLoadVreg(regRAX, mInst.src2)
 										valReg = regRAX
 									}
 									em.emitStoreMemBaseIdx(valReg, rbase, ridx, scale, disp, mInst.size)
@@ -529,13 +593,13 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 								rbase = em.vregReg(otherSrc)
 								if rbase < 0
 								{
-									em.emitLoadSlot64(regR10, em.vregOffsets[otherSrc])
+									em.emitLoadVreg(regR10, otherSrc)
 									rbase = regR10
 								}
 								ridx = em.vregReg(idxV)
 								if ridx < 0
 								{
-									em.emitLoadSlot64(regR11, em.vregOffsets[idxV])
+									em.emitLoadVreg(regR11, idxV)
 									ridx = regR11
 								}
 								if mInst.op == ir.OpLoadMem
@@ -554,7 +618,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 								valReg = em.vregReg(mInst.src2)
 								if valReg < 0
 								{
-									em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+									em.emitLoadVreg(regRAX, mInst.src2)
 									valReg = regRAX
 								}
 								em.emitStoreMemBaseIdx(valReg, rbase, ridx, 1, disp, mInst.size)
@@ -572,7 +636,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 								rbase = em.vregReg(otherSrc)
 								if rbase < 0
 								{
-									em.emitLoadSlot64(regR10, em.vregOffsets[otherSrc])
+									em.emitLoadVreg(regR10, otherSrc)
 									rbase = regR10
 								}
 								em.emitStoreImmMemDisp(rbase, disp, sInst.size, cVal.imm)
@@ -586,7 +650,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 							rbase = em.vregReg(otherSrc)
 							if rbase < 0
 							{
-								em.emitLoadSlot64(regR10, em.vregOffsets[otherSrc])
+								em.emitLoadVreg(regR10, otherSrc)
 								rbase = regR10
 							}
 							if mInst.op == ir.OpLoadMem
@@ -605,7 +669,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 							valReg = em.vregReg(mInst.src2)
 							if valReg < 0
 							{
-								em.emitLoadSlot64(regRAX, em.vregOffsets[mInst.src2])
+								em.emitLoadVreg(regRAX, mInst.src2)
 								valReg = regRAX
 							}
 							em.emitStoreMemDisp(valReg, rbase, disp, mInst.size)
@@ -714,7 +778,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				}
 				else
 				{
-					em.emitLoadSlot64(regRAX, em.vregOffsets[inst.src1])
+					em.emitLoadVreg(regRAX, inst.src1)
 				}
 				tst = new amd64.Instruction
 				tst.opcode = amd64.TESTReg
