@@ -1349,6 +1349,22 @@ class emitter
 			append(slotEnds, new([]int64))
 			append(slotUsed, false)
 		}
+		// Record copy / two-address coalescing preferences (dst prefers src1's register).
+		prefVreg = new(map[int64]int64)
+		revPref = new(map[int64]int64)
+		for inst = f.insts
+		{
+			op = inst.op
+			if inst.dst >= 0 and inst.src1 >= 0 and inst.dst != inst.src1
+			{
+				if op == ir.OpZeroExt or op == ir.OpSignExt or op == ir.OpAdd or op == ir.OpSub or op == ir.OpAnd or op == ir.OpOr or op == ir.OpXor or op == ir.OpShl or op == ir.OpLShr or op == ir.OpAShr or op == ir.OpMul or op == ir.OpNeg or op == ir.OpBitNot
+				{
+					prefVreg[inst.dst] = inst.src1
+					revPref[inst.src1] = inst.dst
+				}
+			}
+		}
+
 		// Two-pass greedy allocation:
 		// Pass 1 allocates call-crossing candidates to callee-saved regs first so
 		// long-lived pointers/parameters (e.g. strm, s, flush) aren't displaced by
@@ -1366,7 +1382,7 @@ class emitter
 			{
 				for cp = callPos
 				{
-					if vs <= cp and ve >= cp
+					if vs < cp and ve > cp
 					{
 						crossesCall = true
 						break
@@ -1405,13 +1421,71 @@ class emitter
 				{
 					for rp = rdxClobberPos
 					{
-						if vs <= rp and ve >= rp
+						if vs < rp and ve > rp
 						{
 							crossesRDX = true
 							break
 						}
 					}
 				}
+				// Try coalesced partner's register first if already assigned in valid pool.
+				prefSlot:int64 = -1
+				pv, hasPv = prefVreg[v]
+				if hasPv and self.vregRegs[pv] >= 0
+				{
+					pr = self.vregRegs[pv]
+					for p = startIdx; p < len(pool); p += 1
+					{
+						if pool[p] == pr and !(crossesRDX and pr == regRDX)
+						{
+							prefSlot = p
+							break
+						}
+					}
+				}
+				if prefSlot < 0
+				{
+					rv, hasRv = revPref[v]
+					if hasRv and self.vregRegs[rv] >= 0
+					{
+						pr = self.vregRegs[rv]
+						for p = startIdx; p < len(pool); p += 1
+						{
+							if pool[p] == pr and !(crossesRDX and pr == regRDX)
+							{
+								prefSlot = p
+								break
+							}
+						}
+					}
+				}
+				assigned = false
+				if prefSlot >= 0
+				{
+					conflict = false
+					starts = slotStarts[prefSlot]
+					ends = slotEnds[prefSlot]
+					for k = 0; k < len(starts); k += 1
+					{
+						ks = starts[k]
+						ke = ends[k]
+						disjoint = ve < ks or ke < vs or (ve == ks and vs < ve and ks < ke) or (ke == vs and ks < ke and vs < ve)
+						if !disjoint
+						{
+							conflict = true
+							break
+						}
+					}
+					if !conflict
+					{
+						self.vregRegs[v] = pool[prefSlot]
+						append(slotStarts[prefSlot], vs)
+						append(slotEnds[prefSlot], ve)
+						slotUsed[prefSlot] = true
+						assigned = true
+					}
+				}
+				if assigned { continue }
 				for p = startIdx; p < len(pool); p += 1
 				{
 					if crossesRDX and pool[p] == regRDX
@@ -1423,7 +1497,10 @@ class emitter
 					ends = slotEnds[p]
 					for k = 0; k < len(starts); k += 1
 					{
-						if !(ve < starts[k] or ends[k] < vs)
+						ks = starts[k]
+						ke = ends[k]
+						disjoint = ve < ks or ke < vs or (ve == ks and vs < ve and ks < ke) or (ke == vs and ks < ke and vs < ve)
+						if !disjoint
 						{
 							conflict = true
 							break
