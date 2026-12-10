@@ -1353,58 +1353,139 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			}
 		}
 
-		// Fold local struct field access: OpAddrLocal + OpConst + OpAdd + OpLoadMem/OpStoreMem
+		// Fold local struct field access: OpAddrLocal [+ OpConst(off) + OpAdd] + [OpConst(0) +] OpLoadMem/OpStoreMem
 		// directly into a single [sp, #(localOffset + imm)] instruction.
-		if op == ir.OpAddrLocal and !em.hasAlloca and inst.dst >= 0 and inst.dst < f.vregCount and i + 3 < n
+		if op == ir.OpAddrLocal and !em.hasAlloca and inst.dst >= 0 and inst.dst < f.vregCount
 		{
-			cInst = f.insts[i + 1]
-			aInst = f.insts[i + 2]
-			mInst = f.insts[i + 3]
-			if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst != inst.dst and cInst.dst < f.vregCount and aInst.op == ir.OpAdd and aInst.src1 == inst.dst and aInst.src2 == cInst.dst and aInst.dst >= 0 and aInst.dst < f.vregCount and isDeadAfter(f.insts, ra, i + 2, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, cInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 3, aInst.dst, vregUses)
+			// 5-inst zero store: OpAddrLocal + OpConst(off) + OpAdd + OpConst(0) + OpStoreMem
+			if i + 4 < n
 			{
-				if cInst.imm <= 32760
+				cInst = f.insts[i + 1]
+				aInst = f.insts[i + 2]
+				zInst = f.insts[i + 3]
+				mInst = f.insts[i + 4]
+				if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst != inst.dst and cInst.dst < f.vregCount and cInst.imm <= 32760 and aInst.op == ir.OpAdd and ((aInst.src1 == inst.dst and aInst.src2 == cInst.dst) or (aInst.src2 == inst.dst and aInst.src1 == cInst.dst)) and aInst.dst >= 0 and aInst.dst < f.vregCount and zInst.op == ir.OpConst and zInst.imm == uint64(0) and zInst.dst >= 0 and zInst.dst < f.vregCount and zInst.dst != aInst.dst and mInst.op == ir.OpStoreMem and !mInst.isFloat and mInst.src1 == aInst.dst and mInst.src2 == zInst.dst and isDeadAfter(f.insts, ra, i + 2, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, cInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, aInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, zInst.dst, vregUses)
 				{
 					spOff = em.localOffsets[inst.localIndex] + int64(cInst.imm)
-					if mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst
+					em.emitVolatile = mInst.isVolatile
+					em.emitStoreSlot(31, spOff, mInst.size, false)
+					em.emitVolatile = false
+					i += 5
+					continue
+				}
+			}
+			// 4-inst field load/store: OpAddrLocal + OpConst(off) + OpAdd + OpLoadMem/OpStoreMem
+			if i + 3 < n
+			{
+				cInst = f.insts[i + 1]
+				aInst = f.insts[i + 2]
+				mInst = f.insts[i + 3]
+				if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst != inst.dst and cInst.dst < f.vregCount and aInst.op == ir.OpAdd and ((aInst.src1 == inst.dst and aInst.src2 == cInst.dst) or (aInst.src2 == inst.dst and aInst.src1 == cInst.dst)) and aInst.dst >= 0 and aInst.dst < f.vregCount and isDeadAfter(f.insts, ra, i + 2, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, cInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 3, aInst.dst, vregUses)
+				{
+					if cInst.imm <= 32760
 					{
-						if mInst.isFloat
+						spOff = em.localOffsets[inst.localIndex] + int64(cInst.imm)
+						if mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst
 						{
-							rd = em.dstFloatVregReg(mInst.dst, 0)
-							em.emitVolatile = mInst.isVolatile
-							em.emitLoadSlot(rd, spOff, mInst.size, false, true)
-							em.emitVolatile = false
-							em.commitFloatVreg(rd, mInst.dst, mInst.size * 8)
-						}
-						else
-						{
-							rd = em.dstVregReg(mInst.dst, 9)
+							if mInst.isFloat
+							{
+								rd = em.dstFloatVregReg(mInst.dst, 0)
+								em.emitVolatile = mInst.isVolatile
+								em.emitLoadSlot(rd, spOff, mInst.size, false, true)
+								em.emitVolatile = false
+								em.commitFloatVreg(rd, mInst.dst, mInst.size * 8)
+								i += 4
+								continue
+							}
+							finalDst, extra = foldTrailingCopy64(f.insts, ra, vregUses, i + 3, mInst.dst)
+							rd = em.dstVregReg(finalDst, 9)
 							em.emitVolatile = mInst.isVolatile
 							em.emitLoadSlot(rd, spOff, mInst.size, mInst.isUnsigned, false)
 							em.emitVolatile = false
-							em.commitVreg(rd, mInst.dst)
+							em.commitVreg(rd, finalDst)
+							i += 4 + extra
+							continue
 						}
-						i += 4
-						continue
+						if mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst
+						{
+							if mInst.isFloat
+							{
+								rv = em.loadFloatVregReg(mInst.src2, 0, mInst.size * 8)
+								em.emitVolatile = mInst.isVolatile
+								em.emitStoreSlot(rv, spOff, mInst.size, true)
+								em.emitVolatile = false
+							}
+							else
+							{
+								rv = em.loadVregReg(mInst.src2, 9)
+								em.emitVolatile = mInst.isVolatile
+								em.emitStoreSlot(rv, spOff, mInst.size, false)
+								em.emitVolatile = false
+							}
+							i += 4
+							continue
+						}
 					}
-					if mInst.op == ir.OpStoreMem and mInst.src1 == aInst.dst and mInst.src2 != aInst.dst
+				}
+			}
+			// 3-inst zero-offset zero store: OpAddrLocal + OpConst(0) + OpStoreMem
+			if i + 2 < n
+			{
+				zInst = f.insts[i + 1]
+				mInst = f.insts[i + 2]
+				if zInst.op == ir.OpConst and zInst.imm == uint64(0) and zInst.dst >= 0 and zInst.dst != inst.dst and mInst.op == ir.OpStoreMem and !mInst.isFloat and mInst.src1 == inst.dst and mInst.src2 == zInst.dst and isDeadAfter(f.insts, ra, i + 2, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, zInst.dst, vregUses)
+				{
+					em.emitVolatile = mInst.isVolatile
+					em.emitStoreSlot(31, em.localOffsets[inst.localIndex], mInst.size, false)
+					em.emitVolatile = false
+					i += 3
+					continue
+				}
+			}
+			// 2-inst zero-offset field load/store: OpAddrLocal + OpLoadMem/OpStoreMem
+			if i + 1 < n and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+			{
+				mInst = f.insts[i + 1]
+				spOff = em.localOffsets[inst.localIndex]
+				if mInst.op == ir.OpLoadMem and mInst.src1 == inst.dst
+				{
+					if mInst.isFloat
 					{
-						if mInst.isFloat
-						{
-							rv = em.loadFloatVregReg(mInst.src2, 0, mInst.size * 8)
-							em.emitVolatile = mInst.isVolatile
-							em.emitStoreSlot(rv, spOff, mInst.size, true)
-							em.emitVolatile = false
-						}
-						else
-						{
-							rv = em.loadVregReg(mInst.src2, 9)
-							em.emitVolatile = mInst.isVolatile
-							em.emitStoreSlot(rv, spOff, mInst.size, false)
-							em.emitVolatile = false
-						}
-						i += 4
+						rd = em.dstFloatVregReg(mInst.dst, 0)
+						em.emitVolatile = mInst.isVolatile
+						em.emitLoadSlot(rd, spOff, mInst.size, false, true)
+						em.emitVolatile = false
+						em.commitFloatVreg(rd, mInst.dst, mInst.size * 8)
+						i += 2
 						continue
 					}
+					finalDst, extra = foldTrailingCopy64(f.insts, ra, vregUses, i + 1, mInst.dst)
+					rd = em.dstVregReg(finalDst, 9)
+					em.emitVolatile = mInst.isVolatile
+					em.emitLoadSlot(rd, spOff, mInst.size, mInst.isUnsigned, false)
+					em.emitVolatile = false
+					em.commitVreg(rd, finalDst)
+					i += 2 + extra
+					continue
+				}
+				if mInst.op == ir.OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst
+				{
+					if mInst.isFloat
+					{
+						rv = em.loadFloatVregReg(mInst.src2, 0, mInst.size * 8)
+						em.emitVolatile = mInst.isVolatile
+						em.emitStoreSlot(rv, spOff, mInst.size, true)
+						em.emitVolatile = false
+					}
+					else
+					{
+						rv = em.loadVregReg(mInst.src2, 9)
+						em.emitVolatile = mInst.isVolatile
+						em.emitStoreSlot(rv, spOff, mInst.size, false)
+						em.emitVolatile = false
+					}
+					i += 2
+					continue
 				}
 			}
 		}
@@ -1568,6 +1649,29 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						}
 					}
 				}
+			}
+		}
+
+		// Fold OpSignExt/OpZeroExt(4->8) + OpCondBr -> cbz/cbnz wSrc directly
+		// (skips dead sxtw/uxtw before 32-bit zero branch), and OpSignExt/OpZeroExt + copy64.
+		if (op == ir.OpSignExt or op == ir.OpZeroExt) and inst.fromSize < 8 and inst.dst >= 0 and inst.dst < f.vregCount and inst.src1 >= 0 and inst.src1 < f.vregCount and i + 1 < n and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+		{
+			nxt = f.insts[i + 1]
+			if inst.fromSize == 4 and nxt.op == ir.OpCondBr and nxt.src1 == inst.dst
+			{
+				rsrc = em.loadVregReg(inst.src1, 9)
+				emitZeroBranch(em, fnIdx, rsrc, 32, nxt.labelId, nxt.falseLabel, nextLabelMatches(f.insts, i + 2, nxt.labelId), nextLabelMatches(f.insts, i + 2, nxt.falseLabel), shortBranches)
+				i += 2
+				continue
+			}
+			if isCopy64(nxt) and nxt.src1 == inst.dst and nxt.dst >= 0
+			{
+				rsrc = em.loadVregReg(inst.src1, 9)
+				rd = em.dstVregReg(nxt.dst, 9)
+				em.emitExtendReg(rd, rsrc, inst.fromSize, op == ir.OpZeroExt)
+				em.commitVreg(rd, nxt.dst)
+				i += 2
+				continue
 			}
 		}
 

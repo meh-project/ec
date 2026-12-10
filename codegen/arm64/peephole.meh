@@ -1139,6 +1139,50 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				continue
 			}
 
+			// Rule 12a: Dead-scratch MOV #0 fold into STR/STRH/STRB XZR/WZR:
+			//   mov xTmp, #0 ; str*/strh/strb xTmp/wTmp, [base, #off] ; <overwrites xTmp without reading it>
+			//   -> str*/strh/strb xzr/wzr, [base, #off]
+			if i + 2 < n and mcIsMovZero(a) and mcIsGPR(a.rd) and b.memory != nil and b.memory.mode == arm64.UnsignedOffset and b.rd != nil and mcIsGPR(b.rd) and b.rd.number == a.rd.number and !mcSameRegAnyWidth(a.rd, b.memory.base) and (b.opcode == arm64.STR or b.opcode == arm64.STRH or b.opcode == arm64.STRB) and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
+			{
+				st = new arm64.Instruction
+				st.opcode = b.opcode
+				st.rd = arm64.ZR(b.rd.width)
+				st.memory = b.memory
+				ni = new mcItem(mcKindInst, it2.origOff)
+				ni.ins = st
+				ni.isVolatile = it2.isVolatile
+				append(out, ni)
+				changed = true
+				i += 2
+				continue
+			}
+
+			// Rule 12c: Dead-copy retargeting:
+			//   add/sub/ldr*/movz xTmp, ... ; mov xDst, xTmp ; <overwrites xTmp without reading it>
+			//   -> add/sub/ldr*/movz xDst, ...
+			if i + 2 < n and mcIsMovReg(b) and b.rd.width == 64 and mcIsGPR(a.rd) and a.rd.width == 64 and mcSameReg(a.rd, b.rm) and !mcSameReg(a.rd, b.rd) and !it.isVolatile and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
+			{
+				aop = a.opcode
+				if aop == arm64.ADDImm or aop == arm64.SUBImm or aop == arm64.LDR or aop == arm64.LDRSW or aop == arm64.MOVZ
+				{
+					re = new arm64.Instruction
+					re.opcode = aop
+					re.rd = arm64.GPR(b.rd.number, a.rd.width)
+					re.rn = a.rn
+					re.rm = a.rm
+					re.memory = a.memory
+					re.immediate = a.immediate
+					re.shift = a.shift
+					re.bit = a.bit
+					ni = new mcItem(mcKindInst, it.origOff)
+					ni.ins = re
+					append(out, ni)
+					changed = true
+					i += 2
+					continue
+				}
+			}
+
 			// Rule 12b: Dead-register MOV-into-base-address fold:
 			//   mov xTmp, xSrc ; ldr*/str* rVal, [xTmp, #off]
 			//   -> ldr*/str* rVal, [xSrc, #off]
