@@ -94,6 +94,106 @@ fn amd64NextReadsFlags(items:[]amd64obj.Item, idx:int64) bool
 	ret nop == amd64.Jcc or nop == amd64.SETcc
 }
 
+fn amd64DropSlotReg(slotReg:map[int64]int64, reg:int64)
+{
+	if len(slotReg) == 0
+	{
+		ret
+	}
+	toDel = new([]int64)
+	for kDisp, kReg = slotReg
+	{
+		if kReg == reg
+		{
+			append(toDel, kDisp)
+		}
+	}
+	for kDisp = toDel
+	{
+		delete(slotReg, kDisp)
+	}
+}
+
+fn amd64DropSlotRegs2(slotReg:map[int64]int64, reg1:int64, reg2:int64)
+{
+	if len(slotReg) == 0
+	{
+		ret
+	}
+	toDel = new([]int64)
+	for kDisp, kReg = slotReg
+	{
+		if kReg == reg1 or kReg == reg2
+		{
+			append(toDel, kDisp)
+		}
+	}
+	for kDisp = toDel
+	{
+		delete(slotReg, kDisp)
+	}
+}
+
+fn amd64KeepSpillSlotsOnly(slotReg:map[int64]int64, spillSlots:map[int64]bool, dropReg:int64)
+{
+	if len(slotReg) == 0
+	{
+		ret
+	}
+	toDel = new([]int64)
+	for kDisp, kReg = slotReg
+	{
+		if !spillSlots[kDisp] or (dropReg >= 0 and kReg == dropReg)
+		{
+			append(toDel, kDisp)
+		}
+	}
+	for kDisp = toDel
+	{
+		delete(slotReg, kDisp)
+	}
+}
+
+fn amd64DropWrittenSlots(slotReg:map[int64]int64, ins:amd64.Instruction)
+{
+	if len(slotReg) == 0
+	{
+		ret
+	}
+	toDel = new([]int64)
+	for kDisp, kReg = slotReg
+	{
+		if amd64InstWritesReg(ins, kReg)
+		{
+			append(toDel, kDisp)
+		}
+	}
+	for kDisp = toDel
+	{
+		delete(slotReg, kDisp)
+	}
+}
+
+fn amd64DropWrittenConsts(regConst:map[int64]uint64, ins:amd64.Instruction)
+{
+	if len(regConst) == 0
+	{
+		ret
+	}
+	toDel = new([]int64)
+	for kReg, _ = regConst
+	{
+		if amd64InstWritesReg(ins, kReg)
+		{
+			append(toDel, kReg)
+		}
+	}
+	for kReg = toDel
+	{
+		delete(regConst, kReg)
+	}
+}
+
 // peepholeAMD64 runs lightweight local cleanups on the emitted AMD64 items for
 // a single function starting at startIdx.
 fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]bool, spillSlots:map[int64]bool, pinnedSlots:map[int64]bool) []amd64obj.Item
@@ -104,10 +204,6 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		ret items
 	}
 	out = new([]amd64obj.Item)
-	for k = 0; k < startIdx; k += 1
-	{
-		append(out, items[k])
-	}
 
 	// Pre-scan referenced label targets so fall-through-only labels (emitted
 	// after OpCondBr when the false branch falls through) don't unnecessarily
@@ -159,7 +255,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 			{
 				continue
 			}
-			if ins.destination.width == 32 and ins.source.width == 32 and len(out) > startIdx
+			if ins.destination.width == 32 and ins.source.width == 32 and len(out) > 0
 			{
 				prev = out[len(out) - 1]
 				if prev.kind == amd64obj.ItemInstruction and prev.instruction.destination != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.destination.width == 32 and prev.instruction.destination.number == ins.destination.number and amd64InstWritesReg(prev.instruction, ins.destination.number)
@@ -199,16 +295,8 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 					mv.destination = amd64.GPR(dstR, 64)
 					mv.source = amd64.GPR(srcR, 64)
 					// Invalidate any slots previously backed by dstR.
-					newSlot = new(map[int64]int64)
-					for kDisp, kReg = slotReg
-					{
-						if kReg != dstR
-						{
-							newSlot[kDisp] = kReg
-						}
-					}
-					newSlot[disp] = dstR
-					slotReg = newSlot
+					amd64DropSlotReg(slotReg, dstR)
+					slotReg[disp] = dstR
 					scv, hasScv = regConst[srcR]
 					if hasScv { regConst[dstR] = scv }
 					else { delete(regConst, dstR) }
@@ -219,7 +307,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		}
 
 		// 4. Delete immediately redundant reverse move: mov rA, rB; mov rB, rA.
-		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and len(out) > startIdx
+		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and len(out) > 0
 		{
 			prev = out[len(out) - 1]
 			if prev.kind == amd64obj.ItemInstruction and prev.instruction.opcode == amd64.MOVReg and prev.instruction.destination != nil and prev.instruction.source != nil and prev.instruction.destination.kind == amd64.RegisterGPR and prev.instruction.source.kind == amd64.RegisterGPR and prev.instruction.destination.width == 64 and prev.instruction.source.width == 64
@@ -234,7 +322,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		// 4b. Fold `movq %rA, %rB; mov{b,w,l,q} %rB, mem` -> `mov{b,w,l,q} %rA, mem`
 		// when mem doesn't address via %rB and the next instruction overwrites %rB
 		// without reading it.
-		if op == amd64.MOVStore and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number != ins.destination.number and (ins.memory.index == nil or ins.memory.index.number != ins.destination.number) and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, ins.destination.number)
+		if op == amd64.MOVStore and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number != ins.destination.number and (ins.memory.index == nil or ins.memory.index.number != ins.destination.number) and len(out) > 0 and amd64NextOverwritesRegOnly(items, i + 1, ins.destination.number)
 		{
 			rB = ins.destination.number
 			prev = out[len(out) - 1]
@@ -250,36 +338,20 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 				delete(regConst, rB)
 				if ins.memory.base.number == regRBP and ins.memory.index == nil
 				{
-					newSlot = new(map[int64]int64)
-					for kDisp, kReg = slotReg
-					{
-						if kReg != rB
-						{
-							newSlot[kDisp] = kReg
-						}
-					}
+					amd64DropSlotReg(slotReg, rB)
 					disp = ins.memory.displacement
 					if !volatileSlots[disp] and ins.destination.width == 64
 					{
-						newSlot[disp] = rA
+						slotReg[disp] = rA
 					}
 					else
 					{
-						delete(newSlot, disp)
+						delete(slotReg, disp)
 					}
-					slotReg = newSlot
 				}
 				else
 				{
-					kept = new(map[int64]int64)
-					for kDisp, kReg = slotReg
-					{
-						if spillSlots[kDisp] and kReg != rB
-						{
-							kept[kDisp] = kReg
-						}
-					}
-					slotReg = kept
+					amd64KeepSpillSlotsOnly(slotReg, spillSlots, rB)
 				}
 				continue
 			}
@@ -287,7 +359,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 
 		// 4c. Fold `prev -> %rA; movq %rA, %rB` -> `prev -> %rB` when the next instruction
 		// overwrites %rA without reading it.
-		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and ins.destination.number != ins.source.number and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, ins.source.number)
+		if op == amd64.MOVReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.source.width == 64 and ins.destination.number != ins.source.number and len(out) > 0 and amd64NextOverwritesRegOnly(items, i + 1, ins.source.number)
 		{
 			rA = ins.source.number
 			rB = ins.destination.number
@@ -336,18 +408,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 					}
 					delete(regConst, rA)
 					delete(regConst, rB)
-					if len(slotReg) > 0
-					{
-						newSlot = new(map[int64]int64)
-						for kDisp, kReg = slotReg
-						{
-							if kReg != rA and kReg != rB
-							{
-								newSlot[kDisp] = kReg
-							}
-						}
-						slotReg = newSlot
-					}
+					amd64DropSlotRegs2(slotReg, rA, rB)
 					continue
 				}
 			}
@@ -371,18 +432,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 				mv.destination = amd64.GPR(rB, 32)
 				mv.source = amd64.GPR(ins.source.number, 32)
 				delete(regConst, rB)
-				if len(slotReg) > 0
-				{
-					newSlot = new(map[int64]int64)
-					for kDisp, kReg = slotReg
-					{
-						if kReg != rB
-						{
-							newSlot[kDisp] = kReg
-						}
-					}
-					slotReg = newSlot
-				}
+				amd64DropSlotReg(slotReg, rB)
 				append(out, amd64obj.Instruction(mv, nil))
 				continue
 			}
@@ -390,7 +440,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 
 		// 4e. Forward dead `movq %rA, %rB; alu/cmp/test %rB, %rC` -> `alu/cmp/test %rA, %rC`
 		// when %rB != %rC and the next instruction overwrites %rB without reading it.
-		if (op == amd64.ADDReg or op == amd64.SUBReg or op == amd64.ANDReg or op == amd64.ORReg or op == amd64.XORReg or op == amd64.CMPReg or op == amd64.TESTReg) and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.number != ins.source.number and len(out) > startIdx and amd64NextOverwritesRegOnly(items, i + 1, ins.source.number)
+		if (op == amd64.ADDReg or op == amd64.SUBReg or op == amd64.ANDReg or op == amd64.ORReg or op == amd64.XORReg or op == amd64.CMPReg or op == amd64.TESTReg) and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.number != ins.source.number and len(out) > 0 and amd64NextOverwritesRegOnly(items, i + 1, ins.source.number)
 		{
 			rB = ins.source.number
 			prev = out[len(out) - 1]
@@ -407,30 +457,11 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 				{
 					rC = ins.destination.number
 					delete(regConst, rC)
-					if len(slotReg) > 0
-					{
-						newSlot = new(map[int64]int64)
-						for kDisp, kReg = slotReg
-						{
-							if kReg != rB and kReg != rC
-							{
-								newSlot[kDisp] = kReg
-							}
-						}
-						slotReg = newSlot
-					}
+					amd64DropSlotRegs2(slotReg, rB, rC)
 				}
-				else if len(slotReg) > 0
+				else
 				{
-					newSlot = new(map[int64]int64)
-					for kDisp, kReg = slotReg
-					{
-						if kReg != rB
-						{
-							newSlot[kDisp] = kReg
-						}
-					}
-					slotReg = newSlot
+					amd64DropSlotReg(slotReg, rB)
 				}
 				continue
 			}
@@ -439,7 +470,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		// 4f. Delete redundant `test %r, %r` after ALU writing %r (or narrow `testq %r, %r`
 		// -> `testl %r32, %r32` after a 32-bit zero-extending write to %r < 8) when the
 		// immediately following instruction only checks ZF (Jcc/SETcc with ccE or ccNE).
-		if op == amd64.TESTReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.number == ins.source.number and len(out) > startIdx and i + 1 < len(items) and items[i + 1].kind == amd64obj.ItemInstruction
+		if op == amd64.TESTReg and ins.destination != nil and ins.source != nil and ins.destination.kind == amd64.RegisterGPR and ins.source.kind == amd64.RegisterGPR and ins.destination.number == ins.source.number and len(out) > 0 and i + 1 < len(items) and items[i + 1].kind == amd64obj.ItemInstruction
 		{
 			ni = items[i + 1].instruction
 			isZFOnly = (ni.opcode == amd64.Jcc or ni.opcode == amd64.SETcc) and (ni.condition == ccE or ni.condition == ccNE)
@@ -496,35 +527,13 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 			{
 				// Unknown pointer store may alias an address-taken local slot,
 				// but can never alias compiler-generated vreg spill slots.
-				if len(slotReg) > 0
-				{
-					kept = new(map[int64]int64)
-					for kDisp, kReg = slotReg
-					{
-						if spillSlots[kDisp]
-						{
-							kept[kDisp] = kReg
-						}
-					}
-					slotReg = kept
-				}
+				amd64KeepSpillSlotsOnly(slotReg, spillSlots, -1)
 			}
 		}
 		else
 		{
 			// Any instruction writing a GPR invalidates slots mapped to that GPR.
-			if len(slotReg) > 0
-			{
-				newSlot = new(map[int64]int64)
-				for kDisp, kReg = slotReg
-				{
-					if !amd64InstWritesReg(ins, kReg)
-					{
-						newSlot[kDisp] = kReg
-					}
-				}
-				slotReg = newSlot
-			}
+			amd64DropWrittenSlots(slotReg, ins)
 			// Update constant tracking.
 			if isConstLd
 			{
@@ -536,17 +545,9 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 				if hasScv { regConst[ins.destination.number] = scv }
 				else { delete(regConst, ins.destination.number) }
 			}
-			else if len(regConst) > 0
+			else
 			{
-				newConst = new(map[int64]uint64)
-				for kReg, kVal = regConst
-				{
-					if !amd64InstWritesReg(ins, kReg)
-					{
-						newConst[kReg] = kVal
-					}
-				}
-				regConst = newConst
+				amd64DropWrittenConsts(regConst, ins)
 			}
 			// Also record 64-bit loads from [rbp + disp] so a second load forwards.
 			if op == amd64.MOVLoad and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.width == 64 and ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number == regRBP and ins.memory.index == nil
@@ -566,7 +567,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 	// slots (disp < 0) that are never loaded or LEA'd anywhere in the function
 	// (e.g. prologue parameter home-slot saves whose only load was forwarded above).
 	rbpUsed = new(map[int64]bool)
-	for i = startIdx; i < len(out); i += 1
+	for i = 0; i < len(out); i += 1
 	{
 		it = out[i]
 		if it.kind == amd64obj.ItemInstruction and it.instruction != nil and it.instruction.memory != nil and it.instruction.memory.mode == amd64.BaseIndex and it.instruction.memory.base != nil and it.instruction.memory.base.number == regRBP
@@ -577,22 +578,19 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 			}
 		}
 	}
-	pruned = new([]amd64obj.Item)
+	items = items[:startIdx]
 	for i = 0; i < len(out); i += 1
 	{
-		if i >= startIdx
+		it = out[i]
+		if it.kind == amd64obj.ItemInstruction and it.instruction != nil and it.instruction.opcode == amd64.MOVStore and it.instruction.memory != nil and it.instruction.memory.mode == amd64.BaseIndex and it.instruction.memory.base != nil and it.instruction.memory.base.number == regRBP and it.instruction.memory.index == nil
 		{
-			it = out[i]
-			if it.kind == amd64obj.ItemInstruction and it.instruction != nil and it.instruction.opcode == amd64.MOVStore and it.instruction.memory != nil and it.instruction.memory.mode == amd64.BaseIndex and it.instruction.memory.base != nil and it.instruction.memory.base.number == regRBP and it.instruction.memory.index == nil
+			disp = it.instruction.memory.displacement
+			if disp < 0 and !volatileSlots[disp] and !pinnedSlots[disp] and !rbpUsed[disp]
 			{
-				disp = it.instruction.memory.displacement
-				if disp < 0 and !volatileSlots[disp] and !pinnedSlots[disp] and !rbpUsed[disp]
-				{
-					continue
-				}
+				continue
 			}
 		}
-		append(pruned, out[i])
+		append(items, it)
 	}
-	ret pruned
+	ret items
 }

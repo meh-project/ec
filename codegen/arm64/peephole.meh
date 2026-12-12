@@ -31,24 +31,65 @@ fn mcIsPlainInst(it:mcItem) bool
 	ret it != nil and !it.isVolatile and it.kind == mcKindInst and it.ins != nil and it.expr == nil
 }
 
+mut mcCachedKindGPR:int64 = -1
+mut mcCachedKindSP:int64 = -1
+mut mcCachedKindZR:int64 = -1
+mut mcCachedKindSIMD:int64 = -1
+
 fn mcRegKindGPR() int64
 {
-	ret int64(arm64.GPR(0, 64).kind)
+	if mcCachedKindGPR < 0
+	{
+		mcCachedKindGPR = int64(arm64.GPR(0, 64).kind)
+	}
+	ret mcCachedKindGPR
 }
 
 fn mcRegKindSP() int64
 {
-	ret int64(arm64.SP(64).kind)
+	if mcCachedKindSP < 0
+	{
+		mcCachedKindSP = int64(arm64.SP(64).kind)
+	}
+	ret mcCachedKindSP
 }
 
 fn mcRegKindZR() int64
 {
-	ret int64(arm64.ZR(64).kind)
+	if mcCachedKindZR < 0
+	{
+		mcCachedKindZR = int64(arm64.ZR(64).kind)
+	}
+	ret mcCachedKindZR
 }
 
 fn mcRegKindSIMD() int64
 {
-	ret int64(arm64.SIMD(0, 64).kind)
+	if mcCachedKindSIMD < 0
+	{
+		mcCachedKindSIMD = int64(arm64.SIMD(0, 64).kind)
+	}
+	ret mcCachedKindSIMD
+}
+
+fn mcBuildLabelRefs(items:[]mcItem) map[string]int64
+{
+	labelRefs = new(map[string]int64)
+	for ki = items
+	{
+		if ki.kind == mcKindInst and ki.expr != nil and len(ki.expr.symbol) > 0
+		{
+			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
+		}
+		else if ki.kind == mcKindJumpTable
+		{
+			for jt = ki.jtLabels
+			{
+				labelRefs[jt] = labelRefs[jt] + 1
+			}
+		}
+	}
+	ret labelRefs
 }
 
 fn mcIsGPR(r:arm64.Register) bool
@@ -316,21 +357,7 @@ fn mcInvalidateOverlap(slotReg:map[int64]arm64.Register, slotWidth:map[int64]int
 fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 {
 	n = len(items)
-	labelRefs = new(map[string]int64)
-	for ki = items
-	{
-		if ki.kind == mcKindInst and ki.expr != nil and len(ki.expr.symbol) > 0
-		{
-			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
-		}
-		else if ki.kind == mcKindJumpTable
-		{
-			for jt = ki.jtLabels
-			{
-				labelRefs[jt] = labelRefs[jt] + 1
-			}
-		}
-	}
+	labelRefs = mcBuildLabelRefs(items)
 	out = new([]mcItem)
 	changed = false
 	slotReg = new(map[int64]arm64.Register)
@@ -669,22 +696,7 @@ fn mcIsPureNonFlagGPRALU(ins:arm64.Instruction) bool
 fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 {
 	n = len(items)
-	labelRefs = new(map[string]int64)
-	for k = 0; k < n; k += 1
-	{
-		ki = items[k]
-		if ki.kind == mcKindInst and ki.expr != nil and len(ki.expr.symbol) > 0
-		{
-			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
-		}
-		else if ki.kind == mcKindJumpTable
-		{
-			for jt = ki.jtLabels
-			{
-				labelRefs[jt] = labelRefs[jt] + 1
-			}
-		}
-	}
+	labelRefs = mcBuildLabelRefs(items)
 	out = new([]mcItem)
 	changed = false
 	i:int64 = 0
@@ -921,21 +933,7 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 {
 	n = len(items)
-	labelRefs = new(map[string]int64)
-	for ki = items
-	{
-		if ki.kind == mcKindInst and ki.expr != nil and len(ki.expr.symbol) > 0
-		{
-			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
-		}
-		else if ki.kind == mcKindJumpTable
-		{
-			for jt = ki.jtLabels
-			{
-				labelRefs[jt] = labelRefs[jt] + 1
-			}
-		}
-	}
+	labelRefs = mcBuildLabelRefs(items)
 	out = new([]mcItem)
 	changed = false
 	i:int64 = 0
@@ -1928,22 +1926,7 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 	// registers v16/v17 (never allocated by regalloc), and also caller-saved
 	// v18..v20 for 4x unrolling when the function does not touch them.
 	canUnroll4 = !mcFnUsesSIMD18to20(items)
-	labelRefs = new(map[string]int64)
-	for k = 0; k < n; k += 1
-	{
-		ki = items[k]
-		if ki.kind == mcKindInst and ki.ins != nil and ki.expr != nil and len(ki.expr.symbol) > 0
-		{
-			labelRefs[ki.expr.symbol] = labelRefs[ki.expr.symbol] + 1
-		}
-		else if ki.kind == mcKindJumpTable
-		{
-			for jt = ki.jtLabels
-			{
-				labelRefs[jt] = labelRefs[jt] + 1
-			}
-		}
-	}
+	labelRefs = mcBuildLabelRefs(items)
 
 	out = new([]mcItem)
 	vecSeq:int64 = 0

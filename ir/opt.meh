@@ -23,15 +23,32 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	{
 		inlineSmallStaticsAtO2(mod, optSize)
 	}
+	constGlobals = buildConstGlobalsMap(mod)
 	for f = mod.functions
 	{
-		optimizeFunction(f, mod, optLevel, optSize)
+		optimizeFunction(f, mod, constGlobals, optLevel, optSize)
 	}
 	pruneDeadStaticInlines(mod)
 	pruneDeadStaticGlobals(mod)
 }
 
-fn optimizeFunction(f:Function, mod:Module, optLevel:int64, optSize:bool)
+fn buildConstGlobalsMap(mod:Module) map[string]GlobalVar
+{
+	constGlobals = new(map[string]GlobalVar)
+	if mod != nil
+	{
+		for gv = mod.globals
+		{
+			if gv.isStatic and gv.isConst and len(gv.relocs) == 0 and gv.size > 0
+			{
+				constGlobals[gv.name] = gv
+			}
+		}
+	}
+	ret constGlobals
+}
+
+fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool)
 {
 	rounds:int64 = 2
 	if optLevel >= 2
@@ -41,7 +58,7 @@ fn optimizeFunction(f:Function, mod:Module, optLevel:int64, optSize:bool)
 	for r = 0; r < rounds; r += 1
 	{
 		changed = false
-		if foldAndSimplify(f, mod)
+		if foldAndSimplify(f, mod, constGlobals)
 		{
 			changed = true
 		}
@@ -87,7 +104,7 @@ fn optimizeFunction(f:Function, mod:Module, optLevel:int64, optSize:bool)
 		for rc = 0; rc < 3; rc += 1
 		{
 			rcChanged = false
-			if foldAndSimplify(f, mod) { rcChanged = true }
+			if foldAndSimplify(f, mod, constGlobals) { rcChanged = true }
 			if promoteLocals(f) { rcChanged = true }
 			if pruneDeadZeroBranches(f) { rcChanged = true }
 			if threadBranches(f) { rcChanged = true }
@@ -297,7 +314,7 @@ fn invertIntCmp(op:int64) int64
 	ret -1
 }
 
-fn foldAndSimplify(f:Function, mod:Module) bool
+fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bool
 {
 	changed = false
 	// Pre-scan for cross-block uniform-constant local slots (all stores write the same constant)
@@ -306,17 +323,6 @@ fn foldAndSimplify(f:Function, mod:Module) bool
 	preIsConst = new(map[int64]bool)
 	strAddr = new(map[int64]int64)
 	globAddr = new(map[int64]string)
-	constGlobals = new(map[string]GlobalVar)
-	if mod != nil
-	{
-		for gv = mod.globals
-		{
-			if gv.isStatic and gv.isConst and len(gv.relocs) == 0 and gv.size > 0
-			{
-				constGlobals[gv.name] = gv
-			}
-		}
-	}
 	localAddrTaken = new(map[int64]bool)
 	localStoreCnt = new(map[int64]int64)
 	localConstVal = new(map[int64]uint64)

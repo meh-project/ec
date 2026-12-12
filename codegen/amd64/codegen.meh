@@ -38,6 +38,43 @@ const ccGE:int64 = 13
 const ccLE:int64 = 14
 const ccG:int64 = 15
 
+fn amd64Ctz64(x:uint64) int64
+{
+	n:int64 = 0
+	if (x & uint64(0xffffffff)) == uint64(0) { n += 32; x >>= 32 }
+	if (x & uint64(0xffff)) == uint64(0) { n += 16; x >>= 16 }
+	if (x & uint64(0xff)) == uint64(0) { n += 8; x >>= 8 }
+	if (x & uint64(0xf)) == uint64(0) { n += 4; x >>= 4 }
+	if (x & uint64(0x3)) == uint64(0) { n += 2; x >>= 2 }
+	if (x & uint64(0x1)) == uint64(0) { n += 1 }
+	ret n
+}
+
+fn amd64AddDefInterference(adj:[][]uint64, live:[]uint64, d:int64, nV:int64, words:int64)
+{
+	dw = d / 64
+	db = uint64(1) << uint64(d % 64)
+	for wIdx = 0; wIdx < words; wIdx += 1
+	{
+		lw = live[wIdx]
+		if lw == uint64(0) { continue }
+		adj[d][wIdx] = adj[d][wIdx] | lw
+		tmp = lw
+		baseU = wIdx * 64
+		for tmp != uint64(0)
+		{
+			bit = amd64Ctz64(tmp)
+			tmp = tmp & (tmp - uint64(1))
+			u = baseU + bit
+			if u < nV
+			{
+				adj[u][dw] = adj[u][dw] | db
+			}
+		}
+	}
+	adj[d][dw] = adj[d][dw] & ~db
+}
+
 // EmitOptions configures AMD64 codegen gates and optimisation level.
 class EmitOptions
 {
@@ -1530,61 +1567,14 @@ class emitter
 				d2 = inst.dst2
 				if d1 >= 0 and d1 < nV
 				{
-					d1w = d1 / 64
-					d1b = uint64(1) << uint64(d1 % 64)
-					for wIdx = 0; wIdx < words; wIdx += 1
-					{
-						lw = live[wIdx]
-						if lw == uint64(0) { continue }
-						adj[d1][wIdx] = adj[d1][wIdx] | lw
-						tmp = lw
-						baseU = wIdx * 64
-						for tmp != uint64(0)
-						{
-							for bit:int64 = 0; bit < 64; bit += 1
-							{
-								if (tmp & (uint64(1) << uint64(bit))) != uint64(0)
-								{
-									u = baseU + bit
-									if u < nV
-									{
-										adj[u][d1w] = adj[u][d1w] | d1b
-									}
-									tmp = tmp & ~(uint64(1) << uint64(bit))
-								}
-							}
-						}
-					}
-					adj[d1][d1w] = adj[d1][d1w] & ~d1b
-					live[d1w] = live[d1w] & ~d1b
+					amd64AddDefInterference(adj, live, d1, nV, words)
+					live[d1 / 64] = live[d1 / 64] & ~(uint64(1) << uint64(d1 % 64))
 				}
 				if d2 >= 0 and d2 < nV
 				{
+					amd64AddDefInterference(adj, live, d2, nV, words)
 					d2w = d2 / 64
 					d2b = uint64(1) << uint64(d2 % 64)
-					for wIdx = 0; wIdx < words; wIdx += 1
-					{
-						lw = live[wIdx]
-						if lw == uint64(0) { continue }
-						adj[d2][wIdx] = adj[d2][wIdx] | lw
-						tmp = lw
-						baseU = wIdx * 64
-						for tmp != uint64(0)
-						{
-							for bit:int64 = 0; bit < 64; bit += 1
-							{
-								if (tmp & (uint64(1) << uint64(bit))) != uint64(0)
-								{
-									u = baseU + bit
-									if u < nV
-									{
-										adj[u][d2w] = adj[u][d2w] | d2b
-									}
-									tmp = tmp & ~(uint64(1) << uint64(bit))
-								}
-							}
-						}
-					}
 					if d1 >= 0 and d1 < nV and d1 != d2
 					{
 						adj[d1][d2w] = adj[d1][d2w] | d2b
