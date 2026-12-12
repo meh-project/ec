@@ -30,6 +30,17 @@ EC_AS=/usr/bin/as EC_LD=/usr/bin/ld ./ec hello.c -o hello
 
 Tool override precedence: `--as`/`--ld` > `EC_AS`/`EC_LD` > embedded Meh stdlib (`--as=internal` / `--ld=internal` forces the embedded implementation).
 
+## Cross-Compilation Sysroots (`ecup`)
+
+`ec` auto-discovers cached Linux musl and FreeBSD sysroots from the shared Meh toolchain cache when `--sysroot` is omitted (`--sysroot` always wins; `*-linux-gnu` never substitutes musl). Use the companion `ecup` tool (built and packaged alongside `ec`) to manage cached sysroots:
+
+```sh
+./ecup list
+./ecup install x86_64-linux-musl freebsd/amd64
+./ecup update
+./ec --target=x86_64-linux-musl hello.c -o hello
+```
+
 ## Test
 
 Unit tests:
