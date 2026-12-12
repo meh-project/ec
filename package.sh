@@ -36,8 +36,8 @@ for entry in "${TARGETS[@]}"; do
 	mehc package --static -T "$target" --format "$fmt" -F -o "$out" .
 done
 
-# Clean up any cross-built binary left in the working tree.
-rm -f "$ROOT/ec.exe"
+# Clean up any cross-built binaries left in the working tree.
+rm -f "$ROOT/ec.exe" "$ROOT/ecup.exe"
 
 echo ""
 echo "Packages created in ${DIST_DIR}/:"

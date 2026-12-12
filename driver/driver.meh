@@ -14,6 +14,7 @@
 @inc sema
 @inc strings
 @inc target
+@inc toolchain
 
 const Version:string = "0.23.0"
 
@@ -100,6 +101,33 @@ fn resolveUnsignedChar(opts:Options, tgt:target.Target) bool
 	ret tgt != nil and tgt.arch == target.ArchARM64 and (tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD)
 }
 
+fn resolveEffectiveSysroot(opts:Options, tgt:target.Target) string, string
+{
+	if len(opts.sysroot) > 0
+	{
+		ret opts.sysroot, ""
+	}
+	if tgt != nil and (tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD)
+	{
+		root, tcID, err = toolchain.ResolveSysroot(tgt.triple, "")
+		if err == nil and len(root) > 0
+		{
+			ret root, ""
+		}
+		ret "", tcID
+	}
+	ret "", ""
+}
+
+fn withMissingSysrootHint(err:error, missingTC:string) error
+{
+	if err == nil or len(missingTC) == 0
+	{
+		ret err
+	}
+	ret error(err.str() + "\nhint: install target sysroot with 'ecup install " + missingTC + "'")
+}
+
 fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 {
 	po = new preproc.Options
@@ -163,17 +191,21 @@ fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 			}
 		}
 	}
-	else if (tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD) and len(opts.sysroot) > 0
+	else if tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD
 	{
-		incDir = os.PathJoin(opts.sysroot, "usr/include")
-		if os.Isdir(incDir)
+		effSysroot, _ = resolveEffectiveSysroot(opts, tgt)
+		if len(effSysroot) > 0
 		{
-			append(po.systemDirs, incDir)
+			incDir = os.PathJoin(effSysroot, "usr/include")
+			if os.Isdir(incDir)
+			{
+				append(po.systemDirs, incDir)
+			}
 		}
-	}
-	else if (tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD) and os.Isdir("/usr/include")
-	{
-		append(po.systemDirs, "/usr/include")
+		else if tgt.os == target.Host().os and os.Isdir("/usr/include")
+		{
+			append(po.systemDirs, "/usr/include")
+		}
 	}
 	// Bundled freestanding headers come after OS libc headers so glibc/musl/BSD/Darwin
 	// headers take precedence without clashing, while Ennui and any headers omitted
@@ -568,6 +600,15 @@ fn Run(args:[]string) error
 	{
 		ret error("ec: no input files")
 	}
+	effSysroot, missingTC = resolveEffectiveSysroot(opts, tgt)
+	if len(opts.sysroot) == 0 and len(effSysroot) > 0
+	{
+		opts.sysroot = effSysroot
+		if opts.verbose
+		{
+			eprintln("ec: sysroot (toolchain): " + effSysroot)
+		}
+	}
 	if opts.mode == ModePreprocessOnly
 	{
 		if len(opts.outputPath) > 0 and len(opts.inputs) > 1
@@ -580,6 +621,10 @@ fn Run(args:[]string) error
 			text, err = preprocessFile(input, opts, tgt, diags)
 			if err != nil
 			{
+				if err.str() == "preprocessing failed"
+				{
+					ret withMissingSysrootHint(err, missingTC)
+				}
 				ret err
 			}
 			if len(opts.outputPath) > 0
@@ -696,6 +741,10 @@ fn Run(args:[]string) error
 			objBytes, err = compileToObjectBytes(input, tgt, opts)
 			if err != nil
 			{
+				if err.str() == "preprocessing failed"
+				{
+					ret withMissingSysrootHint(err, missingTC)
+				}
 				ret err
 			}
 			outPath = opts.outputPath
@@ -742,6 +791,10 @@ fn Run(args:[]string) error
 		if err != nil
 		{
 			cleanupTemps(tempObjs)
+			if err.str() == "preprocessing failed"
+			{
+				ret withMissingSysrootHint(err, missingTC)
+			}
 			ret err
 		}
 		tmpFile, tmpPath, err = os.CreateTemp(os.Tempdir(), "ec-link-*.o", 0600)
@@ -830,7 +883,7 @@ fn Run(args:[]string) error
 		elfOpts.verbose = opts.verbose
 		linkErr = backend.LinkELFExecutable(elfOpts)
 		cleanupTemps(tempObjs)
-		ret linkErr
+		ret withMissingSysrootHint(linkErr, missingTC)
 	}
 
 	if tgt.objectFormat == target.FormatCOFF

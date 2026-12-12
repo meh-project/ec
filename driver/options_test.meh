@@ -165,3 +165,33 @@ fn testParseELFLinkerFlags(t:test.Tester)
 	t.expect(!off.wholeArchive, "-Wl,--no-whole-archive clears wholeArchive")
 	t.equalStr(off.entrySymbol, "custom_entry", "-Wl,-e, sets entrySymbol")
 }
+
+fn testResolveEffectiveSysroot(t:test.Tester)
+{
+	// Explicit --sysroot always wins.
+	oExp, err = ParseOptions(["--target=x86_64-linux-musl", "--sysroot=/custom/sysroot", "a.c"])
+	t.expect(err == nil, "parse explicit sysroot options")
+	tMusl, errT = ResolveTarget(oExp)
+	t.expect(errT == nil, "resolve x86_64-linux-musl target")
+	sr, missing = resolveEffectiveSysroot(oExp, tMusl)
+	t.equalStr(sr, "/custom/sysroot", "explicit --sysroot overrides toolchain cache")
+	t.equalStr(missing, "", "explicit --sysroot reports no missing toolchain")
+
+	// Linux glibc targets never substitute a musl sysroot.
+	oGnu, _ = ParseOptions(["--target=x86_64-linux-gnu", "a.c"])
+	tGnu, errG = ResolveTarget(oGnu)
+	t.expect(errG == nil, "resolve x86_64-linux-gnu target")
+	srGnu, missingGnu = resolveEffectiveSysroot(oGnu, tGnu)
+	t.equalStr(srGnu, "", "x86_64-linux-gnu does not auto-substitute musl")
+	t.equalStr(missingGnu, "", "x86_64-linux-gnu has no cached toolchain id")
+
+	// FreeBSD os/arch shorthand targets parse cleanly.
+	oFbsd, _ = ParseOptions(["--target=freebsd/amd64", "a.c"])
+	tFbsd, errF = ResolveTarget(oFbsd)
+	t.expect(errF == nil, "resolve freebsd/amd64 shorthand target")
+	t.expect(tFbsd.os == target.OSFreeBSD and tFbsd.arch == target.ArchAMD64, "freebsd/amd64 maps to FreeBSD AMD64")
+
+	// Missing sysroot hint formats cleanly.
+	hinted = withMissingSysrootHint(error("preprocessing failed"), "toolchain.x86_64-linux-musl")
+	t.expect(strings.Contains(hinted.str(), "ecup install toolchain.x86_64-linux-musl"), "missing sysroot hint mentions ecup install")
+}

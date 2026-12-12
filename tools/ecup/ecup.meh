@@ -1,0 +1,337 @@
+@mod ecup
+@inc strings
+@inc toolchain
+
+const Version:string = "0.23.0"
+
+fn printUsage()
+{
+	println("ecup - EC sysroot & toolchain manager (" + Version + ")")
+	println("")
+	println("Usage: ecup <command> [options] [target|id...]")
+	println("")
+	println("Commands:")
+	println("  list                     List available sysroots and install status")
+	println("  install [opts] <id...>   Download and install sysroots (or 'all')")
+	println("  update [id...]           Reinstall/refresh installed sysroots")
+	println("  remove <id...>           Remove installed sysroots from the cache")
+	println("  status [id...]           Show status and path for sysroots")
+	println("  clear                    Remove all cached sysroots")
+	println("  cache                    Print the shared sysroot cache directory")
+	println("  version                  Show version")
+	println("  help                     Show this help")
+	println("")
+	println("Install options:")
+	println("  --reinstall, -f          Re-download and replace an existing sysroot")
+	println("  --url <url>              Override download URL (single target only)")
+	println("  --sha256 <hex>           Override expected SHA-256 digest")
+	println("")
+	println("Targets may be specified by toolchain id (e.g. toolchain.x86_64-linux-musl)")
+	println("or target triple/shorthand (e.g. x86_64-linux-musl, freebsd/amd64).")
+}
+
+// ResolveToolchainID maps a toolchain id, short id, or target triple/shorthand
+// to its canonical catalogue id.
+fn ResolveToolchainID(arg:string) string, error
+{
+	trimmed = strings.Trim(arg)
+	if len(trimmed) == 0
+	{
+		ret "", error("ecup: empty target name")
+	}
+	_, found = toolchain.Find(trimmed)
+	if found
+	{
+		ret trimmed, nil
+	}
+	mapped = toolchain.IDForTarget(trimmed)
+	if len(mapped) > 0
+	{
+		_, ok = toolchain.Find(mapped)
+		if ok
+		{
+			ret mapped, nil
+		}
+	}
+	prefixed = "toolchain." + trimmed
+	_, ok = toolchain.Find(prefixed)
+	if ok
+	{
+		ret prefixed, nil
+	}
+	ret "", error("ecup: unknown target or toolchain '" + arg + "' (run 'ecup list' to see available sysroots)")
+}
+
+fn cmdList() error
+{
+	specs = toolchain.Catalog()
+	for spec = specs
+	{
+		dir, ver = toolchain.Installed(spec.id)
+		if len(dir) > 0
+		{
+			println(spec.id + " v" + ver + " installed (" + dir + ")")
+		}
+		else
+		{
+			println(spec.id + " v" + spec.version + " (not installed)")
+		}
+	}
+	ret nil
+}
+
+fn cmdStatus(args:[]string) error
+{
+	ids = new([]string)
+	if len(args) == 0
+	{
+		for spec = toolchain.Catalog()
+		{
+			append(ids, spec.id)
+		}
+	}
+	else
+	{
+		for a = args
+		{
+			id, err = ResolveToolchainID(a)
+			if err != nil
+			{
+				ret err
+			}
+			append(ids, id)
+		}
+	}
+	println("cache: " + toolchain.CacheRoot())
+	for id = ids
+	{
+		dir, ver = toolchain.Installed(id)
+		if len(dir) > 0
+		{
+			println(id + "@" + ver + ": installed at " + dir)
+		}
+		else
+		{
+			spec, _ = toolchain.Find(id)
+			println(id + "@" + spec.version + ": not installed")
+		}
+	}
+	ret nil
+}
+
+fn cmdInstall(args:[]string, forceReinstall:bool) error
+{
+	opts = new toolchain.InstallOptions
+	opts.reinstall = forceReinstall
+	targets = new([]string)
+	i:int64 = 0
+	for i < len(args)
+	{
+		a = args[i]
+		if a == "--reinstall" or a == "-f"
+		{
+			opts.reinstall = true
+		}
+		else if a == "--url"
+		{
+			if i + 1 >= len(args)
+			{
+				ret error("ecup: missing argument after --url")
+			}
+			i += 1
+			opts.url = args[i]
+		}
+		else if strings.HasPrefix(a, "--url=")
+		{
+			opts.url = strings.Substring(a, 6, len(a))
+		}
+		else if a == "--sha256"
+		{
+			if i + 1 >= len(args)
+			{
+				ret error("ecup: missing argument after --sha256")
+			}
+			i += 1
+			opts.sha256 = args[i]
+		}
+		else if strings.HasPrefix(a, "--sha256=")
+		{
+			opts.sha256 = strings.Substring(a, 9, len(a))
+		}
+		else if strings.HasPrefix(a, "-")
+		{
+			ret error("ecup: unknown option '" + a + "'")
+		}
+		else
+		{
+			append(targets, a)
+		}
+		i += 1
+	}
+
+	ids = new([]string)
+	if len(targets) == 0
+	{
+		if forceReinstall
+		{
+			for spec = toolchain.Catalog()
+			{
+				dir, _ = toolchain.Installed(spec.id)
+				if len(dir) > 0
+				{
+					append(ids, spec.id)
+				}
+			}
+			if len(ids) == 0
+			{
+				println("ecup: no sysroots currently installed")
+				ret nil
+			}
+		}
+		else
+		{
+			ret error("ecup: install requires at least one target or toolchain id (or 'all')")
+		}
+	}
+	else
+	{
+		for t = targets
+		{
+			if t == "all"
+			{
+				for spec = toolchain.Catalog()
+				{
+					if spec.id != "toolchain.wasm32-wasi"
+					{
+						append(ids, spec.id)
+					}
+				}
+			}
+			else
+			{
+				id, err = ResolveToolchainID(t)
+				if err != nil
+				{
+					ret err
+				}
+				append(ids, id)
+			}
+		}
+	}
+
+	if (len(opts.url) > 0 or len(opts.sha256) > 0) and len(ids) > 1
+	{
+		ret error("ecup: --url and --sha256 can only be used with a single target")
+	}
+
+	for id = ids
+	{
+		println("==> " + id)
+		dir, already, err = toolchain.Install(id, opts)
+		if err != nil
+		{
+			ret error("ecup: install " + id + ": " + err.str())
+		}
+		if already
+		{
+			println(id + ": already installed at " + dir)
+		}
+		else
+		{
+			println(id + ": installed at " + dir)
+		}
+	}
+	ret nil
+}
+
+fn cmdRemove(args:[]string) error
+{
+	if len(args) == 0
+	{
+		ret error("ecup: remove requires at least one target or toolchain id")
+	}
+	for a = args
+	{
+		id, err = ResolveToolchainID(a)
+		if err != nil
+		{
+			ret err
+		}
+		removed, rErr = toolchain.Remove(id)
+		if rErr != nil
+		{
+			ret error("ecup: remove " + id + ": " + rErr.str())
+		}
+		if removed
+		{
+			println(id + ": removed")
+		}
+		else
+		{
+			println(id + ": not installed")
+		}
+	}
+	ret nil
+}
+
+// Run executes the ecup CLI with command-line arguments.
+fn Run(args:[]string) error
+{
+	if len(args) < 1
+	{
+		printUsage()
+		ret nil
+	}
+	cmd = args[0]
+	rest = new([]string)
+	for i = 1; i < len(args); i += 1
+	{
+		append(rest, args[i])
+	}
+	if cmd == "-h" or cmd == "--help" or cmd == "help"
+	{
+		printUsage()
+		ret nil
+	}
+	if cmd == "-v" or cmd == "--version" or cmd == "version"
+	{
+		println("ecup " + Version)
+		ret nil
+	}
+	if cmd == "list" or cmd == "ls"
+	{
+		ret cmdList()
+	}
+	if cmd == "status"
+	{
+		ret cmdStatus(rest)
+	}
+	if cmd == "install" or cmd == "add"
+	{
+		ret cmdInstall(rest, false)
+	}
+	if cmd == "update" or cmd == "upgrade"
+	{
+		ret cmdInstall(rest, true)
+	}
+	if cmd == "remove" or cmd == "rm" or cmd == "uninstall"
+	{
+		ret cmdRemove(rest)
+	}
+	if cmd == "clear"
+	{
+		err = toolchain.Clear()
+		if err != nil
+		{
+			ret error("ecup: clear cache: " + err.str())
+		}
+		println("ecup: cleared " + toolchain.CacheRoot())
+		ret nil
+	}
+	if cmd == "cache"
+	{
+		println(toolchain.CacheRoot())
+		ret nil
+	}
+	ret error("ecup: unknown command '" + cmd + "' (run 'ecup help' for usage)")
+}

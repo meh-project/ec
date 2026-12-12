@@ -355,6 +355,30 @@ fn hasELFGlobalSymbol(objs:[]elfobj.Object, name:string) bool
 	ret false
 }
 
+fn selectHostedCRTPath(crtPath:string, osABI:int64, isPIE:bool) string
+{
+	if osABI == 9 and isPIE
+	{
+		if strings.HasSuffix(crtPath, "/crtbegin.o")
+		{
+			alt = strings.Substring(crtPath, 0, len(crtPath) - len("crtbegin.o")) + "crtbeginS.o"
+			if os.Exists(alt)
+			{
+				ret alt
+			}
+		}
+		else if strings.HasSuffix(crtPath, "/crtend.o")
+		{
+			alt = strings.Substring(crtPath, 0, len(crtPath) - len("crtend.o")) + "crtendS.o"
+			if os.Exists(alt)
+			{
+				ret alt
+			}
+		}
+	}
+	ret crtPath
+}
+
 fn collectDecodedELFObjects(inp:elfobj.LinuxLinkInput, decoded:[]elfobj.Object)
 {
 	if inp == nil
@@ -544,16 +568,18 @@ fn LinkELFExecutable(opts:ELFLinkOptions) error
 		collectDecodedELFObjects(inp, decoded)
 	}
 
+	isPIE = !opts.isStatic and !opts.isShared
 	userHasStart = hasELFGlobalSymbol(decoded, "_start")
 	addedCRT = false
 	if !opts.noStdLib and !opts.isShared and !userHasStart and len(env.crtBefore) > 0
 	{
 		for crtPath = env.crtBefore
 		{
-			crtInp, cErr = elfobj.LoadLinuxInput(crtPath, opts.libDirs, env, opts.isStatic, false, false)
+			resolvedCRT = selectHostedCRTPath(crtPath, opts.osABI, isPIE)
+			crtInp, cErr = elfobj.LoadLinuxInput(resolvedCRT, opts.libDirs, env, opts.isStatic, false, false)
 			if cErr != nil
 			{
-				ret error("ec: load CRT object '" + crtPath + "': " + cErr.str())
+				ret error("ec: load CRT object '" + resolvedCRT + "': " + cErr.str())
 			}
 			append(req.inputs, crtInp)
 		}
@@ -580,10 +606,11 @@ fn LinkELFExecutable(opts:ELFLinkOptions) error
 		}
 		for crtPath = env.crtAfter
 		{
-			crtInp, cErr = elfobj.LoadLinuxInput(crtPath, opts.libDirs, env, opts.isStatic, false, false)
+			resolvedCRT = selectHostedCRTPath(crtPath, opts.osABI, isPIE)
+			crtInp, cErr = elfobj.LoadLinuxInput(resolvedCRT, opts.libDirs, env, opts.isStatic, false, false)
 			if cErr != nil
 			{
-				ret error("ec: load CRT object '" + crtPath + "': " + cErr.str())
+				ret error("ec: load CRT object '" + resolvedCRT + "': " + cErr.str())
 			}
 			append(req.inputs, crtInp)
 		}
