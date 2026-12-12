@@ -105,7 +105,7 @@ fn fitsImm32(val:uint64, w:int64) int64, bool
 		ret s, true
 	}
 	s = int64(val)
-	if s >= -2147483648 and s <= 2147483647
+	if fitsDisp32(s)
 	{
 		ret s, true
 	}
@@ -194,7 +194,7 @@ fn tryFoldIntraBlockAddr(em:emitter, insts:[]ir.Inst, liveOut:[][]uint64, instBB
 	{
 		rb, ro = em.unwrapAddr(baseV)
 		nd = ro + disp
-		if nd < -2147483648 or nd > 2147483647 { ret false }
+		if !fitsDisp32(nd) { ret false }
 		baseV = rb
 		disp = nd
 	}
@@ -252,7 +252,7 @@ fn tryFoldIntraBlockAddr(em:emitter, insts:[]ir.Inst, liveOut:[][]uint64, instBB
 						candDisp = int64(cOff.imm)
 						if dAdd.op == ir.OpSub { candDisp = -candDisp }
 						totDisp = disp + candDisp
-						if totDisp >= -2147483648 and totDisp <= 2147483647
+						if fitsDisp32(totDisp)
 						{
 							okU = true
 						}
@@ -289,7 +289,7 @@ fn tryFoldIntraBlockAddr(em:emitter, insts:[]ir.Inst, liveOut:[][]uint64, instBB
 	baseIsRematLocal = false
 	if baseReg < 0
 	{
-		if em.vregIsRemat(baseV) and em.rematKind[baseV] == 3
+		if em.vregIsRemat(baseV) and em.rematKind[baseV] == rematLocal
 		{
 			baseIsRematLocal = true
 		}
@@ -408,7 +408,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 					addrReg = em.vregReg(addrV)
 					if addrReg < 0
 					{
-						if em.vregIsRemat(addrV) and em.rematKind[addrV] == 3
+						if em.vregIsRemat(addrV) and em.rematKind[addrV] == rematLocal
 						{
 							addrReg = regRBP
 							addrDisp = addrDisp + em.localOffsets[em.rematLocal[addrV]]
@@ -508,7 +508,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 			if cInst.op == ir.OpConst and cInst.dst >= 0 and cInst.dst != inst.dst and aInst.op == ir.OpAdd and ((aInst.src1 == inst.dst and aInst.src2 == cInst.dst) or (aInst.src2 == inst.dst and aInst.src1 == cInst.dst)) and aInst.dst >= 0 and isDeadAfter(insts, liveOut, instBB, i + 2, inst.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 2, cInst.dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 3, aInst.dst, vregUses)
 			{
 				disp = em.localOffsets[inst.localIndex] + int64(cInst.imm)
-				if disp >= -2147483648 and disp <= 2147483647
+				if fitsDisp32(disp)
 				{
 					if mInst.op == ir.OpLoadMem and !mInst.isFloat and mInst.src1 == aInst.dst
 					{
@@ -563,7 +563,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				rbase = em.vregReg(baseV)
 				if rbase < 0
 				{
-					if em.vregIsRemat(baseV) and em.rematKind[baseV] == 3
+					if em.vregIsRemat(baseV) and em.rematKind[baseV] == rematLocal
 					{
 						rbase = regRBP
 						disp = disp + em.localOffsets[em.rematLocal[baseV]]
@@ -654,7 +654,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				}
 				else if em.vregHasSlot(finalDst)
 				{
-					if int64(immVal) >= -2147483648 and int64(immVal) <= 2147483647
+					if fitsDisp32(int64(immVal))
 					{
 						em.emitStoreImmMemDisp(regRBP, em.vregOffsets[finalDst], 8, immVal)
 					}
@@ -669,13 +669,13 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 			}
 
 			// 4y. OpConst(imm) + OpStoreMem(ptr, imm) -> mov{b,w,l,q} $imm, disp(%base)
-			if nop == ir.OpStoreMem and !nxt.isFloat and nxt.src2 == inst.dst and nxt.src1 != inst.dst and (nxt.size == 1 or nxt.size == 2 or nxt.size == 4 or (nxt.size == 8 and int64(inst.imm) >= -2147483648 and int64(inst.imm) <= 2147483647))
+			if nop == ir.OpStoreMem and !nxt.isFloat and nxt.src2 == inst.dst and nxt.src1 != inst.dst and (nxt.size == 1 or nxt.size == 2 or nxt.size == 4 or (nxt.size == 8 and fitsDisp32(int64(inst.imm))))
 			{
 				addrV, addrDisp = em.unwrapAddr(nxt.src1)
 				rbase = em.vregReg(addrV)
 				if rbase < 0
 				{
-					if em.vregIsRemat(addrV) and em.rematKind[addrV] == 3
+					if em.vregIsRemat(addrV) and em.rematKind[addrV] == rematLocal
 					{
 						rbase = regRBP
 						addrDisp = addrDisp + em.localOffsets[em.rematLocal[addrV]]
@@ -692,7 +692,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 			}
 
 			// 4y2. OpConst(imm) + OpStoreLocal(slot, imm) -> mov{b,w,l,q} $imm, disp(%rbp)
-			if nop == ir.OpStoreLocal and !nxt.isFloat and nxt.src1 == inst.dst and (nxt.size == 1 or nxt.size == 2 or nxt.size == 4 or (nxt.size == 8 and int64(inst.imm) >= -2147483648 and int64(inst.imm) <= 2147483647))
+			if nop == ir.OpStoreLocal and !nxt.isFloat and nxt.src1 == inst.dst and (nxt.size == 1 or nxt.size == 2 or nxt.size == 4 or (nxt.size == 8 and fitsDisp32(int64(inst.imm))))
 			{
 				em.emitStoreImmMemDisp(regRBP, em.localOffsets[nxt.localIndex], nxt.size, inst.imm)
 				i += 2
@@ -724,7 +724,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 						{
 							candDisp = int64(cOff.imm)
 							if dAdd.op == ir.OpSub { candDisp = -candDisp }
-							if candDisp >= -2147483648 and candDisp <= 2147483647
+							if fitsDisp32(candDisp)
 							{
 								disp = candDisp
 								ptrV = dAdd.dst
@@ -753,7 +753,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 							rbase = em.vregReg(baseV)
 							if rbase < 0
 							{
-								if em.vregIsRemat(baseV) and em.rematKind[baseV] == 3
+								if em.vregIsRemat(baseV) and em.rematKind[baseV] == rematLocal
 								{
 									rbase = regRBP
 									disp = disp + em.localOffsets[em.rematLocal[baseV]]
@@ -864,7 +864,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 				{
 					disp = int64(inst.imm)
 					if nop == ir.OpSub { disp = -disp }
-					if disp >= -2147483648 and disp <= 2147483647
+					if fitsDisp32(disp)
 					{
 						// 4c-arr-scaled: OpConst(disp) + OpAdd/Sub(base, disp) + OpConst(k) + OpShl(idx, k) + OpAdd(arr, shifted) + OpLoadMem/OpStoreMem
 						if i + 5 < n and insts[i + 2].op == ir.OpConst and insts[i + 2].dst >= 0 and insts[i + 2].imm <= uint64(3) and isDeadAfter(insts, liveOut, instBB, i + 3, insts[i + 2].dst, vregUses) and isDeadAfter(insts, liveOut, instBB, i + 4, nxt.dst, vregUses)
@@ -967,7 +967,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 						{
 							cVal = insts[i + 2]
 							sInst = insts[i + 3]
-							if sInst.op == ir.OpStoreMem and !sInst.isFloat and sInst.src1 == nxt.dst and sInst.src2 == cVal.dst and (sInst.size == 1 or sInst.size == 2 or sInst.size == 4 or (sInst.size == 8 and int64(cVal.imm) >= -2147483648 and int64(cVal.imm) <= 2147483647))
+							if sInst.op == ir.OpStoreMem and !sInst.isFloat and sInst.src1 == nxt.dst and sInst.src2 == cVal.dst and (sInst.size == 1 or sInst.size == 2 or sInst.size == 4 or (sInst.size == 8 and fitsDisp32(int64(cVal.imm))))
 							{
 								rbase = em.vregReg(otherSrc)
 								if rbase < 0
@@ -1074,7 +1074,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 						{
 							fDisp = sImm
 							if nop == ir.OpSub { fDisp = -sImm }
-							if fDisp >= -2147483648 and fDisp <= 2147483647 and tryFoldIntraBlockAddr(em, insts, liveOut, instBB, vregUses, i, otherSrc, fDisp, nxt.dst)
+							if fitsDisp32(fDisp) and tryFoldIntraBlockAddr(em, insts, liveOut, instBB, vregUses, i, otherSrc, fDisp, nxt.dst)
 							{
 								justFolded = true
 								i += 2
@@ -1118,7 +1118,7 @@ fn emitFunctionOpt(em:emitter, fnIdx:int64, f:ir.Function, liveOut:[][]uint64, i
 						{
 							disp = sImm
 							if nop == ir.OpSub { disp = -sImm }
-							if disp >= -2147483648 and disp <= 2147483647
+							if fitsDisp32(disp)
 							{
 								targetReg = regRAX
 								if dstReg >= 0 { targetReg = dstReg }

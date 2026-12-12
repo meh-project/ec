@@ -12,6 +12,7 @@ const condNE:int64 = 1
 const condCS:int64 = 2
 const condCC:int64 = 3
 const condMI:int64 = 4
+const condPL:int64 = 5
 const condHI:int64 = 8
 const condLS:int64 = 9
 const condGE:int64 = 10
@@ -2558,70 +2559,8 @@ class emitter
 			}
 			self.emitAddImmSP(arm64.GPR(29, 64), arm64.SP(64), fpSaveOffset)
 		}
-		ci:int64 = 0
-		for ci < len(ra.usedRegs)
-		{
-			off = calleeSaveBase + ci * 8
-			if ci + 1 < len(ra.usedRegs) and (off % 8) == 0
-			{
-				if off <= 504
-				{
-					stp = new arm64.Instruction
-					stp.opcode = arm64.STP
-					stp.rd = arm64.GPR(ra.usedRegs[ci], 64)
-					stp.rt2 = arm64.GPR(ra.usedRegs[ci + 1], 64)
-					stp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
-					self.emitInst(stp)
-					ci += 2
-					continue
-				}
-				if !omitFP and (off - fpSaveOffset) >= -512 and (off - fpSaveOffset) <= 504
-				{
-					stp = new arm64.Instruction
-					stp.opcode = arm64.STP
-					stp.rd = arm64.GPR(ra.usedRegs[ci], 64)
-					stp.rt2 = arm64.GPR(ra.usedRegs[ci + 1], 64)
-					stp.memory = new arm64.MemoryOperand(arm64.GPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
-					self.emitInst(stp)
-					ci += 2
-					continue
-				}
-			}
-			self.emitStoreSlot64(ra.usedRegs[ci], off)
-			ci += 1
-		}
-		fi:int64 = 0
-		for fi < len(ra.usedFloatRegs)
-		{
-			off = floatSaveBase + fi * 8
-			if fi + 1 < len(ra.usedFloatRegs) and (off % 8) == 0
-			{
-				if off <= 504
-				{
-					stp = new arm64.Instruction
-					stp.opcode = arm64.STP
-					stp.rd = arm64.SIMD(ra.usedFloatRegs[fi], 64)
-					stp.rt2 = arm64.SIMD(ra.usedFloatRegs[fi + 1], 64)
-					stp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
-					self.emitInst(stp)
-					fi += 2
-					continue
-				}
-				if !omitFP and (off - fpSaveOffset) >= -512 and (off - fpSaveOffset) <= 504
-				{
-					stp = new arm64.Instruction
-					stp.opcode = arm64.STP
-					stp.rd = arm64.SIMD(ra.usedFloatRegs[fi], 64)
-					stp.rt2 = arm64.SIMD(ra.usedFloatRegs[fi + 1], 64)
-					stp.memory = new arm64.MemoryOperand(arm64.GPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
-					self.emitInst(stp)
-					fi += 2
-					continue
-				}
-			}
-			self.emitStoreFloatSlot(ra.usedFloatRegs[fi], off, 64)
-			fi += 1
-		}
+		self.emitCalleeSaveRegs(ra.usedRegs, calleeSaveBase, omitFP, fpSaveOffset, false, true)
+		self.emitCalleeSaveRegs(ra.usedFloatRegs, floatSaveBase, omitFP, fpSaveOffset, true, true)
 		self.hasAlloca = fnHasAlloca
 
 		if self.sretOffset >= 0
@@ -3015,6 +2954,59 @@ class emitter
 		f.insts = nil
 	}
 
+	fn emitCalleeSaveRegs(regs:[]int64, baseOff:int64, omitFP:bool, fpSaveOffset:int64, isFloat:bool, isSave:bool)
+	{
+		opc = arm64.LDP
+		if isSave { opc = arm64.STP }
+		i:int64 = 0
+		for i < len(regs)
+		{
+			off = baseOff + i * 8
+			if i + 1 < len(regs) and (off % 8) == 0
+			{
+				useSP = off <= 504
+				useFP = !useSP and !omitFP and (off - fpSaveOffset) >= -512 and (off - fpSaveOffset) <= 504
+				if useSP or useFP
+				{
+					ins = new arm64.Instruction
+					ins.opcode = opc
+					if isFloat
+					{
+						ins.rd = arm64.SIMD(regs[i], 64)
+						ins.rt2 = arm64.SIMD(regs[i + 1], 64)
+					}
+					else
+					{
+						ins.rd = arm64.GPR(regs[i], 64)
+						ins.rt2 = arm64.GPR(regs[i + 1], 64)
+					}
+					if useSP
+					{
+						ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
+					}
+					else
+					{
+						ins.memory = new arm64.MemoryOperand(arm64.GPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
+					}
+					self.emitInst(ins)
+					i += 2
+					continue
+				}
+			}
+			if isFloat
+			{
+				if isSave { self.emitStoreFloatSlot(regs[i], off, 64) }
+				else { self.emitLoadFloatSlot(regs[i], off, 64) }
+			}
+			else
+			{
+				if isSave { self.emitStoreSlot64(regs[i], off) }
+				else { self.emitLoadSlot64(regs[i], off) }
+			}
+			i += 1
+		}
+	}
+
 	fn emitEpilogueRestore()
 	{
 		usedRegs = self.epilogueUsedRegs
@@ -3023,70 +3015,8 @@ class emitter
 		floatSaveBase = self.epilogueFloatSaveBase
 		omitFP = self.epilogueOmitFP
 		fpSaveOffset = self.fpSaveOffset
-		ci = 0
-		for ci < len(usedRegs)
-		{
-			off = calleeSaveBase + ci * 8
-			if ci + 1 < len(usedRegs) and (off % 8) == 0
-			{
-				if off <= 504
-				{
-					ldp = new arm64.Instruction
-					ldp.opcode = arm64.LDP
-					ldp.rd = arm64.GPR(usedRegs[ci], 64)
-					ldp.rt2 = arm64.GPR(usedRegs[ci + 1], 64)
-					ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
-					self.emitInst(ldp)
-					ci += 2
-					continue
-				}
-				if !omitFP and (off - fpSaveOffset) >= -512 and (off - fpSaveOffset) <= 504
-				{
-					ldp = new arm64.Instruction
-					ldp.opcode = arm64.LDP
-					ldp.rd = arm64.GPR(usedRegs[ci], 64)
-					ldp.rt2 = arm64.GPR(usedRegs[ci + 1], 64)
-					ldp.memory = new arm64.MemoryOperand(arm64.GPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
-					self.emitInst(ldp)
-					ci += 2
-					continue
-				}
-			}
-			self.emitLoadSlot64(usedRegs[ci], off)
-			ci += 1
-		}
-		fi = 0
-		for fi < len(usedFloatRegs)
-		{
-			off = floatSaveBase + fi * 8
-			if fi + 1 < len(usedFloatRegs) and (off % 8) == 0
-			{
-				if off <= 504
-				{
-					ldp = new arm64.Instruction
-					ldp.opcode = arm64.LDP
-					ldp.rd = arm64.SIMD(usedFloatRegs[fi], 64)
-					ldp.rt2 = arm64.SIMD(usedFloatRegs[fi + 1], 64)
-					ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
-					self.emitInst(ldp)
-					fi += 2
-					continue
-				}
-				if !omitFP and (off - fpSaveOffset) >= -512 and (off - fpSaveOffset) <= 504
-				{
-					ldp = new arm64.Instruction
-					ldp.opcode = arm64.LDP
-					ldp.rd = arm64.SIMD(usedFloatRegs[fi], 64)
-					ldp.rt2 = arm64.SIMD(usedFloatRegs[fi + 1], 64)
-					ldp.memory = new arm64.MemoryOperand(arm64.GPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
-					self.emitInst(ldp)
-					fi += 2
-					continue
-				}
-			}
-			self.emitLoadFloatSlot(usedFloatRegs[fi], off, 64)
-			fi += 1
-		}
+		self.emitCalleeSaveRegs(usedRegs, calleeSaveBase, omitFP, fpSaveOffset, false, false)
+		self.emitCalleeSaveRegs(usedFloatRegs, floatSaveBase, omitFP, fpSaveOffset, true, false)
 		if !omitFP
 		{
 			if fpSaveOffset <= 504
@@ -3271,7 +3201,7 @@ fn EmitELFWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj
 	prog = new arm64obj.ELFProgram
 	if tgt.os == target.OSFreeBSD
 	{
-		prog.osABI = 9
+		prog.osABI = target.ELFOSABI_FREEBSD
 	}
 	textSec = new arm64obj.ELFOutputSection(".text")
 	textSec.type = elfobj.Progbits
