@@ -100,6 +100,7 @@ class checker
 	exportedAliases:[]cppbmi.ExportedAlias
 	exportedFuncs:[]cppparse.FuncSig
 	exportedVars:[]cppbmi.ExportedVar
+	exportedBlobs:[][]byte
 
 	// Current traversal context
 	nsPath:[]string
@@ -126,7 +127,15 @@ class checker
 		self.exportedAliases = new([]cppbmi.ExportedAlias)
 		self.exportedFuncs = new([]cppparse.FuncSig)
 		self.exportedVars = new([]cppbmi.ExportedVar)
+		self.exportedBlobs = new([][]byte)
 		self.nsPath = new([]string)
+	}
+
+	fn addExportedBlob(blob:[]byte) int64
+	{
+		idx = len(self.exportedBlobs)
+		append(self.exportedBlobs, blob)
+		ret idx
 	}
 
 	fn pushScope()
@@ -208,6 +217,25 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 	{
 		key = qualKey(t.nsPath, t.name)
 		c.types[key] = t
+		if t.kind == cppparse.TypeStruct
+		{
+			for fld = t.fields
+			{
+				if fld.isStatic
+				{
+					clsNs = new([]string)
+					for s = t.nsPath { append(clsNs, s) }
+					append(clsNs, t.name)
+					sym = new VarSym(fld.name, fld.type)
+					sym.mangledName = fld.mangledName
+					sym.isGlobal = true
+					sym.isConst = fld.type.isConst
+					sym.nsPath = clsNs
+					sym.ownerModule = t.ownerModule
+					c.globals[qualKey(clsNs, fld.name)] = sym
+				}
+			}
+		}
 	}
 	for al = bmi.aliases
 	{
@@ -444,7 +472,23 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			rt = resolveType(c, d.type, d.span)
 			if d.isConstexpr { rt = rt.withConst(true) }
 			d.resolvedType = rt
-			d.mangledName = cppmangle.MangleVar(d.name, d.nsPath, c.moduleName, extC)
+
+			// Check for out-of-line static data member definition: `int ClassName::field = 0;`
+			isStaticMemDef = false
+			if len(d.qualifiers) > 0
+			{
+				clsType, foundCls = lookupType(c, d.qualifiers[:len(d.qualifiers) - 1], d.qualifiers[len(d.qualifiers) - 1])
+				if foundCls and clsType.kind == cppparse.TypeStruct
+				{
+					d.ownerClass = clsType
+					d.mangledName = cppmangle.MangleStaticMember(clsType, d.name)
+					isStaticMemDef = true
+				}
+			}
+			if !isStaticMemDef
+			{
+				d.mangledName = cppmangle.MangleVar(d.name, d.nsPath, c.moduleName, extC)
+			}
 
 			sym = new VarSym(d.name, rt)
 			sym.mangledName = d.mangledName
@@ -539,6 +583,11 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	sig.isCtor = d.isCtor
 	sig.isDtor = d.isDtor
 	sig.isExported = d.isExported
+	sig.isStatic = d.isStatic
+	sig.isInline = d.isInline
+	sig.isDefaulted = d.isDefaulted
+	sig.isDeleted = d.isDeleted
+	sig.opKind = d.opKind
 	sig.access = d.access
 
 	if d.isCtor or d.isDtor
@@ -579,6 +628,10 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	}
 	sig.minArgs = minA
 	sig.mangledName = cppmangle.MangleFunc(sig)
+	if sig.isInline and d.body != nil and c.isModuleInterface and (sig.isExported or ownerCls != nil)
+	{
+		sig.bodyBlobIdx = c.addExportedBlob(cppbmi.EncodeStmtBlob(d.body))
+	}
 	ret sig
 }
 
@@ -678,21 +731,25 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 			}
 			mi.resolvedField = fld
 			argTypes = new([]cppparse.Type)
-			argLVals = new([]bool)
+			argValCats = new([]int64)
 			for a = mi.args
 			{
 				at = checkExpr(c, a)
 				append(argTypes, at)
-				append(argLVals, a.isLValue)
+				append(argValCats, exprValCat(a))
 			}
 			if fld.type.kind == cppparse.TypeStruct and len(fld.type.ctors) > 0
 			{
-				mi.resolvedCtor = resolveOverload(c, fld.type.ctors, argTypes, argLVals, mi.span, fld.type.name)
+				mi.resolvedCtor = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name)
 			}
 		}
 	}
 
 	checkStmt(c, d.body)
+	if c.curFunc != nil and c.curFunc.retType != nil and c.curFunc.retType.kind == cppparse.TypeAuto
+	{
+		c.curFunc.retType = cppparse.MakeVoidType()
+	}
 	c.popScope()
 	c.curFunc = prevFunc
 }
@@ -715,11 +772,52 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	res = new Result(unit)
 	if unit.isModuleInterface
 	{
-		bmi = new cppbmi.ModuleInterface(unit.moduleName, opts.targetHash)
+		bmiName = unit.moduleName
+		if unit.partitionName != ""
+		{
+			bmiName = unit.moduleName + ":" + unit.partitionName
+		}
+		bmi = new cppbmi.ModuleInterface(bmiName, opts.targetHash)
+		bmi.reExports = unit.reExports
 		bmi.types = c.exportedTypes
 		bmi.aliases = c.exportedAliases
 		bmi.funcs = c.exportedFuncs
 		bmi.vars = c.exportedVars
+		bmi.bodyBlobs = c.exportedBlobs
+
+		// Merge re-exported modules / partitions (`export import :part;` or `export import M;`)
+		for re = unit.reExports
+		{
+			targetMod = re
+			if len(re) > 0 and re[0] == byte(':')
+			{
+				targetMod = unit.moduleName + re
+			}
+			for imp = opts.importedBMIs
+			{
+				if imp == nil or imp.moduleName != targetMod { continue }
+				blobBase = len(bmi.bodyBlobs)
+				for bl = imp.bodyBlobs { append(bmi.bodyBlobs, bl) }
+				for t = imp.types
+				{
+					// Remap inline method blob indices if needed
+					if t.kind == cppparse.TypeStruct and blobBase > 0
+					{
+						for ct = t.ctors { if ct.bodyBlobIdx >= 0 { ct.bodyBlobIdx += blobBase } }
+						for mt = t.methods { if mt.bodyBlobIdx >= 0 { mt.bodyBlobIdx += blobBase } }
+						if t.dtor != nil and t.dtor.bodyBlobIdx >= 0 { t.dtor.bodyBlobIdx += blobBase }
+					}
+					append(bmi.types, t)
+				}
+				for al = imp.aliases { append(bmi.aliases, al) }
+				for f = imp.funcs
+				{
+					if f.bodyBlobIdx >= 0 { f.bodyBlobIdx += blobBase }
+					append(bmi.funcs, f)
+				}
+				for v = imp.vars { append(bmi.vars, v) }
+			}
+		}
 		res.bmi = bmi
 	}
 	ret res

@@ -1,5 +1,6 @@
 @mod cppsema
 @inc cppparse
+@inc cppmangle
 @inc diag
 
 fn qualKey(nsPath:[]string, name:string) string
@@ -79,11 +80,15 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 		nt.elem = resolveType(c, t.elem, sp)
 		ret nt
 	}
-	if t.kind == cppparse.TypeRef
+	if t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef
 	{
 		nt = t.clone()
 		nt.elem = resolveType(c, t.elem, sp)
 		ret nt
+	}
+	if t.kind == cppparse.TypeAuto
+	{
+		ret t
 	}
 	if t.kind == cppparse.TypeArray
 	{
@@ -143,6 +148,38 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	{
 		ft = resolveType(c, fd.type, fd.span)
 		fd.resolvedType = ft
+		if fd.isStatic
+		{
+			fld = new cppparse.Field(fd.name, ft, fd.access)
+			fld.isStatic = true
+			fld.mangledName = cppmangle.MangleStaticMember(st, fd.name)
+			fld.defaultInit = fd.initExpr
+			append(st.fields, fld)
+
+			clsNs = new([]string)
+			for s = st.nsPath { append(clsNs, s) }
+			append(clsNs, st.name)
+			sym = new VarSym(fd.name, ft)
+			sym.mangledName = fld.mangledName
+			sym.isGlobal = true
+			sym.isConst = ft.isConst
+			sym.isConstExpr = fd.isConstexpr
+			sym.nsPath = clsNs
+			sym.ownerModule = st.ownerModule
+			if fd.initExpr != nil
+			{
+				cv, ok = evalConstInt(c, fd.initExpr)
+				if ok
+				{
+					sym.hasConstVal = true
+					sym.constIntVal = cv
+					fd.hasConstVal = true
+					fd.constIntVal = cv
+				}
+			}
+			c.globals[qualKey(clsNs, fd.name)] = sym
+			continue
+		}
 		fAlign = ft.align
 		if fAlign < 1 { fAlign = 1 }
 		off = alignUp(off, fAlign)
@@ -190,7 +227,10 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		else if md.isDtor
 		{
 			st.dtor = sig
-			trivialDtor = false
+			if !md.isDefaulted
+			{
+				trivialDtor = false
+			}
 		}
 		else
 		{
@@ -201,6 +241,63 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	st.hasTrivialDtor = trivialDtor
 }
 
+fn exprValCat(e:cppparse.Expr) int64
+{
+	if e == nil { ret cppparse.ValPRValue }
+	if e.valueCat == cppparse.ValXValue { ret cppparse.ValXValue }
+	if e.isLValue { ret cppparse.ValLValue }
+	ret cppparse.ValPRValue
+}
+
+fn containsAuto(t:cppparse.Type) bool
+{
+	if t == nil { ret false }
+	if t.kind == cppparse.TypeAuto { ret true }
+	if t.elem != nil { ret containsAuto(t.elem) }
+	ret false
+}
+
+fn deduceAutoType(declT:cppparse.Type, initT:cppparse.Type, initValCat:int64, sp:diag.Span, c:checker) cppparse.Type
+{
+	base = initT.stripRef()
+	if declT.kind == cppparse.TypeAuto
+	{
+		ret base.withConst(declT.isConst)
+	}
+	if declT.kind == cppparse.TypeRef and declT.elem != nil and declT.elem.kind == cppparse.TypeAuto
+	{
+		elem = base
+		if declT.elem.isConst { elem = elem.withConst(true) }
+		ret cppparse.MakeRefType(elem)
+	}
+	if declT.kind == cppparse.TypeRValueRef and declT.elem != nil and declT.elem.kind == cppparse.TypeAuto
+	{
+		if initValCat == cppparse.ValLValue
+		{
+			ret cppparse.MakeRefType(base)
+		}
+		ret cppparse.MakeRValueRefType(base.withConst(false))
+	}
+	if declT.kind == cppparse.TypePtr and declT.elem != nil and declT.elem.kind == cppparse.TypeAuto
+	{
+		if base.kind == cppparse.TypePtr and base.elem != nil
+		{
+			elem = base.elem
+			if declT.elem.isConst { elem = elem.withConst(true) }
+			ret cppparse.MakePtrType(elem)
+		}
+		if base.kind == cppparse.TypeArray and base.elem != nil
+		{
+			elem = base.elem
+			if declT.elem.isConst { elem = elem.withConst(true) }
+			ret cppparse.MakePtrType(elem)
+		}
+		c.diags.addError(sp, "cannot deduce 'auto*' from non-pointer initialiser")
+		ret base
+	}
+	ret declT
+}
+
 // conversionRank scores implicit conversion from `from` to `to`:
 //   0 = exact match
 //   1 = qualification conversion (e.g. T* -> const T*, T -> const T&)
@@ -208,10 +305,32 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 //  -1 = not convertible
 fn conversionRank(from:cppparse.Type, to:cppparse.Type, fromIsLVal:bool) int64
 {
+	vc = cppparse.ValPRValue
+	if fromIsLVal { vc = cppparse.ValLValue }
+	ret conversionRankCat(from, to, vc)
+}
+
+fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int64
+{
 	if from == nil or to == nil { ret -1 }
 	f = from.stripRef()
+	isLVal = fromValCat == cppparse.ValLValue
 
-	// Reference parameter binding
+	// Rvalue reference parameter binding: binds only to prvalue or xvalue
+	if to.kind == cppparse.TypeRValueRef
+	{
+		target = to.elem
+		if target == nil or isLVal { ret -1 }
+		if cppparse.TypesEqualIgnoringTopConst(f, target)
+		{
+			if !target.isConst and f.isConst { ret -1 }
+			if f.isConst == target.isConst { ret 0 }
+			ret 1
+		}
+		ret -1
+	}
+
+	// Lvalue reference parameter binding
 	if to.kind == cppparse.TypeRef
 	{
 		target = to.elem
@@ -221,17 +340,17 @@ fn conversionRank(from:cppparse.Type, to:cppparse.Type, fromIsLVal:bool) int64
 			if !target.isConst
 			{
 				// Non-const T& requires mutable lvalue
-				if !fromIsLVal or f.isConst { ret -1 }
+				if !isLVal or f.isConst { ret -1 }
 				ret 0
 			}
-			// const T& binds to lvalue or rvalue
-			if f.isConst { ret 0 }
+			// const T& binds to lvalue or rvalue; give rvalues rank 1 so T&& (rank 0) beats const T&
+			if f.isConst and isLVal { ret 0 }
 			ret 1
 		}
 		// const T& can bind to a materialised temporary via standard conversion
 		if target.isConst
 		{
-			sub = conversionRank(f, target.withConst(false), fromIsLVal)
+			sub = conversionRankCat(f, target.withConst(false), fromValCat)
 			if sub >= 0 { ret 2 }
 		}
 		ret -1
@@ -302,8 +421,8 @@ fn conversionRank(from:cppparse.Type, to:cppparse.Type, fromIsLVal:bool) int64
 	ret -1
 }
 
-// resolveOverload picks the best viable overload from `cands` for the given arguments.
-fn resolveOverload(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type, argLVals:[]bool, sp:diag.Span, label:string) cppparse.FuncSig
+// tryResolveOverloadCat finds the best viable overload without emitting diagnostics.
+fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type, argValCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
 {
 	nArgs = len(argTypes)
 	best:cppparse.FuncSig = nil
@@ -324,7 +443,7 @@ fn resolveOverload(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type
 		for i = 0; i < nArgs; i += 1
 		{
 			pt = resolveType(c, cand.paramTypes[i], sp)
-			r = conversionRank(argTypes[i], pt, argLVals[i])
+			r = conversionRankCat(argTypes[i], pt, argValCats[i])
 			if r < 0
 			{
 				viable = false
@@ -349,7 +468,13 @@ fn resolveOverload(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type
 			ambiguous = true
 		}
 	}
+	ret best, ambiguous
+}
 
+// resolveOverloadCat picks the best viable overload from `cands` using value categories.
+fn resolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type, argValCats:[]int64, sp:diag.Span, label:string) cppparse.FuncSig
+{
+	best, ambiguous = tryResolveOverloadCat(c, cands, argTypes, argValCats, sp)
 	if best == nil
 	{
 		c.diags.addError(sp, "no matching overload for call to '" + label + "'")
@@ -359,7 +484,22 @@ fn resolveOverload(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type
 	{
 		c.diags.addError(sp, "ambiguous call to overloaded function '" + label + "'")
 	}
+	if best.isDeleted
+	{
+		c.diags.addError(sp, "use of deleted function '" + label + "'")
+	}
 	ret best
+}
+
+// resolveOverload picks the best viable overload from `cands` for the given arguments.
+fn resolveOverload(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type, argLVals:[]bool, sp:diag.Span, label:string) cppparse.FuncSig
+{
+	vcs = new([]int64)
+	for lv = argLVals
+	{
+		if lv { append(vcs, cppparse.ValLValue) } else { append(vcs, cppparse.ValPRValue) }
+	}
+	ret resolveOverloadCat(c, cands, argTypes, vcs, sp, label)
 }
 
 fn checkAccess(c:checker, owner:cppparse.Type, access:int64, memberName:string, sp:diag.Span)

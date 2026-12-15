@@ -81,3 +81,86 @@ fn testSemaMultiModuleAndOverloads(t:test.Tester)
 	Check(u4, opts3, d4)
 	t.expect(d4.hasErrors(), "private field access rejected")
 }
+
+fn testSemaM2Features(t:test.Tester)
+{
+	th = cppbmi.TargetHash("aarch64-apple-darwin")
+
+	// 1. Module partition `export module demo:buf;` with inline, static, operators, copy/move, =delete
+	partSrc = "export module demo:buf;\n" +
+		"export namespace demo {\n" +
+		"  class Buf {\n" +
+		"  public:\n" +
+		"    int n;\n" +
+		"    static int live;\n" +
+		"    Buf(int v) : n(v) { live += 1; }\n" +
+		"    Buf(const Buf& o) : n(o.n) { live += 1; }\n" +
+		"    Buf(Buf&& o) noexcept : n(o.n) { o.n = 0; }\n" +
+		"    ~Buf() = default;\n" +
+		"    Buf& operator=(const Buf& o) { n = o.n; return *this; }\n" +
+		"    Buf& operator=(Buf&& o) { n = o.n; o.n = 0; return *this; }\n" +
+		"    int operator[](int i) const { return n + i; }\n" +
+		"    int* begin() { return &n; }\n" +
+		"    int* end() { return &n + 1; }\n" +
+		"    static int count() { return live; }\n" +
+		"  };\n" +
+		"  int Buf::live = 0;\n" +
+		"  inline bool operator==(const Buf& a, const Buf& b) { return a.n == b.n; }\n" +
+		"  inline auto double_it(int x) { return x + x; }\n" +
+		"  struct NoCopy {\n" +
+		"    int x;\n" +
+		"    NoCopy(int v) : x(v) {}\n" +
+		"    NoCopy(const NoCopy&) = delete;\n" +
+		"  };\n" +
+		"}\n"
+	d1 = new diag.List
+	u1 = cppparse.Parse("demo-buf.cppm", cpplex.Tokenise("demo-buf.cppm", partSrc, d1), d1, 8)
+	res1 = Check(u1, new CheckOptions(8, th), d1)
+	t.expect(!d1.hasErrors(), "partition demo:buf checks cleanly")
+	t.expect(res1.bmi != nil and len(res1.bmi.bodyBlobs) >= 2, "inline function blobs recorded in partition BMI")
+
+	// 2. Primary module `export module demo;` re-exporting `:buf`
+	primSrc = "export module demo;\nexport import :buf;\n"
+	d2 = new diag.List
+	u2 = cppparse.Parse("demo.cppm", cpplex.Tokenise("demo.cppm", primSrc, d2), d2, 8)
+	opts2 = new CheckOptions(8, th)
+	append(opts2.importedBMIs, res1.bmi)
+	res2 = Check(u2, opts2, d2)
+	t.expect(!d2.hasErrors(), "primary module demo re-exporting :buf checks cleanly")
+	t.expect(res2.bmi != nil and len(res2.bmi.types) == 2, "re-exported types merged into primary BMI")
+	t.expect(len(res2.bmi.bodyBlobs) >= 2, "re-exported blobs merged into primary BMI")
+
+	// 3. Consumer exercising std::move, ADL operator==, operator[], auto, new/delete, placement new, range-for, static
+	useSrc = "import demo;\n" +
+		"int main() {\n" +
+		"  demo::Buf a(10);\n" +
+		"  demo::Buf b = a;\n" +
+		"  demo::Buf c = std::move(b);\n" +
+		"  bool eq = (a == c);\n" +
+		"  auto v = a[5];\n" +
+		"  auto d = demo::double_it(v);\n" +
+		"  int arr[3];\n" +
+		"  int sum = 0;\n" +
+		"  for (auto x : arr) { sum += x; }\n" +
+		"  for (auto x : a) { sum += x; }\n" +
+		"  demo::Buf* p = new demo::Buf(3);\n" +
+		"  delete p;\n" +
+		"  char raw[16];\n" +
+		"  demo::Buf* q = new (raw) demo::Buf(7);\n" +
+		"  int cnt = demo::Buf::count() + demo::Buf::live;\n" +
+		"  return eq ? d + sum + cnt + q->n : 0;\n" +
+		"}\n"
+	d3 = new diag.List
+	u3 = cppparse.Parse("use.cpp", cpplex.Tokenise("use.cpp", useSrc, d3), d3, 8)
+	opts3 = new CheckOptions(8, th)
+	append(opts3.importedBMIs, res2.bmi)
+	Check(u3, opts3, d3)
+	t.expect(!d3.hasErrors(), "M2 consumer checks cleanly")
+
+	// 4. Verify calling deleted copy constructor is rejected
+	delSrc = "import demo;\nvoid f() { demo::NoCopy a(1); demo::NoCopy b = a; }\n"
+	d4 = new diag.List
+	u4 = cppparse.Parse("del.cpp", cpplex.Tokenise("del.cpp", delSrc, d4), d4, 8)
+	Check(u4, opts3, d4)
+	t.expect(d4.hasErrors(), "deleted copy constructor rejected")
+}

@@ -27,6 +27,112 @@ fn lookupFuncSet(c:checker, quals:[]string, name:string) []cppparse.FuncSig, boo
 	ret nil, false
 }
 
+fn collectADLCands(c:checker, name:string, argTypes:[]cppparse.Type, existing:[]cppparse.FuncSig) []cppparse.FuncSig
+{
+	out = new([]cppparse.FuncSig)
+	seen = new(map[string]bool)
+	for s = existing
+	{
+		append(out, s)
+		seen[s.mangledName] = true
+	}
+	for at = argTypes
+	{
+		if at == nil { continue }
+		base = at.stripRef()
+		for base != nil and (base.kind == cppparse.TypePtr or base.kind == cppparse.TypeArray)
+		{
+			base = base.elem
+		}
+		if base == nil or (base.kind != cppparse.TypeStruct and base.kind != cppparse.TypeEnum)
+		{
+			continue
+		}
+		k = qualKey(base.nsPath, name)
+		list, ok = c.funcs[k]
+		if !ok { continue }
+		for s = list
+		{
+			_, dup = seen[s.mangledName]
+			if !dup
+			{
+				seen[s.mangledName] = true
+				append(out, s)
+			}
+		}
+	}
+	ret out
+}
+
+fn binOpToOpKind(op:int64) int64
+{
+	if op == cppparse.BinEq { ret cppparse.OpEq }
+	if op == cppparse.BinNe { ret cppparse.OpNe }
+	if op == cppparse.BinLt { ret cppparse.OpLt }
+	if op == cppparse.BinLe { ret cppparse.OpLe }
+	if op == cppparse.BinGt { ret cppparse.OpGt }
+	if op == cppparse.BinGe { ret cppparse.OpGe }
+	if op == cppparse.BinAdd { ret cppparse.OpAdd }
+	if op == cppparse.BinSub { ret cppparse.OpSub }
+	if op == cppparse.BinMul { ret cppparse.OpMul }
+	if op == cppparse.BinDiv { ret cppparse.OpDiv }
+	ret cppparse.OpNone
+}
+
+fn assignOpToOpKind(op:int64) int64
+{
+	if op == cppparse.AssignEq { ret cppparse.OpAssign }
+	if op == cppparse.AssignAdd { ret cppparse.OpAddAssign }
+	if op == cppparse.AssignSub { ret cppparse.OpSubAssign }
+	ret cppparse.OpNone
+}
+
+fn opKindToName(ok:int64) string
+{
+	if ok == cppparse.OpIndex { ret "operator[]" }
+	if ok == cppparse.OpEq { ret "operator==" }
+	if ok == cppparse.OpNe { ret "operator!=" }
+	if ok == cppparse.OpLt { ret "operator<" }
+	if ok == cppparse.OpLe { ret "operator<=" }
+	if ok == cppparse.OpGt { ret "operator>" }
+	if ok == cppparse.OpGe { ret "operator>=" }
+	if ok == cppparse.OpAdd { ret "operator+" }
+	if ok == cppparse.OpSub { ret "operator-" }
+	if ok == cppparse.OpMul { ret "operator*" }
+	if ok == cppparse.OpDiv { ret "operator/" }
+	if ok == cppparse.OpAddAssign { ret "operator+=" }
+	if ok == cppparse.OpSubAssign { ret "operator-=" }
+	if ok == cppparse.OpInc { ret "operator++" }
+	if ok == cppparse.OpDec { ret "operator--" }
+	if ok == cppparse.OpDeref { ret "operator*" }
+	if ok == cppparse.OpArrow { ret "operator->" }
+	if ok == cppparse.OpAssign { ret "operator=" }
+	if ok == cppparse.OpCall { ret "operator()" }
+	ret ""
+}
+
+fn applyCallRetType(c:checker, e:cppparse.Expr, sig:cppparse.FuncSig) cppparse.Type
+{
+	rt = resolveType(c, sig.retType, e.span)
+	e.type = rt.stripRef()
+	if rt.kind == cppparse.TypeRef
+	{
+		e.isLValue = true
+		e.valueCat = cppparse.ValLValue
+	}
+	else if rt.kind == cppparse.TypeRValueRef
+	{
+		e.isLValue = false
+		e.valueCat = cppparse.ValXValue
+	}
+	else
+	{
+		e.isLValue = false
+		e.valueCat = cppparse.ValPRValue
+	}
+	ret e.type
+}
+
 fn lookupGlobalVar(c:checker, quals:[]string, name:string) VarSym, bool
 {
 	if len(quals) > 0
@@ -182,7 +288,7 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 
 	if e.kind == cppparse.ExprIdent
 	{
-		// 1. Enum class enumerator: `EnumName::Enumerator` or `ns::EnumName::Enumerator`
+		// 1. Enum class enumerator or static class data member: `Type::Member`
 		if len(e.qualifiers) > 0
 		{
 			enType, ok = lookupType(c, e.qualifiers[:len(e.qualifiers) - 1], e.qualifiers[len(e.qualifiers) - 1])
@@ -198,6 +304,19 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				e.hasConstVal = true
 				e.constIntVal = val
 				ret e.type
+			}
+			if ok and enType.kind == cppparse.TypeStruct
+			{
+				fld, found = enType.findField(e.name)
+				if found and fld.isStatic
+				{
+					checkAccess(c, enType, fld.access, fld.name, e.span)
+					e.type = resolveType(c, fld.type, e.span).stripRef()
+					e.isLValue = true
+					e.resolvedIsGlobal = true
+					e.resolvedGlobalMangled = fld.mangledName
+					ret e.type
+				}
 			}
 		}
 
@@ -218,13 +337,21 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 		}
 
-		// 3. Implicit `this->field` inside member function
+		// 3. Implicit `this->field` or static field inside member function
 		if len(e.qualifiers) == 0 and c.curClass != nil
 		{
 			fld, ok = c.curClass.findField(e.name)
 			if ok
 			{
 				ft = fld.type.stripRef()
+				if fld.isStatic
+				{
+					e.type = ft
+					e.isLValue = true
+					e.resolvedIsGlobal = true
+					e.resolvedGlobalMangled = fld.mangledName
+					ret e.type
+				}
 				if c.curFunc != nil and c.curFunc.isConstMethod and !ft.isConst
 				{
 					ft = ft.withConst(true)
@@ -319,13 +446,119 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		rt = resolveType(c, e.targetType, e.span)
 		e.targetType = rt
 		e.type = rt.stripRef()
-		e.isLValue = rt.kind == cppparse.TypeRef
+		if rt.kind == cppparse.TypeRef
+		{
+			e.isLValue = true
+			e.valueCat = cppparse.ValLValue
+		}
+		else if rt.kind == cppparse.TypeRValueRef
+		{
+			e.isLValue = false
+			e.valueCat = cppparse.ValXValue
+		}
+		else
+		{
+			e.isLValue = false
+			e.valueCat = cppparse.ValPRValue
+		}
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprNew
+	{
+		rt = resolveType(c, e.targetType, e.span)
+		e.targetType = rt
+		if e.placementExpr != nil
+		{
+			pt = checkExpr(c, e.placementExpr)
+			if pt.kind != cppparse.TypePtr and pt.kind != cppparse.TypeArray
+			{
+				c.diags.addError(e.span, "placement new requires a pointer argument")
+			}
+		}
+		if e.arrayCountExpr != nil
+		{
+			checkExpr(c, e.arrayCountExpr)
+		}
+		argTypes = new([]cppparse.Type)
+		argValCats = new([]int64)
+		for a = e.args
+		{
+			at = checkExpr(c, a)
+			append(argTypes, at)
+			append(argValCats, exprValCat(a))
+		}
+		if !e.isArrayNewDel and rt.kind == cppparse.TypeStruct and len(rt.ctors) > 0
+		{
+			ctor = resolveOverloadCat(c, rt.ctors, argTypes, argValCats, e.span, rt.name)
+			if ctor != nil
+			{
+				checkAccess(c, rt, ctor.access, ctor.name, e.span)
+				e.resolvedFunc = ctor
+			}
+		}
+		e.type = cppparse.MakePtrType(rt)
+		e.isLValue = false
+		e.valueCat = cppparse.ValPRValue
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprDelete
+	{
+		lt = checkExpr(c, e.left)
+		if lt.kind != cppparse.TypePtr or lt.elem == nil
+		{
+			c.diags.addError(e.span, "delete requires a pointer operand")
+		}
+		else
+		{
+			e.targetType = resolveType(c, lt.elem, e.span)
+		}
+		e.type = cppparse.MakeVoidType()
+		e.isLValue = false
+		e.valueCat = cppparse.ValPRValue
 		ret e.type
 	}
 
 	if e.kind == cppparse.ExprUnary
 	{
 		lt = checkExpr(c, e.left)
+		// Overloaded unary operators on struct types: `*x`, `++x`, `x++`, `--x`, `x--`
+		if lt.kind == cppparse.TypeStruct and (e.op == cppparse.UnaryDeref or e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostDec)
+		{
+			wantOp = cppparse.OpDeref
+			isPost = false
+			if e.op == cppparse.UnaryPreInc { wantOp = cppparse.OpInc }
+			if e.op == cppparse.UnaryPostInc { wantOp = cppparse.OpInc; isPost = true }
+			if e.op == cppparse.UnaryPreDec { wantOp = cppparse.OpDec }
+			if e.op == cppparse.UnaryPostDec { wantOp = cppparse.OpDec; isPost = true }
+			cands = new([]cppparse.FuncSig)
+			for m = lt.methods
+			{
+				if m.opKind == wantOp
+				{
+					if lt.isConst and !m.isConstMethod { continue }
+					append(cands, m)
+				}
+			}
+			aTypes = new([]cppparse.Type)
+			aCats = new([]int64)
+			if isPost
+			{
+				append(aTypes, cppparse.MakeIntType(cppparse.IntInt, 4, false))
+				append(aCats, cppparse.ValPRValue)
+			}
+			if len(cands) > 0
+			{
+				sig = resolveOverloadCat(c, cands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(wantOp))
+				if sig != nil
+				{
+					checkAccess(c, lt, sig.access, sig.name, e.span)
+					e.resolvedOp = sig
+					ret applyCallRetType(c, e, sig)
+				}
+			}
+		}
 		if e.op == cppparse.UnaryAddr
 		{
 			e.type = cppparse.MakePtrType(lt)
@@ -373,6 +606,62 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		rt = checkExpr(c, e.right)
 		e.isLValue = false
 
+		// Overloaded binary operators (member or free + ADL) when either operand is a struct/enum
+		opK = binOpToOpKind(e.op)
+		if opK != cppparse.OpNone and (lt.kind == cppparse.TypeStruct or rt.kind == cppparse.TypeStruct)
+		{
+			opName = opKindToName(opK)
+			// 1. Try member operator on LHS
+			if lt.kind == cppparse.TypeStruct
+			{
+				mcands = new([]cppparse.FuncSig)
+				for m = lt.methods
+				{
+					if m.opKind == opK
+					{
+						if lt.isConst and !m.isConstMethod { continue }
+						append(mcands, m)
+					}
+				}
+				if len(mcands) > 0
+				{
+					aTypes = new([]cppparse.Type)
+					aCats = new([]int64)
+					append(aTypes, rt)
+					append(aCats, exprValCat(e.right))
+					msig, _ = tryResolveOverloadCat(c, mcands, aTypes, aCats, e.span)
+					if msig != nil
+					{
+						if msig.isDeleted { c.diags.addError(e.span, "use of deleted operator '" + opName + "'") }
+						checkAccess(c, lt, msig.access, msig.name, e.span)
+						e.resolvedOp = msig
+						ret applyCallRetType(c, e, msig)
+					}
+				}
+			}
+			// 2. Try free operator (lexical scope + ADL)
+			baseCands, _ = lookupFuncSet(c, new([]string), opName)
+			aTypes2 = new([]cppparse.Type)
+			aCats2 = new([]int64)
+			append(aTypes2, lt)
+			append(aTypes2, rt)
+			append(aCats2, exprValCat(e.left))
+			append(aCats2, exprValCat(e.right))
+			allCands = collectADLCands(c, opName, aTypes2, baseCands)
+			if len(allCands) > 0
+			{
+				fsig = resolveOverloadCat(c, allCands, aTypes2, aCats2, e.span, opName)
+				if fsig != nil
+				{
+					e.resolvedOp = fsig
+					ret applyCallRetType(c, e, fsig)
+				}
+			}
+			c.diags.addError(e.span, "no matching '" + opName + "' for operands")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+
 		if e.op == cppparse.BinComma
 		{
 			e.type = rt
@@ -416,10 +705,60 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	if e.kind == cppparse.ExprAssign
 	{
 		lt = checkExpr(c, e.left)
-		checkExpr(c, e.right)
+		rt = checkExpr(c, e.right)
 		if lt.isConst
 		{
 			c.diags.addError(e.span, "cannot assign to const-qualified expression")
+		}
+		if lt.kind == cppparse.TypeStruct
+		{
+			opK = assignOpToOpKind(e.op)
+			if opK == cppparse.OpNone { opK = cppparse.OpAssign }
+			mcands = new([]cppparse.FuncSig)
+			for m = lt.methods
+			{
+				if m.opKind == opK
+				{
+					if lt.isConst and !m.isConstMethod { continue }
+					append(mcands, m)
+				}
+			}
+			if len(mcands) > 0
+			{
+				aTypes = new([]cppparse.Type)
+				aCats = new([]int64)
+				append(aTypes, rt)
+				append(aCats, exprValCat(e.right))
+				msig = resolveOverloadCat(c, mcands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(opK))
+				if msig != nil
+				{
+					checkAccess(c, lt, msig.access, msig.name, e.span)
+					e.resolvedOp = msig
+					ret applyCallRetType(c, e, msig)
+				}
+			}
+			else if opK != cppparse.OpAssign
+			{
+				// Try free compound assignment operator via ADL
+				opName = opKindToName(opK)
+				baseCands, _ = lookupFuncSet(c, new([]string), opName)
+				aTypes2 = new([]cppparse.Type)
+				aCats2 = new([]int64)
+				append(aTypes2, lt)
+				append(aTypes2, rt)
+				append(aCats2, exprValCat(e.left))
+				append(aCats2, exprValCat(e.right))
+				allCands = collectADLCands(c, opName, aTypes2, baseCands)
+				if len(allCands) > 0
+				{
+					fsig = resolveOverloadCat(c, allCands, aTypes2, aCats2, e.span, opName)
+					if fsig != nil
+					{
+						e.resolvedOp = fsig
+						ret applyCallRetType(c, e, fsig)
+					}
+				}
+			}
 		}
 		e.type = lt
 		e.isLValue = true
@@ -446,7 +785,40 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	if e.kind == cppparse.ExprIndex
 	{
 		lt = checkExpr(c, e.left)
-		checkExpr(c, e.right)
+		rt = checkExpr(c, e.right)
+		if lt.kind == cppparse.TypeStruct
+		{
+			mcands = new([]cppparse.FuncSig)
+			for m = lt.methods
+			{
+				if m.opKind == cppparse.OpIndex
+				{
+					if lt.isConst and !m.isConstMethod { continue }
+					append(mcands, m)
+				}
+			}
+			// If non-const object and both const & non-const operator[] exist, prefer non-const
+			if !lt.isConst and len(mcands) > 1
+			{
+				nonConst = new([]cppparse.FuncSig)
+				for m = mcands { if !m.isConstMethod { append(nonConst, m) } }
+				if len(nonConst) > 0 { mcands = nonConst }
+			}
+			if len(mcands) > 0
+			{
+				aTypes = new([]cppparse.Type)
+				aCats = new([]int64)
+				append(aTypes, rt)
+				append(aCats, exprValCat(e.right))
+				msig = resolveOverloadCat(c, mcands, aTypes, aCats, e.span, lt.name + "::operator[]")
+				if msig != nil
+				{
+					checkAccess(c, lt, msig.access, msig.name, e.span)
+					e.resolvedOp = msig
+					ret applyCallRetType(c, e, msig)
+				}
+			}
+		}
 		if (lt.kind == cppparse.TypePtr or lt.kind == cppparse.TypeArray) and lt.elem != nil
 		{
 			e.type = lt.elem
@@ -464,6 +836,20 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		base = lt
 		if e.isArrow
 		{
+			if lt.kind == cppparse.TypeStruct
+			{
+				// Overloaded operator-> on smart pointer / iterator
+				for m = lt.methods
+				{
+					if m.opKind == cppparse.OpArrow and len(m.paramTypes) == 0
+					{
+						if lt.isConst and !m.isConstMethod { continue }
+						e.resolvedOp = m
+						lt = resolveType(c, m.retType, e.span).stripRef()
+						break
+					}
+				}
+			}
 			if lt.kind != cppparse.TypePtr or lt.elem == nil
 			{
 				c.diags.addError(e.span, "member access with '->' requires pointer type")
@@ -511,12 +897,12 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 {
 	// Check argument expressions first
 	argTypes = new([]cppparse.Type)
-	argLVals = new([]bool)
+	argValCats = new([]int64)
 	for a = e.args
 	{
 		at = checkExpr(c, a)
 		append(argTypes, at)
-		append(argLVals, a.isLValue)
+		append(argValCats, exprValCat(a))
 	}
 
 	// Case 1: Method call `obj.m(args...)` or `ptr->m(args...)`
@@ -527,6 +913,19 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		base = lt
 		if mem.isArrow
 		{
+			if lt.kind == cppparse.TypeStruct
+			{
+				for m = lt.methods
+				{
+					if m.opKind == cppparse.OpArrow and len(m.paramTypes) == 0
+					{
+						if lt.isConst and !m.isConstMethod { continue }
+						mem.resolvedOp = m
+						lt = resolveType(c, m.retType, e.span).stripRef()
+						break
+					}
+				}
+			}
 			if lt.kind != cppparse.TypePtr or lt.elem == nil
 			{
 				c.diags.addError(e.span, "method call with '->' requires pointer type")
@@ -547,7 +946,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			if m.name == mem.name
 			{
-				if base.isConst and !m.isConstMethod
+				if base.isConst and !m.isConstMethod and !m.isStatic
 				{
 					continue
 				}
@@ -560,23 +959,65 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.type = cppparse.MakeVoidType()
 			ret e.type
 		}
-		sig = resolveOverload(c, cands, argTypes, argLVals, e.span, base.name + "::" + mem.name)
+		sig = resolveOverloadCat(c, cands, argTypes, argValCats, e.span, base.name + "::" + mem.name)
 		if sig != nil
 		{
 			checkAccess(c, base, sig.access, sig.name, e.span)
 			e.resolvedFunc = sig
-			e.type = resolveType(c, sig.retType, e.span).stripRef()
-			e.isLValue = sig.retType.kind == cppparse.TypeRef
-			ret e.type
+			ret applyCallRetType(c, e, sig)
 		}
 		e.type = cppparse.MakeVoidType()
 		ret e.type
 	}
 
-	// Case 2: Free function call, implicit `this->method(...)`, or temporary construction `Counter(...)`
+	// Case 2: Free function call, std::move intrinsic, static method call, implicit `this->method(...)`, or temporary construction `Counter(...)`
 	if e.left != nil and e.left.kind == cppparse.ExprIdent
 	{
 		id = e.left
+
+		// 2a-0. Compiler-intrinsic `std::move(x)` -> cast to T&& (xvalue)
+		isStdMove = (len(id.qualifiers) == 1 and id.qualifiers[0] == "std" and id.name == "move") or
+			(len(id.qualifiers) == 0 and id.name == "move" and len(c.nsPath) == 1 and c.nsPath[0] == "std")
+		if isStdMove and len(e.args) == 1
+		{
+			at = argTypes[0].stripRef()
+			e.kind = cppparse.ExprCast
+			e.left = e.args[0]
+			e.targetType = cppparse.MakeRValueRefType(at)
+			e.type = at
+			e.isLValue = false
+			e.valueCat = cppparse.ValXValue
+			ret e.type
+		}
+
+		// 2a-1. Qualified static method call: `ClassName::method(args...)`
+		if len(id.qualifiers) > 0
+		{
+			clsT, isCls = lookupType(c, id.qualifiers[:len(id.qualifiers) - 1], id.qualifiers[len(id.qualifiers) - 1])
+			if isCls and clsT.kind == cppparse.TypeStruct
+			{
+				scands = new([]cppparse.FuncSig)
+				for m = clsT.methods
+				{
+					if m.name == id.name and m.isStatic
+					{
+						append(scands, m)
+					}
+				}
+				if len(scands) > 0
+				{
+					sig = resolveOverloadCat(c, scands, argTypes, argValCats, e.span, clsT.name + "::" + id.name)
+					if sig != nil
+					{
+						checkAccess(c, clsT, sig.access, sig.name, e.span)
+						e.resolvedFunc = sig
+						ret applyCallRetType(c, e, sig)
+					}
+					e.type = cppparse.MakeVoidType()
+					ret e.type
+				}
+			}
+		}
 
 		// 2a. Check if identifier names a struct/class type -> functional construction `Type(args...)`
 		typ, isTyp = lookupType(c, id.qualifiers, id.name)
@@ -586,7 +1027,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.targetType = typ
 			if len(typ.ctors) > 0
 			{
-				sig = resolveOverload(c, typ.ctors, argTypes, argLVals, e.span, typ.name)
+				sig = resolveOverloadCat(c, typ.ctors, argTypes, argValCats, e.span, typ.name)
 				if sig != nil
 				{
 					checkAccess(c, typ, sig.access, sig.name, e.span)
@@ -599,10 +1040,11 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 			e.type = typ
 			e.isLValue = false
+			e.valueCat = cppparse.ValPRValue
 			ret e.type
 		}
 
-		// 2b. Implicit `this->method(...)` inside member function
+		// 2b. Implicit `this->method(...)` (or static method) inside member function
 		if len(id.qualifiers) == 0 and c.curClass != nil
 		{
 			cands = new([]cppparse.FuncSig)
@@ -615,38 +1057,102 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 			if len(cands) > 0
 			{
-				sig = resolveOverload(c, cands, argTypes, argLVals, e.span, c.curClass.name + "::" + id.name)
+				sig = resolveOverloadCat(c, cands, argTypes, argValCats, e.span, c.curClass.name + "::" + id.name)
 				if sig != nil
 				{
 					e.resolvedFunc = sig
-					e.resolvedFieldIsThis = true
-					e.type = resolveType(c, sig.retType, e.span).stripRef()
-					e.isLValue = sig.retType.kind == cppparse.TypeRef
-					ret e.type
+					e.resolvedFieldIsThis = !sig.isStatic
+					ret applyCallRetType(c, e, sig)
 				}
 				e.type = cppparse.MakeVoidType()
 				ret e.type
 			}
 		}
 
-		// 2c. Free / namespace function overload set
+		// 2b-2. Local variable with overloaded `operator()` (functor call `f(args...)`)
+		if len(id.qualifiers) == 0 and c.scope != nil
+		{
+			lv, isLoc = c.scope.lookup(id.name)
+			if isLoc and lv.type.stripRef().kind == cppparse.TypeStruct
+			{
+				ft = lv.type.stripRef()
+				ocands = new([]cppparse.FuncSig)
+				for m = ft.methods
+				{
+					if m.opKind == cppparse.OpCall
+					{
+						if ft.isConst and !m.isConstMethod { continue }
+						append(ocands, m)
+					}
+				}
+				if len(ocands) > 0
+				{
+					checkExpr(c, e.left)
+					sig = resolveOverloadCat(c, ocands, argTypes, argValCats, e.span, ft.name + "::operator()")
+					if sig != nil
+					{
+						checkAccess(c, ft, sig.access, sig.name, e.span)
+						e.resolvedOp = sig
+						ret applyCallRetType(c, e, sig)
+					}
+					e.type = cppparse.MakeVoidType()
+					ret e.type
+				}
+			}
+		}
+
+		// 2c. Free / namespace function overload set (+ ADL for unqualified calls)
 		cands, found = lookupFuncSet(c, id.qualifiers, id.name)
+		if len(id.qualifiers) == 0
+		{
+			if !found { cands = new([]cppparse.FuncSig) }
+			cands = collectADLCands(c, id.name, argTypes, cands)
+			found = len(cands) > 0
+		}
 		if !found
 		{
 			c.diags.addError(e.span, "undeclared function '" + qualKey(id.qualifiers, id.name) + "'")
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 			ret e.type
 		}
-		sig = resolveOverload(c, cands, argTypes, argLVals, e.span, qualKey(id.qualifiers, id.name))
+		sig = resolveOverloadCat(c, cands, argTypes, argValCats, e.span, qualKey(id.qualifiers, id.name))
 		if sig != nil
 		{
 			e.resolvedFunc = sig
-			e.type = resolveType(c, sig.retType, e.span).stripRef()
-			e.isLValue = sig.retType.kind == cppparse.TypeRef
-			ret e.type
+			ret applyCallRetType(c, e, sig)
 		}
 		e.type = cppparse.MakeVoidType()
 		ret e.type
+	}
+
+	// Case 3: Functor expression `(expr)(args...)` with overloaded `operator()`
+	if e.left != nil
+	{
+		lt = checkExpr(c, e.left)
+		if lt.kind == cppparse.TypeStruct
+		{
+			ocands = new([]cppparse.FuncSig)
+			for m = lt.methods
+			{
+				if m.opKind == cppparse.OpCall
+				{
+					if lt.isConst and !m.isConstMethod { continue }
+					append(ocands, m)
+				}
+			}
+			if len(ocands) > 0
+			{
+				sig = resolveOverloadCat(c, ocands, argTypes, argValCats, e.span, lt.name + "::operator()")
+				if sig != nil
+				{
+					checkAccess(c, lt, sig.access, sig.name, e.span)
+					e.resolvedOp = sig
+					ret applyCallRetType(c, e, sig)
+				}
+				e.type = cppparse.MakeVoidType()
+				ret e.type
+			}
+		}
 	}
 
 	c.diags.addError(e.span, "called expression is not callable")

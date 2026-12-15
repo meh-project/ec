@@ -37,13 +37,31 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 	{
 		vt = resolveType(c, s.varType, s.span)
 		if s.isConstexpr { vt = vt.withConst(true) }
+		checkedInit = false
+		varInitType:cppparse.Type = nil
+
+		if containsAuto(vt)
+		{
+			if s.varInit == nil
+			{
+				c.diags.addError(s.span, "variable '" + s.varName + "' with 'auto' type requires an initialiser")
+				vt = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			}
+			else
+			{
+				varInitType = checkExpr(c, s.varInit)
+				checkedInit = true
+				vt = deduceAutoType(vt, varInitType, exprValCat(s.varInit), s.span, c)
+				if s.isConstexpr { vt = vt.withConst(true) }
+			}
+		}
 		s.varType = vt
 
 		sym = new VarSym(s.varName, vt)
 		sym.isConst = vt.isConst
 		sym.isConstExpr = s.isConstexpr
 
-		if vt.kind == cppparse.TypeRef
+		if vt.isAnyRef()
 		{
 			if s.varInit == nil
 			{
@@ -51,8 +69,9 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			}
 			else
 			{
-				it = checkExpr(c, s.varInit)
-				r = conversionRank(it, vt, s.varInit.isLValue)
+				it = varInitType
+				if !checkedInit { it = checkExpr(c, s.varInit) }
+				r = conversionRankCat(it, vt, exprValCat(s.varInit))
 				if r < 0
 				{
 					c.diags.addError(s.span, "cannot bind reference '" + s.varName + "' to initialiser")
@@ -62,18 +81,18 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		else if s.hasDirectInit
 		{
 			argTypes = new([]cppparse.Type)
-			argLVals = new([]bool)
+			argValCats = new([]int64)
 			for a = s.varInitArgs
 			{
 				at = checkExpr(c, a)
 				append(argTypes, at)
-				append(argLVals, a.isLValue)
+				append(argValCats, exprValCat(a))
 			}
 			if vt.kind == cppparse.TypeStruct
 			{
 				if len(vt.ctors) > 0
 				{
-					ctor = resolveOverload(c, vt.ctors, argTypes, argLVals, s.span, vt.name)
+					ctor = resolveOverloadCat(c, vt.ctors, argTypes, argValCats, s.span, vt.name)
 					if ctor != nil
 					{
 						checkAccess(c, vt, ctor.access, ctor.name, s.span)
@@ -102,24 +121,28 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		}
 		else if s.varInit != nil
 		{
-			it = checkExpr(c, s.varInit)
-			if vt.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(it.stripRef(), vt)
+			it = varInitType
+			if !checkedInit { it = checkExpr(c, s.varInit) }
+			if vt.kind == cppparse.TypeStruct and len(vt.ctors) > 0
 			{
-				// Copy-initialisation via converting constructor: `Counter c = 5;`
-				if len(vt.ctors) > 0
+				// Copy/move construction (`T b = a;`, `T b = std::move(a);`) or converting ctor (`Counter c = 5;`)
+				aTypes = new([]cppparse.Type)
+				aCats = new([]int64)
+				append(aTypes, it)
+				append(aCats, exprValCat(s.varInit))
+				ctor, ambig = tryResolveOverloadCat(c, vt.ctors, aTypes, aCats, s.span)
+				if ctor != nil
 				{
-					aTypes = new([]cppparse.Type)
-					aLVals = new([]bool)
-					append(aTypes, it)
-					append(aLVals, s.varInit.isLValue)
-					ctor = resolveOverload(c, vt.ctors, aTypes, aLVals, s.span, vt.name)
-					if ctor != nil
-					{
-						checkAccess(c, vt, ctor.access, ctor.name, s.span)
-						s.resolvedCtor = ctor
-						s.hasDirectInit = true
-						append(s.varInitArgs, s.varInit)
-					}
+					if ambig { c.diags.addError(s.span, "ambiguous constructor call for '" + vt.name + "'") }
+					if ctor.isDeleted { c.diags.addError(s.span, "use of deleted constructor for '" + vt.name + "'") }
+					checkAccess(c, vt, ctor.access, ctor.name, s.span)
+					s.resolvedCtor = ctor
+					s.hasDirectInit = true
+					append(s.varInitArgs, s.varInit)
+				}
+				else if !cppparse.TypesEqualIgnoringTopConst(it.stripRef(), vt)
+				{
+					c.diags.addError(s.span, "no matching constructor for '" + vt.name + "'")
 				}
 			}
 			cv, ok = evalConstInt(c, s.varInit)
@@ -174,14 +197,25 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		if s.expr != nil
 		{
 			rt = checkExpr(c, s.expr)
-			if c.curFunc != nil and c.curFunc.retType != nil and c.curFunc.retType.kind != cppparse.TypeVoid
+			if c.curFunc != nil and c.curFunc.retType != nil
 			{
-				r = conversionRank(rt, c.curFunc.retType, s.expr.isLValue)
-				if r < 0
+				if c.curFunc.retType.kind == cppparse.TypeAuto
 				{
-					c.diags.addError(s.span, "incompatible return value type")
+					c.curFunc.retType = rt.stripRef().withConst(false)
+				}
+				else if c.curFunc.retType.kind != cppparse.TypeVoid
+				{
+					r = conversionRankCat(rt, c.curFunc.retType, exprValCat(s.expr))
+					if r < 0
+					{
+						c.diags.addError(s.span, "incompatible return value type")
+					}
 				}
 			}
+		}
+		else if c.curFunc != nil and c.curFunc.retType != nil and c.curFunc.retType.kind == cppparse.TypeAuto
+		{
+			c.curFunc.retType = cppparse.MakeVoidType()
 		}
 		ret
 	}
@@ -203,6 +237,74 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		c.loopDepth += 1
 		checkStmt(c, s.thenBranch)
 		c.loopDepth -= 1
+		ret
+	}
+
+	if s.kind == cppparse.StmtRangeFor
+	{
+		rt = checkExpr(c, s.expr)
+		elemT:cppparse.Type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+		if rt.kind == cppparse.TypeArray and rt.elem != nil
+		{
+			elemT = rt.elem
+		}
+		else if rt.kind == cppparse.TypeStruct
+		{
+			// Find begin() and end() member functions
+			bCands = new([]cppparse.FuncSig)
+			eCands = new([]cppparse.FuncSig)
+			for m = rt.methods
+			{
+				if rt.isConst and !m.isConstMethod { continue }
+				if m.name == "begin" and len(m.paramTypes) == 0 { append(bCands, m) }
+				if m.name == "end" and len(m.paramTypes) == 0 { append(eCands, m) }
+			}
+			if len(bCands) == 0 or len(eCands) == 0
+			{
+				c.diags.addError(s.span, "range-based for requires begin() and end() on '" + rt.name + "'")
+			}
+			else
+			{
+				s.rangeBegin = bCands[0]
+				s.rangeEnd = eCands[0]
+				iterT = resolveType(c, s.rangeBegin.retType, s.span).stripRef()
+				if iterT.kind == cppparse.TypePtr and iterT.elem != nil
+				{
+					elemT = iterT.elem
+				}
+				else if iterT.kind == cppparse.TypeStruct
+				{
+					for im = iterT.methods
+					{
+						if im.opKind == cppparse.OpDeref and len(im.paramTypes) == 0
+						{
+							elemT = resolveType(c, im.retType, s.span).stripRef()
+							break
+						}
+					}
+				}
+			}
+		}
+		else
+		{
+			c.diags.addError(s.span, "range-based for requires an array or struct with begin()/end()")
+		}
+
+		vt = resolveType(c, s.varType, s.span)
+		if containsAuto(vt)
+		{
+			vt = deduceAutoType(vt, elemT, cppparse.ValLValue, s.span, c)
+		}
+		s.varType = vt
+
+		c.pushScope()
+		sym = new VarSym(s.varName, vt)
+		sym.isConst = vt.isConst
+		c.scope.define(sym)
+		c.loopDepth += 1
+		checkStmt(c, s.thenBranch)
+		c.loopDepth -= 1
+		c.popScope()
 		ret
 	}
 
