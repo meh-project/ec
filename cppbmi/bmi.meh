@@ -5,7 +5,7 @@ const BmiMagic0:int64 = 0x45 // 'E'
 const BmiMagic1:int64 = 0x43 // 'C'
 const BmiMagic2:int64 = 0x42 // 'B'
 const BmiMagic3:int64 = 0x4D // 'M'
-const BmiVersion:int64 = 3
+const BmiVersion:int64 = 4
 
 // TargetHash computes a deterministic 64-bit FNV-1a hash of a target triple string.
 fn TargetHash(triple:string) int64
@@ -231,6 +231,8 @@ class writer
 		{
 			self.u8(0)
 		}
+		self.u32(len(t.paramTypes))
+		for pt = t.paramTypes { self.writeTypeRef(pt) }
 	}
 
 	fn writeFuncSig(f:cppparse.FuncSig)
@@ -270,9 +272,16 @@ class writer
 		if f.isDefaulted { flags = flags | 256 }
 		if f.isDeleted { flags = flags | 512 }
 		if f.isConstexpr { flags = flags | 1024 }
+		if f.isVirtual { flags = flags | 2048 }
+		if f.isPureVirtual { flags = flags | 4096 }
+		if f.isOverride { flags = flags | 8192 }
+		if f.isFinal { flags = flags | 16384 }
+		if f.isNoexcept { flags = flags | 32768 }
 		self.u32(flags)
 		self.u8(f.access)
 		self.u8(f.opKind)
+		self.i64(f.vtableSlot)
+		self.i64(f.baseOffset)
 		self.i64(f.bodyBlobIdx)
 		self.writeTemplateArgsRef(f.templateArgs)
 		self.writeTemplateArgsRef(f.ownerClassTArgs)
@@ -291,11 +300,24 @@ class writer
 		if t.hasTrivialDtor { flags = flags | 2 }
 		if t.isComplete { flags = flags | 4 }
 		if t.isUnion { flags = flags | 8 }
+		if t.isFinal { flags = flags | 16 }
+		if t.isAbstract { flags = flags | 32 }
+		if t.hasVtable { flags = flags | 64 }
 		self.u8(flags)
+		self.strRef(t.vtableMangled)
 		self.writeTemplateArgsRef(t.templateArgs)
 
 		if t.kind == cppparse.TypeStruct
 		{
+			self.u32(len(t.bases))
+			for bs = t.bases
+			{
+				self.writeTypeRef(bs.baseType)
+				self.u8(bs.access)
+				self.i64(bs.offset)
+			}
+			self.strList(t.friendClasses)
+			self.strList(t.friendFuncs)
 			self.u32(len(t.fields))
 			for fld = t.fields
 			{
@@ -326,6 +348,34 @@ class writer
 			else
 			{
 				self.u8(0)
+			}
+			self.u32(len(t.vtableSlots))
+			for sl = t.vtableSlots
+			{
+				if sl.sig != nil
+				{
+					self.u8(1)
+					self.writeFuncSig(sl.sig)
+				}
+				else
+				{
+					self.u8(0)
+				}
+				if sl.implSig != nil
+				{
+					self.u8(1)
+					self.writeFuncSig(sl.implSig)
+				}
+				else
+				{
+					self.u8(0)
+				}
+				self.i64(sl.slotIndex)
+				self.i64(sl.thisAdjust)
+				dtf:int64 = 0
+				if sl.isDtorSlot { dtf = 1 }
+				self.u8(dtf)
+				self.strRef(sl.thunkName)
 			}
 		}
 		else if t.kind == cppparse.TypeEnum
@@ -569,6 +619,12 @@ class reader
 		{
 			t.elem = self.readTypeRef()
 		}
+		nFParams = self.u32()
+		for i = 0; i < nFParams; i += 1
+		{
+			if self.hasErr() { break }
+			append(t.paramTypes, self.readTypeRef())
+		}
 		ret t
 	}
 
@@ -608,8 +664,15 @@ class reader
 		f.isDefaulted = (flags & 256) != 0
 		f.isDeleted = (flags & 512) != 0
 		f.isConstexpr = (flags & 1024) != 0
+		f.isVirtual = (flags & 2048) != 0
+		f.isPureVirtual = (flags & 4096) != 0
+		f.isOverride = (flags & 8192) != 0
+		f.isFinal = (flags & 16384) != 0
+		f.isNoexcept = (flags & 32768) != 0
 		f.access = self.u8()
 		f.opKind = self.u8()
+		f.vtableSlot = self.i64()
+		f.baseOffset = self.i64()
 		f.bodyBlobIdx = self.i64()
 		f.templateArgs = self.readTemplateArgsRef()
 		f.ownerClassTArgs = self.readTemplateArgsRef()
@@ -630,10 +693,25 @@ class reader
 		t.hasTrivialDtor = (flags & 2) != 0
 		t.isComplete = (flags & 4) != 0
 		t.isUnion = (flags & 8) != 0
+		t.isFinal = (flags & 16) != 0
+		t.isAbstract = (flags & 32) != 0
+		t.hasVtable = (flags & 64) != 0
+		t.vtableMangled = self.strRef()
 		t.templateArgs = self.readTemplateArgsRef()
 
 		if k == cppparse.TypeStruct
 		{
+			nBases = self.u32()
+			for i = 0; i < nBases; i += 1
+			{
+				if self.hasErr() { break }
+				bt = self.readTypeRef()
+				bAcc = self.u8()
+				bOff = self.i64()
+				append(t.bases, new cppparse.BaseSpec(bt, bAcc, bOff))
+			}
+			t.friendClasses = self.strList()
+			t.friendFuncs = self.strList()
 			nFields = self.u32()
 			for i = 0; i < nFields; i += 1
 			{
@@ -665,6 +743,21 @@ class reader
 			if self.u8() != 0
 			{
 				t.dtor = self.readFuncSig()
+			}
+			nVSlots = self.u32()
+			for i = 0; i < nVSlots; i += 1
+			{
+				if self.hasErr() { break }
+				vsig:cppparse.FuncSig = nil
+				if self.u8() != 0 { vsig = self.readFuncSig() }
+				vimpl:cppparse.FuncSig = nil
+				if self.u8() != 0 { vimpl = self.readFuncSig() }
+				sIdx = self.i64()
+				sl = new cppparse.VtableSlot(vsig, vimpl, sIdx)
+				sl.thisAdjust = self.i64()
+				sl.isDtorSlot = self.u8() != 0
+				sl.thunkName = self.strRef()
+				append(t.vtableSlots, sl)
 			}
 		}
 		else if k == cppparse.TypeEnum

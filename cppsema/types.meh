@@ -141,6 +141,15 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	{
 		ret t
 	}
+	if t.kind == cppparse.TypeFunc
+	{
+		nt = t.clone()
+		nt.elem = resolveType(c, t.elem, sp)
+		nparams = new([]cppparse.Type)
+		for pt = t.paramTypes { append(nparams, resolveType(c, pt, sp)) }
+		nt.paramTypes = nparams
+		ret nt
+	}
 	if t.kind == cppparse.TypeArray
 	{
 		nt = t.clone()
@@ -227,12 +236,11 @@ fn evalAlignas(c:checker, alignExpr:cppparse.Expr, alignType:cppparse.Type, sp:d
 fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 {
 	if st.isComplete { ret }
-	off:int64 = 0
-	maxSize:int64 = 0
-	maxAlign:int64 = 1
-	trivialDtor = true
+	off, maxAlign, hasVtable, trivialDtor = layoutClassBases(c, st, decl)
+	st.hasVtable = hasVtable
+	maxSize:int64 = off
 
-	// Resolve member `using` aliases for non-template structs too
+	// Resolve member `using` aliases and `friend` declarations
 	clsBaseKey = qualKey(st.nsPath, st.name)
 	if len(st.templateArgs) > 0
 	{
@@ -244,6 +252,28 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		{
 			rt = resolveType(c, sd.type, sd.span)
 			c.aliases[clsBaseKey + "::" + sd.name] = rt
+		}
+		else if sd.kind == cppparse.DeclFriend
+		{
+			if sd.friendType != nil
+			{
+				append(st.friendClasses, sd.friendType.name)
+			}
+			else if sd.friendDecl != nil
+			{
+				append(st.friendFuncs, sd.friendDecl.name)
+				if sd.friendDecl.body != nil
+				{
+					sd.friendDecl.nsPath = st.nsPath
+					sd.friendDecl.ownerModule = st.ownerModule
+					sd.friendDecl.isInline = true
+					fsig = buildFuncSig(c, sd.friendDecl, nil)
+					sd.friendDecl.resolvedSig = fsig
+					sd.friendDecl.mangledName = fsig.mangledName
+					c.addFuncSig(qualKey(st.nsPath, sd.friendDecl.name), fsig)
+					append(c.instantiatedDecls, sd.friendDecl)
+				}
+			}
 		}
 	}
 
@@ -345,6 +375,18 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			if !mok { mlist = new([]TemplateEntry) }
 			append(mlist, me)
 			c.memberFuncTemplates[mKey] = mlist
+			if decl.isExported and c.isModuleInterface and len(st.templateArgs) == 0
+			{
+				bIdx = len(c.exportedBlobs)
+				append(c.exportedBlobs, cppbmi.EncodeDeclBlob(md))
+				et = new cppbmi.ExportedTemplate(md.name, cppparse.DeclFunc, bIdx)
+				mNs = new([]string)
+				for s = st.nsPath { append(mNs, s) }
+				append(mNs, st.name)
+				et.nsPath = mNs
+				et.ownerModule = st.ownerModule
+				append(c.exportedTemplates, et)
+			}
 			continue
 		}
 		md.ownerClass = st
@@ -361,7 +403,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		else if md.isDtor
 		{
 			st.dtor = sig
-			if !md.isDefaulted
+			if !md.isDefaulted or md.isVirtual
 			{
 				trivialDtor = false
 			}
@@ -369,6 +411,35 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		else
 		{
 			append(st.methods, sig)
+		}
+	}
+	if !st.isUnion and len(st.ctors) == 0
+	{
+		needsImpCtor = st.hasVtable
+		for bs = st.bases
+		{
+			if bs.baseType != nil and len(bs.baseType.ctors) > 0
+			{
+				needsImpCtor = true
+			}
+		}
+		if needsImpCtor
+		{
+			impCtor = new cppparse.Decl(cppparse.DeclFunc, st.name, decl.span)
+			impCtor.isCtor = true
+			impCtor.isDefaulted = true
+			impCtor.isInline = true
+			impCtor.access = cppparse.AccessPublic
+			impCtor.ownerClass = st
+			impCtor.nsPath = st.nsPath
+			impCtor.ownerModule = st.ownerModule
+			impCtor.isExported = decl.isExported
+			impCtor.type = cppparse.MakeVoidType()
+			csig = buildFuncSig(c, impCtor, st)
+			impCtor.resolvedSig = csig
+			impCtor.mangledName = csig.mangledName
+			append(st.ctors, csig)
+			append(decl.methods, impCtor)
 		}
 	}
 	if !st.isUnion and !trivialDtor and st.dtor == nil
@@ -390,6 +461,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		st.dtor = sig
 		append(decl.methods, impDtor)
 	}
+	buildClassVtable(c, st, decl)
 	c.curClass = prevCls
 	st.hasTrivialDtor = trivialDtor
 }
@@ -500,6 +572,12 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 			if f.isConst and isLVal { ret 0 }
 			ret 1
 		}
+		// Derived& -> Base& / const Base&
+		if f.kind == cppparse.TypeStruct and target.kind == cppparse.TypeStruct and isDerivedFrom(f, target)
+		{
+			if !target.isConst and (!isLVal or f.isConst) { ret -1 }
+			ret 2
+		}
 		// const T& can bind to a materialised temporary via standard conversion
 		if target.isConst
 		{
@@ -553,12 +631,43 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 				}
 				ret -1
 			}
+			// Derived* -> Base* / const Base*
+			if f.elem.kind == cppparse.TypeStruct and to.elem.kind == cppparse.TypeStruct and isDerivedFrom(f.elem, to.elem)
+			{
+				if !f.elem.isConst or to.elem.isConst
+				{
+					ret 2
+				}
+			}
 			// T* -> void* / const void*
 			if to.elem.kind == cppparse.TypeVoid
 			{
 				if !f.elem.isConst or to.elem.isConst
 				{
 					ret 2
+				}
+			}
+		}
+		// Captureless lambda closure -> function pointer `R(*)(Args...)`
+		if f.kind == cppparse.TypeStruct and to.elem != nil and to.elem.kind == cppparse.TypeFunc
+		{
+			for m = f.methods
+			{
+				if m.isStatic and m.name == "__invoke" and len(m.paramTypes) == len(to.elem.paramTypes)
+				{
+					if cppparse.TypesEqualIgnoringTopConst(m.retType, to.elem.elem)
+					{
+						okFP = true
+						for i = 0; i < len(m.paramTypes); i += 1
+						{
+							if !cppparse.TypesEqualIgnoringTopConst(m.paramTypes[i], to.elem.paramTypes[i])
+							{
+								okFP = false
+								break
+							}
+						}
+						if okFP { ret 2 }
+					}
 				}
 			}
 		}
@@ -662,6 +771,14 @@ fn checkAccess(c:checker, owner:cppparse.Type, access:int64, memberName:string, 
 		ret
 	}
 	if c.curClass != nil and owner != nil and c.curClass.name == owner.name and c.curClass.ownerModule == owner.ownerModule
+	{
+		ret
+	}
+	if access == cppparse.AccessProtected and c.curClass != nil and owner != nil and isDerivedFrom(c.curClass, owner)
+	{
+		ret
+	}
+	if isFriendOf(c, owner)
 	{
 		ret
 	}

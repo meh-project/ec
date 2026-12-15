@@ -1,0 +1,333 @@
+@mod cppsema
+@inc cppparse
+@inc cppmangle
+@inc diag
+
+// findBaseOffset returns the byte offset of targetBase inside derived (0 if same type).
+fn findBaseOffset(derived:cppparse.Type, targetBase:cppparse.Type) int64, bool
+{
+	if derived == nil or targetBase == nil { ret 0, false }
+	if derived.kind != cppparse.TypeStruct or targetBase.kind != cppparse.TypeStruct { ret 0, false }
+	if cppparse.TypesEqualIgnoringTopConst(derived, targetBase) { ret 0, true }
+	for bs = derived.bases
+	{
+		if bs.baseType == nil { continue }
+		if cppparse.TypesEqualIgnoringTopConst(bs.baseType, targetBase)
+		{
+			ret bs.offset, true
+		}
+		subOff, ok = findBaseOffset(bs.baseType, targetBase)
+		if ok
+		{
+			ret bs.offset + subOff, true
+		}
+	}
+	ret 0, false
+}
+
+fn isDerivedFrom(derived:cppparse.Type, base:cppparse.Type) bool
+{
+	_, ok = findBaseOffset(derived, base)
+	ret ok
+}
+
+// lookupFieldInHierarchy searches cls and its base classes for a field, returning (field, baseOffset, found).
+fn lookupFieldInHierarchy(cls:cppparse.Type, name:string) cppparse.Field, cppparse.Type, int64, bool
+{
+	if cls == nil or cls.kind != cppparse.TypeStruct { ret nil, nil, 0, false }
+	fld, ok = cls.findField(name)
+	if ok { ret fld, cls, 0, true }
+	for bs = cls.bases
+	{
+		if bs.baseType == nil { continue }
+		bf, owner, boff, bok = lookupFieldInHierarchy(bs.baseType, name)
+		if bok
+		{
+			ret bf, owner, bs.offset + boff, true
+		}
+	}
+	ret nil, nil, 0, false
+}
+
+fn sigMatchesOverride(a:cppparse.FuncSig, b:cppparse.FuncSig) bool
+{
+	if a == nil or b == nil { ret false }
+	if a.isDtor and b.isDtor { ret true }
+	if a.name != b.name or a.isConstMethod != b.isConstMethod { ret false }
+	if len(a.paramTypes) != len(b.paramTypes) { ret false }
+	for i = 0; i < len(a.paramTypes); i += 1
+	{
+		if !cppparse.TypesEqual(a.paramTypes[i], b.paramTypes[i]) { ret false }
+	}
+	ret true
+}
+
+// collectMethodsInHierarchy collects matching methods from cls and all bases (skipping overridden base methods).
+fn collectMethodsInHierarchy(cls:cppparse.Type, name:string, isConstObj:bool) []cppparse.FuncSig
+{
+	res = new([]cppparse.FuncSig)
+	if cls == nil or cls.kind != cppparse.TypeStruct { ret res }
+	for m = cls.methods
+	{
+		if m.name == name
+		{
+			if isConstObj and !m.isConstMethod and !m.isStatic { continue }
+			append(res, m)
+		}
+	}
+	collectInheritedMethods(cls, 0, name, isConstObj, res)
+	ret res
+}
+
+fn collectInheritedMethods(cls:cppparse.Type, accOff:int64, name:string, isConstObj:bool, out:[]cppparse.FuncSig)
+{
+	for bs = cls.bases
+	{
+		bt = bs.baseType
+		if bt == nil { continue }
+		bOff = accOff + bs.offset
+		for m = bt.methods
+		{
+			if m.name != name { continue }
+			if isConstObj and !m.isConstMethod and !m.isStatic { continue }
+			shadowed = false
+			for ex = out
+			{
+				if sigMatchesOverride(ex, m) { shadowed = true; break }
+			}
+			if !shadowed
+			{
+				// Clone signature with adjusted baseOffset so caller shifts `this`
+				cm = cloneFuncSigWithBaseOff(m, bOff)
+				append(out, cm)
+			}
+		}
+		collectInheritedMethods(bt, bOff, name, isConstObj, out)
+	}
+}
+
+fn cloneFuncSigWithBaseOff(m:cppparse.FuncSig, baseOff:int64) cppparse.FuncSig
+{
+	if baseOff == 0 { ret m }
+	s = new cppparse.FuncSig(m.name)
+	s.nsPath = m.nsPath
+	s.ownerModule = m.ownerModule
+	s.ownerClass = m.ownerClass
+	s.mangledName = m.mangledName
+	s.retType = m.retType
+	s.paramTypes = m.paramTypes
+	s.paramNames = m.paramNames
+	s.defaultArgExprs = m.defaultArgExprs
+	s.hasConstDefaults = m.hasConstDefaults
+	s.constDefaultVals = m.constDefaultVals
+	s.minArgs = m.minArgs
+	s.isExternC = m.isExternC
+	s.isNoReturn = m.isNoReturn
+	s.isConstMethod = m.isConstMethod
+	s.isCtor = m.isCtor
+	s.isDtor = m.isDtor
+	s.isExported = m.isExported
+	s.isStatic = m.isStatic
+	s.isInline = m.isInline
+	s.isConstexpr = m.isConstexpr
+	s.isDefaulted = m.isDefaulted
+	s.isDeleted = m.isDeleted
+	s.isVirtual = m.isVirtual
+	s.isPureVirtual = m.isPureVirtual
+	s.isOverride = m.isOverride
+	s.isFinal = m.isFinal
+	s.isNoexcept = m.isNoexcept
+	s.vtableSlot = m.vtableSlot
+	s.baseOffset = m.baseOffset + baseOff
+	s.opKind = m.opKind
+	s.bodyBlobIdx = m.bodyBlobIdx
+	s.access = m.access
+	s.templateArgs = m.templateArgs
+	s.ownerClassTArgs = m.ownerClassTArgs
+	ret s
+}
+
+// isFriendOf checks whether the current class/function is a friend of ownerCls.
+fn isFriendOf(c:checker, ownerCls:cppparse.Type) bool
+{
+	if ownerCls == nil { ret false }
+	if c.lambdaOuterClass != nil and cppparse.TypesEqualIgnoringTopConst(c.lambdaOuterClass, ownerCls)
+	{
+		ret true
+	}
+	if c.curClass != nil
+	{
+		for fc = ownerCls.friendClasses
+		{
+			if fc == c.curClass.name { ret true }
+		}
+	}
+	if c.curFunc != nil
+	{
+		for ff = ownerCls.friendFuncs
+		{
+			if ff == c.curFunc.name { ret true }
+		}
+	}
+	ret false
+}
+
+// layoutClassBases lays out direct base subobjects and returns (nextOff, maxAlign, hasVtable, trivialDtor).
+fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int64, bool, bool
+{
+	off:int64 = 0
+	maxAlign:int64 = 1
+	hasVtable = false
+	trivialDtor = true
+
+	st.isFinal = decl.isFinal
+
+	// Check whether any own method/dtor is virtual or pure virtual
+	ownHasVirtual = false
+	for md = decl.methods
+	{
+		if md.isVirtual or md.isPureVirtual or md.isOverride
+		{
+			ownHasVirtual = true
+			break
+		}
+	}
+
+	// Resolve direct bases
+	resolvedBases = new([]cppparse.Type)
+	resolvedAccs = new([]int64)
+	anyBaseHasVtable = false
+	for i = 0; i < len(decl.baseTypes); i += 1
+	{
+		bt = resolveType(c, decl.baseTypes[i], decl.span)
+		if bt.kind != cppparse.TypeStruct or !bt.isComplete
+		{
+			c.diags.addError(decl.span, "base class '" + bt.name + "' is incomplete or not a class type")
+			continue
+		}
+		if bt.isFinal
+		{
+			c.diags.addError(decl.span, "cannot derive from 'final' class '" + bt.name + "'")
+		}
+		bAcc:int64 = cppparse.AccessPublic
+		if i < len(decl.baseAccesses) { bAcc = decl.baseAccesses[i] }
+		append(resolvedBases, bt)
+		append(resolvedAccs, bAcc)
+		if bt.hasVtable { anyBaseHasVtable = true }
+		if !bt.hasTrivialDtor { trivialDtor = false }
+	}
+
+	hasVtable = ownHasVirtual or anyBaseHasVtable
+
+	// If this class has a vtable and the first base does NOT provide a primary vptr at offset 0,
+	// reserve 8 bytes at offset 0 for this class's own vptr.
+	primaryBaseHasVptr = len(resolvedBases) > 0 and resolvedBases[0].hasVtable
+	if hasVtable and !primaryBaseHasVptr
+	{
+		off = 8
+		maxAlign = 8
+	}
+
+	// Place each direct base subobject
+	for i = 0; i < len(resolvedBases); i += 1
+	{
+		bt = resolvedBases[i]
+		ba = bt.align
+		if ba <= 0 { ba = 1 }
+		if ba > maxAlign { maxAlign = ba }
+		off = alignUp(off, ba)
+		append(st.bases, new cppparse.BaseSpec(bt, resolvedAccs[i], off))
+		bsz = bt.size
+		if bsz <= 0 { bsz = 1 }
+		off += bsz
+	}
+
+	ret off, maxAlign, hasVtable, trivialDtor
+}
+
+// buildClassVtable constructs st.vtableSlots, checks override/final/abstractness, and sets vtableSlot indices.
+fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
+{
+	if !st.hasVtable { ret }
+	st.vtableMangled = cppmangle.MangleVtable(st)
+
+	// 1. Copy primary base's vtable slots (if any)
+	if len(st.bases) > 0 and st.bases[0].baseType.hasVtable
+	{
+		pb = st.bases[0].baseType
+		for ps = pb.vtableSlots
+		{
+			ns = new cppparse.VtableSlot(ps.sig, ps.implSig, len(st.vtableSlots))
+			ns.thisAdjust = ps.thisAdjust
+			ns.isDtorSlot = ps.isDtorSlot
+			append(st.vtableSlots, ns)
+		}
+	}
+
+	// 2. Also incorporate secondary polymorphic bases' virtual slots (with thunk/this-adjustment metadata)
+	for bi = 1; bi < len(st.bases); bi += 1
+	{
+		bs = st.bases[bi]
+		if !bs.baseType.hasVtable { continue }
+		for ps = bs.baseType.vtableSlots
+		{
+			ns = new cppparse.VtableSlot(ps.sig, ps.implSig, len(st.vtableSlots))
+			ns.thisAdjust = bs.offset
+			ns.isDtorSlot = ps.isDtorSlot
+			append(st.vtableSlots, ns)
+		}
+	}
+
+	// 3. Process this class's own methods (and dtor)
+	allOwn = new([]cppparse.FuncSig)
+	for m = st.methods { append(allOwn, m) }
+	if st.dtor != nil { append(allOwn, st.dtor) }
+
+	for m = allOwn
+	{
+		matchedAny = false
+		for sl = st.vtableSlots
+		{
+			if sigMatchesOverride(m, sl.sig)
+			{
+				if sl.implSig != nil and sl.implSig.isFinal
+				{
+					c.diags.addError(decl.span, "cannot override 'final' virtual function '" + m.name + "'")
+				}
+				m.isVirtual = true
+				if !matchedAny
+				{
+					m.vtableSlot = sl.slotIndex
+				}
+				sl.implSig = m
+				if sl.thisAdjust != 0
+				{
+					sl.thunkName = cppmangle.MangleThunk(m, sl.thisAdjust)
+				}
+				matchedAny = true
+			}
+		}
+		if m.isOverride and !matchedAny
+		{
+			c.diags.addError(decl.span, "method '" + m.name + "' marked 'override' does not override any base class virtual method")
+		}
+		if !matchedAny and (m.isVirtual or m.isPureVirtual)
+		{
+			idx = len(st.vtableSlots)
+			m.vtableSlot = idx
+			ns = new cppparse.VtableSlot(m, m, idx)
+			ns.isDtorSlot = m.isDtor
+			append(st.vtableSlots, ns)
+		}
+	}
+
+	// 4. Determine abstractness: any slot still pointing to a pure virtual function makes the class abstract
+	for sl = st.vtableSlots
+	{
+		if sl.implSig != nil and sl.implSig.isPureVirtual
+		{
+			st.isAbstract = true
+			break
+		}
+	}
+}

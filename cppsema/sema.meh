@@ -89,6 +89,7 @@ class checker
 	unit:cppparse.Unit
 	moduleName:string
 	isModuleInterface:bool
+	lambdaCounter:int64
 
 	types:map[string]cppparse.Type
 	aliases:map[string]cppparse.Type
@@ -120,6 +121,7 @@ class checker
 	// Current traversal context
 	nsPath:[]string
 	curClass:cppparse.Type
+	lambdaOuterClass:cppparse.Type
 	curFunc:cppparse.FuncSig
 	inExternC:bool
 	inExport:bool
@@ -265,6 +267,26 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 			}
 		}
 	}
+	// Relink BaseSpec.baseType stubs to their full imported Type definitions
+	for t = bmi.types
+	{
+		if t.kind == cppparse.TypeStruct
+		{
+			for bs = t.bases
+			{
+				if bs.baseType != nil and !bs.baseType.isComplete
+				{
+					bKey = qualKey(bs.baseType.nsPath, bs.baseType.name)
+					if len(bs.baseType.templateArgs) > 0
+					{
+						bKey = templateArgsKey(bKey, bs.baseType.templateArgs)
+					}
+					fullB, okB = c.types[bKey]
+					if okB { bs.baseType = fullB }
+				}
+			}
+		}
+	}
 	for al = bmi.aliases
 	{
 		key = qualKey(al.nsPath, al.name)
@@ -310,10 +332,27 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 		}
 		else if tp.declKind == cppparse.DeclFunc
 		{
-			list, ok = c.funcTemplates[key]
-			if !ok { list = new([]TemplateEntry) }
-			append(list, entry)
-			c.funcTemplates[key] = list
+			isMemberTpl = false
+			if len(tp.nsPath) > 0
+			{
+				ownerKey = qualKey(tp.nsPath[:len(tp.nsPath) - 1], tp.nsPath[len(tp.nsPath) - 1])
+				ot, okO = c.types[ownerKey]
+				if okO and ot.kind == cppparse.TypeStruct
+				{
+					isMemberTpl = true
+					mlist, mok = c.memberFuncTemplates[key]
+					if !mok { mlist = new([]TemplateEntry) }
+					append(mlist, entry)
+					c.memberFuncTemplates[key] = mlist
+				}
+			}
+			if !isMemberTpl
+			{
+				list, ok = c.funcTemplates[key]
+				if !ok { list = new([]TemplateEntry) }
+				append(list, entry)
+				c.funcTemplates[key] = list
+			}
 		}
 		else if tp.declKind == cppparse.DeclUsing
 		{
@@ -715,6 +754,16 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	sig.isConstexpr = d.isConstexpr
 	sig.isDefaulted = d.isDefaulted
 	sig.isDeleted = d.isDeleted
+	sig.isVirtual = d.isVirtual
+	sig.isPureVirtual = d.isPureVirtual
+	sig.isOverride = d.isOverride
+	sig.isFinal = d.isFinal
+	sig.isNoexcept = d.isNoexcept
+	if d.isNoexcept and d.noexceptExpr != nil
+	{
+		nev, okNE = evalConstInt(c, d.noexceptExpr)
+		if okNE { sig.isNoexcept = nev != 0 }
+	}
 	sig.opKind = d.opKind
 	sig.access = d.access
 
@@ -806,9 +855,20 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 			c.curClass = d.resolvedType
 			for m = d.methods
 			{
+				if len(m.templateParams) > 0 { continue }
 				checkFuncBody(c, m)
 			}
 			c.curClass = prevCls
+			for sd = d.decls
+			{
+				if sd.kind == cppparse.DeclFriend and sd.friendDecl != nil and sd.friendDecl.body != nil
+				{
+					prevFCls = c.curClass
+					c.curClass = nil
+					checkFuncBody(c, sd.friendDecl)
+					c.curClass = prevFCls
+				}
+			}
 			continue
 		}
 		if d.kind == cppparse.DeclFunc
@@ -851,18 +911,11 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 		}
 	}
 
-	// Check constructor member initialiser list
+	// Check constructor member & base initialiser list
 	if d.isCtor and c.curClass != nil
 	{
 		for mi = d.memInits
 		{
-			fld, ok = c.curClass.findField(mi.fieldName)
-			if !ok
-			{
-				c.diags.addError(mi.span, "class '" + c.curClass.name + "' has no field '" + mi.fieldName + "'")
-				continue
-			}
-			mi.resolvedField = fld
 			argTypes = new([]cppparse.Type)
 			argValCats = new([]int64)
 			for a = mi.args
@@ -871,6 +924,32 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 				append(argTypes, at)
 				append(argValCats, exprValCat(a))
 			}
+			// Check direct base class initialiser first: `: Base(args...)`
+			matchedBase = false
+			for bs = c.curClass.bases
+			{
+				if bs.baseType != nil and bs.baseType.name == mi.fieldName
+				{
+					mi.isBaseInit = true
+					mi.baseOffset = bs.offset
+					mi.baseType = bs.baseType
+					if len(bs.baseType.ctors) > 0
+					{
+						mi.resolvedCtor = resolveOverloadCat(c, bs.baseType.ctors, argTypes, argValCats, mi.span, bs.baseType.name)
+					}
+					matchedBase = true
+					break
+				}
+			}
+			if matchedBase { continue }
+
+			fld, ok = c.curClass.findField(mi.fieldName)
+			if !ok
+			{
+				c.diags.addError(mi.span, "class '" + c.curClass.name + "' has no field or direct base '" + mi.fieldName + "'")
+				continue
+			}
+			mi.resolvedField = fld
 			if fld.type.kind == cppparse.TypeStruct and len(fld.type.ctors) > 0
 			{
 				mi.resolvedCtor = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name)

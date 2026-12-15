@@ -63,6 +63,10 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			}
 		}
 		s.varType = vt
+		if !vt.isAnyRef() and vt.kind == cppparse.TypeStruct and vt.isAbstract
+		{
+			c.diags.addError(s.span, "cannot declare variable '" + s.varName + "' of abstract class '" + vt.name + "'")
+		}
 
 		sym = new VarSym(s.varName, vt)
 		sym.isConst = vt.isConst
@@ -97,14 +101,25 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			}
 			if vt.kind == cppparse.TypeStruct
 			{
+				ctor:cppparse.FuncSig = nil
 				if len(vt.ctors) > 0
 				{
-					ctor = resolveOverloadCat(c, vt.ctors, argTypes, argValCats, s.span, vt.name)
-					if ctor != nil
-					{
-						checkAccess(c, vt, ctor.access, ctor.name, s.span)
-						s.resolvedCtor = ctor
-					}
+					ctor, _ = tryResolveOverloadCat(c, vt.ctors, argTypes, argValCats, s.span)
+				}
+				if ctor == nil
+				{
+					mSig, okMT = tryInstantiateMemberFuncTemplate(c, vt, vt.name, new([]cppparse.TemplateArg), argTypes, argValCats, s.span)
+					if okMT and mSig != nil { ctor = mSig }
+				}
+				if ctor != nil
+				{
+					if ctor.isDeleted { c.diags.addError(s.span, "use of deleted constructor for '" + vt.name + "'") }
+					checkAccess(c, vt, ctor.access, ctor.name, s.span)
+					s.resolvedCtor = ctor
+				}
+				else if len(vt.ctors) > 0
+				{
+					resolveOverloadCat(c, vt.ctors, argTypes, argValCats, s.span, vt.name)
 				}
 				else if len(argTypes) > 0
 				{
@@ -138,6 +153,15 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 				append(aTypes, it)
 				append(aCats, exprValCat(s.varInit))
 				ctor, ambig = tryResolveOverloadCat(c, vt.ctors, aTypes, aCats, s.span)
+				if ctor == nil
+				{
+					mSig, okMT = tryInstantiateMemberFuncTemplate(c, vt, vt.name, new([]cppparse.TemplateArg), aTypes, aCats, s.span)
+					if okMT and mSig != nil
+					{
+						ctor = mSig
+						ambig = false
+					}
+				}
 				if ctor != nil
 				{
 					if ambig { c.diags.addError(s.span, "ambiguous constructor call for '" + vt.name + "'") }
@@ -345,6 +369,10 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			vt = deduceAutoType(vt, elemT, cppparse.ValLValue, s.span, c)
 		}
 		s.varType = vt
+		if !vt.isAnyRef() and vt.kind == cppparse.TypeStruct and vt.isAbstract
+		{
+			c.diags.addError(s.span, "cannot declare variable '" + s.varName + "' of abstract class '" + vt.name + "'")
+		}
 
 		c.pushScope()
 		sym = new VarSym(s.varName, vt)

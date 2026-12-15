@@ -122,6 +122,8 @@ fn writeBlobType(w:writer, t:cppparse.Type)
 	{
 		w.u8(0)
 	}
+	w.u32(len(t.paramTypes))
+	for pt = t.paramTypes { writeBlobType(w, pt) }
 }
 
 fn readBlobType(r:reader) cppparse.Type
@@ -149,6 +151,12 @@ fn readBlobType(r:reader) cppparse.Type
 	if r.u8() != 0
 	{
 		t.elem = readBlobType(r)
+	}
+	nFParams = r.u32()
+	for i = 0; i < nFParams; i += 1
+	{
+		if r.hasErr() { break }
+		append(t.paramTypes, readBlobType(r))
 	}
 	ret t
 }
@@ -236,6 +244,27 @@ fn writeBlobExpr(w:writer, e:cppparse.Expr)
 	for a = e.args { writeBlobExpr(w, a) }
 	writeBlobType(w, e.targetType)
 	writeBlobTemplateArgList(w, e.templateArgs)
+	if e.kind == cppparse.ExprLambda
+	{
+		w.u8(e.defaultCapture)
+		lf:int64 = 0
+		if e.lambdaMutable { lf = lf | 1 }
+		if e.lambdaNoexcept { lf = lf | 2 }
+		w.u8(lf)
+		w.u32(len(e.captures))
+		for cap = e.captures
+		{
+			writeInlineStr(w, cap.name)
+			cf:int64 = 0
+			if cap.byRef { cf = cf | 1 }
+			if cap.isThis { cf = cf | 2 }
+			w.u8(cf)
+		}
+		w.u32(len(e.lambdaParams))
+		for lp = e.lambdaParams { writeBlobParam(w, lp) }
+		writeBlobType(w, e.lambdaRetType)
+		writeBlobStmt(w, e.lambdaBody)
+	}
 }
 
 fn readBlobExpr(r:reader) cppparse.Expr
@@ -273,6 +302,29 @@ fn readBlobExpr(r:reader) cppparse.Expr
 	}
 	e.targetType = readBlobType(r)
 	e.templateArgs = readBlobTemplateArgList(r)
+	if k == cppparse.ExprLambda
+	{
+		e.defaultCapture = r.u8()
+		lf = r.u8()
+		e.lambdaMutable = (lf & 1) != 0
+		e.lambdaNoexcept = (lf & 2) != 0
+		nCap = r.u32()
+		for i = 0; i < nCap; i += 1
+		{
+			if r.hasErr() { break }
+			cn = readInlineStr(r)
+			cf = r.u8()
+			append(e.captures, new cppparse.LambdaCapture(cn, (cf & 1) != 0, (cf & 2) != 0, new diag.Span("<bmi>", 0, 0)))
+		}
+		nLP = r.u32()
+		for i = 0; i < nLP; i += 1
+		{
+			if r.hasErr() { break }
+			append(e.lambdaParams, readBlobParam(r))
+		}
+		e.lambdaRetType = readBlobType(r)
+		e.lambdaBody = readBlobStmt(r)
+	}
 	ret e
 }
 
@@ -462,6 +514,11 @@ fn writeBlobDecl(w:writer, d:cppparse.Decl)
 	if d.isDefaulted { flags = flags | 4096 }
 	if d.isDeleted { flags = flags | 8192 }
 	if d.hasDirectInit { flags = flags | 16384 }
+	if d.isVirtual { flags = flags | 32768 }
+	if d.isPureVirtual { flags = flags | 65536 }
+	if d.isOverride { flags = flags | 131072 }
+	if d.isFinal { flags = flags | 262144 }
+	if d.isNoexcept { flags = flags | 524288 }
 	w.u32(flags)
 	w.u8(d.access)
 	w.u8(d.opKind)
@@ -482,6 +539,17 @@ fn writeBlobDecl(w:writer, d:cppparse.Decl)
 	writeBlobType(w, d.alignType)
 	writeBlobExpr(w, d.assertCond)
 	writeInlineStr(w, d.assertMsg)
+	writeBlobExpr(w, d.noexceptExpr)
+	w.u32(len(d.baseTypes))
+	for i = 0; i < len(d.baseTypes); i += 1
+	{
+		writeBlobType(w, d.baseTypes[i])
+		bAcc:int64 = 0
+		if i < len(d.baseAccesses) { bAcc = d.baseAccesses[i] }
+		w.u8(bAcc)
+	}
+	writeBlobDecl(w, d.friendDecl)
+	writeBlobType(w, d.friendType)
 	w.u32(len(d.fields))
 	for fd = d.fields { writeBlobDecl(w, fd) }
 	w.u32(len(d.methods))
@@ -513,6 +581,11 @@ fn readBlobDecl(r:reader) cppparse.Decl
 	d.isDefaulted = (flags & 4096) != 0
 	d.isDeleted = (flags & 8192) != 0
 	d.hasDirectInit = (flags & 16384) != 0
+	d.isVirtual = (flags & 32768) != 0
+	d.isPureVirtual = (flags & 65536) != 0
+	d.isOverride = (flags & 131072) != 0
+	d.isFinal = (flags & 262144) != 0
+	d.isNoexcept = (flags & 524288) != 0
 	d.access = r.u8()
 	d.opKind = r.u8()
 	d.type = readBlobType(r)
@@ -548,6 +621,16 @@ fn readBlobDecl(r:reader) cppparse.Decl
 	d.alignType = readBlobType(r)
 	d.assertCond = readBlobExpr(r)
 	d.assertMsg = readInlineStr(r)
+	d.noexceptExpr = readBlobExpr(r)
+	nBases = r.u32()
+	for i = 0; i < nBases; i += 1
+	{
+		if r.hasErr() { break }
+		append(d.baseTypes, readBlobType(r))
+		append(d.baseAccesses, r.u8())
+	}
+	d.friendDecl = readBlobDecl(r)
+	d.friendType = readBlobType(r)
 	nF = r.u32()
 	for i = 0; i < nF; i += 1
 	{

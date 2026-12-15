@@ -150,3 +150,48 @@ fn testParseM3TemplatesAndSyntax(t:test.Tester)
 	t.equal(useFn.body.stmts[0].varType.kind, TypeDecltype, "decltype var decl")
 	t.equal(useFn.body.stmts[1].expr.kind, ExprExplicitDtor, "explicit dtor call")
 }
+
+fn testParseM4InheritanceVirtualLambda(t:test.Tester)
+{
+	src = "export module m4;\n" +
+		"export class Base {\n" +
+		"  friend struct Helper;\n" +
+		"public:\n" +
+		"  virtual ~Base() noexcept = default;\n" +
+		"  virtual int area() const = 0;\n" +
+		"};\n" +
+		"export struct Mixin { int tag; };\n" +
+		"export class Rect final : public Base, public Mixin {\n" +
+		"public:\n" +
+		"  int area() const override final { return 42; }\n" +
+		"};\n" +
+		"export int run(int (*cb)(int, int)) noexcept {\n" +
+		"  int k = 10;\n" +
+		"  auto f = [k](int a, int b) -> int { return a + b + k; };\n" +
+		"  int (*g)(int, int) = [](int a, int b) { return a * b; };\n" +
+		"  bool ne = noexcept(cb(1, 2));\n" +
+		"  return f(1, 2) + g(3, 4) + (ne ? 1 : 0);\n" +
+		"}\n"
+	diags = new diag.List
+	toks = cpplex.Tokenise("m4.cppm", src, diags)
+	u = Parse("m4.cppm", toks, diags, 8)
+	t.expect(!diags.hasErrors(), "no parse errors on M4 syntax")
+	t.equal(len(u.decls), 4, "4 top-level M4 decls")
+	base = u.decls[0]
+	t.equal(len(base.decls), 1, "Base has 1 friend decl")
+	t.equal(base.decls[0].kind, DeclFriend, "DeclFriend parsed")
+	t.expect(base.methods[0].isVirtual and base.methods[0].isDtor and base.methods[0].isNoexcept, "virtual noexcept dtor")
+	t.expect(base.methods[1].isVirtual and base.methods[1].isPureVirtual, "pure virtual method")
+	rect = u.decls[2]
+	t.expect(rect.isFinal, "class final parsed")
+	t.equal(len(rect.baseTypes), 2, "Rect has 2 bases")
+	t.expect(rect.methods[0].isOverride and rect.methods[0].isFinal, "override final parsed")
+	runFn = u.decls[3]
+	t.expect(runFn.isNoexcept, "run is noexcept")
+	t.equal(runFn.params[0].type.kind, TypePtr, "fn-ptr param parsed as ptr")
+	t.equal(runFn.params[0].type.elem.kind, TypeFunc, "fn-ptr elem is TypeFunc")
+	t.equal(runFn.body.stmts[1].varInit.kind, ExprLambda, "capturing lambda parsed")
+	t.equal(len(runFn.body.stmts[1].varInit.captures), 1, "lambda has 1 capture")
+	t.equal(runFn.body.stmts[2].varInit.kind, ExprLambda, "captureless lambda parsed")
+	t.equal(runFn.body.stmts[3].varInit.kind, ExprNoexcept, "noexcept(expr) parsed")
+}

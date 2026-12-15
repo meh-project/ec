@@ -15,6 +15,40 @@ const TypeNamed:int64 = 11
 const TypeRValueRef:int64 = 12
 const TypeAuto:int64 = 13
 const TypeDecltype:int64 = 14
+const TypeFunc:int64 = 15
+
+// BaseSpec describes a resolved direct base class of a struct/class.
+class BaseSpec
+{
+	baseType:Type
+	access:int64
+	offset:int64
+
+	fn init(bt:Type, access:int64, offset:int64)
+	{
+		self.baseType = bt
+		self.access = access
+		self.offset = offset
+	}
+}
+
+// VtableSlot describes one entry in a class's primary or secondary vtable.
+class VtableSlot
+{
+	sig:FuncSig
+	implSig:FuncSig
+	slotIndex:int64
+	thisAdjust:int64
+	isDtorSlot:bool
+	thunkName:string
+
+	fn init(sig:FuncSig, implSig:FuncSig, slotIndex:int64)
+	{
+		self.sig = sig
+		self.implSig = implSig
+		self.slotIndex = slotIndex
+	}
+}
 
 // TemplateArg represents a single template argument (either a Type or a constant Expr).
 class TemplateArg
@@ -130,6 +164,13 @@ class FuncSig
 	isConstexpr:bool
 	isDefaulted:bool
 	isDeleted:bool
+	isVirtual:bool
+	isPureVirtual:bool
+	isOverride:bool
+	isFinal:bool
+	isNoexcept:bool
+	vtableSlot:int64
+	baseOffset:int64
 	opKind:int64
 	bodyBlobIdx:int64
 	access:int64
@@ -148,6 +189,7 @@ class FuncSig
 		self.templateArgs = new([]TemplateArg)
 		self.ownerClassTArgs = new([]TemplateArg)
 		self.bodyBlobIdx = -1
+		self.vtableSlot = -1
 		self.access = AccessPublic
 	}
 }
@@ -175,6 +217,15 @@ class Type
 	alignOverride:int64
 	decltypeExpr:Expr
 	templateArgs:[]TemplateArg
+	paramTypes:[]Type
+	bases:[]BaseSpec
+	isFinal:bool
+	isAbstract:bool
+	hasVtable:bool
+	vtableSlots:[]VtableSlot
+	vtableMangled:string
+	friendClasses:[]string
+	friendFuncs:[]string
 	fields:[]Field
 	methods:[]FuncSig
 	ctors:[]FuncSig
@@ -191,6 +242,11 @@ class Type
 		self.qualifiers = new([]string)
 		self.nsPath = new([]string)
 		self.templateArgs = new([]TemplateArg)
+		self.paramTypes = new([]Type)
+		self.bases = new([]BaseSpec)
+		self.vtableSlots = new([]VtableSlot)
+		self.friendClasses = new([]string)
+		self.friendFuncs = new([]string)
 		self.fields = new([]Field)
 		self.methods = new([]FuncSig)
 		self.ctors = new([]FuncSig)
@@ -220,6 +276,15 @@ class Type
 		c.alignOverride = self.alignOverride
 		c.decltypeExpr = self.decltypeExpr
 		c.templateArgs = self.templateArgs
+		c.paramTypes = self.paramTypes
+		c.bases = self.bases
+		c.isFinal = self.isFinal
+		c.isAbstract = self.isAbstract
+		c.hasVtable = self.hasVtable
+		c.vtableSlots = self.vtableSlots
+		c.vtableMangled = self.vtableMangled
+		c.friendClasses = self.friendClasses
+		c.friendFuncs = self.friendFuncs
 		c.fields = self.fields
 		c.methods = self.methods
 		c.ctors = self.ctors
@@ -250,6 +315,7 @@ class Type
 	fn isStruct() bool { ret self.kind == TypeStruct }
 	fn isEnum() bool { ret self.kind == TypeEnum }
 	fn isNullptr() bool { ret self.kind == TypeNullptr }
+	fn isFunc() bool { ret self.kind == TypeFunc }
 
 	fn isIntegral() bool
 	{
@@ -393,6 +459,16 @@ fn MakeNamedType(qualifiers:[]string, name:string) Type
 	ret t
 }
 
+fn MakeFuncType(retT:Type, params:[]Type) Type
+{
+	t = new Type(TypeFunc)
+	t.elem = retT
+	t.paramTypes = params
+	t.size = 8
+	t.align = 8
+	ret t
+}
+
 // TypesEqualIgnoringTopConst compares two resolved types ignoring top-level const.
 fn TypesEqualIgnoringTopConst(a:Type, b:Type) bool
 {
@@ -411,6 +487,16 @@ fn TypesEqualIgnoringTopConst(a:Type, b:Type) bool
 	{
 		if a.arrayLen != b.arrayLen { ret false }
 		ret TypesEqualIgnoringTopConst(a.elem, b.elem)
+	}
+	if a.kind == TypeFunc
+	{
+		if !TypesEqual(a.elem, b.elem) { ret false }
+		if len(a.paramTypes) != len(b.paramTypes) { ret false }
+		for i = 0; i < len(a.paramTypes); i += 1
+		{
+			if !TypesEqual(a.paramTypes[i], b.paramTypes[i]) { ret false }
+		}
+		ret true
 	}
 	if a.kind == TypeStruct or a.kind == TypeEnum
 	{

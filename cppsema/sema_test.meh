@@ -223,3 +223,78 @@ fn testSemaM3TemplatesAndConstexpr(t:test.Tester)
 	if d2.hasErrors() { d2.printAll() }
 	t.expect(!d2.hasErrors(), "M3 consumer checks cleanly across BMI v3")
 }
+
+fn testSemaM4InheritancePolymorphismLambdas(t:test.Tester)
+{
+	th = cppbmi.TargetHash("aarch64-apple-darwin")
+
+	// 1. Module exporting polymorphic base + derived + multiple inheritance + friend + noexcept
+	modSrc = "export module m4lib;\n" +
+		"export struct Shape {\n" +
+		"  int id;\n" +
+		"  Shape(int i) : id(i) {}\n" +
+		"  virtual ~Shape() {}\n" +
+		"  virtual int area() const = 0;\n" +
+		"};\n" +
+		"export struct Rect final : public Shape {\n" +
+		"  int w;\n" +
+		"  int h;\n" +
+		"  Rect(int i, int width, int height) : Shape(i), w(width), h(height) {}\n" +
+		"  int area() const override final { return w * h; }\n" +
+		"};\n" +
+		"export class Secret {\n" +
+		"  int hidden;\n" +
+		"public:\n" +
+		"  Secret(int v) noexcept : hidden(v) {}\n" +
+		"  friend int reveal(const Secret& s);\n" +
+		"};\n" +
+		"export int reveal(const Secret& s) noexcept { return s.hidden; }\n" +
+		"export int may_throw() { return 1; }\n"
+	d1 = new diag.List
+	u1 = cppparse.Parse("m4lib.cppm", cpplex.Tokenise("m4lib.cppm", modSrc, d1), d1, 8)
+	res1 = Check(u1, new CheckOptions(8, th), d1)
+	if d1.hasErrors() { d1.printAll() }
+	t.expect(!d1.hasErrors(), "m4lib checks cleanly")
+	t.expect(res1.bmi != nil, "m4lib emits BMI v4")
+
+	raw = cppbmi.Encode(res1.bmi)
+	dec, derr = cppbmi.Decode(raw, th)
+	t.equalStr(derr, "", "m4lib BMI v4 decodes")
+
+	// 2. Consumer: derived->base ptr/ref conversion, lambdas, fn-ptr conversion, noexcept(expr)
+	useSrc = "import m4lib;\n" +
+		"static_assert(noexcept(reveal(Secret(1))));\n" +
+		"static_assert(!noexcept(may_throw()));\n" +
+		"int apply(int (*fn)(int), int v) { return fn(v); }\n" +
+		"int run() {\n" +
+		"  Rect r(1, 3, 4);\n" +
+		"  Shape* sp = &r;\n" +
+		"  int a = sp->area();\n" +
+		"  int k = 10;\n" +
+		"  auto addK = [k](int x) { return x + k; };\n" +
+		"  int (*dbl)(int) = [](int x) -> int { return x * 2; };\n" +
+		"  int b = apply([](int x) { return x + 1; }, 5);\n" +
+		"  Secret s(7);\n" +
+		"  return a + addK(2) + dbl(3) + b + reveal(s);\n" +
+		"}\n"
+	d2 = new diag.List
+	u2 = cppparse.Parse("use_m4.cpp", cpplex.Tokenise("use_m4.cpp", useSrc, d2), d2, 8)
+	opts2 = new CheckOptions(8, th)
+	append(opts2.importedBMIs, dec)
+	Check(u2, opts2, d2)
+	if d2.hasErrors() { d2.printAll() }
+	t.expect(!d2.hasErrors(), "M4 consumer checks cleanly across BMI v4")
+
+	// 3. Diagnostics: abstract class instantiation, inheriting from final class, bad override
+	badAbs = "import m4lib;\nvoid f() { Shape s(1); }\n"
+	d3 = new diag.List
+	u3 = cppparse.Parse("bad_abs.cpp", cpplex.Tokenise("bad_abs.cpp", badAbs, d3), d3, 8)
+	Check(u3, opts2, d3)
+	t.expect(d3.hasErrors(), "abstract class instantiation rejected")
+
+	badFin = "import m4lib;\nstruct Sub : Rect {};\n"
+	d4 = new diag.List
+	u4 = cppparse.Parse("bad_fin.cpp", cpplex.Tokenise("bad_fin.cpp", badFin, d4), d4, 8)
+	Check(u4, opts2, d4)
+	t.expect(d4.hasErrors(), "inheriting from final class rejected")
+}

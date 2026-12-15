@@ -329,6 +329,35 @@ fn emitConvert(l:lowerer, v:int64, from:cppparse.Type, to:cppparse.Type) int64
 	f = from.stripRef()
 	t = to.stripRef()
 
+	// Derived* -> Base* pointer adjustment (null-safe)
+	if f.kind == cppparse.TypePtr and t.kind == cppparse.TypePtr and f.elem != nil and t.elem != nil
+	{
+		off, okB = findBaseOffsetLower(f.elem, t.elem)
+		if okB and off != 0
+		{
+			ret emitAdjustPtr(l, v, off)
+		}
+	}
+
+	// Captureless lambda closure -> function pointer conversion (via static __invoke)
+	if f.kind == cppparse.TypeStruct and t.kind == cppparse.TypePtr and t.elem != nil and t.elem.kind == cppparse.TypeFunc
+	{
+		for m = f.methods
+		{
+			if m.name == "__invoke" and m.isStatic
+			{
+				l.noteCallee(m.mangledName)
+				dst = l.fnCur.newVreg()
+				ai = new ir.Inst(ir.OpAddrGlobal)
+				ai.dst = dst
+				ai.globalName = m.mangledName
+				ai.size = 8
+				l.fnCur.emit(ai)
+				ret dst
+			}
+		}
+	}
+
 	// Convert to bool: `v != 0`
 	if t.kind == cppparse.TypeBool and f.kind != cppparse.TypeBool
 	{
@@ -475,6 +504,7 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			gvStatic = d.isStatic
 			if d.ownerClass != nil { gvStatic = false }
 			gv = new ir.GlobalVar(d.mangledName, sz, al, gvStatic)
+			l.definedSet[d.mangledName] = true
 			gv.isConst = rt.isConst
 			if d.hasConstVal
 			{
@@ -492,8 +522,13 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 		}
 		if d.kind == cppparse.DeclClass
 		{
+			if d.resolvedType != nil and d.resolvedType.hasVtable
+			{
+				emitVtableAndThunks(l, d.resolvedType)
+			}
 			for m = d.methods
 			{
+				if len(m.templateParams) > 0 { continue }
 				if m.body != nil or (m.isDefaulted and !m.isDeleted)
 				{
 					lowerFuncDecl(l, m, d.resolvedType)
@@ -518,6 +553,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	_, alreadyEmitted = l.emittedFuncs[sig.mangledName]
 	if alreadyEmitted { ret }
 	l.emittedFuncs[sig.mangledName] = true
+	l.definedSet[sig.mangledName] = true
 	retT = sig.retType
 	retSz:int64 = 0
 	retIsF = false
@@ -596,6 +632,13 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		emitCtorMemberInits(l, d, ownerCls)
 	}
 
+	// Destructor: restore dynamic vptr(s) to this class before running body
+	if d.isDtor and ownerCls != nil and ownerCls.hasVtable
+	{
+		thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+		emitStoreVptrs(l, ownerCls, thisV)
+	}
+
 	// Lower body (or synthesise `= default` special member body)
 	if d.body != nil
 	{
@@ -619,7 +662,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		}
 	}
 
-	// Destructor: tear down non-trivial non-static fields in reverse declaration order (skip for unions)
+	// Destructor: tear down non-trivial non-static fields and bases in reverse declaration order (skip for unions)
 	if d.isDtor and ownerCls != nil and !ownerCls.isUnion
 	{
 		thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
@@ -631,6 +674,15 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 			{
 				fAddr = l.emitPtrAddConst(thisV, fld.offset)
 				l.emitCallDtor(fld.type.dtor.mangledName, fAddr)
+			}
+		}
+		for bi = len(ownerCls.bases) - 1; bi >= 0; bi -= 1
+		{
+			bs = ownerCls.bases[bi]
+			if bs.baseType != nil and !bs.baseType.hasTrivialDtor and bs.baseType.dtor != nil
+			{
+				bAddr = l.emitPtrAddConst(thisV, bs.offset)
+				l.emitCallDtor(bs.baseType.dtor.mangledName, bAddr)
 			}
 		}
 	}
@@ -681,6 +733,45 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 {
 	thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+
+	// 1. Construct base classes in declaration order
+	for bs = ownerCls.bases
+	{
+		if bs.baseType == nil { continue }
+		bAddr = l.emitPtrAddConst(thisV, bs.offset)
+		baseMi:cppparse.MemInit = nil
+		for mi = d.memInits
+		{
+			if mi.isBaseInit and mi.baseOffset == bs.offset
+			{
+				baseMi = mi
+				break
+			}
+		}
+		if baseMi != nil and baseMi.resolvedCtor != nil
+		{
+			emitCtorCallOnAddr(l, baseMi.resolvedCtor, bAddr, baseMi.args)
+		}
+		else
+		{
+			for ct = bs.baseType.ctors
+			{
+				if ct.minArgs == 0 and !ct.isDeleted
+				{
+					emitCtorCallOnAddr(l, ct, bAddr, new([]cppparse.Expr))
+					break
+				}
+			}
+		}
+	}
+
+	// 2. Store primary & secondary vptrs after base constructors finish
+	if ownerCls.hasVtable
+	{
+		emitStoreVptrs(l, ownerCls, thisV)
+	}
+
+	// 3. Construct data members in declaration order
 	for fld = ownerCls.fields
 	{
 		if fld.isStatic { continue }
@@ -688,7 +779,7 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		varMi:cppparse.MemInit = nil
 		for mi = d.memInits
 		{
-			if mi.fieldName == fld.name
+			if !mi.isBaseInit and mi.fieldName == fld.name
 			{
 				varMi = mi
 				break
@@ -707,9 +798,17 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 			}
 			else if len(varMi.args) == 1
 			{
-				v = lowerExpr(l, varMi.args[0])
-				v = emitConvert(l, v, varMi.args[0].type, fld.type)
-				l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+				if fld.type.isAnyRef()
+				{
+					rv = lowerRefBinding(l, varMi.args[0], fld.type)
+					l.emitStoreMem(fAddr, rv, 8, false)
+				}
+				else
+				{
+					v = lowerExpr(l, varMi.args[0])
+					v = emitConvert(l, v, varMi.args[0].type, fld.type)
+					l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+				}
 			}
 		}
 		else if fld.defaultInit != nil
@@ -746,5 +845,388 @@ fn Lower(unit:cppparse.Unit) ir.Module
 	l = new lowerer(unit.file)
 	collectDefinedSymbols(l, unit.decls)
 	lowerDecls(l, unit.decls)
+	// Strip any symbol that ended up defined in this module (e.g. implicit ctors/dtors, vtables, thunks, aliases)
+	for al = l.mod.aliases { l.definedSet[al.name] = true }
+	cleanExt = new([]string)
+	for sym = l.mod.externs
+	{
+		_, isDef = l.definedSet[sym]
+		if !isDef { append(cleanExt, sym) }
+	}
+	l.mod.externs = cleanExt
 	ret l.mod
+}
+
+fn findBaseOffsetLower(derived:cppparse.Type, base:cppparse.Type) int64, bool
+{
+	if derived == nil or base == nil { ret 0, false }
+	if derived.kind != cppparse.TypeStruct or base.kind != cppparse.TypeStruct { ret 0, false }
+	if cppparse.TypesEqualIgnoringTopConst(derived, base) { ret 0, true }
+	for bs = derived.bases
+	{
+		if bs.baseType == nil { continue }
+		sub, ok = findBaseOffsetLower(bs.baseType, base)
+		if ok { ret bs.offset + sub, true }
+	}
+	ret 0, false
+}
+
+// emitAdjustPtr adjusts a non-null pointer by offset (preserving nullptr).
+fn emitAdjustPtr(l:lowerer, ptrV:int64, offset:int64) int64
+{
+	if offset == 0 { ret ptrV }
+	resSlot = l.defineLocal("", cppparse.MakePtrType(cppparse.MakeVoidType()), false)
+	nonNullLbl = l.fnCur.newLabel()
+	nullLbl = l.fnCur.newLabel()
+	doneLbl = l.fnCur.newLabel()
+	zv = l.emitConst(0, 8)
+	cmpV = l.fnCur.newVreg()
+	ci = new ir.Inst(ir.OpCmpNe)
+	ci.dst = cmpV
+	ci.src1 = ptrV
+	ci.src2 = zv
+	ci.size = 8
+	ci.isUnsigned = true
+	l.fnCur.emit(ci)
+	l.emitCondBr(cmpV, nonNullLbl, nullLbl)
+	l.emitLabel(nonNullLbl)
+	adjV = l.emitPtrAddConst(ptrV, offset)
+	l.emitStoreLocal(resSlot, adjV, 8, false)
+	l.emitBr(doneLbl)
+	l.emitLabel(nullLbl)
+	l.emitStoreLocal(resSlot, l.emitConst(0, 8), 8, false)
+	l.emitBr(doneLbl)
+	l.emitLabel(doneLbl)
+	ret l.emitLoadLocal(resSlot, 8, true, false)
+}
+
+fn sigMatchesOverrideLower(a:cppparse.FuncSig, b:cppparse.FuncSig) bool
+{
+	if a == nil or b == nil { ret false }
+	if a.isDtor and b.isDtor { ret true }
+	if a.name != b.name or a.isConstMethod != b.isConstMethod { ret false }
+	if len(a.paramTypes) != len(b.paramTypes) { ret false }
+	for i = 0; i < len(a.paramTypes); i += 1
+	{
+		if !cppparse.TypesEqual(a.paramTypes[i], b.paramTypes[i]) { ret false }
+	}
+	ret true
+}
+
+fn findMethodOverrideInHierarchy(cls:cppparse.Type, targetSig:cppparse.FuncSig) cppparse.FuncSig
+{
+	if cls == nil or targetSig == nil { ret nil }
+	for m = cls.methods
+	{
+		if m.isVirtual and sigMatchesOverrideLower(m, targetSig) { ret m }
+	}
+	for bs = cls.bases
+	{
+		if bs.baseType == nil { continue }
+		ov = findMethodOverrideInHierarchy(bs.baseType, targetSig)
+		if ov != nil { ret ov }
+	}
+	ret nil
+}
+
+fn collectSecondaryVtableBasesRec(cls:cppparse.Type, baseOff:int64, seenOffs:map[int64]bool, outBases:[]cppparse.Type, outOffs:[]int64)
+{
+	if cls == nil { ret }
+	for bs = cls.bases
+	{
+		if bs.baseType == nil { continue }
+		totOff = baseOff + bs.offset
+		if totOff > 0 and bs.baseType.hasVtable
+		{
+			_, dup = seenOffs[totOff]
+			if !dup
+			{
+				seenOffs[totOff] = true
+				append(outBases, bs.baseType)
+				append(outOffs, totOff)
+			}
+		}
+		collectSecondaryVtableBasesRec(bs.baseType, totOff, seenOffs, outBases, outOffs)
+	}
+}
+
+fn emitStoreVptrs(l:lowerer, ownerCls:cppparse.Type, thisV:int64)
+{
+	if ownerCls == nil or !ownerCls.hasVtable or ownerCls.vtableMangled == "" { ret }
+	l.noteCallee(ownerCls.vtableMangled)
+	vp = l.fnCur.newVreg()
+	ai = new ir.Inst(ir.OpAddrGlobal)
+	ai.dst = vp
+	ai.globalName = ownerCls.vtableMangled
+	ai.size = 8
+	l.fnCur.emit(ai)
+	l.emitStoreMem(thisV, vp, 8, false)
+
+	secBases = new([]cppparse.Type)
+	secOffs = new([]int64)
+	seenOffs = new(map[int64]bool)
+	collectSecondaryVtableBasesRec(ownerCls, 0, seenOffs, secBases, secOffs)
+	for i = 0; i < len(secBases); i += 1
+	{
+		secOff = secOffs[i]
+		secName = ownerCls.vtableMangled + "__sec_" + secOff.str()
+		l.noteCallee(secName)
+		svp = l.fnCur.newVreg()
+		sai = new ir.Inst(ir.OpAddrGlobal)
+		sai.dst = svp
+		sai.globalName = secName
+		sai.size = 8
+		l.fnCur.emit(sai)
+		bAddr = l.emitPtrAddConst(thisV, secOff)
+		l.emitStoreMem(bAddr, svp, 8, false)
+	}
+}
+
+// emitDeletingDtor emits a weak deleting destructor thunk (`this -= offset; dtor(adj); free(adj);`).
+fn emitDeletingDtor(l:lowerer, delName:string, dtorSym:string, offset:int64)
+{
+	_, done = l.emittedFuncs[delName]
+	if done { ret }
+	l.emittedFuncs[delName] = true
+	l.definedSet[delName] = true
+
+	fnIR = new ir.Function(delName, false, 0, false)
+	fnIR.isWeak = true
+	prevFn = l.fnCur
+	l.fnCur = fnIR
+
+	thisSlot = len(fnIR.locals)
+	append(fnIR.locals, new ir.LocalSlot(thisSlot, "this", 8, true, false))
+	fnIR.paramCount += 1
+	append(fnIR.paramIsFloat, false)
+	append(fnIR.paramSizes, 8)
+
+	rawThis = l.emitLoadLocal(thisSlot, 8, true, false)
+	adjThis = rawThis
+	if offset != 0
+	{
+		adjThis = l.emitPtrAddConst(rawThis, -offset)
+	}
+	if dtorSym != ""
+	{
+		l.emitCallDtor(dtorSym, adjThis)
+	}
+	l.noteCallee("free")
+	fc = new ir.Inst(ir.OpCall)
+	fc.callee = "free"
+	fc.size = 0
+	append(fc.args, adjThis)
+	append(fc.argIsFloat, false)
+	append(fc.argSizes, 8)
+	fnIR.emit(fc)
+
+	fnIR.emit(new ir.Inst(ir.OpRet))
+	append(l.mod.functions, fnIR)
+	l.fnCur = prevFn
+}
+
+fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, offset:int64)
+{
+	_, done = l.emittedFuncs[thunkName]
+	if done { ret }
+	l.emittedFuncs[thunkName] = true
+	l.definedSet[thunkName] = true
+
+	retT = targetSig.retType
+	retSz:int64 = 0
+	retIsF = false
+	retIsU = false
+	if retT != nil and retT.kind != cppparse.TypeVoid
+	{
+		if retT.isAnyRef() { retSz = 8; retIsU = true }
+		else { retSz = retT.size; retIsF = retT.isFloat(); retIsU = retT.isUnsigned }
+	}
+	fnIR = new ir.Function(thunkName, false, retSz, retIsF)
+	fnIR.isWeak = true
+	fnIR.retIsUnsigned = retIsU
+
+	prevFn = l.fnCur
+	l.fnCur = fnIR
+
+	// Param 0: `this` (pointing to secondary base subobject)
+	thisSlot = len(fnIR.locals)
+	append(fnIR.locals, new ir.LocalSlot(thisSlot, "this", 8, true, false))
+	fnIR.paramCount += 1
+	append(fnIR.paramIsFloat, false)
+	append(fnIR.paramSizes, 8)
+
+	// Explicit params
+	pSlots = new([]int64)
+	for pt = targetSig.paramTypes
+	{
+		ps = len(fnIR.locals)
+		isR = pt.isAnyRef()
+		psz = pt.size
+		if isR or psz <= 0 { psz = 8 }
+		append(fnIR.locals, new ir.LocalSlot(ps, "", psz, pt.isUnsigned or isR, pt.isFloat() and !isR))
+		append(pSlots, ps)
+		fnIR.paramCount += 1
+		append(fnIR.paramIsFloat, pt.isFloat() and !isR)
+		append(fnIR.paramSizes, psz)
+	}
+
+	// Adjust this -= offset and forward to targetSig
+	rawThis = l.emitLoadLocal(thisSlot, 8, true, false)
+	adjThis = l.emitPtrAddConst(rawThis, -offset)
+
+	l.noteCallee(targetSig.mangledName)
+	call = new ir.Inst(ir.OpCall)
+	call.callee = targetSig.mangledName
+	append(call.args, adjThis)
+	append(call.argIsFloat, false)
+	append(call.argSizes, 8)
+	for i = 0; i < len(targetSig.paramTypes); i += 1
+	{
+		pt = targetSig.paramTypes[i]
+		isR = pt.isAnyRef()
+		psz = pt.size
+		if isR or psz <= 0 { psz = 8 }
+		if !isR and pt.kind == cppparse.TypeStruct and psz > 8
+		{
+			pv = l.emitAddrLocal(pSlots[i])
+			append(call.args, pv)
+			append(call.argIsFloat, false)
+			append(call.argSizes, psz)
+		}
+		else
+		{
+			pv = l.emitLoadLocal(pSlots[i], psz, pt.isUnsigned or isR, pt.isFloat() and !isR)
+			append(call.args, pv)
+			append(call.argIsFloat, pt.isFloat() and !isR)
+			append(call.argSizes, psz)
+		}
+	}
+
+	ri = new ir.Inst(ir.OpRet)
+	if retSz == 0
+	{
+		call.size = 0
+		fnIR.emit(call)
+	}
+	else if retSz <= 8
+	{
+		call.dst = fnIR.newVreg()
+		call.size = retSz
+		call.isFloat = retIsF
+		call.isUnsigned = retIsU
+		fnIR.emit(call)
+		ri.src1 = call.dst
+		ri.size = retSz
+		ri.isFloat = retIsF
+	}
+	else if retSz <= 16
+	{
+		call.dst = fnIR.newVreg()
+		call.dst2 = fnIR.newVreg()
+		call.size = retSz
+		fnIR.emit(call)
+		ri.src1 = call.dst
+		ri.src2 = call.dst2
+		ri.size = retSz
+	}
+	else
+	{
+		// Hidden sret return (> 16 B): pass local buffer via sretVreg and return its address
+		sretSlot = len(fnIR.locals)
+		append(fnIR.locals, new ir.LocalSlot(sretSlot, "", retSz, false, false))
+		sretAddr = l.emitAddrLocal(sretSlot)
+		call.sretVreg = sretAddr
+		call.size = retSz
+		fnIR.emit(call)
+		ri.src1 = sretAddr
+		ri.size = retSz
+	}
+	fnIR.emit(ri)
+	append(l.mod.functions, fnIR)
+	l.fnCur = prevFn
+}
+
+fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
+{
+	if st == nil or !st.hasVtable or st.vtableMangled == "" { ret }
+	_, already = l.definedSet[st.vtableMangled]
+	if already { ret }
+	l.definedSet[st.vtableMangled] = true
+
+	nSlots = len(st.vtableSlots)
+	if nSlots == 0 { ret }
+	gv = new ir.GlobalVar(st.vtableMangled, nSlots * 8, 8, false)
+	gv.isWeak = true
+	gv.isConst = true
+	gv.hasInit = true
+	gv.initData = bytes(nSlots * 8)
+	for i = 0; i < nSlots; i += 1
+	{
+		sl = st.vtableSlots[i]
+		if sl.implSig != nil and !sl.implSig.isPureVirtual and sl.implSig.mangledName != ""
+		{
+			slotSym = sl.implSig.mangledName
+			if sl.isDtorSlot
+			{
+				delSym = sl.implSig.mangledName + "__D0"
+				emitDeletingDtor(l, delSym, sl.implSig.mangledName, 0)
+				slotSym = delSym
+			}
+			l.noteCallee(slotSym)
+			append(gv.relocs, new ir.GlobalReloc(i * 8, false, 0, slotSym))
+		}
+	}
+	append(l.mod.globals, gv)
+
+	// Emit secondary base vtables + this-adjustment thunks for multiple inheritance (including transitive bases)
+	secBases = new([]cppparse.Type)
+	secOffs = new([]int64)
+	seenOffs = new(map[int64]bool)
+	collectSecondaryVtableBasesRec(st, 0, seenOffs, secBases, secOffs)
+	for bi = 0; bi < len(secBases); bi += 1
+	{
+		baseT = secBases[bi]
+		secOff = secOffs[bi]
+		secName = st.vtableMangled + "__sec_" + secOff.str()
+		l.definedSet[secName] = true
+		bn = len(baseT.vtableSlots)
+		if bn == 0 { continue }
+		sgv = new ir.GlobalVar(secName, bn * 8, 8, false)
+		sgv.isWeak = true
+		sgv.isConst = true
+		sgv.hasInit = true
+		sgv.initData = bytes(bn * 8)
+		for si = 0; si < bn; si += 1
+		{
+			bsl = baseT.vtableSlots[si]
+			targetSym = ""
+			if bsl.isDtorSlot
+			{
+				dtorSym = ""
+				if st.dtor != nil { dtorSym = st.dtor.mangledName }
+				else if bsl.implSig != nil { dtorSym = bsl.implSig.mangledName }
+				delSym = secName + "__D0"
+				if st.dtor != nil { delSym = cppmangle.MangleThunk(st.dtor, secOff) + "__D0" }
+				emitDeletingDtor(l, delSym, dtorSym, secOff)
+				targetSym = delSym
+			}
+			else
+			{
+				if bsl.implSig != nil and !bsl.implSig.isPureVirtual { targetSym = bsl.implSig.mangledName }
+				ovSig = findMethodOverrideInHierarchy(st, bsl.sig)
+				if ovSig != nil and !ovSig.isPureVirtual and ovSig.mangledName != targetSym
+				{
+					thunkSym = cppmangle.MangleThunk(ovSig, secOff)
+					emitThisAdjThunk(l, thunkSym, ovSig, secOff)
+					targetSym = thunkSym
+				}
+			}
+			if targetSym != ""
+			{
+				l.noteCallee(targetSym)
+				append(sgv.relocs, new ir.GlobalReloc(si * 8, false, 0, targetSym))
+			}
+		}
+		append(l.mod.globals, sgv)
+	}
 }

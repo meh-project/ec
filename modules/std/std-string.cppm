@@ -237,4 +237,13 @@ export namespace std {
 	bool operator!=(const string& a, const char* b) {
 		return !(a == b);
 	}
+
+	bool operator<(const string& a, const string& b) {
+		size_t n = a.size() < b.size() ? a.size() : b.size();
+		if (n > 0) {
+			int cmp = compare_bytes(a.data(), b.data(), n);
+			if (cmp != 0) { return cmp < 0; }
+		}
+		return a.size() < b.size();
+	}
 }

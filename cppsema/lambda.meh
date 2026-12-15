@@ -1,0 +1,294 @@
+@mod cppsema
+@inc cppparse
+@inc cppmangle
+@inc diag
+
+// collectLambdaIdents scans a statement tree for unqualified identifier references (used for [=]/[&] implicit captures).
+fn collectLambdaIdentsStmt(s:cppparse.Stmt, out:map[string]bool)
+{
+	if s == nil { ret }
+	if s.kind == cppparse.StmtBlock
+	{
+		for sub = s.stmts { collectLambdaIdentsStmt(sub, out) }
+		ret
+	}
+	if s.kind == cppparse.StmtVarDecl
+	{
+		collectLambdaIdentsExpr(s.varInit, out)
+		for a = s.varInitArgs { collectLambdaIdentsExpr(a, out) }
+		ret
+	}
+	if s.kind == cppparse.StmtExpr or s.kind == cppparse.StmtReturn
+	{
+		collectLambdaIdentsExpr(s.expr, out)
+		ret
+	}
+	if s.kind == cppparse.StmtIf
+	{
+		collectLambdaIdentsExpr(s.cond, out)
+		collectLambdaIdentsStmt(s.thenBranch, out)
+		collectLambdaIdentsStmt(s.elseBranch, out)
+		ret
+	}
+	if s.kind == cppparse.StmtWhile
+	{
+		collectLambdaIdentsExpr(s.cond, out)
+		collectLambdaIdentsStmt(s.thenBranch, out)
+		ret
+	}
+	if s.kind == cppparse.StmtFor
+	{
+		collectLambdaIdentsStmt(s.initStmt, out)
+		collectLambdaIdentsExpr(s.cond, out)
+		collectLambdaIdentsExpr(s.postExpr, out)
+		collectLambdaIdentsStmt(s.thenBranch, out)
+		ret
+	}
+	if s.kind == cppparse.StmtRangeFor
+	{
+		collectLambdaIdentsExpr(s.expr, out)
+		collectLambdaIdentsStmt(s.thenBranch, out)
+		ret
+	}
+	if s.kind == cppparse.StmtSwitch
+	{
+		collectLambdaIdentsExpr(s.expr, out)
+		for sub = s.stmts { collectLambdaIdentsStmt(sub, out) }
+		ret
+	}
+}
+
+fn collectLambdaIdentsExpr(e:cppparse.Expr, out:map[string]bool)
+{
+	if e == nil { ret }
+	if e.kind == cppparse.ExprIdent and len(e.qualifiers) == 0 and e.targetType == nil
+	{
+		out[e.name] = true
+		ret
+	}
+	if e.kind == cppparse.ExprThis
+	{
+		out["this"] = true
+		ret
+	}
+	collectLambdaIdentsExpr(e.left, out)
+	collectLambdaIdentsExpr(e.right, out)
+	collectLambdaIdentsExpr(e.cond, out)
+	collectLambdaIdentsExpr(e.placementExpr, out)
+	collectLambdaIdentsExpr(e.arrayCountExpr, out)
+	for a = e.args { collectLambdaIdentsExpr(a, out) }
+	if e.kind == cppparse.ExprLambda
+	{
+		collectLambdaIdentsStmt(e.lambdaBody, out)
+	}
+}
+
+fn lambdaUnitTag(c:checker) string
+{
+	seed = c.unit.moduleName + "|" + c.unit.partitionName
+	if c.curFunc != nil { seed = seed + "|" + c.curFunc.mangledName }
+	h:uint64 = 14695981039346656037
+	for i = 0; i < len(seed); i += 1
+	{
+		h = h ^ uint64(seed[i])
+		h = h * 1099511628211
+	}
+	ret (h & 0xFFFFFFFF).str()
+}
+
+// checkLambdaExpr synthesises a closure struct with captured fields and `operator()` (plus static `__invoke` if captureless).
+fn checkLambdaExpr(c:checker, e:cppparse.Expr) cppparse.Type
+{
+	c.lambdaCounter += 1
+	clsName = "__lambda_" + lambdaUnitTag(c) + "_" + c.lambdaCounter.str()
+
+	// 1. Resolve explicit captures and (for [=] / [&]) implicit captures from enclosing scopes
+	capturedNames = new(map[string]bool)
+	resolvedCaps = new([]cppparse.LambdaCapture)
+	capTypes = new([]cppparse.Type)
+
+	for cap = e.captures
+	{
+		if capturedNames[cap.name] { continue }
+		if cap.isThis
+		{
+			if c.curClass == nil
+			{
+				c.diags.addError(cap.span, "cannot capture 'this' outside a member function")
+				continue
+			}
+			capturedNames["this"] = true
+			append(resolvedCaps, cap)
+			append(capTypes, cppparse.MakePtrType(c.curClass))
+			continue
+		}
+		if c.scope == nil { continue }
+		lv, ok = c.scope.lookup(cap.name)
+		if !ok
+		{
+			c.diags.addError(cap.span, "capture of undeclared local variable '" + cap.name + "'")
+			continue
+		}
+		capturedNames[cap.name] = true
+		append(resolvedCaps, cap)
+		ft = lv.type.stripRef()
+		if cap.byRef { ft = cppparse.MakeRefType(ft) }
+		append(capTypes, ft)
+	}
+
+	if e.defaultCapture != 0 and c.scope != nil
+	{
+		paramSet = new(map[string]bool)
+		for lp = e.lambdaParams { paramSet[lp.name] = true }
+		used = new(map[string]bool)
+		collectLambdaIdentsStmt(e.lambdaBody, used)
+		for uname, _ = used
+		{
+			if capturedNames[uname] or paramSet[uname] { continue }
+			if uname == "this"
+			{
+				if c.curClass != nil
+				{
+					capturedNames["this"] = true
+					append(resolvedCaps, new cppparse.LambdaCapture("this", false, true, e.span))
+					append(capTypes, cppparse.MakePtrType(c.curClass))
+				}
+				continue
+			}
+			lv, ok = c.scope.lookup(uname)
+			if ok
+			{
+				capturedNames[uname] = true
+				byRef = e.defaultCapture == 2
+				append(resolvedCaps, new cppparse.LambdaCapture(uname, byRef, false, e.span))
+				ft = lv.type.stripRef()
+				if byRef { ft = cppparse.MakeRefType(ft) }
+				append(capTypes, ft)
+			}
+			else if c.curClass != nil and !capturedNames["this"]
+			{
+				_, _, _, isFld = lookupFieldInHierarchy(c.curClass, uname)
+				isMeth = len(collectMethodsInHierarchy(c.curClass, uname, false)) > 0
+				if isFld or isMeth
+				{
+					capturedNames["this"] = true
+					append(resolvedCaps, new cppparse.LambdaCapture("this", false, true, e.span))
+					append(capTypes, cppparse.MakePtrType(c.curClass))
+				}
+			}
+		}
+	}
+	e.captures = resolvedCaps
+
+	// 2. Build anonymous closure DeclClass
+	clsDecl = new cppparse.Decl(cppparse.DeclClass, clsName, e.span)
+	clsDecl.nsPath = c.nsPath
+	clsDecl.ownerModule = c.unit.moduleName
+	clsDecl.isTemplateInst = true // emit weak linkage so inline/template lambdas deduplicate
+
+	for i = 0; i < len(resolvedCaps); i += 1
+	{
+		cap = resolvedCaps[i]
+		fd = new cppparse.Decl(cppparse.DeclVar, cap.name, cap.span)
+		if cap.isThis { fd.name = "__this" }
+		fd.type = capTypes[i]
+		fd.access = cppparse.AccessPublic
+		append(clsDecl.fields, fd)
+	}
+
+	// Synthesise `operator()(params...) [const] [noexcept] { body }`
+	opDecl = new cppparse.Decl(cppparse.DeclFunc, "operator()", e.span)
+	opDecl.opKind = cppparse.OpCall
+	opDecl.isConstMethod = !e.lambdaMutable
+	opDecl.isNoexcept = e.lambdaNoexcept
+	opDecl.isInline = true
+	opDecl.isTemplateInst = true
+	opDecl.access = cppparse.AccessPublic
+	if e.lambdaRetType != nil
+	{
+		opDecl.type = resolveType(c, e.lambdaRetType, e.span)
+	}
+	else
+	{
+		opDecl.type = new cppparse.Type(cppparse.TypeAuto)
+	}
+	for lp = e.lambdaParams
+	{
+		np = new cppparse.Param(lp.name, resolveType(c, lp.type, lp.span), lp.span)
+		append(opDecl.params, np)
+	}
+	opDecl.body = e.lambdaBody
+	append(clsDecl.methods, opDecl)
+
+	// Layout closure struct & check operator() body
+	st = new cppparse.Type(cppparse.TypeStruct)
+	st.name = clsName
+	st.nsPath = c.nsPath
+	st.ownerModule = c.unit.moduleName
+	st.isComplete = false
+	clsDecl.resolvedType = st
+
+	// Clone body for captureless `__invoke` BEFORE `checkFuncBody(c, opDecl)` mutates `e.lambdaBody`
+	invBody:cppparse.Stmt = nil
+	if len(resolvedCaps) == 0
+	{
+		invBody = substStmt(e.lambdaBody, new substEnv())
+	}
+
+	prevCls = c.curClass
+	prevOuter = c.lambdaOuterClass
+	prevScope = c.scope
+	c.curClass = st
+	if capturedNames["this"] and prevCls != nil
+	{
+		outerT = prevCls
+		if c.curFunc != nil and c.curFunc.isConstMethod { outerT = outerT.withConst(true) }
+		c.lambdaOuterClass = outerT
+	}
+	else
+	{
+		c.lambdaOuterClass = nil
+	}
+	c.scope = nil // isolate lambda body from enclosing locals (captures are fields on `this`)
+
+	layoutStruct(c, st, clsDecl)
+	checkFuncBody(c, opDecl)
+
+	// If captureless, synthesise `static Ret __invoke(params...)` for implicit conversion to function pointer
+	if len(resolvedCaps) == 0
+	{
+		invDecl = new cppparse.Decl(cppparse.DeclFunc, "__invoke", e.span)
+		invDecl.isStatic = true
+		invDecl.isInline = true
+		invDecl.isTemplateInst = true
+		invDecl.isNoexcept = e.lambdaNoexcept
+		invDecl.access = cppparse.AccessPublic
+		invDecl.type = opDecl.resolvedSig.retType
+		for lp = opDecl.params
+		{
+			append(invDecl.params, new cppparse.Param(lp.name, lp.type, lp.span))
+		}
+		invDecl.body = invBody
+		invDecl.ownerClass = st
+		invDecl.nsPath = st.nsPath
+		invDecl.ownerModule = st.ownerModule
+		invSig = buildFuncSig(c, invDecl, st)
+		invDecl.resolvedSig = invSig
+		invDecl.mangledName = invSig.mangledName
+		append(clsDecl.methods, invDecl)
+		append(st.methods, invSig)
+		e.lambdaThunkFunc = invSig
+		checkFuncBody(c, invDecl)
+	}
+
+	c.scope = prevScope
+	c.lambdaOuterClass = prevOuter
+	c.curClass = prevCls
+
+	append(c.instantiatedDecls, clsDecl)
+	e.lambdaClosureType = st
+	e.type = st
+	e.isLValue = false
+	e.valueCat = cppparse.ValPRValue
+	ret st
+}

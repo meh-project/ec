@@ -65,8 +65,21 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				}
 				else
 				{
+					raiiTop = len(l.cleanupScopes) - 1
+					raiiBefore:int64 = 0
+					if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
 					srcAddr = lowerAddr(l, s.varInit)
 					l.emitCopyMem(slotAddr, srcAddr, vt.size)
+					// Guaranteed copy elision / prvalue ownership transfer: if evaluating a prvalue
+					// registered a temporary struct slot for RAII, transfer ownership to `slot`.
+					if !s.varInit.isLValue and raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+					{
+						topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+						if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, vt)
+						{
+							l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+						}
+					}
 				}
 			}
 			// Register RAII cleanup after construction succeeds
@@ -126,7 +139,19 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 								skipCleanupSlot = lv.slotIndex
 							}
 						}
+						raiiTop = len(l.cleanupScopes) - 1
+						raiiBefore:int64 = 0
+						if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
 						srcAddr = lowerAddr(l, s.expr)
+						// Prvalue return ownership transfer: skip destroying the returned temporary
+						if !s.expr.isLValue and raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+						{
+							topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+							if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, rt)
+							{
+								l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+							}
+						}
 					}
 
 					if rt.size > 16
@@ -137,7 +162,33 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 							// Copy into a non-RAII temp slot before running local cleanups
 							tmpSlot = l.defineLocal("", rt, false)
 							tmpAddr = l.emitAddrLocal(tmpSlot)
-							l.emitCopyMem(tmpAddr, srcAddr, rt.size)
+							copiedByCtor = false
+							if s.expr.isLValue and len(rt.ctors) > 0
+							{
+								for ct = rt.ctors
+								{
+									if !ct.isDeleted and len(ct.paramTypes) == 1 and ct.paramTypes[0].kind == cppparse.TypeRef and cppparse.TypesEqualIgnoringTopConst(ct.paramTypes[0].elem, rt)
+									{
+										l.noteCallee(ct.mangledName)
+										cc = new ir.Inst(ir.OpCall)
+										cc.callee = ct.mangledName
+										cc.size = 0
+										append(cc.args, tmpAddr)
+										append(cc.argIsFloat, false)
+										append(cc.argSizes, 8)
+										append(cc.args, srcAddr)
+										append(cc.argIsFloat, false)
+										append(cc.argSizes, 8)
+										l.fnCur.emit(cc)
+										copiedByCtor = true
+										break
+									}
+								}
+							}
+							if !copiedByCtor
+							{
+								l.emitCopyMem(tmpAddr, srcAddr, rt.size)
+							}
 							srcAddr = tmpAddr
 						}
 						retV = srcAddr

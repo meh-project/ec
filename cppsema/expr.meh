@@ -271,6 +271,20 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	if e.kind == cppparse.ExprThis
 	{
 		e.isLValue = false
+		if c.lambdaOuterClass != nil and c.curClass != nil
+		{
+			tfld, tok = c.curClass.findField("__this")
+			if tok
+			{
+				e.kind = cppparse.ExprIdent
+				e.name = "__this"
+				e.resolvedField = tfld
+				e.resolvedFieldIsThis = true
+				e.baseOffset = 0
+				e.type = cppparse.MakePtrType(c.lambdaOuterClass)
+				ret e.type
+			}
+		}
 		if c.curClass == nil
 		{
 			c.diags.addError(e.span, "'this' may only be used inside a member function")
@@ -283,6 +297,21 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			cls = cls.withConst(true)
 		}
 		e.type = cppparse.MakePtrType(cls)
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprLambda
+	{
+		ret checkLambdaExpr(c, e)
+	}
+
+	if e.kind == cppparse.ExprNoexcept
+	{
+		isNE = exprIsNoexcept(c, e.left)
+		e.type = cppparse.MakeBoolType()
+		e.isLValue = false
+		e.hasConstVal = true
+		if isNE { e.constIntVal = 1 } else { e.constIntVal = 0 }
 		ret e.type
 	}
 
@@ -430,12 +459,13 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 		}
 
-		// 3. Implicit `this->field` or static field inside member function
+		// 3. Implicit `this->field` or static field inside member function (walking base classes)
 		if len(e.qualifiers) == 0 and c.curClass != nil
 		{
-			fld, ok = c.curClass.findField(e.name)
+			fld, ownerCls, baseOff, ok = lookupFieldInHierarchy(c.curClass, e.name)
 			if ok
 			{
+				checkAccess(c, ownerCls, fld.access, fld.name, e.span)
 				ft = fld.type.stripRef()
 				if fld.isStatic
 				{
@@ -445,7 +475,7 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					e.resolvedGlobalMangled = fld.mangledName
 					ret e.type
 				}
-				if c.curFunc != nil and c.curFunc.isConstMethod and !ft.isConst
+				if !fld.type.isAnyRef() and c.curFunc != nil and c.curFunc.isConstMethod and !ft.isConst
 				{
 					ft = ft.withConst(true)
 				}
@@ -453,7 +483,48 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				e.isLValue = true
 				e.resolvedField = fld
 				e.resolvedFieldIsThis = true
+				e.baseOffset = baseOff
 				ret e.type
+			}
+		}
+
+		// 3b. Implicit enclosing-class field via captured `this->__this->field` inside a `[this]` lambda
+		if len(e.qualifiers) == 0 and c.lambdaOuterClass != nil and c.curClass != nil
+		{
+			fld, ownerCls, baseOff, ok = lookupFieldInHierarchy(c.lambdaOuterClass, e.name)
+			if ok
+			{
+				checkAccess(c, ownerCls, fld.access, fld.name, e.span)
+				ft = fld.type.stripRef()
+				if fld.isStatic
+				{
+					e.type = ft
+					e.isLValue = true
+					e.resolvedIsGlobal = true
+					e.resolvedGlobalMangled = fld.mangledName
+					ret e.type
+				}
+				tfld, tok = c.curClass.findField("__this")
+				if tok
+				{
+					if !fld.type.isAnyRef() and c.lambdaOuterClass.isConst and !ft.isConst
+					{
+						ft = ft.withConst(true)
+					}
+					capThis = new cppparse.Expr(cppparse.ExprIdent, e.span)
+					capThis.name = "__this"
+					capThis.resolvedField = tfld
+					capThis.resolvedFieldIsThis = true
+					capThis.type = cppparse.MakePtrType(c.lambdaOuterClass)
+					e.kind = cppparse.ExprMember
+					e.left = capThis
+					e.isArrow = true
+					e.resolvedField = fld
+					e.baseOffset = baseOff
+					e.type = ft
+					e.isLValue = true
+					ret e.type
+				}
 			}
 		}
 
@@ -470,6 +541,20 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				e.hasConstVal = true
 				e.constIntVal = gv.constIntVal
 			}
+			ret e.type
+		}
+
+		// 5. Free / namespace function name (decays to function pointer)
+		flist, okF = lookupFuncSet(c, e.qualifiers, e.name)
+		if okF and len(flist) == 1
+		{
+			fsig = flist[0]
+			ft = cppparse.MakeFuncType(resolveType(c, fsig.retType, e.span), fsig.paramTypes)
+			e.type = cppparse.MakePtrType(ft)
+			e.isLValue = false
+			e.resolvedFunc = fsig
+			e.resolvedIsGlobal = true
+			e.resolvedGlobalMangled = fsig.mangledName
 			ret e.type
 		}
 
@@ -535,10 +620,31 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 
 	if e.kind == cppparse.ExprCast
 	{
-		checkExpr(c, e.left)
+		lt = checkExpr(c, e.left)
 		rt = resolveType(c, e.targetType, e.span)
 		e.targetType = rt
 		e.type = rt.stripRef()
+		// Record pointer/reference base-class offset adjustment for upcasts & downcasts
+		if lt.kind == cppparse.TypePtr and rt.kind == cppparse.TypePtr and lt.elem != nil and rt.elem != nil
+		{
+			off, okU = findBaseOffset(lt.elem, rt.elem)
+			if okU { e.baseOffset = off }
+			else
+			{
+				offD, okD = findBaseOffset(rt.elem, lt.elem)
+				if okD { e.baseOffset = -offD }
+			}
+		}
+		else if rt.isAnyRef() and lt.stripRef().kind == cppparse.TypeStruct and rt.stripRef().kind == cppparse.TypeStruct
+		{
+			off, okU = findBaseOffset(lt.stripRef(), rt.stripRef())
+			if okU { e.baseOffset = off }
+			else
+			{
+				offD, okD = findBaseOffset(rt.stripRef(), lt.stripRef())
+				if okD { e.baseOffset = -offD }
+			}
+		}
 		if rt.kind == cppparse.TypeRef
 		{
 			e.isLValue = true
@@ -561,6 +667,10 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	{
 		rt = resolveType(c, e.targetType, e.span)
 		e.targetType = rt
+		if rt.kind == cppparse.TypeStruct and rt.isAbstract
+		{
+			c.diags.addError(e.span, "cannot allocate object of abstract class '" + rt.name + "'")
+		}
 		if e.placementExpr != nil
 		{
 			pt = checkExpr(c, e.placementExpr)
@@ -958,20 +1068,21 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 			ret e.type
 		}
-		fld, ok = base.findField(e.name)
+		fld, ownerCls, baseOff, ok = lookupFieldInHierarchy(base, e.name)
 		if !ok
 		{
 			c.diags.addError(e.span, "struct '" + base.name + "' has no member '" + e.name + "'")
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 			ret e.type
 		}
-		checkAccess(c, base, fld.access, fld.name, e.span)
+		checkAccess(c, ownerCls, fld.access, fld.name, e.span)
 		ft = fld.type.stripRef()
-		if base.isConst and !ft.isConst
+		if !fld.type.isAnyRef() and base.isConst and !ft.isConst
 		{
 			ft = ft.withConst(true)
 		}
 		e.resolvedField = fld
+		e.baseOffset = baseOff
 		e.type = ft
 		e.isLValue = true
 		ret e.type
@@ -1034,19 +1145,11 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.type = cppparse.MakeVoidType()
 			ret e.type
 		}
-		cands = new([]cppparse.FuncSig)
+		cands = collectMethodsInHierarchy(base, mem.name, base.isConst)
 		nonConstCands = new([]cppparse.FuncSig)
-		for m = base.methods
+		for m = cands
 		{
-			if m.name == mem.name
-			{
-				if base.isConst and !m.isConstMethod and !m.isStatic
-				{
-					continue
-				}
-				append(cands, m)
-				if !m.isConstMethod { append(nonConstCands, m) }
-			}
+			if !m.isConstMethod { append(nonConstCands, m) }
 		}
 		if !base.isConst and len(nonConstCands) > 0 and len(nonConstCands) < len(cands)
 		{
@@ -1065,8 +1168,39 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				e.resolvedFunc = mSig
 				ret applyCallRetType(c, e, mSig)
 			}
+			// Fallback: member field that is a function pointer or functor (`s.cb(args...)`)
 			if len(cands) == 0
 			{
+				fldM, ownerM, baseOffM, okFM = lookupFieldInHierarchy(base, mem.name)
+				if okFM
+				{
+					checkAccess(c, ownerM, fldM.access, fldM.name, e.span)
+					ftM = resolveType(c, fldM.type, e.span).stripRef()
+					mem.resolvedField = fldM
+					mem.baseOffset = baseOffM
+					mem.type = ftM
+					mem.isLValue = true
+					if ftM.kind == cppparse.TypePtr and ftM.elem != nil and ftM.elem.kind == cppparse.TypeFunc
+					{
+						retT = resolveType(c, ftM.elem.elem, e.span)
+						e.type = retT.stripRef()
+						e.isLValue = retT.kind == cppparse.TypeRef
+						ret e.type
+					}
+					if ftM.kind == cppparse.TypeStruct
+					{
+						ocands = collectMethodsInHierarchy(ftM, "operator()", ftM.isConst)
+						if len(ocands) > 0
+						{
+							osig = resolveOverloadCat(c, ocands, argTypes, argValCats, e.span, ftM.name + "::operator()")
+							if osig != nil
+							{
+								e.resolvedOp = osig
+								ret applyCallRetType(c, e, osig)
+							}
+						}
+					}
+				}
 				c.diags.addError(e.span, "struct '" + base.name + "' has no matching method '" + mem.name + "'")
 				e.type = cppparse.MakeVoidType()
 				ret e.type
@@ -1077,6 +1211,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			checkAccess(c, base, sig.access, sig.name, e.span)
 			e.resolvedFunc = sig
+			e.baseOffset = sig.baseOffset
 			ret applyCallRetType(c, e, sig)
 		}
 		e.type = cppparse.MakeVoidType()
@@ -1174,6 +1309,10 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if isTyp and typ.kind == cppparse.TypeStruct
 		{
+			if typ.isAbstract
+			{
+				c.diags.addError(e.span, "cannot construct object of abstract class '" + typ.name + "'")
+			}
 			e.kind = cppparse.ExprConstruct
 			e.targetType = typ
 			if len(typ.ctors) > 0
@@ -1199,16 +1338,11 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		if len(id.qualifiers) == 0 and c.curClass != nil
 		{
 			thisIsConst = c.curFunc != nil and c.curFunc.isConstMethod
-			cands = new([]cppparse.FuncSig)
+			cands = collectMethodsInHierarchy(c.curClass, id.name, thisIsConst)
 			nonConstCands = new([]cppparse.FuncSig)
-			for m = c.curClass.methods
+			for m = cands
 			{
-				if m.name == id.name
-				{
-					if thisIsConst and !m.isConstMethod and !m.isStatic { continue }
-					append(cands, m)
-					if !m.isConstMethod { append(nonConstCands, m) }
-				}
+				if !m.isConstMethod { append(nonConstCands, m) }
 			}
 			if !thisIsConst and len(nonConstCands) > 0 and len(nonConstCands) < len(cands)
 			{
@@ -1237,6 +1371,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				{
 					e.resolvedFunc = sig
 					e.resolvedFieldIsThis = !sig.isStatic
+					e.baseOffset = sig.baseOffset
 					ret applyCallRetType(c, e, sig)
 				}
 				e.type = cppparse.MakeVoidType()
@@ -1244,34 +1379,107 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 		}
 
-		// 2b-2. Local variable with overloaded `operator()` (functor call `f(args...)`)
+		// 2b-1. Implicit enclosing-class method via captured `this->__this->method(...)` inside a `[this]` lambda
+		if len(id.qualifiers) == 0 and c.lambdaOuterClass != nil and c.curClass != nil
+		{
+			outerIsConst = c.lambdaOuterClass.isConst
+			ocands = collectMethodsInHierarchy(c.lambdaOuterClass, id.name, outerIsConst)
+			if len(ocands) > 0
+			{
+				sig = resolveOverloadCat(c, ocands, argTypes, argValCats, e.span, c.lambdaOuterClass.name + "::" + id.name)
+				if sig != nil
+				{
+					if !sig.isStatic
+					{
+						tfld, tok = c.curClass.findField("__this")
+						if tok
+						{
+							capThis = new cppparse.Expr(cppparse.ExprIdent, e.span)
+							capThis.name = "__this"
+							capThis.resolvedField = tfld
+							capThis.resolvedFieldIsThis = true
+							capThis.type = cppparse.MakePtrType(c.lambdaOuterClass)
+							memExpr = new cppparse.Expr(cppparse.ExprMember, e.span)
+							memExpr.left = capThis
+							memExpr.name = id.name
+							memExpr.isArrow = true
+							e.left = memExpr
+						}
+					}
+					e.resolvedFunc = sig
+					e.baseOffset = sig.baseOffset
+					ret applyCallRetType(c, e, sig)
+				}
+				e.type = cppparse.MakeVoidType()
+				ret e.type
+			}
+		}
+
+		// 2b-2. Local variable / parameter or member field that is a function pointer or functor
 		if len(id.qualifiers) == 0 and c.scope != nil
 		{
 			lv, isLoc = c.scope.lookup(id.name)
-			if isLoc and lv.type.stripRef().kind == cppparse.TypeStruct
+			if isLoc
 			{
-				ft = lv.type.stripRef()
-				ocands = new([]cppparse.FuncSig)
-				for m = ft.methods
-				{
-					if m.opKind == cppparse.OpCall
-					{
-						if ft.isConst and !m.isConstMethod { continue }
-						append(ocands, m)
-					}
-				}
-				if len(ocands) > 0
+				ft = resolveType(c, lv.type, e.span).stripRef()
+				if ft.kind == cppparse.TypePtr and ft.elem != nil and ft.elem.kind == cppparse.TypeFunc
 				{
 					checkExpr(c, e.left)
-					sig = resolveOverloadCat(c, ocands, argTypes, argValCats, e.span, ft.name + "::operator()")
-					if sig != nil
-					{
-						checkAccess(c, ft, sig.access, sig.name, e.span)
-						e.resolvedOp = sig
-						ret applyCallRetType(c, e, sig)
-					}
-					e.type = cppparse.MakeVoidType()
+					retT = resolveType(c, ft.elem.elem, e.span)
+					e.type = retT.stripRef()
+					e.isLValue = retT.kind == cppparse.TypeRef
 					ret e.type
+				}
+				if ft.kind == cppparse.TypeStruct
+				{
+					ocands = collectMethodsInHierarchy(ft, "operator()", ft.isConst)
+					if len(ocands) > 0
+					{
+						checkExpr(c, e.left)
+						sig = resolveOverloadCat(c, ocands, argTypes, argValCats, e.span, ft.name + "::operator()")
+						if sig != nil
+						{
+							checkAccess(c, ft, sig.access, sig.name, e.span)
+							e.resolvedOp = sig
+							ret applyCallRetType(c, e, sig)
+						}
+						e.type = cppparse.MakeVoidType()
+						ret e.type
+					}
+				}
+			}
+			// Check implicit `this->field` function pointer / functor
+			if !isLoc and c.curClass != nil
+			{
+				fldC, ownerC, baseOffC, okFC = lookupFieldInHierarchy(c.curClass, id.name)
+				if okFC
+				{
+					ftC = resolveType(c, fldC.type, e.span).stripRef()
+					if ftC.kind == cppparse.TypePtr and ftC.elem != nil and ftC.elem.kind == cppparse.TypeFunc
+					{
+						checkAccess(c, ownerC, fldC.access, fldC.name, e.span)
+						checkExpr(c, e.left)
+						retT = resolveType(c, ftC.elem.elem, e.span)
+						e.type = retT.stripRef()
+						e.isLValue = retT.kind == cppparse.TypeRef
+						ret e.type
+					}
+					if ftC.kind == cppparse.TypeStruct
+					{
+						ocands = collectMethodsInHierarchy(ftC, "operator()", ftC.isConst)
+						if len(ocands) > 0
+						{
+							checkAccess(c, ownerC, fldC.access, fldC.name, e.span)
+							checkExpr(c, e.left)
+							sig = resolveOverloadCat(c, ocands, argTypes, argValCats, e.span, ftC.name + "::operator()")
+							if sig != nil
+							{
+								e.resolvedOp = sig
+								e.baseOffset = baseOffC
+								ret applyCallRetType(c, e, sig)
+							}
+						}
+					}
 				}
 			}
 		}
@@ -1321,10 +1529,17 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		ret e.type
 	}
 
-	// Case 3: Functor expression `(expr)(args...)` with overloaded `operator()`
+	// Case 3: Function pointer or functor expression `(expr)(args...)`
 	if e.left != nil
 	{
 		lt = checkExpr(c, e.left)
+		if lt.kind == cppparse.TypePtr and lt.elem != nil and lt.elem.kind == cppparse.TypeFunc
+		{
+			retT = resolveType(c, lt.elem.elem, e.span)
+			e.type = retT.stripRef()
+			e.isLValue = retT.kind == cppparse.TypeRef
+			ret e.type
+		}
 		if lt.kind == cppparse.TypeStruct
 		{
 			ocands = new([]cppparse.FuncSig)
@@ -1539,9 +1754,36 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		if cv != 0 { ret evalConstInt(c, e.left) }
 		ret evalConstInt(c, e.right)
 	}
+	if e.kind == cppparse.ExprNoexcept
+	{
+		if exprIsNoexcept(c, e.left) { ret 1, true }
+		ret 0, true
+	}
 	if e.kind == cppparse.ExprCall
 	{
 		ret evalConstexprCall(c, e)
 	}
 	ret 0, false
+}
+
+fn exprIsNoexcept(c:checker, e:cppparse.Expr) bool
+{
+	if e == nil { ret true }
+	if e.type == nil { checkExpr(c, e) }
+	if e.resolvedFunc != nil and !e.resolvedFunc.isNoexcept { ret false }
+	if e.resolvedOp != nil and !e.resolvedOp.isNoexcept { ret false }
+	if e.kind == cppparse.ExprCall and e.resolvedFunc == nil and e.resolvedOp == nil
+	{
+		// Indirect call through function pointer (assume potentially throwing)
+		ret false
+	}
+	skipLeft = e.kind == cppparse.ExprConstruct or (e.kind == cppparse.ExprCall and e.resolvedFunc != nil and e.left != nil and e.left.kind == cppparse.ExprIdent)
+	if !skipLeft and e.left != nil and !exprIsNoexcept(c, e.left) { ret false }
+	if e.right != nil and !exprIsNoexcept(c, e.right) { ret false }
+	if e.cond != nil and !exprIsNoexcept(c, e.cond) { ret false }
+	for a = e.args
+	{
+		if !exprIsNoexcept(c, a) { ret false }
+	}
+	ret true
 }

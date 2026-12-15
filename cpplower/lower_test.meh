@@ -188,3 +188,66 @@ fn testLowerM3WeakTemplatesAndExplicitDtor(t:test.Tester)
 	t.expect(foundWeakGet, "template instantiation lowered with isWeak=true")
 	t.expect(foundDtorCall, "explicit destructor call lowered to OpCall")
 }
+
+fn testLowerM4VtableThunksAndLambdas(t:test.Tester)
+{
+	src = "struct A {\n" +
+		"  int a;\n" +
+		"  A(int v) : a(v) {}\n" +
+		"  virtual ~A() {}\n" +
+		"  virtual int getA() const { return a; }\n" +
+		"};\n" +
+		"struct B {\n" +
+		"  int b;\n" +
+		"  B(int v) : b(v) {}\n" +
+		"  virtual int getB() const { return b; }\n" +
+		"};\n" +
+		"struct C : public A, public B {\n" +
+		"  C(int x, int y) : A(x), B(y) {}\n" +
+		"  int getB() const override { return a + b; }\n" +
+		"};\n" +
+		"int run() {\n" +
+		"  C c(10, 20);\n" +
+		"  B* bp = &c;\n" +
+		"  int r1 = bp->getB();\n" +
+		"  int k = 5;\n" +
+		"  auto fn = [&k](int x) { k += x; return k; };\n" +
+		"  int (*fp)(int) = [](int x) { return x * 3; };\n" +
+		"  return r1 + fn(2) + fp(4);\n" +
+		"}\n"
+
+	diags = new diag.List
+	toks = cpplex.Tokenise("m4.cpp", src, diags)
+	unit = cppparse.Parse("m4.cpp", toks, diags, 8)
+	opts = new cppsema.CheckOptions(8, cppbmi.TargetHash("aarch64-apple-darwin"))
+	cppsema.Check(unit, opts, diags)
+	if diags.hasErrors() { diags.printAll() }
+	t.expect(!diags.hasErrors(), "M4 lowering test sema succeeds")
+
+	mod = Lower(unit)
+	hasVtableC = false
+	hasSecVtableC = false
+	for g = mod.globals
+	{
+		if g.name == "_ZTV1C" and g.isWeak and len(g.relocs) > 0 { hasVtableC = true }
+		if g.name == "_ZTV1C__sec_16" and g.isWeak and len(g.relocs) > 0 { hasSecVtableC = true }
+	}
+	t.expect(hasVtableC, "primary vtable _ZTV1C emitted with relocs")
+	t.expect(hasSecVtableC, "secondary vtable _ZTV1C__sec_16 emitted for multiple inheritance")
+
+	hasThunk = false
+	hasIndirectCall = false
+	for f = mod.functions
+	{
+		if len(f.name) > 7 and f.name[:7] == "_ZThn16" { hasThunk = true }
+		if f.name == "_Z3runv"
+		{
+			for inst = f.insts
+			{
+				if inst.op == ir.OpCallIndirect { hasIndirectCall = true }
+			}
+		}
+	}
+	t.expect(hasThunk, "this-adjustment thunk _ZThn16_... emitted for secondary base override")
+	t.expect(hasIndirectCall, "virtual dispatch and fn-ptr call emit OpCallIndirect")
+}

@@ -81,6 +81,11 @@ fn findPackInType(t:cppparse.Type, env:substEnv) string
 			if p != "" { ret p }
 		}
 	}
+	for pt = t.paramTypes
+	{
+		p = findPackInType(pt, env)
+		if p != "" { ret p }
+	}
 	ret ""
 }
 
@@ -246,6 +251,31 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 	{
 		nt.templateArgs = substTemplateArgs(t.templateArgs, env)
 	}
+	if len(t.paramTypes) > 0
+	{
+		nt.paramTypes = new([]cppparse.Type)
+		for pt = t.paramTypes
+		{
+			if pt != nil and pt.isPack
+			{
+				pName = findPackInType(pt, env)
+				if pName != ""
+				{
+					packTypes = env.typePacks[pName]
+					baseT = pt.clone()
+					baseT.isPack = false
+					for i = 0; i < len(packTypes); i += 1
+					{
+						subEnv = env.clone()
+						subEnv.typeParams[pName] = packTypes[i]
+						append(nt.paramTypes, substType(baseT, subEnv))
+					}
+					continue
+				}
+			}
+			append(nt.paramTypes, substType(pt, env))
+		}
+	}
 	ret nt
 }
 
@@ -407,6 +437,22 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 	ne.args = substExprList(e.args, env)
 	ne.targetType = substType(e.targetType, env)
 	ne.templateArgs = substTemplateArgs(e.templateArgs, env)
+	ne.baseOffset = e.baseOffset
+	if e.kind == cppparse.ExprLambda
+	{
+		ne.defaultCapture = e.defaultCapture
+		ne.lambdaMutable = e.lambdaMutable
+		ne.lambdaNoexcept = e.lambdaNoexcept
+		for cap = e.captures
+		{
+			nc = new cppparse.LambdaCapture(cap.name, cap.byRef, cap.isThis, cap.span)
+			append(ne.captures, nc)
+		}
+		lParams, lBodyEnv = substParams(e.lambdaParams, env)
+		ne.lambdaParams = lParams
+		ne.lambdaRetType = substType(e.lambdaRetType, env)
+		ne.lambdaBody = substStmt(e.lambdaBody, lBodyEnv)
+	}
 
 	// Explicit destructor `ptr->~T()`: if `T` is a template type parameter, rewrite name
 	if ne.kind == cppparse.ExprExplicitDtor
@@ -511,6 +557,16 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 	nd.isDtor = d.isDtor
 	nd.isDefaulted = d.isDefaulted
 	nd.isDeleted = d.isDeleted
+	nd.isVirtual = d.isVirtual
+	nd.isPureVirtual = d.isPureVirtual
+	nd.isOverride = d.isOverride
+	nd.isFinal = d.isFinal
+	nd.isNoexcept = d.isNoexcept
+	nd.noexceptExpr = substExpr(d.noexceptExpr, env)
+	for bt = d.baseTypes { append(nd.baseTypes, substType(bt, env)) }
+	for ba = d.baseAccesses { append(nd.baseAccesses, ba) }
+	nd.friendDecl = substDecl(d.friendDecl, env)
+	nd.friendType = substType(d.friendType, env)
 	nd.isTemplateInst = true
 	nd.opKind = d.opKind
 	nd.access = d.access
