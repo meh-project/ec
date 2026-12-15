@@ -441,7 +441,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 		for ciIdx = 0; ciIdx < len(caller.insts); ciIdx += 1
 		{
 			inst = caller.insts[ciIdx]
-			if inst.op == OpCall and len(inst.callee) > 0 and inst.callee != caller.name
+			if inst.op == OpCall and len(caller.ehPads) == 0 and inst.landingPad < 0 and len(inst.callee) > 0 and inst.callee != caller.name
 			{
 				callee, ok = fnByName[inst.callee]
 				singleCall = allowSmallStatic and callCount[inst.callee] == 1 and !fnAddrTaken[inst.callee]
@@ -467,7 +467,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 				{
 					maxNew = 20000
 				}
-				if ok and inst.sretVreg < 0 and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
+				if ok and len(callee.ehPads) == 0 and inst.sretVreg < 0 and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
@@ -729,6 +729,16 @@ fn pruneDeadStaticInlines(mod:Module)
 		}
 	}
 
+	if mod.enableEH
+	{
+		_, hasPers = fnByName["__ecxx_personality_v0"]
+		if hasPers and !liveFn["__ecxx_personality_v0"]
+		{
+			liveFn["__ecxx_personality_v0"] = true
+			append(fnWork, "__ecxx_personality_v0")
+		}
+	}
+
 	fi:int64 = 0
 	gi:int64 = 0
 	for fi < len(fnWork) or gi < len(gvWork)
@@ -776,6 +786,21 @@ fn pruneDeadStaticInlines(mod:Module)
 			if !ok
 			{
 				continue
+			}
+			for pad = f.ehPads
+			{
+				for ct = pad.catchTypes
+				{
+					if len(ct) > 0
+					{
+						_, isGv = gvByName[ct]
+						if isGv and !liveGv[ct]
+						{
+							liveGv[ct] = true
+							append(gvWork, ct)
+						}
+					}
+				}
 			}
 			for inst = f.insts
 			{

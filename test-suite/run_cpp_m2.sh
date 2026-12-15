@@ -37,15 +37,11 @@ echo "==> M2 Test 3: Weak/linkonce_odr inline function linked across 2 TUs"
 "$ECP" "$OUT_DIR/weak_a.o" "$OUT_DIR/weak_b.o" -o "$OUT_DIR/weak_test"
 "$OUT_DIR/weak_test"
 
-echo "==> M2 Test 4: -fexceptions / -frtti / -fruntime clean M6 diagnostic"
-if "$ECP" -fexceptions -c "$ROOT/test-suite/cpp_m2/weak_a.cpp" -o "$OUT_DIR/err.o" 2>/dev/null; then
-	echo "FAIL: -fexceptions should be rejected until M6" >&2
-	exit 1
-fi
-if "$ECP" -fruntime -c "$ROOT/test-suite/cpp_m2/weak_a.cpp" -o "$OUT_DIR/err.o" 2>/dev/null; then
-	echo "FAIL: -fruntime should be rejected until M6" >&2
-	exit 1
-fi
+echo "==> M2 Test 4: -fno-runtime (default) and opt-in -fruntime flag handling"
+"$ECP" -fno-runtime -c "$ROOT/test-suite/cpp_m2/weak_a.cpp" -o "$OUT_DIR/nort.o"
+"$ECP" -fruntime -c "$ROOT/test-suite/cpp_m2/weak_a.cpp" -o "$OUT_DIR/rt.o"
+test -s "$OUT_DIR/nort.o"
+test -s "$OUT_DIR/rt.o"
 
 echo "==> M2 Test 5: Cross-target object emission (x86_64-linux-musl & aarch64-linux-musl)"
 "$ECP" -O2 --target=x86_64-linux-musl -fmodules-cache-path="$CACHE_DIR" -c "$ROOT/test-suite/cpp_m2/main.cpp" -o "$OUT_DIR/main_amd64.o"

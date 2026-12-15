@@ -23,6 +23,7 @@ class raiiEntry
 {
 	slotIndex:int64
 	structType:cppparse.Type
+	isEndCatch:bool
 
 	fn init(slotIndex:int64, st:cppparse.Type)
 	{
@@ -67,6 +68,9 @@ class lowerer
 	emittedFuncs:map[string]bool
 	enableRTTI:bool
 	enableExceptions:bool
+	tryStack:[]tryFrame
+	deferredPads:[]deferredPad
+	inLandingPad:bool
 
 	fn init(file:string)
 	{
@@ -83,6 +87,17 @@ class lowerer
 		self.externSet = new(map[string]bool)
 		self.definedSet = new(map[string]bool)
 		self.emittedFuncs = new(map[string]bool)
+		self.tryStack = new([]tryFrame)
+		self.deferredPads = new([]deferredPad)
+	}
+
+	fn emitCall(inst:ir.Inst)
+	{
+		if self.enableExceptions
+		{
+			attachLandingPad(self, inst)
+		}
+		self.fnCur.emit(inst)
 	}
 
 	fn pushScopeWithId(sid:int64)
@@ -419,6 +434,16 @@ fn emitCleanupScopeExcept(l:lowerer, depth:int64, skipSlot:int64)
 	for i = len(entries) - 1; i >= 0; i -= 1
 	{
 		ent = entries[i]
+		if ent.isEndCatch
+		{
+			l.noteCallee("__cxa_end_catch")
+			ec = new ir.Inst(ir.OpCall)
+			ec.callee = "__cxa_end_catch"
+			ec.dst = -1
+			ec.size = 0
+			l.fnCur.emit(ec)
+			continue
+		}
 		if skipSlot >= 0 and ent.slotIndex == skipSlot { continue }
 		if ent.structType != nil and ent.structType.dtor != nil
 		{
@@ -706,6 +731,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	fnIR.isInline = isWeak
 	fnIR.retIsUnsigned = retIsU
 	fnIR.declLine = d.span.line
+	fnIR.ehEnabled = l.enableExceptions
 
 	l.fnCur = fnIR
 	l.curClass = ownerCls
@@ -715,6 +741,9 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	l.cleanupScopes = new([][]raiiEntry)
 	l.cleanupScopeIds = new([]int64)
 	l.ctrlStack = new([]ctrlTarget)
+	l.tryStack = new([]tryFrame)
+	l.deferredPads = new([]deferredPad)
+	l.inLandingPad = false
 	l.userLabels = new(map[string]int64)
 	l.labelScopePath = new(map[string][]int64)
 	l.labelRaiiPath = new(map[string][]int64)
@@ -845,6 +874,10 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 			ri.size = retSz
 		}
 		fnIR.emit(ri)
+	}
+	if l.enableExceptions
+	{
+		emitDeferredPads(l)
 	}
 
 	append(l.mod.functions, fnIR)
@@ -988,6 +1021,11 @@ fn Lower(unit:cppparse.Unit) ir.Module
 	l.mod.keepLinkOnce = unit.isModuleInterface
 	l.enableRTTI = unit.enableRTTI
 	l.enableExceptions = unit.enableExceptions
+	l.mod.enableEH = unit.enableExceptions
+	if unit.enableExceptions
+	{
+		emitEHRuntime(l, unit.isDarwin)
+	}
 	collectDefinedSymbols(l, unit.decls)
 	lowerDecls(l, unit.decls)
 	// Strip any symbol that ended up defined in this module (e.g. implicit ctors/dtors, vtables, thunks, aliases)

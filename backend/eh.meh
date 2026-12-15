@@ -1,0 +1,550 @@
+@mod backend
+@inc asm/amd64obj
+@inc asm/arm64obj
+@inc object/elfobj
+
+// EHSavedReg describes a callee-saved register saved in a function prologue.
+class EHSavedReg
+{
+	dwarfReg:int64
+	cfaOffset:int64
+
+	fn init(dwarfReg:int64, cfaOffset:int64)
+	{
+		self.dwarfReg = dwarfReg
+		self.cfaOffset = cfaOffset
+	}
+}
+
+// EHCallSite maps a throwing call PC range to its landing pad offset and metadata index.
+class EHCallSite
+{
+	startOff:int64
+	length:int64
+	lpOff:int64
+	padIdx:int64
+
+	fn init(startOff:int64, length:int64, lpOff:int64, padIdx:int64)
+	{
+		self.startOff = startOff
+		self.length = length
+		self.lpOff = lpOff
+		self.padIdx = padIdx
+	}
+}
+
+// EHPadInfo describes one landing pad's action table metadata.
+class EHPadInfo
+{
+	isCleanupOnly:bool
+	hasCleanup:bool
+	catchSelectors:[]int64
+
+	fn init(isCleanupOnly:bool, hasCleanup:bool, catchSelectors:[]int64)
+	{
+		self.isCleanupOnly = isCleanupOnly
+		self.hasCleanup = hasCleanup
+		self.catchSelectors = catchSelectors
+	}
+}
+
+// EHFunc holds frame-unwinding and LSDA metadata for a single compiled function.
+class EHFunc
+{
+	mangledName:string
+	lsdaSym:string
+	codeSize:int64
+	isARM64:bool
+	cfaReg:int64
+	cfaOffset:int64
+	prologueEndOff:int64
+	savedRegs:[]EHSavedReg
+	ehTypes:[]string
+	pads:[]EHPadInfo
+	callSites:[]EHCallSite
+
+	fn init(mangledName:string, codeSize:int64, isARM64:bool)
+	{
+		self.mangledName = mangledName
+		self.codeSize = codeSize
+		self.isARM64 = isARM64
+		self.savedRegs = new([]EHSavedReg)
+		self.ehTypes = new([]string)
+		self.pads = new([]EHPadInfo)
+		self.callSites = new([]EHCallSite)
+	}
+}
+
+// EHChunk is either raw bytes or an 8-byte symbol address relocation in a section.
+class EHChunk
+{
+	isAddr:bool
+	data:[]byte
+	sym:string
+
+	fn init(isAddr:bool, data:[]byte, sym:string)
+	{
+		self.isAddr = isAddr
+		self.data = data
+		self.sym = sym
+	}
+}
+
+fn ehWriteU32LE(buf:[]byte, off:int64, v:uint64)
+{
+	buf[off] = byte(v & uint64(0xff))
+	buf[off + 1] = byte((v >> uint64(8)) & uint64(0xff))
+	buf[off + 2] = byte((v >> uint64(16)) & uint64(0xff))
+	buf[off + 3] = byte((v >> uint64(24)) & uint64(0xff))
+}
+
+fn ehAppendU32LE(buf:[]byte, v:uint64) []byte
+{
+	append(buf, byte(v & uint64(0xff)))
+	append(buf, byte((v >> uint64(8)) & uint64(0xff)))
+	append(buf, byte((v >> uint64(16)) & uint64(0xff)))
+	append(buf, byte((v >> uint64(24)) & uint64(0xff)))
+	ret buf
+}
+
+fn ehAppendU64LE(buf:[]byte, v:uint64) []byte
+{
+	for i = 0; i < 8; i += 1
+	{
+		append(buf, byte((v >> uint64(i * 8)) & uint64(0xff)))
+	}
+	ret buf
+}
+
+// BuildEHFrameChunks builds DWARF CFI .eh_frame chunks (CIE + FDEs + zero terminator)
+// using DW_EH_PE_absptr (8-byte absolute pointers) for personality, PC_begin, and LSDA.
+fn BuildEHFrameChunks(isARM64:bool, personalitySym:string, funcs:[]EHFunc) []EHChunk
+{
+	chunks = new([]EHChunk)
+	curOff:int64 = 0
+
+	// 1. CIE
+	ciePre = bytes(0)
+	ciePre = ehAppendU32LE(ciePre, uint64(0)) // placeholder length
+	ciePre = ehAppendU32LE(ciePre, uint64(0)) // CIE_id = 0
+	append(ciePre, byte(1))                   // version = 1
+	// augmentation = "zPLR\0"
+	append(ciePre, byte('z'))
+	append(ciePre, byte('P'))
+	append(ciePre, byte('L'))
+	append(ciePre, byte('R'))
+	append(ciePre, byte(0))
+	codeAlign:uint64 = uint64(1)
+	raReg:uint64 = uint64(16)
+	if isARM64
+	{
+		codeAlign = uint64(4)
+		raReg = uint64(30)
+	}
+	ciePre = appendULEB128(ciePre, codeAlign)
+	ciePre = appendSLEB128(ciePre, -8)
+	ciePre = appendULEB128(ciePre, raReg)
+	// Augmentation data length: 1 (P enc) + 8 (P ptr) + 1 (L enc) + 1 (R enc) = 11
+	ciePre = appendULEB128(ciePre, uint64(11))
+	append(ciePre, byte(0x00)) // P encoding: DW_EH_PE_absptr
+
+	ciePost = bytes(0)
+	append(ciePost, byte(0x00)) // L encoding: DW_EH_PE_absptr
+	append(ciePost, byte(0x00)) // R encoding: DW_EH_PE_absptr
+	if isARM64
+	{
+		// DW_CFA_def_cfa reg=31 (sp), offset=0
+		append(ciePost, byte(0x0c))
+		ciePost = appendULEB128(ciePost, uint64(31))
+		ciePost = appendULEB128(ciePost, uint64(0))
+	}
+	else
+	{
+		// DW_CFA_def_cfa reg=7 (rsp), offset=8; DW_CFA_offset reg=16 (rip), factored=1
+		append(ciePost, byte(0x0c))
+		ciePost = appendULEB128(ciePost, uint64(7))
+		ciePost = appendULEB128(ciePost, uint64(8))
+		append(ciePost, byte(0x80 | 16))
+		ciePost = appendULEB128(ciePost, uint64(1))
+	}
+	cieTotal = len(ciePre) + 8 + len(ciePost)
+	for (cieTotal % 8) != 0
+	{
+		append(ciePost, byte(0x00)) // DW_CFA_nop
+		cieTotal += 1
+	}
+	ehWriteU32LE(ciePre, 0, uint64(cieTotal - 4))
+
+	append(chunks, new EHChunk(false, ciePre, ""))
+	append(chunks, new EHChunk(true, bytes(0), personalitySym))
+	append(chunks, new EHChunk(false, ciePost, ""))
+	curOff += cieTotal
+
+	// 2. FDEs
+	for f = funcs
+	{
+		fdeStart = curOff
+		fdePre = bytes(0)
+		fdePre = ehAppendU32LE(fdePre, uint64(0))               // placeholder length
+		fdePre = ehAppendU32LE(fdePre, uint64(fdeStart + 4))    // CIE pointer (distance back to 0)
+
+		fdeMid = bytes(0)
+		fdeMid = ehAppendU64LE(fdeMid, uint64(f.codeSize))      // PC_range
+		fdeMid = appendULEB128(fdeMid, uint64(8))               // augmentation data length = 8
+
+		hasLSDA = len(f.callSites) > 0 and len(f.lsdaSym) > 0
+		if !hasLSDA
+		{
+			fdeMid = ehAppendU64LE(fdeMid, uint64(0))           // null LSDA pointer
+		}
+
+		fdePost = bytes(0)
+		if f.prologueEndOff > 0
+		{
+			adv = f.prologueEndOff
+			if isARM64
+			{
+				adv = adv / 4
+			}
+			if adv > 0
+			{
+				append(fdePost, byte(0x04)) // DW_CFA_advance_loc4
+				fdePost = ehAppendU32LE(fdePost, uint64(adv))
+			}
+		}
+		if f.cfaReg >= 0
+		{
+			append(fdePost, byte(0x0c)) // DW_CFA_def_cfa
+			fdePost = appendULEB128(fdePost, uint64(f.cfaReg))
+			fdePost = appendULEB128(fdePost, uint64(f.cfaOffset))
+		}
+		for sr = f.savedRegs
+		{
+			factored = (-sr.cfaOffset) / 8
+			if factored < 0 { factored = 0 }
+			if sr.dwarfReg < 64
+			{
+				append(fdePost, byte(0x80 | sr.dwarfReg)) // DW_CFA_offset
+				fdePost = appendULEB128(fdePost, uint64(factored))
+			}
+			else
+			{
+				append(fdePost, byte(0x05)) // DW_CFA_offset_extended
+				fdePost = appendULEB128(fdePost, uint64(sr.dwarfReg))
+				fdePost = appendULEB128(fdePost, uint64(factored))
+			}
+		}
+
+		lsdaBytes:int64 = 0
+		if hasLSDA { lsdaBytes = 8 }
+		fdeTotal = len(fdePre) + 8 + len(fdeMid) + lsdaBytes + len(fdePost)
+		for (fdeTotal % 8) != 0
+		{
+			append(fdePost, byte(0x00)) // DW_CFA_nop
+			fdeTotal += 1
+		}
+		ehWriteU32LE(fdePre, 0, uint64(fdeTotal - 4))
+
+		append(chunks, new EHChunk(false, fdePre, ""))
+		append(chunks, new EHChunk(true, bytes(0), f.mangledName))
+		append(chunks, new EHChunk(false, fdeMid, ""))
+		if hasLSDA
+		{
+			append(chunks, new EHChunk(true, bytes(0), f.lsdaSym))
+		}
+		append(chunks, new EHChunk(false, fdePost, ""))
+		curOff += fdeTotal
+	}
+
+	// 3. Zero-length terminator
+	term = ehAppendU32LE(bytes(0), uint64(0))
+	append(chunks, new EHChunk(false, term, ""))
+	ret chunks
+}
+
+// BuildLSDAChunks builds the Itanium .gcc_except_tab LSDA for a single function.
+fn BuildLSDAChunks(f:EHFunc) []EHChunk
+{
+	chunks = new([]EHChunk)
+
+	// Build action table and record each pad's 1-based action offset (0 = cleanup only)
+	actionTab = bytes(0)
+	padActionOff = new([]int64)
+	for pad = f.pads
+	{
+		if pad.isCleanupOnly or len(pad.catchSelectors) == 0
+		{
+			append(padActionOff, 0)
+			continue
+		}
+		startOff = len(actionTab)
+		append(padActionOff, startOff + 1)
+		n = len(pad.catchSelectors)
+		for i = 0; i < n; i += 1
+		{
+			sel = pad.catchSelectors[i]
+			actionTab = appendSLEB128(actionTab, sel)
+			hasNext = (i + 1 < n) or pad.hasCleanup
+			if hasNext
+			{
+				actionTab = appendSLEB128(actionTab, 1)
+			}
+			else
+			{
+				actionTab = appendSLEB128(actionTab, 0)
+			}
+		}
+		if pad.hasCleanup
+		{
+			actionTab = appendSLEB128(actionTab, 0) // cleanup filter = 0
+			actionTab = appendSLEB128(actionTab, 0) // end of chain
+		}
+	}
+
+	// Build call-site table
+	csTab = bytes(0)
+	for cs = f.callSites
+	{
+		actOff:int64 = 0
+		if cs.padIdx >= 0 and cs.padIdx < len(padActionOff)
+		{
+			actOff = padActionOff[cs.padIdx]
+		}
+		csTab = appendULEB128(csTab, uint64(cs.startOff))
+		csTab = appendULEB128(csTab, uint64(cs.length))
+		csTab = appendULEB128(csTab, uint64(cs.lpOff))
+		csTab = appendULEB128(csTab, uint64(actOff))
+	}
+
+	// Build body = [csEnc, csLen, csTab..., actionTab...]
+	body = bytes(0)
+	append(body, byte(0x01)) // DW_EH_PE_uleb128
+	body = appendULEB128(body, uint64(len(csTab)))
+	for b = csTab { append(body, b) }
+	for b = actionTab { append(body, b) }
+
+	// Header
+	hdr = bytes(0)
+	append(hdr, byte(0xff)) // LPStart: DW_EH_PE_omit (defaults to func start)
+	if len(f.ehTypes) == 0
+	{
+		append(hdr, byte(0xff)) // TType: DW_EH_PE_omit
+		for b = body { append(hdr, b) }
+		for (len(hdr) % 8) != 0 { append(hdr, byte(0)) }
+		append(chunks, new EHChunk(false, hdr, ""))
+		ret chunks
+	}
+
+	append(hdr, byte(0x00)) // TType: DW_EH_PE_absptr (8-byte pointers)
+	// Compute padding so TType entries start at an 8-byte aligned offset from LSDA start.
+	// Iterate once to stabilize ULEB128 length of ttypeBaseOff.
+	ttypeBytes:int64 = len(f.ehTypes) * 8
+	baseOff:int64 = len(body) + ttypeBytes
+	for iter = 0; iter < 3; iter += 1
+	{
+		ulebLen = len(appendULEB128(bytes(0), uint64(baseOff)))
+		preTTypeLen = 2 + ulebLen + len(body)
+		pad = (8 - (preTTypeLen % 8)) % 8
+		baseOff = len(body) + pad + ttypeBytes
+	}
+	hdr = appendULEB128(hdr, uint64(baseOff))
+	for b = body { append(hdr, b) }
+	for (len(hdr) % 8) != 0 { append(hdr, byte(0)) }
+	append(chunks, new EHChunk(false, hdr, ""))
+
+	// TType table in reverse order: index 1 is last (at ttypeEnd - 8), index N is first.
+	for i = len(f.ehTypes) - 1; i >= 0; i -= 1
+	{
+		tsym = f.ehTypes[i]
+		if len(tsym) == 0
+		{
+			append(chunks, new EHChunk(false, ehAppendU64LE(bytes(0), uint64(0)), ""))
+		}
+		else
+		{
+			append(chunks, new EHChunk(true, bytes(0), tsym))
+		}
+	}
+	ret chunks
+}
+
+// AttachMachOEH attaches __DATA_CONST,__eh_frame and __DATA_CONST,__gcc_except_tab
+// to a Mach-O arm64obj.Program, plus returns the label name of the __eh_frame start
+// so a __mod_init_func constructor can register all FDEs with libunwind.
+fn AttachMachOEH(prog:arm64obj.Program, ehFrameSym:string, personalitySym:string, funcs:[]EHFunc)
+{
+	if len(funcs) == 0 { ret }
+	ehSec = new arm64obj.OutputSection("__DATA_CONST", "__eh_frame")
+	ehSec.alignment = 3
+	append(ehSec.items, arm64obj.Align(3))
+	append(ehSec.items, arm64obj.Label(ehFrameSym))
+	chunks = BuildEHFrameChunks(true, personalitySym, funcs)
+	for ch = chunks
+	{
+		if ch.isAddr
+		{
+			append(ehSec.items, arm64obj.Address(8, new arm64obj.Expression(ch.sym, 0)))
+		}
+		else if len(ch.data) > 0
+		{
+			append(ehSec.items, arm64obj.Data(ch.data))
+		}
+	}
+	append(prog.sections, ehSec)
+
+	hasAnyLSDA = false
+	for f = funcs
+	{
+		if len(f.callSites) > 0 and len(f.lsdaSym) > 0
+		{
+			hasAnyLSDA = true
+			break
+		}
+	}
+	if hasAnyLSDA
+	{
+		lsdaSec = new arm64obj.OutputSection("__DATA_CONST", "__gcc_except_tab")
+		lsdaSec.alignment = 3
+		for f = funcs
+		{
+			if len(f.callSites) == 0 or len(f.lsdaSym) == 0 { continue }
+			append(lsdaSec.items, arm64obj.Align(3))
+			append(lsdaSec.items, arm64obj.Label(f.lsdaSym))
+			lchunks = BuildLSDAChunks(f)
+			for ch = lchunks
+			{
+				if ch.isAddr
+				{
+					append(lsdaSec.items, arm64obj.Address(8, new arm64obj.Expression(ch.sym, 0)))
+				}
+				else if len(ch.data) > 0
+				{
+					append(lsdaSec.items, arm64obj.Data(ch.data))
+				}
+			}
+		}
+		append(prog.sections, lsdaSec)
+	}
+}
+
+// AttachARM64ELFEH attaches .eh_frame and .gcc_except_tab to an ARM64 ELFProgram.
+fn AttachARM64ELFEH(prog:arm64obj.ELFProgram, ehFrameSym:string, personalitySym:string, funcs:[]EHFunc)
+{
+	if len(funcs) == 0 { ret }
+	ehSec = new arm64obj.ELFOutputSection(".eh_frame")
+	ehSec.type = elfobj.Progbits
+	ehSec.flags = elfobj.Alloc
+	ehSec.alignment = 8
+	append(ehSec.items, arm64obj.Align(3))
+	append(ehSec.items, arm64obj.Label(ehFrameSym))
+	chunks = BuildEHFrameChunks(true, personalitySym, funcs)
+	for ch = chunks
+	{
+		if ch.isAddr
+		{
+			append(ehSec.items, arm64obj.Address(8, new arm64obj.Expression(ch.sym, 0)))
+		}
+		else if len(ch.data) > 0
+		{
+			append(ehSec.items, arm64obj.Data(ch.data))
+		}
+	}
+	append(prog.sections, ehSec)
+
+	hasAnyLSDA = false
+	for f = funcs
+	{
+		if len(f.callSites) > 0 and len(f.lsdaSym) > 0
+		{
+			hasAnyLSDA = true
+			break
+		}
+	}
+	if hasAnyLSDA
+	{
+		lsdaSec = new arm64obj.ELFOutputSection(".gcc_except_tab")
+		lsdaSec.type = elfobj.Progbits
+		lsdaSec.flags = elfobj.Alloc
+		lsdaSec.alignment = 8
+		for f = funcs
+		{
+			if len(f.callSites) == 0 or len(f.lsdaSym) == 0 { continue }
+			append(lsdaSec.items, arm64obj.Align(3))
+			append(lsdaSec.items, arm64obj.Label(f.lsdaSym))
+			lchunks = BuildLSDAChunks(f)
+			for ch = lchunks
+			{
+				if ch.isAddr
+				{
+					append(lsdaSec.items, arm64obj.Address(8, new arm64obj.Expression(ch.sym, 0)))
+				}
+				else if len(ch.data) > 0
+				{
+					append(lsdaSec.items, arm64obj.Data(ch.data))
+				}
+			}
+		}
+		append(prog.sections, lsdaSec)
+	}
+}
+
+// AttachAMD64ELFEH attaches .eh_frame and .gcc_except_tab to an AMD64 ELFProgram.
+fn AttachAMD64ELFEH(prog:amd64obj.ELFProgram, ehFrameSym:string, personalitySym:string, funcs:[]EHFunc)
+{
+	if len(funcs) == 0 { ret }
+	ehSec = new amd64obj.ELFOutputSection(".eh_frame")
+	ehSec.type = elfobj.Progbits
+	ehSec.flags = elfobj.Alloc
+	ehSec.alignment = 8
+	append(ehSec.items, amd64obj.Align(8))
+	append(ehSec.items, amd64obj.Label(ehFrameSym))
+	chunks = BuildEHFrameChunks(false, personalitySym, funcs)
+	for ch = chunks
+	{
+		if ch.isAddr
+		{
+			append(ehSec.items, amd64obj.Address(8, new amd64obj.Expression(ch.sym, 0)))
+		}
+		else if len(ch.data) > 0
+		{
+			append(ehSec.items, amd64obj.Data(ch.data))
+		}
+	}
+	append(prog.sections, ehSec)
+
+	hasAnyLSDA = false
+	for f = funcs
+	{
+		if len(f.callSites) > 0 and len(f.lsdaSym) > 0
+		{
+			hasAnyLSDA = true
+			break
+		}
+	}
+	if hasAnyLSDA
+	{
+		lsdaSec = new amd64obj.ELFOutputSection(".gcc_except_tab")
+		lsdaSec.type = elfobj.Progbits
+		lsdaSec.flags = elfobj.Alloc
+		lsdaSec.alignment = 8
+		for f = funcs
+		{
+			if len(f.callSites) == 0 or len(f.lsdaSym) == 0 { continue }
+			append(lsdaSec.items, amd64obj.Align(8))
+			append(lsdaSec.items, amd64obj.Label(f.lsdaSym))
+			lchunks = BuildLSDAChunks(f)
+			for ch = lchunks
+			{
+				if ch.isAddr
+				{
+					append(lsdaSec.items, amd64obj.Address(8, new amd64obj.Expression(ch.sym, 0)))
+				}
+				else if len(ch.data) > 0
+				{
+					append(lsdaSec.items, amd64obj.Data(ch.data))
+				}
+			}
+		}
+		append(prog.sections, lsdaSec)
+	}
+}

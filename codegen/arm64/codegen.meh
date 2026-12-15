@@ -1,6 +1,7 @@
 @mod arm64cg
 @inc asm/arm64
 @inc asm/arm64obj
+@inc backend
 @inc object/elfobj
 @inc ir
 @inc object/macho
@@ -95,6 +96,8 @@ class emitter
 	volatileSlots:map[int64]bool
 	bbAddrBase:map[int64]int64
 	bbAddrOff:map[int64]int64
+	ehFuncs:[]backend.EHFunc
+	curFnIdx:int64
 
 	fn init(tgt:target.Target)
 	{
@@ -140,6 +143,7 @@ class emitter
 		self.vregFloatRegs = new([]int64)
 		self.skipEntryInst = new([]bool)
 		self.volatileSlots = new(map[int64]bool)
+		self.ehFuncs = new([]backend.EHFunc)
 	}
 
 	fn emitInst(ins:arm64.Instruction)
@@ -249,7 +253,7 @@ class emitter
 					addrLocals[inst.localIndex] = true
 				}
 			}
-			if !hasAsm
+			if !hasAsm and len(f.ehPads) == 0
 			{
 				for v = 0; v < len(self.vregOffsets); v += 1
 				{
@@ -283,7 +287,8 @@ class emitter
 			}
 		}
 		labelOffs = new(map[string]int64)
-		if hasJT
+		needLabelOffs = hasJT or (self.mod != nil and self.mod.enableEH and f.ehEnabled)
+		if needLabelOffs
 		{
 			scanOff:int64 = 0
 			for it = opt
@@ -303,6 +308,10 @@ class emitter
 			}
 		}
 		hasDebug = len(f.debugLines) > 0
+		trackEH = self.mod != nil and self.mod.enableEH and f.ehEnabled
+		ehPrologueEnd:int64 = 0
+		ehCallOffs = new([]int64)
+		ehCallPads = new([]int64)
 		origOffs = new([]int64)
 		newOffs = new([]int64)
 		curOff:int64 = 0
@@ -345,9 +354,72 @@ class emitter
 					append(origOffs, it.origOff)
 					append(newOffs, curOff)
 				}
+				if trackEH and it.ehPadLabel >= 0
+				{
+					append(ehCallOffs, curOff)
+					append(ehCallPads, it.ehPadLabel)
+				}
 				append(self.text.items, arm64obj.Instruction(it.ins, it.expr))
 				curOff += 4
+				if trackEH and it.isPrologueEnd
+				{
+					ehPrologueEnd = curOff
+				}
 			}
+		}
+		if trackEH and curOff > 0
+		{
+			ef = new backend.EHFunc(self.tgt.mangle(f.name), curOff, true)
+			ef.prologueEndOff = ehPrologueEnd
+			ef.cfaReg = 29
+			ef.cfaOffset = self.frameSize - self.fpSaveOffset
+			append(ef.savedRegs, new backend.EHSavedReg(29, -(self.frameSize - self.fpSaveOffset)))
+			append(ef.savedRegs, new backend.EHSavedReg(30, -(self.frameSize - self.fpSaveOffset - 8)))
+			for ri = 0; ri < len(self.epilogueUsedRegs); ri += 1
+			{
+				r = self.epilogueUsedRegs[ri]
+				off = self.epilogueCalleeSaveBase + ri * 8
+				append(ef.savedRegs, new backend.EHSavedReg(r, -(self.frameSize - off)))
+			}
+			for ri = 0; ri < len(self.epilogueUsedFloatRegs); ri += 1
+			{
+				r = self.epilogueUsedFloatRegs[ri]
+				off = self.epilogueFloatSaveBase + ri * 8
+				append(ef.savedRegs, new backend.EHSavedReg(64 + r, -(self.frameSize - off)))
+			}
+			if len(ehCallOffs) > 0 and len(f.ehPads) > 0
+			{
+				ef.lsdaSym = self.tgt.mangle("__ecxx_lsda_" + self.curFnIdx.str())
+				for ty = f.ehTypes
+				{
+					if len(ty) == 0
+					{
+						append(ef.ehTypes, "")
+					}
+					else
+					{
+						append(ef.ehTypes, self.tgt.mangle(ty))
+					}
+				}
+				padIdxByLbl = new(map[int64]int64)
+				for pi = 0; pi < len(f.ehPads); pi += 1
+				{
+					pad = f.ehPads[pi]
+					padIdxByLbl[pad.labelId] = pi
+					append(ef.pads, new backend.EHPadInfo(pad.isCleanupOnly, pad.hasCleanup, pad.catchSelectors))
+				}
+				for ci = 0; ci < len(ehCallOffs); ci += 1
+				{
+					lpLblId = ehCallPads[ci]
+					lpOff, okLp = labelOffs[self.blkLabel(self.curFnIdx, lpLblId)]
+					pi, okPi = padIdxByLbl[lpLblId]
+					if okLp and okPi
+					{
+						append(ef.callSites, new backend.EHCallSite(ehCallOffs[ci], 4, lpOff, pi))
+					}
+				}
+			}
+			append(self.ehFuncs, ef)
 		}
 		if hasDebug
 		{
@@ -2112,6 +2184,7 @@ class emitter
 
 	fn emitFunction(fnIdx:int64, f:ir.Function)
 	{
+		self.curFnIdx = fnIdx
 		mangled = self.tgt.mangle(f.name)
 		self.epilogueLabel = "L_.ec.epilogue." + fnIdx.str()
 
@@ -2182,6 +2255,10 @@ class emitter
 			{
 				inst = f.insts[ii]
 				if inst.op != ir.OpCall and inst.op != ir.OpCallIndirect
+				{
+					continue
+				}
+				if inst.landingPad >= 0
 				{
 					continue
 				}
@@ -2483,7 +2560,7 @@ class emitter
 		cursor = calleeSaveBase + len(ra.usedRegs) * 8
 		floatSaveBase = ((cursor + 7) / 8) * 8
 		cursor = floatSaveBase + len(ra.usedFloatRegs) * 8
-		omitFP = !preserveFP and !fnHasCall and !fnHasAlloca and !fnHasFrameAddr and !fnHasInlineAsm and !fnHasVaStart
+		omitFP = !preserveFP and !f.ehEnabled and !fnHasCall and !fnHasAlloca and !fnHasFrameAddr and !fnHasInlineAsm and !fnHasVaStart
 		fpSaveOffset = ((cursor + 15) / 16) * 16
 		self.fpSaveOffset = fpSaveOffset
 		if omitFP
@@ -2577,6 +2654,10 @@ class emitter
 		}
 		self.emitCalleeSaveRegs(ra.usedRegs, calleeSaveBase, omitFP, fpSaveOffset, false, true)
 		self.emitCalleeSaveRegs(ra.usedFloatRegs, floatSaveBase, omitFP, fpSaveOffset, true, true)
+		if f.ehEnabled and len(self.fnItems) > 0
+		{
+			self.fnItems[len(self.fnItems) - 1].isPrologueEnd = true
+		}
 		self.hasAlloca = fnHasAlloca
 
 		if self.sretOffset >= 0
@@ -3133,6 +3214,19 @@ fn EmitWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj.Pr
 	{
 		append(em.prog.sections, em.termSec)
 	}
+	if mod.enableEH and len(em.ehFuncs) > 0
+	{
+		ehFrameSym = em.tgt.mangle("__ecxx_eh_frame_tu")
+		em.declareSectionSym(ehFrameSym, false)
+		for ef = em.ehFuncs
+		{
+			if len(ef.callSites) > 0 and len(ef.lsdaSym) > 0
+			{
+				em.declareSectionSym(ef.lsdaSym, false)
+			}
+		}
+		backend.AttachMachOEH(em.prog, ehFrameSym, em.tgt.mangle("__ecxx_personality_v0"), em.ehFuncs)
+	}
 	ret em.prog
 }
 
@@ -3430,6 +3524,32 @@ fn EmitELFWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj
 		}
 		sym.section = elfobj.Undefined
 		append(prog.symbols, new arm64obj.ELFDeclaration(sym, false))
+	}
+	if mod.enableEH and len(em.ehFuncs) > 0
+	{
+		ehFrameSym = tgt.mangle("__ecxx_eh_frame_tu")
+		if !seenSym[ehFrameSym]
+		{
+			seenSym[ehFrameSym] = true
+			ehs = new elfobj.Symbol
+			ehs.name = ehFrameSym
+			ehs.binding = elfobj.Local
+			ehs.type = elfobj.ObjectType
+			append(prog.symbols, new arm64obj.ELFDeclaration(ehs, true))
+		}
+		for ef = em.ehFuncs
+		{
+			if len(ef.callSites) > 0 and len(ef.lsdaSym) > 0 and !seenSym[ef.lsdaSym]
+			{
+				seenSym[ef.lsdaSym] = true
+				ls = new elfobj.Symbol
+				ls.name = ef.lsdaSym
+				ls.binding = elfobj.Local
+				ls.type = elfobj.ObjectType
+				append(prog.symbols, new arm64obj.ELFDeclaration(ls, true))
+			}
+		}
+		backend.AttachARM64ELFEH(prog, ehFrameSym, tgt.mangle("__ecxx_personality_v0"), em.ehFuncs)
 	}
 	ret prog
 }

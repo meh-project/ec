@@ -491,10 +491,29 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst, nextLbl:int64, isLast:bool)
 	}
 	if op == ir.OpLabel
 	{
+		if em.curEHTrack
+		{
+			em.curEHLabelOffs[inst.labelId] = em.textBytes - em.curFnStart
+		}
 		em.emitLabel(em.irLabel(fnIdx, inst.labelId))
 		if inst.globalName != ""
 		{
 			em.emitLabel(em.tgt.mangle(inst.globalName))
+		}
+		ret
+	}
+	if op == ir.OpLandingPad
+	{
+		// rax = exception pointer, rdx = selector; copy via r10/r11 to avoid clobbering
+		em.emitMovReg64(regR10, regRAX)
+		em.emitMovReg64(regR11, regRDX)
+		if inst.dst >= 0
+		{
+			em.emitStoreVreg(regR10, inst.dst)
+		}
+		if inst.dst2 >= 0
+		{
+			em.emitStoreVreg(regR11, inst.dst2)
 		}
 		ret
 	}
@@ -736,9 +755,11 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		em.emitMovImm64(regRAX, uint64(fpReg))
 	}
 
+	callStart = em.textBytes - em.curFnStart
 	if inst.op == ir.OpCallIndirect
 	{
 		em.emitLoadVreg(regR11, inst.src1)
+		callStart = em.textBytes - em.curFnStart
 		callIns = new amd64.Instruction
 		callIns.opcode = amd64.CALLReg
 		callIns.destination = amd64.GPR(regR11, 64)
@@ -750,6 +771,14 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		callIns.opcode = amd64.CALL
 		callIns.displacementWidth = 32
 		em.emitInstRef(callIns, em.tgt.mangle(inst.callee))
+	}
+	if em.curEHTrack and inst.landingPad >= 0
+	{
+		callLen = (em.textBytes - em.curFnStart) - callStart
+		if callLen <= 0 { callLen = 5 }
+		append(em.curEHCallStarts, callStart)
+		append(em.curEHCallLens, callLen)
+		append(em.curEHCallPads, inst.landingPad)
 	}
 
 	cleanupBytes = len(stackArgs) * 8 + padBytes
@@ -855,9 +884,11 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 		}
 	}
 
+	callStart = em.textBytes - em.curFnStart
 	if inst.op == ir.OpCallIndirect
 	{
 		em.emitLoadVreg(regR11, inst.src1)
+		callStart = em.textBytes - em.curFnStart
 		callIns = new amd64.Instruction
 		callIns.opcode = amd64.CALLReg
 		callIns.destination = amd64.GPR(regR11, 64)
@@ -869,6 +900,14 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 		callIns.opcode = amd64.CALL
 		callIns.displacementWidth = 32
 		em.emitInstRef(callIns, em.tgt.mangle(inst.callee))
+	}
+	if em.curEHTrack and inst.landingPad >= 0
+	{
+		callLen = (em.textBytes - em.curFnStart) - callStart
+		if callLen <= 0 { callLen = 5 }
+		append(em.curEHCallStarts, callStart)
+		append(em.curEHCallLens, callLen)
+		append(em.curEHCallPads, inst.landingPad)
 	}
 
 	cleanupBytes = 32 + stackCount * 8 + padBytes

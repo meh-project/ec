@@ -1,6 +1,7 @@
 @mod amd64cg
 @inc asm/amd64
 @inc asm/amd64obj
+@inc backend
 @inc object/elfobj
 @inc ir
 @inc strings
@@ -208,6 +209,13 @@ class emitter
 	epilogueLabel:string
 	switchSeq:int64
 	textBytes:int64
+	ehFuncs:[]backend.EHFunc
+	curEHTrack:bool
+	curFnStart:int64
+	curEHLabelOffs:map[int64]int64
+	curEHCallStarts:[]int64
+	curEHCallLens:[]int64
+	curEHCallPads:[]int64
 
 	fn init(tgt:target.Target)
 	{
@@ -253,6 +261,11 @@ class emitter
 		self.rematLocal = new([]int64)
 		self.bbAddrBase = new(map[int64]int64)
 		self.bbAddrOff = new(map[int64]int64)
+		self.ehFuncs = new([]backend.EHFunc)
+		self.curEHLabelOffs = new(map[int64]int64)
+		self.curEHCallStarts = new([]int64)
+		self.curEHCallLens = new([]int64)
+		self.curEHCallPads = new([]int64)
 		self.savedRegs = new([]int64)
 		self.aliasesByTarget = new(map[string][]ir.SymbolAlias)
 	}
@@ -1910,7 +1923,13 @@ class emitter
 		}
 		alignedCursor = ((cursor + 15) / 16) * 16
 		self.frameSize = alignedCursor - savedBytes
-		self.omitFrame = !self.opts.noOmitFramePointer and self.opts.optLevel > 0 and usedLocalCount == 0 and len(self.savedRegs) == 0 and spilledCount == 0 and !hasCall and !hasAllocaOrFrame
+		self.omitFrame = !self.opts.noOmitFramePointer and !f.ehEnabled and self.opts.optLevel > 0 and usedLocalCount == 0 and len(self.savedRegs) == 0 and spilledCount == 0 and !hasCall and !hasAllocaOrFrame
+		self.curEHTrack = f.ehEnabled
+		self.curFnStart = self.textBytes
+		self.curEHLabelOffs = new(map[int64]int64)
+		self.curEHCallStarts = new([]int64)
+		self.curEHCallLens = new([]int64)
+		self.curEHCallPads = new([]int64)
 
 		self.emitLabel(mangled)
 		als, hasAl = self.aliasesByTarget[f.name]
@@ -1942,6 +1961,7 @@ class emitter
 				self.emitALUImm(amd64.SUBImm, regRSP, 64, self.frameSize)
 			}
 		}
+		ehPrologueEnd = self.textBytes - self.curFnStart
 
 		// Store incoming ABI parameters into their local slots.
 		if self.tgt.os == target.OSWindows
@@ -2138,7 +2158,7 @@ class emitter
 		retIns = new amd64.Instruction
 		retIns.opcode = amd64.RET
 		self.emitInst(retIns)
-		if self.opts.optLevel > 0
+		if self.opts.optLevel > 0 and !self.curEHTrack
 		{
 			// Pin address-taken and aggregate (> 8 B) local slots so dead-store
 			// pruning never deletes writes observed through pointers.
@@ -2163,6 +2183,56 @@ class emitter
 			self.text.items = peepholeAMD64(self.text.items, funcItemStart, self.volatileSlots, self.spillSlots, self.rbpRawReads)
 		}
 		f.codeSize = self.textBytes - f.codeStart
+		if self.curEHTrack and f.codeSize > 0
+		{
+			ef = new backend.EHFunc(self.tgt.mangle(f.name), f.codeSize, false)
+			ef.prologueEndOff = ehPrologueEnd
+			ef.cfaReg = 6 // rbp
+			ef.cfaOffset = 16
+			append(ef.savedRegs, new backend.EHSavedReg(6, -16)) // saved rbp
+			for si = 0; si < len(self.savedRegs); si += 1
+			{
+				sr = self.savedRegs[si]
+				dwReg = sr
+				if sr == regRBX { dwReg = 3 }
+				else if sr == regRBP { dwReg = 6 }
+				append(ef.savedRegs, new backend.EHSavedReg(dwReg, -(24 + si * 8)))
+			}
+			if len(self.curEHCallStarts) > 0 and len(f.ehPads) > 0
+			{
+				ef.lsdaSym = self.tgt.mangle("__ecxx_lsda_" + fnIdx.str())
+				for ty = f.ehTypes
+				{
+					if len(ty) == 0
+					{
+						append(ef.ehTypes, "")
+					}
+					else
+					{
+						append(ef.ehTypes, self.tgt.mangle(ty))
+					}
+				}
+				padIdxByLbl = new(map[int64]int64)
+				for pi = 0; pi < len(f.ehPads); pi += 1
+				{
+					pad = f.ehPads[pi]
+					padIdxByLbl[pad.labelId] = pi
+					append(ef.pads, new backend.EHPadInfo(pad.isCleanupOnly, pad.hasCleanup, pad.catchSelectors))
+				}
+				for ci = 0; ci < len(self.curEHCallStarts); ci += 1
+				{
+					lpLblId = self.curEHCallPads[ci]
+					lpOff, okLp = self.curEHLabelOffs[lpLblId]
+					pi, okPi = padIdxByLbl[lpLblId]
+					if okLp and okPi
+					{
+						append(ef.callSites, new backend.EHCallSite(self.curEHCallStarts[ci], self.curEHCallLens[ci], lpOff, pi))
+					}
+				}
+			}
+			append(self.ehFuncs, ef)
+		}
+		self.curEHTrack = false
 	}
 }
 
@@ -2387,6 +2457,32 @@ fn EmitELFWithOpts(mod:ir.Module, tgt:target.Target, opts:EmitOptions) amd64obj.
 		}
 		sym.section = elfobj.Undefined
 		append(em.prog.symbols, new amd64obj.ELFDeclaration(sym, false))
+	}
+	if mod.enableEH and len(em.ehFuncs) > 0
+	{
+		ehFrameSym = tgt.mangle("__ecxx_eh_frame_tu")
+		if !seenSym[ehFrameSym]
+		{
+			seenSym[ehFrameSym] = true
+			ehs = new elfobj.Symbol
+			ehs.name = ehFrameSym
+			ehs.binding = elfobj.Local
+			ehs.type = elfobj.ObjectType
+			append(em.prog.symbols, new amd64obj.ELFDeclaration(ehs, true))
+		}
+		for ef = em.ehFuncs
+		{
+			if len(ef.callSites) > 0 and len(ef.lsdaSym) > 0 and !seenSym[ef.lsdaSym]
+			{
+				seenSym[ef.lsdaSym] = true
+				ls = new elfobj.Symbol
+				ls.name = ef.lsdaSym
+				ls.binding = elfobj.Local
+				ls.type = elfobj.ObjectType
+				append(em.prog.symbols, new amd64obj.ELFDeclaration(ls, true))
+			}
+		}
+		backend.AttachAMD64ELFEH(em.prog, ehFrameSym, tgt.mangle("__ecxx_personality_v0"), em.ehFuncs)
 	}
 	ret em.prog
 }
