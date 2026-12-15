@@ -95,11 +95,26 @@ class checker
 	funcs:map[string][]cppparse.FuncSig
 	globals:map[string]VarSym
 
+	// M3 Template, concept, and constexpr tables
+	classTemplates:map[string][]TemplateEntry
+	funcTemplates:map[string][]TemplateEntry
+	memberFuncTemplates:map[string][]TemplateEntry
+	aliasTemplates:map[string]TemplateEntry
+	varTemplates:map[string]TemplateEntry
+	concepts:map[string]TemplateEntry
+	instantiatedClasses:map[string]cppparse.Type
+	instantiatedFuncs:map[string]cppparse.FuncSig
+	instantiatedVars:map[string]VarSym
+	instantiatedDecls:[]cppparse.Decl
+	constexprBodies:map[string]cppparse.Decl
+	funcBMIs:map[string]cppbmi.ModuleInterface
+
 	// Export tracking for module interfaces
 	exportedTypes:[]cppparse.Type
 	exportedAliases:[]cppbmi.ExportedAlias
 	exportedFuncs:[]cppparse.FuncSig
 	exportedVars:[]cppbmi.ExportedVar
+	exportedTemplates:[]cppbmi.ExportedTemplate
 	exportedBlobs:[][]byte
 
 	// Current traversal context
@@ -123,10 +138,23 @@ class checker
 		self.aliases = new(map[string]cppparse.Type)
 		self.funcs = new(map[string][]cppparse.FuncSig)
 		self.globals = new(map[string]VarSym)
+		self.classTemplates = new(map[string][]TemplateEntry)
+		self.funcTemplates = new(map[string][]TemplateEntry)
+		self.memberFuncTemplates = new(map[string][]TemplateEntry)
+		self.aliasTemplates = new(map[string]TemplateEntry)
+		self.varTemplates = new(map[string]TemplateEntry)
+		self.concepts = new(map[string]TemplateEntry)
+		self.instantiatedClasses = new(map[string]cppparse.Type)
+		self.instantiatedFuncs = new(map[string]cppparse.FuncSig)
+		self.instantiatedVars = new(map[string]VarSym)
+		self.instantiatedDecls = new([]cppparse.Decl)
+		self.constexprBodies = new(map[string]cppparse.Decl)
+		self.funcBMIs = new(map[string]cppbmi.ModuleInterface)
 		self.exportedTypes = new([]cppparse.Type)
 		self.exportedAliases = new([]cppbmi.ExportedAlias)
 		self.exportedFuncs = new([]cppparse.FuncSig)
 		self.exportedVars = new([]cppbmi.ExportedVar)
+		self.exportedTemplates = new([]cppbmi.ExportedTemplate)
 		self.exportedBlobs = new([][]byte)
 		self.nsPath = new([]string)
 	}
@@ -246,6 +274,10 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 	{
 		key = qualKey(f.nsPath, f.name)
 		c.addFuncSig(key, f)
+		if f.bodyBlobIdx >= 0
+		{
+			c.funcBMIs[f.mangledName] = bmi
+		}
 	}
 	for v = bmi.vars
 	{
@@ -261,6 +293,92 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 		sym.nsPath = v.nsPath
 		sym.ownerModule = v.ownerModule
 		c.globals[key] = sym
+	}
+	for tp = bmi.templates
+	{
+		entry = new TemplateEntry(tp.name, tp.nsPath, tp.ownerModule, tp.declKind)
+		entry.isSpec = tp.isSpec
+		entry.bmi = bmi
+		entry.blobIdx = tp.declBlobIdx
+		key = qualKey(tp.nsPath, tp.name)
+		if tp.declKind == cppparse.DeclClass
+		{
+			list, ok = c.classTemplates[key]
+			if !ok { list = new([]TemplateEntry) }
+			append(list, entry)
+			c.classTemplates[key] = list
+		}
+		else if tp.declKind == cppparse.DeclFunc
+		{
+			list, ok = c.funcTemplates[key]
+			if !ok { list = new([]TemplateEntry) }
+			append(list, entry)
+			c.funcTemplates[key] = list
+		}
+		else if tp.declKind == cppparse.DeclUsing
+		{
+			c.aliasTemplates[key] = entry
+		}
+		else if tp.declKind == cppparse.DeclVar
+		{
+			c.varTemplates[key] = entry
+		}
+		else if tp.declKind == cppparse.DeclConcept
+		{
+			c.concepts[key] = entry
+		}
+	}
+}
+
+fn isTemplateOrConceptDecl(d:cppparse.Decl) bool
+{
+	ret len(d.templateParams) > 0 or len(d.specArgs) > 0 or d.kind == cppparse.DeclConcept
+}
+
+fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
+{
+	ns = c.cloneNsPath()
+	d.nsPath = ns
+	d.ownerModule = c.moduleName
+	d.isExported = exp
+	key = qualKey(ns, d.name)
+	entry = new TemplateEntry(d.name, ns, c.moduleName, d.kind)
+	entry.isSpec = len(d.specArgs) > 0
+	entry.decl = d
+	if d.kind == cppparse.DeclClass
+	{
+		list, ok = c.classTemplates[key]
+		if !ok { list = new([]TemplateEntry) }
+		append(list, entry)
+		c.classTemplates[key] = list
+	}
+	else if d.kind == cppparse.DeclFunc
+	{
+		list, ok = c.funcTemplates[key]
+		if !ok { list = new([]TemplateEntry) }
+		append(list, entry)
+		c.funcTemplates[key] = list
+	}
+	else if d.kind == cppparse.DeclUsing
+	{
+		c.aliasTemplates[key] = entry
+	}
+	else if d.kind == cppparse.DeclVar
+	{
+		c.varTemplates[key] = entry
+	}
+	else if d.kind == cppparse.DeclConcept
+	{
+		c.concepts[key] = entry
+	}
+	if exp and c.isModuleInterface
+	{
+		bIdx = c.addExportedBlob(cppbmi.EncodeDeclBlob(d))
+		et = new cppbmi.ExportedTemplate(d.name, d.kind, bIdx)
+		et.nsPath = ns
+		et.ownerModule = c.moduleName
+		et.isSpec = entry.isSpec
+		append(c.exportedTemplates, et)
 	}
 }
 
@@ -287,6 +405,11 @@ fn pass1RegisterTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			pass1RegisterTypes(c, d.decls, exp)
 			continue
 		}
+		if isTemplateOrConceptDecl(d)
+		{
+			registerTemplateDecl(c, d, exp)
+			continue
+		}
 		if d.kind == cppparse.DeclClass
 		{
 			ns = c.cloneNsPath()
@@ -296,6 +419,7 @@ fn pass1RegisterTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			t.nsPath = ns
 			t.ownerModule = c.moduleName
 			t.isClass = d.isClass
+			t.isUnion = d.isUnion
 			t.isComplete = false
 			c.types[key] = t
 			d.nsPath = ns
@@ -344,6 +468,7 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			pass2ResolveTypes(c, d.decls, exp)
 			continue
 		}
+		if isTemplateOrConceptDecl(d) { continue }
 		if d.kind == cppparse.DeclUsing
 		{
 			ns = c.cloneNsPath()
@@ -430,6 +555,7 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			pass3RegisterDecls(c, d.decls, exp, true)
 			continue
 		}
+		if isTemplateOrConceptDecl(d) { continue }
 		if d.kind == cppparse.DeclFunc
 		{
 			d.isExported = exp
@@ -574,6 +700,7 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	if ownerCls != nil
 	{
 		sig.ownerClass = ownerCls.name
+		sig.ownerClassTArgs = ownerCls.templateArgs
 		sig.nsPath = ownerCls.nsPath
 		sig.ownerModule = ownerCls.ownerModule
 	}
@@ -585,6 +712,7 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	sig.isExported = d.isExported
 	sig.isStatic = d.isStatic
 	sig.isInline = d.isInline
+	sig.isConstexpr = d.isConstexpr
 	sig.isDefaulted = d.isDefaulted
 	sig.isDeleted = d.isDeleted
 	sig.opKind = d.opKind
@@ -628,7 +756,11 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	}
 	sig.minArgs = minA
 	sig.mangledName = cppmangle.MangleFunc(sig)
-	if sig.isInline and d.body != nil and c.isModuleInterface and (sig.isExported or ownerCls != nil)
+	if d.isConstexpr and d.body != nil
+	{
+		c.constexprBodies[sig.mangledName] = d
+	}
+	if (sig.isInline or sig.isConstexpr) and d.body != nil and c.isModuleInterface and (sig.isExported or ownerCls != nil)
 	{
 		sig.bodyBlobIdx = c.addExportedBlob(cppbmi.EncodeStmtBlob(d.body))
 	}
@@ -652,6 +784,7 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
 			continue
 		}
+		if isTemplateOrConceptDecl(d) { continue }
 		if d.kind == cppparse.DeclStaticAssert
 		{
 			v, ok = evalConstInt(c, d.assertCond)
@@ -769,6 +902,12 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	pass3RegisterDecls(c, unit.decls, false, false)
 	pass4CheckBodies(c, unit.decls)
 
+	// Append all monomorphised template instantiations to unit.decls for lowering
+	for instD = c.instantiatedDecls
+	{
+		append(unit.decls, instD)
+	}
+
 	res = new Result(unit)
 	if unit.isModuleInterface
 	{
@@ -783,6 +922,7 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 		bmi.aliases = c.exportedAliases
 		bmi.funcs = c.exportedFuncs
 		bmi.vars = c.exportedVars
+		bmi.templates = c.exportedTemplates
 		bmi.bodyBlobs = c.exportedBlobs
 
 		// Merge re-exported modules / partitions (`export import :part;` or `export import M;`)
@@ -816,6 +956,14 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 					append(bmi.funcs, f)
 				}
 				for v = imp.vars { append(bmi.vars, v) }
+				for tp = imp.templates
+				{
+					nt = new cppbmi.ExportedTemplate(tp.name, tp.declKind, tp.declBlobIdx + blobBase)
+					nt.nsPath = tp.nsPath
+					nt.ownerModule = tp.ownerModule
+					nt.isSpec = tp.isSpec
+					append(bmi.templates, nt)
+				}
 			}
 		}
 		res.bmi = bmi

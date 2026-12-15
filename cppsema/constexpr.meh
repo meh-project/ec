@@ -1,0 +1,435 @@
+@mod cppsema
+@inc cppparse
+@inc diag
+
+// Compile-time constexpr function interpreter and type-trait compiler intrinsics.
+
+class cexprFrame
+{
+	locals:map[string]int64
+	hasRet:bool
+	retVal:int64
+	broke:bool
+	continued:bool
+	steps:int64
+
+	fn init()
+	{
+		self.locals = new(map[string]int64)
+		self.steps = 0
+	}
+}
+
+fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, sp:diag.Span) int64, bool
+{
+	if name == "__is_same" and len(targs) == 2 and targs[0].isType and targs[1].isType
+	{
+		t0 = resolveType(c, targs[0].typeArg, sp)
+		t1 = resolveType(c, targs[1].typeArg, sp)
+		if cppparse.TypesEqual(t0, t1) { ret 1, true }
+		ret 0, true
+	}
+	if name == "__is_integral" and len(targs) == 1 and targs[0].isType
+	{
+		t0 = resolveType(c, targs[0].typeArg, sp)
+		if t0.kind == cppparse.TypeInt or t0.kind == cppparse.TypeBool { ret 1, true }
+		ret 0, true
+	}
+	if name == "__is_floating_point" and len(targs) == 1 and targs[0].isType
+	{
+		t0 = resolveType(c, targs[0].typeArg, sp)
+		if t0.kind == cppparse.TypeFloat { ret 1, true }
+		ret 0, true
+	}
+	if name == "__is_pointer" and len(targs) == 1 and targs[0].isType
+	{
+		t0 = resolveType(c, targs[0].typeArg, sp)
+		if t0.kind == cppparse.TypePtr { ret 1, true }
+		ret 0, true
+	}
+	if name == "__is_reference" and len(targs) == 1 and targs[0].isType
+	{
+		t0 = resolveType(c, targs[0].typeArg, sp)
+		if t0.isAnyRef() { ret 1, true }
+		ret 0, true
+	}
+	if name == "__is_trivially_destructible" and len(targs) == 1 and targs[0].isType
+	{
+		t0 = resolveType(c, targs[0].typeArg, sp)
+		if t0.kind == cppparse.TypeStruct
+		{
+			if t0.hasTrivialDtor { ret 1, true }
+			ret 0, true
+		}
+		if t0.kind == cppparse.TypeArray and t0.elem != nil
+		{
+			if t0.elem.kind == cppparse.TypeStruct and !t0.elem.hasTrivialDtor { ret 0, true }
+			ret 1, true
+		}
+		ret 1, true
+	}
+	if name == "__is_const" and len(targs) == 1 and targs[0].isType
+	{
+		t0 = resolveType(c, targs[0].typeArg, sp)
+		if t0.isConst { ret 1, true }
+		ret 0, true
+	}
+	ret 0, false
+}
+
+fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
+{
+	if e == nil { ret 0, false }
+	fr.steps += 1
+	if fr.steps > 10000 { ret 0, false }
+
+	if e.kind == cppparse.ExprIntLit { ret int64(e.intVal), true }
+	if e.kind == cppparse.ExprBoolLit
+	{
+		if e.boolVal { ret 1, true }
+		ret 0, true
+	}
+	if e.kind == cppparse.ExprNullptr { ret 0, true }
+	if e.kind == cppparse.ExprSizeofType
+	{
+		rt = resolveType(c, e.targetType, e.span)
+		ret rt.size, true
+	}
+	if e.kind == cppparse.ExprAlignofType
+	{
+		rt = resolveType(c, e.targetType, e.span)
+		ret rt.align, true
+	}
+	if e.kind == cppparse.ExprIdent
+	{
+		if len(e.qualifiers) == 0 and len(e.templateArgs) == 0 and e.targetType == nil
+		{
+			v, ok = fr.locals[e.name]
+			if ok { ret v, true }
+		}
+		ret evalConstInt(c, e)
+	}
+	if e.kind == cppparse.ExprCast
+	{
+		ret evalConstExprInFrame(c, e.left, fr)
+	}
+	if e.kind == cppparse.ExprUnary
+	{
+		if (e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec) and e.left != nil and e.left.kind == cppparse.ExprIdent
+		{
+			cur, ok = fr.locals[e.left.name]
+			if !ok { ret 0, false }
+			delta:int64 = 1
+			if e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostDec { delta = -1 }
+			next = cur + delta
+			fr.locals[e.left.name] = next
+			if e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec { ret cur, true }
+			ret next, true
+		}
+		v, ok = evalConstExprInFrame(c, e.left, fr)
+		if !ok { ret 0, false }
+		if e.op == cppparse.UnaryNeg { ret -v, true }
+		if e.op == cppparse.UnaryPlus { ret v, true }
+		if e.op == cppparse.UnaryNot { if v == 0 { ret 1, true }; ret 0, true }
+		if e.op == cppparse.UnaryBitNot { ret ~v, true }
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprAssign and e.left != nil and e.left.kind == cppparse.ExprIdent
+	{
+		rv, ok = evalConstExprInFrame(c, e.right, fr)
+		if !ok { ret 0, false }
+		if e.op == cppparse.AssignEq
+		{
+			fr.locals[e.left.name] = rv
+			ret rv, true
+		}
+		cur, okC = fr.locals[e.left.name]
+		if !okC { ret 0, false }
+		nv = cur
+		if e.op == cppparse.AssignAdd { nv = cur + rv }
+		else if e.op == cppparse.AssignSub { nv = cur - rv }
+		else if e.op == cppparse.AssignMul { nv = cur * rv }
+		else if e.op == cppparse.AssignDiv { if rv == 0 { ret 0, false }; nv = cur / rv }
+		else if e.op == cppparse.AssignMod { if rv == 0 { ret 0, false }; nv = cur % rv }
+		else if e.op == cppparse.AssignAnd { nv = cur & rv }
+		else if e.op == cppparse.AssignOr { nv = cur | rv }
+		else if e.op == cppparse.AssignXor { nv = cur ^ rv }
+		else if e.op == cppparse.AssignShl { nv = cur << rv }
+		else if e.op == cppparse.AssignShr { nv = cur >> rv }
+		fr.locals[e.left.name] = nv
+		ret nv, true
+	}
+	if e.kind == cppparse.ExprBinary
+	{
+		if e.op == cppparse.BinLogAnd
+		{
+			lv, okL = evalConstExprInFrame(c, e.left, fr)
+			if !okL { ret 0, false }
+			if lv == 0 { ret 0, true }
+			rv, okR = evalConstExprInFrame(c, e.right, fr)
+			if !okR { ret 0, false }
+			if rv != 0 { ret 1, true }
+			ret 0, true
+		}
+		if e.op == cppparse.BinLogOr
+		{
+			lv, okL = evalConstExprInFrame(c, e.left, fr)
+			if !okL { ret 0, false }
+			if lv != 0 { ret 1, true }
+			rv, okR = evalConstExprInFrame(c, e.right, fr)
+			if !okR { ret 0, false }
+			if rv != 0 { ret 1, true }
+			ret 0, true
+		}
+		lv, okL = evalConstExprInFrame(c, e.left, fr)
+		rv, okR = evalConstExprInFrame(c, e.right, fr)
+		if !okL or !okR { ret 0, false }
+		if e.op == cppparse.BinAdd { ret lv + rv, true }
+		if e.op == cppparse.BinSub { ret lv - rv, true }
+		if e.op == cppparse.BinMul { ret lv * rv, true }
+		if e.op == cppparse.BinDiv { if rv == 0 { ret 0, false }; ret lv / rv, true }
+		if e.op == cppparse.BinMod { if rv == 0 { ret 0, false }; ret lv % rv, true }
+		if e.op == cppparse.BinBitAnd { ret lv & rv, true }
+		if e.op == cppparse.BinBitOr { ret lv | rv, true }
+		if e.op == cppparse.BinBitXor { ret lv ^ rv, true }
+		if e.op == cppparse.BinShl { ret lv << rv, true }
+		if e.op == cppparse.BinShr { ret lv >> rv, true }
+		if e.op == cppparse.BinEq { if lv == rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinNe { if lv != rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLt { if lv < rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLe { if lv <= rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinGt { if lv > rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinGe { if lv >= rv { ret 1, true }; ret 0, true }
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprTernary
+	{
+		cv, okC = evalConstExprInFrame(c, e.cond, fr)
+		if !okC { ret 0, false }
+		if cv != 0 { ret evalConstExprInFrame(c, e.left, fr) }
+		ret evalConstExprInFrame(c, e.right, fr)
+	}
+	if e.kind == cppparse.ExprCall
+	{
+		ret evalConstexprCallWithFrame(c, e, fr)
+	}
+	ret 0, false
+}
+
+fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
+{
+	if s == nil { ret true }
+	fr.steps += 1
+	if fr.steps > 10000 { ret false }
+
+	if s.kind == cppparse.StmtBlock
+	{
+		for st = s.stmts
+		{
+			if !evalConstStmtInFrame(c, st, fr) { ret false }
+			if fr.hasRet or fr.broke or fr.continued { ret true }
+		}
+		ret true
+	}
+	if s.kind == cppparse.StmtVarDecl
+	{
+		v:int64 = 0
+		if s.varInit != nil
+		{
+			iv, ok = evalConstExprInFrame(c, s.varInit, fr)
+			if !ok { ret false }
+			v = iv
+		}
+		fr.locals[s.varName] = v
+		ret true
+	}
+	if s.kind == cppparse.StmtReturn
+	{
+		if s.expr != nil
+		{
+			v, ok = evalConstExprInFrame(c, s.expr, fr)
+			if !ok { ret false }
+			fr.retVal = v
+		}
+		fr.hasRet = true
+		ret true
+	}
+	if s.kind == cppparse.StmtExpr
+	{
+		if s.expr != nil
+		{
+			_, ok = evalConstExprInFrame(c, s.expr, fr)
+			if !ok { ret false }
+		}
+		ret true
+	}
+	if s.kind == cppparse.StmtIf
+	{
+		cv, ok = evalConstExprInFrame(c, s.cond, fr)
+		if !ok { ret false }
+		if cv != 0
+		{
+			ret evalConstStmtInFrame(c, s.thenBranch, fr)
+		}
+		if s.elseBranch != nil
+		{
+			ret evalConstStmtInFrame(c, s.elseBranch, fr)
+		}
+		ret true
+	}
+	if s.kind == cppparse.StmtWhile
+	{
+		for fr.steps <= 10000
+		{
+			cv, ok = evalConstExprInFrame(c, s.cond, fr)
+			if !ok { ret false }
+			if cv == 0 { break }
+			if !evalConstStmtInFrame(c, s.thenBranch, fr) { ret false }
+			if fr.hasRet { ret true }
+			if fr.broke { fr.broke = false; break }
+			if fr.continued { fr.continued = false }
+		}
+		ret fr.steps <= 10000
+	}
+	if s.kind == cppparse.StmtFor
+	{
+		if s.initStmt != nil
+		{
+			if !evalConstStmtInFrame(c, s.initStmt, fr) { ret false }
+		}
+		for fr.steps <= 10000
+		{
+			if s.cond != nil
+			{
+				cv, ok = evalConstExprInFrame(c, s.cond, fr)
+				if !ok { ret false }
+				if cv == 0 { break }
+			}
+			if !evalConstStmtInFrame(c, s.thenBranch, fr) { ret false }
+			if fr.hasRet { ret true }
+			if fr.broke { fr.broke = false; break }
+			if fr.continued { fr.continued = false }
+			if s.postExpr != nil
+			{
+				_, okP = evalConstExprInFrame(c, s.postExpr, fr)
+				if !okP { ret false }
+			}
+		}
+		ret fr.steps <= 10000
+	}
+	if s.kind == cppparse.StmtBreak
+	{
+		fr.broke = true
+		ret true
+	}
+	if s.kind == cppparse.StmtContinue
+	{
+		fr.continued = true
+		ret true
+	}
+	ret false
+}
+
+fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) int64, bool
+{
+	if e.left == nil or e.left.kind != cppparse.ExprIdent
+	{
+		ret 0, false
+	}
+	id = e.left
+	// Evaluate arguments first
+	argVals = new([]int64)
+	argTypes = new([]cppparse.Type)
+	argCats = new([]int64)
+	for a = e.args
+	{
+		v:int64 = 0
+		ok = false
+		if callerFr != nil { v, ok = evalConstExprInFrame(c, a, callerFr) }
+		else { v, ok = evalConstInt(c, a) }
+		if !ok { ret 0, false }
+		append(argVals, v)
+		append(argTypes, cppparse.MakeIntType(cppparse.IntInt, 4, false))
+		append(argCats, cppparse.ValPRValue)
+	}
+
+	// Find candidate constexpr function (concrete or template)
+	sig:cppparse.FuncSig = nil
+	if len(id.templateArgs) == 0
+	{
+		cands, found = lookupFuncSet(c, id.qualifiers, id.name)
+		if found
+		{
+			for cand = cands
+			{
+				if cand.isConstexpr and len(argVals) >= cand.minArgs and len(argVals) <= len(cand.paramTypes)
+				{
+					sig = cand
+					break
+				}
+			}
+		}
+	}
+	if sig == nil
+	{
+		instSig, okInst = tryInstantiateFuncTemplate(c, id.qualifiers, id.name, id.templateArgs, argTypes, argCats, e.span)
+		if okInst and instSig != nil and instSig.isConstexpr
+		{
+			sig = instSig
+		}
+	}
+	if sig == nil { ret 0, false }
+
+	fnDecl, hasBody = c.constexprBodies[sig.mangledName]
+	if !hasBody or fnDecl == nil or fnDecl.body == nil
+	{
+		// Lazy decode from imported BMI if available
+		bmi, hasBmi = c.funcBMIs[sig.mangledName]
+		if hasBmi and sig.bodyBlobIdx >= 0
+		{
+			body = cppbmi.DecodeBodyBlob(bmi, sig.bodyBlobIdx)
+			if body != nil
+			{
+				fnDecl = new cppparse.Decl(cppparse.DeclFunc, sig.name, e.span)
+				fnDecl.body = body
+				for i = 0; i < len(sig.paramNames); i += 1
+				{
+					pt:cppparse.Type = nil
+					if i < len(sig.paramTypes) { pt = sig.paramTypes[i] }
+					append(fnDecl.params, new cppparse.Param(sig.paramNames[i], pt, e.span))
+				}
+				c.constexprBodies[sig.mangledName] = fnDecl
+				hasBody = true
+			}
+		}
+	}
+	if !hasBody or fnDecl == nil or fnDecl.body == nil
+	{
+		ret 0, false
+	}
+
+	fr = new cexprFrame()
+	if callerFr != nil { fr.steps = callerFr.steps }
+	for i = 0; i < len(fnDecl.params); i += 1
+	{
+		if i < len(argVals)
+		{
+			fr.locals[fnDecl.params[i].name] = argVals[i]
+		}
+		else if i < len(sig.hasConstDefaults) and sig.hasConstDefaults[i]
+		{
+			fr.locals[fnDecl.params[i].name] = sig.constDefaultVals[i]
+		}
+	}
+	if !evalConstStmtInFrame(c, fnDecl.body, fr) or !fr.hasRet
+	{
+		ret 0, false
+	}
+	if callerFr != nil { callerFr.steps = fr.steps }
+	ret fr.retVal, true
+}
+
+fn evalConstexprCall(c:checker, e:cppparse.Expr) int64, bool
+{
+	ret evalConstexprCallWithFrame(c, e, nil)
+}

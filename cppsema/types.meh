@@ -60,8 +60,53 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	{
 		ret cppparse.MakeVoidType()
 	}
+	if t.kind == cppparse.TypeDecltype
+	{
+		if t.decltypeExpr == nil { ret cppparse.MakeVoidType() }
+		dt = checkExpr(c, t.decltypeExpr)
+		if t.isConst and !dt.isConst and !dt.isAnyRef()
+		{
+			dt = dt.withConst(true)
+		}
+		ret dt
+	}
 	if t.kind == cppparse.TypeNamed
 	{
+		// Template instantiation: `Box<int, 4>` or alias template `remove_reference_t<T>`
+		if len(t.templateArgs) > 0
+		{
+			atEntry, isAT = lookupAliasTemplate(c, t.qualifiers, t.name)
+			if isAT
+			{
+				atRes, okAT = instantiateAliasTemplate(c, atEntry, t.templateArgs, sp)
+				if okAT and atRes != nil
+				{
+					if t.isConst and !atRes.isConst and !atRes.isAnyRef() { ret atRes.withConst(true) }
+					ret atRes
+				}
+			}
+			ctRes, okCT = instantiateClassTemplate(c, t.qualifiers, t.name, t.templateArgs, sp)
+			if okCT and ctRes != nil
+			{
+				if t.isConst and !ctRes.isConst { ret ctRes.withConst(true) }
+				ret ctRes
+			}
+		}
+		// Nested type on template instantiation: `std::remove_reference<T>::type`
+		if t.elem != nil and len(t.elem.templateArgs) > 0
+		{
+			parentT = resolveType(c, t.elem, sp)
+			if parentT != nil and parentT.kind == cppparse.TypeStruct
+			{
+				pKey = templateArgsKey(qualKey(parentT.nsPath, parentT.name), parentT.templateArgs)
+				al, okAl = c.aliases[pKey + "::" + t.name]
+				if okAl
+				{
+					if t.isConst and !al.isConst and !al.isAnyRef() { ret al.withConst(true) }
+					ret al
+				}
+			}
+		}
 		found, ok = lookupType(c, t.qualifiers, t.name)
 		if !ok
 		{
@@ -82,9 +127,8 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	}
 	if t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef
 	{
-		nt = t.clone()
-		nt.elem = resolveType(c, t.elem, sp)
-		ret nt
+		se = resolveType(c, t.elem, sp)
+		ret collapseRefType(t.kind, se)
 	}
 	if t.kind == cppparse.TypeAuto
 	{
@@ -110,6 +154,15 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	}
 	if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum
 	{
+		if !t.isComplete and len(t.templateArgs) > 0
+		{
+			ctRes, okCT = instantiateClassTemplate(c, t.nsPath, t.name, t.templateArgs, sp)
+			if okCT and ctRes != nil
+			{
+				if t.isConst and !ctRes.isConst { ret ctRes.withConst(true) }
+				ret ctRes
+			}
+		}
 		// Re-link BMI type references (which only store name/nsPath) to their complete definition
 		if !t.isComplete
 		{
@@ -137,12 +190,46 @@ fn alignUp(off:int64, align:int64) int64
 	ret off + (align - rem)
 }
 
+fn evalAlignas(c:checker, alignExpr:cppparse.Expr, alignType:cppparse.Type, sp:diag.Span) int64
+{
+	if alignType != nil
+	{
+		rt = resolveType(c, alignType, sp)
+		if rt.align > 0 { ret rt.align }
+	}
+	if alignExpr != nil
+	{
+		v, ok = evalConstInt(c, alignExpr)
+		if ok and v > 0 { ret v }
+	}
+	ret 0
+}
+
 fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 {
 	if st.isComplete { ret }
 	off:int64 = 0
+	maxSize:int64 = 0
 	maxAlign:int64 = 1
 	trivialDtor = true
+
+	// Resolve member `using` aliases for non-template structs too
+	clsBaseKey = qualKey(st.nsPath, st.name)
+	if len(st.templateArgs) > 0
+	{
+		clsBaseKey = templateArgsKey(clsBaseKey, st.templateArgs)
+	}
+	for sd = decl.decls
+	{
+		if sd.kind == cppparse.DeclUsing
+		{
+			rt = resolveType(c, sd.type, sd.span)
+			c.aliases[clsBaseKey + "::" + sd.name] = rt
+		}
+	}
+
+	sAlignOv = evalAlignas(c, decl.alignExpr, decl.alignType, decl.span)
+	if sAlignOv > maxAlign { maxAlign = sAlignOv }
 
 	for fd = decl.fields
 	{
@@ -178,32 +265,49 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 				}
 			}
 			c.globals[qualKey(clsNs, fd.name)] = sym
+			c.globals[clsBaseKey + "::" + fd.name] = sym
 			continue
 		}
 		fAlign = ft.align
+		fAlignOv = evalAlignas(c, fd.alignExpr, fd.alignType, fd.span)
+		if fAlignOv > fAlign { fAlign = fAlignOv }
 		if fAlign < 1 { fAlign = 1 }
-		off = alignUp(off, fAlign)
-		fld = new cppparse.Field(fd.name, ft, fd.access)
-		fld.offset = off
-		fld.defaultInit = fd.initExpr
-		append(st.fields, fld)
-		off += ft.size
-		if fAlign > maxAlign { maxAlign = fAlign }
-		if ft.kind == cppparse.TypeStruct and !ft.hasTrivialDtor
+		if st.isUnion
 		{
-			trivialDtor = false
+			fld = new cppparse.Field(fd.name, ft, fd.access)
+			fld.offset = 0
+			fld.defaultInit = fd.initExpr
+			append(st.fields, fld)
+			if ft.size > maxSize { maxSize = ft.size }
+			if fAlign > maxAlign { maxAlign = fAlign }
+		}
+		else
+		{
+			off = alignUp(off, fAlign)
+			fld = new cppparse.Field(fd.name, ft, fd.access)
+			fld.offset = off
+			fld.defaultInit = fd.initExpr
+			append(st.fields, fld)
+			off += ft.size
+			if fAlign > maxAlign { maxAlign = fAlign }
+			if ft.kind == cppparse.TypeStruct and !ft.hasTrivialDtor
+			{
+				trivialDtor = false
+			}
 		}
 	}
 
-	if off == 0
+	rawSize = off
+	if st.isUnion { rawSize = maxSize }
+	if rawSize == 0
 	{
 		// C++ guarantees sizeof(empty struct) >= 1
-		st.size = 1
-		st.align = 1
+		st.size = maxAlign
+		st.align = maxAlign
 	}
 	else
 	{
-		st.size = alignUp(off, maxAlign)
+		st.size = alignUp(rawSize, maxAlign)
 		st.align = maxAlign
 	}
 	st.isComplete = true
@@ -213,6 +317,17 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	c.curClass = st
 	for md = decl.methods
 	{
+		if len(md.templateParams) > 0
+		{
+			mKey = clsBaseKey + "::" + md.name
+			me = new TemplateEntry(md.name, st.nsPath, st.ownerModule, cppparse.DeclFunc)
+			me.decl = md
+			mlist, mok = c.memberFuncTemplates[mKey]
+			if !mok { mlist = new([]TemplateEntry) }
+			append(mlist, me)
+			c.memberFuncTemplates[mKey] = mlist
+			continue
+		}
 		md.ownerClass = st
 		md.nsPath = st.nsPath
 		md.ownerModule = st.ownerModule

@@ -164,3 +164,62 @@ fn testSemaM2Features(t:test.Tester)
 	Check(u4, opts3, d4)
 	t.expect(d4.hasErrors(), "deleted copy constructor rejected")
 }
+
+fn testSemaM3TemplatesAndConstexpr(t:test.Tester)
+{
+	th = cppbmi.TargetHash("aarch64-apple-darwin")
+
+	// 1. Module exporting class template, partial spec, alias template, var template, concept, constexpr fn, variadic fn
+	modSrc = "export module m3lib;\n" +
+		"export template<typename T, typename U> struct is_same { static constexpr bool value = false; };\n" +
+		"export template<typename T> struct is_same<T, T> { static constexpr bool value = true; };\n" +
+		"export template<typename T, typename U> constexpr bool is_same_v = is_same<T, U>::value;\n" +
+		"export template<typename T> struct remove_ref { using type = T; };\n" +
+		"export template<typename T> struct remove_ref<T&> { using type = T; };\n" +
+		"export template<typename T> using remove_ref_t = typename remove_ref<T>::type;\n" +
+		"export template<typename T> concept Integral = __is_integral<T>;\n" +
+		"export template<typename T> requires Integral<T>\n" +
+		"constexpr T add_const(T a, T b) { return a + b; }\n" +
+		"export template<typename T, unsigned long N>\n" +
+		"struct Fixed {\n" +
+		"  T elems[N];\n" +
+		"  constexpr unsigned long size() const { return N; }\n" +
+		"};\n" +
+		"export template<typename... Args>\n" +
+		"unsigned long count_args(Args... args) { return sizeof...(Args); }\n"
+	d1 = new diag.List
+	u1 = cppparse.Parse("m3lib.cppm", cpplex.Tokenise("m3lib.cppm", modSrc, d1), d1, 8)
+	res1 = Check(u1, new CheckOptions(8, th), d1)
+	t.expect(!d1.hasErrors(), "m3lib checks cleanly")
+	t.expect(res1.bmi != nil and len(res1.bmi.templates) >= 7, "m3lib exports templates in BMI v3")
+
+	raw = cppbmi.Encode(res1.bmi)
+	dec, derr = cppbmi.Decode(raw, th)
+	t.equalStr(derr, "", "m3lib BMI v3 decodes")
+
+	// 2. Consumer instantiating templates across BMI boundary + union/alignas + if constexpr + decltype
+	useSrc = "import m3lib;\n" +
+		"static_assert(is_same_v<int, int>);\n" +
+		"static_assert(!is_same_v<int, long>);\n" +
+		"static_assert(is_same_v<remove_ref_t<int&>, int>);\n" +
+		"static_assert(add_const<int>(20, 22) == 42);\n" +
+		"union Raw { int i; double d; };\n" +
+		"static_assert(sizeof(Raw) == 8);\n" +
+		"struct alignas(16) Aligned { char b; };\n" +
+		"static_assert(alignof(Aligned) == 16);\n" +
+		"int run() {\n" +
+		"  Fixed<int, 4> f;\n" +
+		"  decltype(f.elems[0]) x = add_const(10, 5);\n" +
+		"  if constexpr (is_same_v<int, int>) { x = x + 1; }\n" +
+		"  else { undeclared_dead_branch(); }\n" +
+		"  auto n = count_args(1, 2, 3);\n" +
+		"  return x + static_cast<int>(n);\n" +
+		"}\n"
+	d2 = new diag.List
+	u2 = cppparse.Parse("use_m3.cpp", cpplex.Tokenise("use_m3.cpp", useSrc, d2), d2, 8)
+	opts2 = new CheckOptions(8, th)
+	append(opts2.importedBMIs, dec)
+	Check(u2, opts2, d2)
+	if d2.hasErrors() { d2.printAll() }
+	t.expect(!d2.hasErrors(), "M3 consumer checks cleanly across BMI v3")
+}

@@ -286,8 +286,101 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		ret e.type
 	}
 
+	if e.kind == cppparse.ExprExplicitDtor
+	{
+		lt = checkExpr(c, e.left)
+		base = lt.stripRef()
+		if e.isArrow
+		{
+			if base.kind != cppparse.TypePtr or base.elem == nil
+			{
+				c.diags.addError(e.span, "explicit destructor call with '->' requires pointer type")
+				e.type = cppparse.MakeVoidType()
+				ret e.type
+			}
+			base = base.elem
+		}
+		base = resolveType(c, base, e.span)
+		if base.kind == cppparse.TypeStruct and base.dtor != nil and !base.hasTrivialDtor
+		{
+			e.resolvedFunc = base.dtor
+		}
+		e.type = cppparse.MakeVoidType()
+		e.isLValue = false
+		ret e.type
+	}
+
 	if e.kind == cppparse.ExprIdent
 	{
+		// 0. Compiler type-trait intrinsic (`__is_same<T, U>`, `__is_trivially_destructible<T>`, etc.)
+		if len(e.qualifiers) == 0 and len(e.templateArgs) > 0
+		{
+			iv, isIntr = evalTypeTraitIntrinsic(c, e.name, e.templateArgs, e.span)
+			if isIntr
+			{
+				e.type = cppparse.MakeBoolType()
+				e.isLValue = false
+				e.hasConstVal = true
+				e.constIntVal = iv
+				ret e.type
+			}
+		}
+
+		// 0b. Scoped static member on a template class instantiation: `std::is_same<T, U>::value`
+		if e.targetType != nil
+		{
+			ownerT = resolveType(c, e.targetType, e.span)
+			if ownerT != nil and ownerT.kind == cppparse.TypeStruct
+			{
+				clsKey = templateArgsKey(qualKey(ownerT.nsPath, ownerT.name), ownerT.templateArgs)
+				gv, okG = c.globals[clsKey + "::" + e.name]
+				if okG
+				{
+					e.type = gv.type.stripRef()
+					e.isLValue = !gv.hasConstVal
+					e.resolvedIsGlobal = true
+					e.resolvedGlobalMangled = gv.mangledName
+					if gv.hasConstVal
+					{
+						e.hasConstVal = true
+						e.constIntVal = gv.constIntVal
+					}
+					ret e.type
+				}
+			}
+		}
+
+		// 0c. Variable template (`std::is_same_v<T, U>`) or Concept expression (`Integral<T>`)
+		if len(e.templateArgs) > 0
+		{
+			vtEntry, isVT = lookupVarTemplate(c, e.qualifiers, e.name)
+			if isVT
+			{
+				sym, okVT = instantiateVarTemplate(c, vtEntry, e.templateArgs, e.span)
+				if okVT and sym != nil
+				{
+					e.type = sym.type.stripRef()
+					e.isLValue = false
+					e.hasConstVal = sym.hasConstVal
+					e.constIntVal = sym.constIntVal
+					ret e.type
+				}
+			}
+			cEntry, isCon = lookupConcept(c, e.qualifiers, e.name)
+			if isCon
+			{
+				cv, okCon = evalConcept(c, cEntry, e.templateArgs, e.span)
+				if okCon
+				{
+					e.type = cppparse.MakeBoolType()
+					e.isLValue = false
+					e.hasConstVal = true
+					if cv { e.constIntVal = 1 } else { e.constIntVal = 0 }
+					ret e.type
+				}
+			}
+		}
+
 		// 1. Enum class enumerator or static class data member: `Type::Member`
 		if len(e.qualifiers) > 0
 		{
@@ -953,11 +1046,21 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				append(cands, m)
 			}
 		}
-		if len(cands) == 0
+		if len(cands) == 0 or len(mem.templateArgs) > 0
 		{
-			c.diags.addError(e.span, "struct '" + base.name + "' has no matching method '" + mem.name + "'")
-			e.type = cppparse.MakeVoidType()
-			ret e.type
+			mSig, okMT = tryInstantiateMemberFuncTemplate(c, base, mem.name, mem.templateArgs, argTypes, argValCats, e.span)
+			if okMT and mSig != nil
+			{
+				checkAccess(c, base, mSig.access, mSig.name, e.span)
+				e.resolvedFunc = mSig
+				ret applyCallRetType(c, e, mSig)
+			}
+			if len(cands) == 0
+			{
+				c.diags.addError(e.span, "struct '" + base.name + "' has no matching method '" + mem.name + "'")
+				e.type = cppparse.MakeVoidType()
+				ret e.type
+			}
 		}
 		sig = resolveOverloadCat(c, cands, argTypes, argValCats, e.span, base.name + "::" + mem.name)
 		if sig != nil
@@ -1019,8 +1122,17 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 		}
 
-		// 2a. Check if identifier names a struct/class type -> functional construction `Type(args...)`
+		// 2a. Check if identifier names a struct/class type (or class template) -> functional construction `Type(args...)`
 		typ, isTyp = lookupType(c, id.qualifiers, id.name)
+		if !isTyp and len(id.templateArgs) > 0
+		{
+			ct, okCT = instantiateClassTemplate(c, id.qualifiers, id.name, id.templateArgs, e.span)
+			if okCT and ct != nil
+			{
+				typ = ct
+				isTyp = true
+			}
+		}
 		if isTyp and typ.kind == cppparse.TypeStruct
 		{
 			e.kind = cppparse.ExprConstruct
@@ -1101,7 +1213,16 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 		}
 
-		// 2c. Free / namespace function overload set (+ ADL for unqualified calls)
+		// 2c. Free / namespace function overload set (+ ADL for unqualified calls + function templates)
+		if len(id.templateArgs) > 0
+		{
+			tSig, okFT = tryInstantiateFuncTemplate(c, id.qualifiers, id.name, id.templateArgs, argTypes, argValCats, e.span)
+			if okFT and tSig != nil
+			{
+				e.resolvedFunc = tSig
+				ret applyCallRetType(c, e, tSig)
+			}
+		}
 		cands, found = lookupFuncSet(c, id.qualifiers, id.name)
 		if len(id.qualifiers) == 0
 		{
@@ -1109,18 +1230,30 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			cands = collectADLCands(c, id.name, argTypes, cands)
 			found = len(cands) > 0
 		}
+		if found
+		{
+			best, ambig = tryResolveOverloadCat(c, cands, argTypes, argValCats, e.span)
+			if best != nil
+			{
+				if ambig { c.diags.addError(e.span, "ambiguous call to overloaded function '" + qualKey(id.qualifiers, id.name) + "'") }
+				if best.isDeleted { c.diags.addError(e.span, "use of deleted function '" + qualKey(id.qualifiers, id.name) + "'") }
+				e.resolvedFunc = best
+				ret applyCallRetType(c, e, best)
+			}
+		}
+		tSig2, okFT2 = tryInstantiateFuncTemplate(c, id.qualifiers, id.name, id.templateArgs, argTypes, argValCats, e.span)
+		if okFT2 and tSig2 != nil
+		{
+			e.resolvedFunc = tSig2
+			ret applyCallRetType(c, e, tSig2)
+		}
 		if !found
 		{
 			c.diags.addError(e.span, "undeclared function '" + qualKey(id.qualifiers, id.name) + "'")
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 			ret e.type
 		}
-		sig = resolveOverloadCat(c, cands, argTypes, argValCats, e.span, qualKey(id.qualifiers, id.name))
-		if sig != nil
-		{
-			e.resolvedFunc = sig
-			ret applyCallRetType(c, e, sig)
-		}
+		c.diags.addError(e.span, "no matching overload for call to '" + qualKey(id.qualifiers, id.name) + "'")
 		e.type = cppparse.MakeVoidType()
 		ret e.type
 	}
@@ -1211,6 +1344,43 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 	}
 	if e.kind == cppparse.ExprIdent
 	{
+		// Type-trait intrinsics
+		if len(e.qualifiers) == 0 and len(e.templateArgs) > 0
+		{
+			iv, isIntr = evalTypeTraitIntrinsic(c, e.name, e.templateArgs, e.span)
+			if isIntr { ret iv, true }
+		}
+		// Scoped static constexpr member on template class: `std::is_same<T, U>::value`
+		if e.targetType != nil
+		{
+			ownerT = resolveType(c, e.targetType, e.span)
+			if ownerT != nil and ownerT.kind == cppparse.TypeStruct
+			{
+				clsKey = templateArgsKey(qualKey(ownerT.nsPath, ownerT.name), ownerT.templateArgs)
+				gv, okG = c.globals[clsKey + "::" + e.name]
+				if okG and gv.hasConstVal { ret gv.constIntVal, true }
+			}
+		}
+		// Variable template or concept
+		if len(e.templateArgs) > 0
+		{
+			vtEntry, isVT = lookupVarTemplate(c, e.qualifiers, e.name)
+			if isVT
+			{
+				sym, okVT = instantiateVarTemplate(c, vtEntry, e.templateArgs, e.span)
+				if okVT and sym != nil and sym.hasConstVal { ret sym.constIntVal, true }
+			}
+			cEntry, isCon = lookupConcept(c, e.qualifiers, e.name)
+			if isCon
+			{
+				cv, okCon = evalConcept(c, cEntry, e.templateArgs, e.span)
+				if okCon
+				{
+					if cv { ret 1, true }
+					ret 0, true
+				}
+			}
+		}
 		// Enumerator
 		if len(e.qualifiers) > 0
 		{
@@ -1285,6 +1455,10 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		if !okC { ret 0, false }
 		if cv != 0 { ret evalConstInt(c, e.left) }
 		ret evalConstInt(c, e.right)
+	}
+	if e.kind == cppparse.ExprCall
+	{
+		ret evalConstexprCall(c, e)
 	}
 	ret 0, false
 }
