@@ -215,6 +215,19 @@ class parser
 			ret t
 		}
 
+		// `auto` type placeholder
+		if self.eat(cpplex.TokAuto)
+		{
+			t = MakeAutoType()
+			for self.peek().kind == cpplex.TokConst
+			{
+				isConst = true
+				self.advance()
+			}
+			t.isConst = isConst
+			ret t
+		}
+
 		// Optional elaborated type specifier: struct Foo / class Foo / enum Foo
 		if self.peek().kind == cpplex.TokStruct or self.peek().kind == cpplex.TokClass or self.peek().kind == cpplex.TokEnum
 		{
@@ -252,6 +265,11 @@ class parser
 				t = MakeRefType(t)
 				continue
 			}
+			if self.eat(cpplex.TokAndAnd)
+			{
+				t = MakeRValueRefType(t)
+				continue
+			}
 			break
 		}
 		ret t
@@ -277,33 +295,67 @@ class parser
 		ret t
 	}
 
+	fn parseModuleDeclName() string, string
+	{
+		mname = self.parseModuleName()
+		part = ""
+		if self.eat(cpplex.TokColon)
+		{
+			part = self.parseModuleName()
+		}
+		ret mname, part
+	}
+
+	fn parseImportTarget(curMod:string) string
+	{
+		if self.eat(cpplex.TokColon)
+		{
+			part = self.parseModuleName()
+			if curMod != ""
+			{
+				ret curMod + ":" + part
+			}
+			ret ":" + part
+		}
+		mname, part = self.parseModuleDeclName()
+		if part != ""
+		{
+			ret mname + ":" + part
+		}
+		ret mname
+	}
+
 	fn parseUnit() Unit
 	{
 		u = new Unit(self.file)
 
-		// Optional leading `export module <name>;`
+		// Optional leading `export module <name>[:<part>];`
 		if self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "module"
 		{
 			self.advance() // export
 			self.advance() // module
-			u.moduleName = self.parseModuleName()
+			mname, part = self.parseModuleDeclName()
+			u.moduleName = mname
+			u.partitionName = part
 			u.isModuleInterface = true
 			self.expect(cpplex.TokSemi, "';'")
 		}
 		else if self.isContextual("module") and self.peekAt(1).kind == cpplex.TokIdent
 		{
 			self.advance() // module
-			u.moduleName = self.parseModuleName()
+			mname, part = self.parseModuleDeclName()
+			u.moduleName = mname
+			u.partitionName = part
 			self.expect(cpplex.TokSemi, "';'")
 		}
 
 		for !self.atEOF()
 		{
-			// Module import declaration: `[export] import <name>;`
-			if self.isContextual("import") and self.peekAt(1).kind == cpplex.TokIdent
+			// Module import declaration: `[export] import <name> | :<part>;`
+			if self.isContextual("import") and (self.peekAt(1).kind == cpplex.TokIdent or self.peekAt(1).kind == cpplex.TokColon)
 			{
 				self.advance()
-				mname = self.parseModuleName()
+				mname = self.parseImportTarget(u.moduleName)
 				self.expect(cpplex.TokSemi, "';'")
 				append(u.imports, mname)
 				continue
@@ -312,9 +364,10 @@ class parser
 			{
 				self.advance()
 				self.advance()
-				mname = self.parseModuleName()
+				mname = self.parseImportTarget(u.moduleName)
 				self.expect(cpplex.TokSemi, "';'")
 				append(u.imports, mname)
+				append(u.reExports, mname)
 				continue
 			}
 

@@ -2,6 +2,77 @@
 @inc cpplex
 @inc diag
 
+fn parseOperatorName(p:parser) string, int64
+{
+	p.expect(cpplex.TokOperator, "'operator'")
+	k = p.peek().kind
+	if k == cpplex.TokLBracket
+	{
+		p.advance()
+		p.expect(cpplex.TokRBracket, "']'")
+		ret "operator[]", OpIndex
+	}
+	if k == cpplex.TokLParen
+	{
+		p.advance()
+		p.expect(cpplex.TokRParen, "')'")
+		ret "operator()", OpCall
+	}
+	p.advance()
+	if k == cpplex.TokEQ { ret "operator==", OpEq }
+	if k == cpplex.TokNE { ret "operator!=", OpNe }
+	if k == cpplex.TokLT { ret "operator<", OpLt }
+	if k == cpplex.TokLE { ret "operator<=", OpLe }
+	if k == cpplex.TokGT { ret "operator>", OpGt }
+	if k == cpplex.TokGE { ret "operator>=", OpGe }
+	if k == cpplex.TokPlus { ret "operator+", OpAdd }
+	if k == cpplex.TokMinus { ret "operator-", OpSub }
+	if k == cpplex.TokStar { ret "operator*", OpMul }
+	if k == cpplex.TokSlash { ret "operator/", OpDiv }
+	if k == cpplex.TokPlusAssign { ret "operator+=", OpAddAssign }
+	if k == cpplex.TokMinusAssign { ret "operator-=", OpSubAssign }
+	if k == cpplex.TokPlusPlus { ret "operator++", OpInc }
+	if k == cpplex.TokMinusMinus { ret "operator--", OpDec }
+	if k == cpplex.TokArrow { ret "operator->", OpArrow }
+	if k == cpplex.TokAssign { ret "operator=", OpAssign }
+	ret "operator?", OpNone
+}
+
+fn parseFuncTail(p:parser, d:Decl)
+{
+	if p.eat(cpplex.TokNoexcept)
+	{
+		if p.eat(cpplex.TokLParen)
+		{
+			parseExpr(p)
+			p.expect(cpplex.TokRParen, "')'")
+		}
+	}
+	if p.eat(cpplex.TokAssign)
+	{
+		if p.eat(cpplex.TokDefault)
+		{
+			d.isDefaulted = true
+			p.expect(cpplex.TokSemi, "';'")
+			ret
+		}
+		if p.eat(cpplex.TokDelete)
+		{
+			d.isDeleted = true
+			p.expect(cpplex.TokSemi, "';'")
+			ret
+		}
+	}
+	if p.peek().kind == cpplex.TokLBrace
+	{
+		d.body = parseBlock(p)
+	}
+	else
+	{
+		p.expect(cpplex.TokSemi, "';'")
+	}
+}
+
 fn parseParamList(p:parser) []Param
 {
 	params = new([]Param)
@@ -114,6 +185,12 @@ fn parseClassDecl(p:parser, isClass:bool, isExported:bool, sp:diag.Span) Decl
 			curAccess = AccessPrivate
 			continue
 		}
+		if p.eat(cpplex.TokProtected)
+		{
+			p.expect(cpplex.TokColon, "':'")
+			curAccess = AccessProtected
+			continue
+		}
 		if p.eat(cpplex.TokSemi)
 		{
 			continue
@@ -135,82 +212,83 @@ fn parseClassDecl(p:parser, isClass:bool, isExported:bool, sp:diag.Span) Decl
 			break
 		}
 
-		// Destructor: `~ClassName() { ... }` or `~ClassName();`
+		// Destructor: `~ClassName() { ... }` or `~ClassName() = default;`
 		if p.eat(cpplex.TokTilde)
 		{
 			dtTok = p.expect(cpplex.TokIdent, "destructor class name")
 			md = new Decl(DeclFunc, "~" + dtTok.text, msp)
 			md.isDtor = true
+			md.isInline = isInline
 			md.access = curAccess
 			md.type = MakeVoidType()
 			md.params = parseParamList(p)
-			if p.peek().kind == cpplex.TokLBrace
-			{
-				md.body = parseBlock(p)
-			}
-			else
-			{
-				p.expect(cpplex.TokSemi, "';'")
-			}
+			parseFuncTail(p, md)
 			append(d.methods, md)
 			continue
 		}
 
-		// Constructor: `ClassName(...) [: ...] { ... }`
+		// Constructor: `ClassName(...) [: ...] { ... }` or `= default;` / `= delete;`
 		if p.peek().kind == cpplex.TokIdent and p.peek().text == nameTok.text and p.peekAt(1).kind == cpplex.TokLParen
 		{
 			p.advance()
 			md = new Decl(DeclFunc, nameTok.text, msp)
 			md.isCtor = true
+			md.isInline = isInline
 			md.access = curAccess
 			md.type = MakeVoidType()
 			md.params = parseParamList(p)
+			if p.eat(cpplex.TokNoexcept)
+			{
+				if p.eat(cpplex.TokLParen) { parseExpr(p); p.expect(cpplex.TokRParen, "')'") }
+			}
 			md.memInits = parseMemInitList(p)
-			if p.peek().kind == cpplex.TokLBrace
-			{
-				md.body = parseBlock(p)
-			}
-			else
-			{
-				p.expect(cpplex.TokSemi, "';'")
-			}
+			parseFuncTail(p, md)
 			append(d.methods, md)
 			continue
 		}
 
-		// Method or data member
+		// Method, operator overload, or data member
 		mt = p.parseType()
-		mnameTok = p.expect(cpplex.TokIdent, "member name")
+		mname = ""
+		opKind:int64 = OpNone
+		if p.peek().kind == cpplex.TokOperator
+		{
+			mname, opKind = parseOperatorName(p)
+		}
+		else
+		{
+			mnameTok = p.expect(cpplex.TokIdent, "member name")
+			mname = mnameTok.text
+		}
 		if p.peek().kind == cpplex.TokLParen
 		{
-			md = new Decl(DeclFunc, mnameTok.text, msp)
+			md = new Decl(DeclFunc, mname, msp)
 			md.access = curAccess
 			md.type = mt
 			md.isNoReturn = isNoRet
 			md.isInline = isInline
 			md.isStatic = isStatic
+			md.opKind = opKind
 			md.params = parseParamList(p)
+			if opKind == OpMul and len(md.params) == 0
+			{
+				md.opKind = OpDeref
+			}
 			if p.eat(cpplex.TokConst)
 			{
 				md.isConstMethod = true
 			}
-			if p.peek().kind == cpplex.TokLBrace
-			{
-				md.body = parseBlock(p)
-			}
-			else
-			{
-				p.expect(cpplex.TokSemi, "';'")
-			}
+			parseFuncTail(p, md)
 			append(d.methods, md)
 			continue
 		}
 
-		// Data member
+		// Data member (instance or static)
 		mt = p.parseArraySuffixes(mt)
-		fd = new Decl(DeclVar, mnameTok.text, msp)
+		fd = new Decl(DeclVar, mname, msp)
 		fd.access = curAccess
 		fd.type = mt
+		fd.isStatic = isStatic
 		fd.isConstexpr = isConstexpr
 		if p.eat(cpplex.TokAssign)
 		{
@@ -450,9 +528,24 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		}
 	}
 
-	// Function or global variable declaration
+	// Function, operator overload, or global variable declaration
 	ty = p.parseType()
-	quals, name = p.parseQualifiedIdent()
+	quals = new([]string)
+	name = ""
+	opKind:int64 = OpNone
+	if p.peek().kind == cpplex.TokOperator
+	{
+		name, opKind = parseOperatorName(p)
+	}
+	else
+	{
+		quals, name = p.parseQualifiedIdent()
+		if p.peek().kind == cpplex.TokOperator
+		{
+			append(quals, name)
+			name, opKind = parseOperatorName(p)
+		}
+	}
 
 	if p.peek().kind == cpplex.TokLParen
 	{
@@ -466,19 +559,17 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		d.isConstexpr = isConstexpr
 		d.isInline = isInline
 		d.isNoReturn = isNoRet
+		d.opKind = opKind
 		d.params = parseParamList(p)
+		if opKind == OpMul and len(d.params) == 1 and len(quals) == 0
+		{
+			d.opKind = OpDeref
+		}
 		if p.eat(cpplex.TokConst)
 		{
 			d.isConstMethod = true
 		}
-		if p.peek().kind == cpplex.TokLBrace
-		{
-			d.body = parseBlock(p)
-		}
-		else
-		{
-			p.expect(cpplex.TokSemi, "';'")
-		}
+		parseFuncTail(p, d)
 		ret d
 	}
 

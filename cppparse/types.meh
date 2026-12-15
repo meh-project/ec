@@ -12,10 +12,35 @@ const TypeStruct:int64 = 8
 const TypeEnum:int64 = 9
 const TypeNullptr:int64 = 10
 const TypeNamed:int64 = 11
+const TypeRValueRef:int64 = 12
+const TypeAuto:int64 = 13
 
 // Access specifiers
 const AccessPublic:int64 = 0
 const AccessPrivate:int64 = 1
+const AccessProtected:int64 = 2
+
+// Overloaded operator kinds (aligned with Itanium C++ ABI operator codes)
+const OpNone:int64 = 0
+const OpIndex:int64 = 1     // []  -> ix
+const OpEq:int64 = 2        // ==  -> eq
+const OpNe:int64 = 3        // !=  -> ne
+const OpLt:int64 = 4        // <   -> lt
+const OpLe:int64 = 5        // <=  -> le
+const OpGt:int64 = 6        // >   -> gt
+const OpGe:int64 = 7        // >=  -> ge
+const OpAdd:int64 = 8       // +   -> pl
+const OpSub:int64 = 9       // -   -> mi
+const OpMul:int64 = 10      // *   -> ml (binary)
+const OpDiv:int64 = 11      // /   -> dv
+const OpAddAssign:int64 = 12 // += -> pL
+const OpSubAssign:int64 = 13 // -= -> mI
+const OpInc:int64 = 14      // ++  -> pp
+const OpDec:int64 = 15      // --  -> mm
+const OpDeref:int64 = 16    // *   -> de (unary)
+const OpArrow:int64 = 17    // ->  -> pt
+const OpAssign:int64 = 18   // =   -> aS
+const OpCall:int64 = 19     // ()  -> cl
 
 // IntKind distinguishes C++ integer types for Itanium mangling (e.g. int vs long vs long long).
 const IntChar:int64 = 1
@@ -37,6 +62,8 @@ class Field
 	type:Type
 	offset:int64
 	access:int64
+	isStatic:bool
+	mangledName:string
 	defaultInit:Expr
 
 	fn init(name:string, t:Type, access:int64)
@@ -82,6 +109,12 @@ class FuncSig
 	isCtor:bool
 	isDtor:bool
 	isExported:bool
+	isStatic:bool
+	isInline:bool
+	isDefaulted:bool
+	isDeleted:bool
+	opKind:int64
+	bodyBlobIdx:int64
 	access:int64
 
 	fn init(name:string)
@@ -93,6 +126,7 @@ class FuncSig
 		self.defaultArgExprs = new([]Expr)
 		self.hasConstDefaults = new([]bool)
 		self.constDefaultVals = new([]int64)
+		self.bodyBlobIdx = -1
 		self.access = AccessPublic
 	}
 }
@@ -177,6 +211,9 @@ class Type
 	fn isFloat() bool { ret self.kind == TypeFloat }
 	fn isPtr() bool { ret self.kind == TypePtr }
 	fn isRef() bool { ret self.kind == TypeRef }
+	fn isRValueRef() bool { ret self.kind == TypeRValueRef }
+	fn isAnyRef() bool { ret self.kind == TypeRef or self.kind == TypeRValueRef }
+	fn isAuto() bool { ret self.kind == TypeAuto }
 	fn isArray() bool { ret self.kind == TypeArray }
 	fn isStruct() bool { ret self.kind == TypeStruct }
 	fn isEnum() bool { ret self.kind == TypeEnum }
@@ -194,7 +231,7 @@ class Type
 
 	fn stripRef() Type
 	{
-		if self.kind == TypeRef and self.elem != nil
+		if (self.kind == TypeRef or self.kind == TypeRValueRef) and self.elem != nil
 		{
 			ret self.elem
 		}
@@ -280,6 +317,20 @@ fn MakeRefType(elem:Type) Type
 	ret t
 }
 
+fn MakeRValueRefType(elem:Type) Type
+{
+	t = new Type(TypeRValueRef)
+	t.size = 8
+	t.align = 8
+	t.elem = elem
+	ret t
+}
+
+fn MakeAutoType() Type
+{
+	ret new Type(TypeAuto)
+}
+
 fn MakeArrayType(elem:Type, length:int64) Type
 {
 	t = new Type(TypeArray)
@@ -318,7 +369,7 @@ fn TypesEqualIgnoringTopConst(a:Type, b:Type) bool
 	if a.kind == TypeVoid or a.kind == TypeBool or a.kind == TypeNullptr { ret true }
 	if a.kind == TypeInt { ret a.intKind == b.intKind and a.size == b.size and a.isUnsigned == b.isUnsigned }
 	if a.kind == TypeFloat { ret a.size == b.size }
-	if a.kind == TypePtr or a.kind == TypeRef
+	if a.kind == TypePtr or a.kind == TypeRef or a.kind == TypeRValueRef
 	{
 		if a.elem == nil or b.elem == nil { ret a.elem == b.elem }
 		if a.elem.isConst != b.elem.isConst { ret false }

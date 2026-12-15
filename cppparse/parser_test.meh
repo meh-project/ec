@@ -46,3 +46,50 @@ fn testParseNamespaceExternCAndStmts(t:test.Tester)
 	t.equal(ns.decls[4].kind, DeclStaticAssert, "static_assert")
 	t.equal(ns.decls[5].kind, DeclFunc, "function f")
 }
+
+fn testParseM2Syntax(t:test.Tester)
+{
+	src = "export module std:string;\n" +
+		"export import :cstdint;\n" +
+		"export class Buf {\n" +
+		"  static int count;\n" +
+		"public:\n" +
+		"  Buf() = default;\n" +
+		"  Buf(const Buf&) = delete;\n" +
+		"  Buf(Buf&& other) noexcept {}\n" +
+		"  Buf& operator=(Buf&& other) noexcept { return *this; }\n" +
+		"  char operator[](int i) const { return 'a'; }\n" +
+		"  static int total() { return count; }\n" +
+		"};\n" +
+		"export auto demo(int* raw) {\n" +
+		"  auto p = new Buf();\n" +
+		"  auto q = new (raw) int(7);\n" +
+		"  delete p;\n" +
+		"  int arr[3];\n" +
+		"  for (auto& x : arr) { x = 1; }\n" +
+		"  return q;\n" +
+		"}\n"
+	diags = new diag.List
+	toks = cpplex.Tokenise("std-string.cppm", src, diags)
+	u = Parse("std-string.cppm", toks, diags, 8)
+	t.expect(!diags.hasErrors(), "no parse errors on M2 syntax")
+	t.equalStr(u.moduleName, "std", "primary module name")
+	t.equalStr(u.partitionName, "string", "partition name")
+	t.equal(len(u.reExports), 1, "1 re-export")
+	t.equalStr(u.reExports[0], "std:cstdint", "re-exported partition qualified")
+	t.equal(len(u.decls), 2, "class + function")
+	cls = u.decls[0]
+	t.equal(len(cls.fields), 1, "1 static field")
+	t.expect(cls.fields[0].isStatic, "field is static")
+	t.equal(len(cls.methods), 6, "6 methods/ctors/operators")
+	t.expect(cls.methods[0].isDefaulted, "default ctor = default")
+	t.expect(cls.methods[1].isDeleted, "copy ctor = delete")
+	t.equal(cls.methods[2].params[0].type.kind, TypeRValueRef, "move ctor takes T&&")
+	t.equal(cls.methods[3].opKind, OpAssign, "operator=")
+	t.equal(cls.methods[4].opKind, OpIndex, "operator[]")
+	t.expect(cls.methods[5].isStatic, "static method")
+	fnD = u.decls[1]
+	t.equal(fnD.type.kind, TypeAuto, "auto return type")
+	t.equal(fnD.body.stmts[3].kind, StmtVarDecl, "arr decl")
+	t.equal(fnD.body.stmts[4].kind, StmtRangeFor, "range-for stmt")
+}

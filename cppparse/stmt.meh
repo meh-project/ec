@@ -5,7 +5,7 @@
 fn looksLikeVarDecl(p:parser) bool
 {
 	k = p.peek().kind
-	if k == cpplex.TokConst or k == cpplex.TokConstexpr or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokEnum
+	if k == cpplex.TokConst or k == cpplex.TokConstexpr or k == cpplex.TokAuto or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokEnum
 	{
 		ret true
 	}
@@ -36,7 +36,7 @@ fn looksLikeVarDecl(p:parser) bool
 			idx += 1
 			continue
 		}
-		if nk == cpplex.TokStar or nk == cpplex.TokAmp
+		if nk == cpplex.TokStar or nk == cpplex.TokAmp or nk == cpplex.TokAndAnd
 		{
 			hasPtrOrRef = true
 			idx += 1
@@ -51,9 +51,9 @@ fn looksLikeVarDecl(p:parser) bool
 	}
 	if hasPtrOrRef
 	{
-		// Disambiguate `a * b;` (multiplication) vs `Type* p = ...;` / `Type* p;`
+		// Disambiguate `a * b;` (multiplication) vs `Type* p = ...;` / `Type& x : range`
 		afterVar = p.peekAt(idx + 1).kind
-		ret afterVar == cpplex.TokAssign or afterVar == cpplex.TokSemi or afterVar == cpplex.TokLParen or afterVar == cpplex.TokLBrace or afterVar == cpplex.TokLBracket
+		ret afterVar == cpplex.TokAssign or afterVar == cpplex.TokSemi or afterVar == cpplex.TokColon or afterVar == cpplex.TokLParen or afterVar == cpplex.TokLBrace or afterVar == cpplex.TokLBracket
 	}
 	// `Type varName ...`
 	ret true
@@ -218,6 +218,27 @@ fn parseStmt(p:parser) Stmt
 	{
 		p.advance()
 		p.expect(cpplex.TokLParen, "'('")
+		// Check for range-based for: `for (Type name : expr)`
+		if looksLikeVarDecl(p)
+		{
+			savePos = p.pos
+			rType = p.parseType()
+			if p.peek().kind == cpplex.TokIdent and p.peekAt(1).kind == cpplex.TokColon
+			{
+				rName = p.advance().text
+				p.advance() // ':'
+				rExpr = parseExpr(p)
+				p.expect(cpplex.TokRParen, "')'")
+				body = parseStmt(p)
+				rs = new Stmt(StmtRangeFor, sp)
+				rs.varName = rName
+				rs.varType = rType
+				rs.expr = rExpr
+				rs.thenBranch = body
+				ret rs
+			}
+			p.pos = savePos
+		}
 		s = new Stmt(StmtFor, sp)
 		if !p.eat(cpplex.TokSemi)
 		{
