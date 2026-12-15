@@ -1,0 +1,266 @@
+@mod cppsema
+@inc cppparse
+@inc diag
+
+fn checkStmt(c:checker, s:cppparse.Stmt)
+{
+	if s == nil { ret }
+
+	if s.kind == cppparse.StmtBlock
+	{
+		c.pushScope()
+		for st = s.stmts
+		{
+			checkStmt(c, st)
+		}
+		c.popScope()
+		ret
+	}
+
+	if s.kind == cppparse.StmtStaticAssert
+	{
+		v, ok = evalConstInt(c, s.cond)
+		if !ok
+		{
+			c.diags.addError(s.span, "static_assert condition is not a constant expression")
+		}
+		else if v == 0
+		{
+			msg = "static_assert failed"
+			if s.assertMsg != "" { msg = "static_assert failed: " + s.assertMsg }
+			c.diags.addError(s.span, msg)
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtVarDecl
+	{
+		vt = resolveType(c, s.varType, s.span)
+		if s.isConstexpr { vt = vt.withConst(true) }
+		s.varType = vt
+
+		sym = new VarSym(s.varName, vt)
+		sym.isConst = vt.isConst
+		sym.isConstExpr = s.isConstexpr
+
+		if vt.kind == cppparse.TypeRef
+		{
+			if s.varInit == nil
+			{
+				c.diags.addError(s.span, "reference variable '" + s.varName + "' requires an initialiser")
+			}
+			else
+			{
+				it = checkExpr(c, s.varInit)
+				r = conversionRank(it, vt, s.varInit.isLValue)
+				if r < 0
+				{
+					c.diags.addError(s.span, "cannot bind reference '" + s.varName + "' to initialiser")
+				}
+			}
+		}
+		else if s.hasDirectInit
+		{
+			argTypes = new([]cppparse.Type)
+			argLVals = new([]bool)
+			for a = s.varInitArgs
+			{
+				at = checkExpr(c, a)
+				append(argTypes, at)
+				append(argLVals, a.isLValue)
+			}
+			if vt.kind == cppparse.TypeStruct
+			{
+				if len(vt.ctors) > 0
+				{
+					ctor = resolveOverload(c, vt.ctors, argTypes, argLVals, s.span, vt.name)
+					if ctor != nil
+					{
+						checkAccess(c, vt, ctor.access, ctor.name, s.span)
+						s.resolvedCtor = ctor
+					}
+				}
+				else if len(argTypes) > 0
+				{
+					c.diags.addError(s.span, "struct '" + vt.name + "' has no matching constructor")
+				}
+			}
+			else if len(s.varInitArgs) == 1
+			{
+				// Scalar direct init: `int x(5);`
+				s.varInit = s.varInitArgs[0]
+				s.hasDirectInit = false
+				cv, ok = evalConstInt(c, s.varInit)
+				if ok
+				{
+					sym.hasConstVal = true
+					sym.constIntVal = cv
+					s.hasConstVal = true
+					s.constIntVal = cv
+				}
+			}
+		}
+		else if s.varInit != nil
+		{
+			it = checkExpr(c, s.varInit)
+			if vt.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(it.stripRef(), vt)
+			{
+				// Copy-initialisation via converting constructor: `Counter c = 5;`
+				if len(vt.ctors) > 0
+				{
+					aTypes = new([]cppparse.Type)
+					aLVals = new([]bool)
+					append(aTypes, it)
+					append(aLVals, s.varInit.isLValue)
+					ctor = resolveOverload(c, vt.ctors, aTypes, aLVals, s.span, vt.name)
+					if ctor != nil
+					{
+						checkAccess(c, vt, ctor.access, ctor.name, s.span)
+						s.resolvedCtor = ctor
+						s.hasDirectInit = true
+						append(s.varInitArgs, s.varInit)
+					}
+				}
+			}
+			cv, ok = evalConstInt(c, s.varInit)
+			if ok
+			{
+				sym.hasConstVal = true
+				sym.constIntVal = cv
+				s.hasConstVal = true
+				s.constIntVal = cv
+			}
+			else if s.isConstexpr
+			{
+				c.diags.addError(s.span, "constexpr variable '" + s.varName + "' must have a constant initialiser")
+			}
+		}
+		else
+		{
+			// Default construction: `Counter c;`
+			if vt.kind == cppparse.TypeStruct and len(vt.ctors) > 0
+			{
+				emptyTypes = new([]cppparse.Type)
+				emptyLVals = new([]bool)
+				ctor = resolveOverload(c, vt.ctors, emptyTypes, emptyLVals, s.span, vt.name)
+				if ctor != nil
+				{
+					checkAccess(c, vt, ctor.access, ctor.name, s.span)
+					s.resolvedCtor = ctor
+					s.hasDirectInit = true
+				}
+			}
+			else if s.isConstexpr
+			{
+				c.diags.addError(s.span, "constexpr variable '" + s.varName + "' must be initialised")
+			}
+		}
+
+		c.scope.define(sym)
+		ret
+	}
+
+	if s.kind == cppparse.StmtExpr
+	{
+		if s.expr != nil
+		{
+			checkExpr(c, s.expr)
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtReturn
+	{
+		if s.expr != nil
+		{
+			rt = checkExpr(c, s.expr)
+			if c.curFunc != nil and c.curFunc.retType != nil and c.curFunc.retType.kind != cppparse.TypeVoid
+			{
+				r = conversionRank(rt, c.curFunc.retType, s.expr.isLValue)
+				if r < 0
+				{
+					c.diags.addError(s.span, "incompatible return value type")
+				}
+			}
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtIf
+	{
+		checkExpr(c, s.cond)
+		checkStmt(c, s.thenBranch)
+		if s.elseBranch != nil
+		{
+			checkStmt(c, s.elseBranch)
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtWhile
+	{
+		checkExpr(c, s.cond)
+		c.loopDepth += 1
+		checkStmt(c, s.thenBranch)
+		c.loopDepth -= 1
+		ret
+	}
+
+	if s.kind == cppparse.StmtFor
+	{
+		c.pushScope()
+		if s.initStmt != nil { checkStmt(c, s.initStmt) }
+		if s.cond != nil { checkExpr(c, s.cond) }
+		if s.postExpr != nil { checkExpr(c, s.postExpr) }
+		c.loopDepth += 1
+		checkStmt(c, s.thenBranch)
+		c.loopDepth -= 1
+		c.popScope()
+		ret
+	}
+
+	if s.kind == cppparse.StmtSwitch
+	{
+		checkExpr(c, s.cond)
+		c.switchDepth += 1
+		checkStmt(c, s.thenBranch)
+		c.switchDepth -= 1
+		ret
+	}
+
+	if s.kind == cppparse.StmtCase
+	{
+		v, ok = evalConstInt(c, s.caseExpr)
+		if !ok
+		{
+			c.diags.addError(s.span, "case label must be an integer constant expression")
+		}
+		s.caseVal = v
+		if s.thenBranch != nil { checkStmt(c, s.thenBranch) }
+		ret
+	}
+
+	if s.kind == cppparse.StmtDefault
+	{
+		if s.thenBranch != nil { checkStmt(c, s.thenBranch) }
+		ret
+	}
+
+	if s.kind == cppparse.StmtBreak
+	{
+		if c.loopDepth == 0 and c.switchDepth == 0
+		{
+			c.diags.addError(s.span, "'break' statement not in loop or switch")
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtContinue
+	{
+		if c.loopDepth == 0
+		{
+			c.diags.addError(s.span, "'continue' statement not in loop")
+		}
+		ret
+	}
+}

@@ -1,0 +1,83 @@
+@mod cppsema
+@inc cpplex
+@inc cppparse
+@inc cppbmi
+@inc diag
+@inc test
+
+fn testSemaMultiModuleAndOverloads(t:test.Tester)
+{
+	th = cppbmi.TargetHash("aarch64-apple-darwin")
+
+	// 1. Compile module `std`
+	stdSrc = "export module std;\n" +
+		"extern \"C\" long write(int fd, const void* buf, unsigned long n);\n" +
+		"export namespace std {\n" +
+		"  using i32 = int;\n" +
+		"  void println(const char* s) { write(1, s, 1); }\n" +
+		"  void println(int v) { write(1, nullptr, 0); }\n" +
+		"}\n"
+	d1 = new diag.List
+	u1 = cppparse.Parse("std.cppm", cpplex.Tokenise("std.cppm", stdSrc, d1), d1, 8)
+	opts1 = new CheckOptions(8, th)
+	res1 = Check(u1, opts1, d1)
+	t.expect(!d1.hasErrors(), "std module checks cleanly")
+	t.expect(res1.bmi != nil, "std module produces BMI")
+	t.equal(len(res1.bmi.funcs), 2, "std exports 2 overloads")
+
+	// Round-trip std.bmi through binary codec
+	stdBmi, err1 = cppbmi.Decode(cppbmi.Encode(res1.bmi), th)
+	t.equalStr(err1, "", "std.bmi decodes cleanly")
+
+	// 2. Compile module `counter` importing `std`
+	cntSrc = "export module counter;\n" +
+		"import std;\n" +
+		"export enum class Mode : int { Normal = 1, Fast = 2 };\n" +
+		"export class Counter {\n" +
+		"  int val;\n" +
+		"public:\n" +
+		"  Counter(int start = 0) : val(start) {}\n" +
+		"  ~Counter() { std::println(val); }\n" +
+		"  void inc(int delta = 1) { val += delta; }\n" +
+		"  int value() const { return val; }\n" +
+		"};\n" +
+		"export constexpr int kDefault = 10;\n" +
+		"static_assert(sizeof(Counter) == 4, \"Counter size\");\n"
+	d2 = new diag.List
+	u2 = cppparse.Parse("counter.cppm", cpplex.Tokenise("counter.cppm", cntSrc, d2), d2, 8)
+	opts2 = new CheckOptions(8, th)
+	append(opts2.importedBMIs, stdBmi)
+	res2 = Check(u2, opts2, d2)
+	t.expect(!d2.hasErrors(), "counter module checks cleanly")
+	t.expect(res2.bmi != nil, "counter module produces BMI")
+	cntBmi, err2 = cppbmi.Decode(cppbmi.Encode(res2.bmi), th)
+	t.equalStr(err2, "", "counter.bmi decodes cleanly")
+
+	// 3. Compile `main.cpp` importing `std` and `counter`
+	mainSrc = "import std;\n" +
+		"import counter;\n" +
+		"int main() {\n" +
+		"  Counter c(kDefault);\n" +
+		"  c.inc();\n" +
+		"  c.inc(5);\n" +
+		"  Mode m = Mode::Fast;\n" +
+		"  std::println(\"ok\");\n" +
+		"  std::println(c.value());\n" +
+		"  static_assert(kDefault == 10, \"constexpr imported\");\n" +
+		"  return c.value();\n" +
+		"}\n"
+	d3 = new diag.List
+	u3 = cppparse.Parse("main.cpp", cpplex.Tokenise("main.cpp", mainSrc, d3), d3, 8)
+	opts3 = new CheckOptions(8, th)
+	append(opts3.importedBMIs, stdBmi)
+	append(opts3.importedBMIs, cntBmi)
+	Check(u3, opts3, d3)
+	t.expect(!d3.hasErrors(), "main.cpp checks cleanly against imported BMIs")
+
+	// 4. Verify private member access is rejected
+	badSrc = "import counter;\nint f() { Counter c(1); return c.val; }\n"
+	d4 = new diag.List
+	u4 = cppparse.Parse("bad.cpp", cpplex.Tokenise("bad.cpp", badSrc, d4), d4, 8)
+	Check(u4, opts3, d4)
+	t.expect(d4.hasErrors(), "private field access rejected")
+}

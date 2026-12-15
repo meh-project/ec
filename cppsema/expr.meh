@@ -1,0 +1,784 @@
+@mod cppsema
+@inc cppparse
+@inc diag
+
+fn lookupFuncSet(c:checker, quals:[]string, name:string) []cppparse.FuncSig, bool
+{
+	if len(quals) > 0
+	{
+		k = qualKey(quals, name)
+		list, ok = c.funcs[k]
+		if ok { ret list, true }
+		if len(c.nsPath) > 0
+		{
+			fullNs = c.cloneNsPath()
+			for q = quals { append(fullNs, q) }
+			list2, ok2 = c.funcs[qualKey(fullNs, name)]
+			if ok2 { ret list2, true }
+		}
+		ret nil, false
+	}
+	for depth = len(c.nsPath); depth >= 0; depth -= 1
+	{
+		k = qualKey(c.nsPath[:depth], name)
+		list, ok = c.funcs[k]
+		if ok { ret list, true }
+	}
+	ret nil, false
+}
+
+fn lookupGlobalVar(c:checker, quals:[]string, name:string) VarSym, bool
+{
+	if len(quals) > 0
+	{
+		k = qualKey(quals, name)
+		v, ok = c.globals[k]
+		if ok { ret v, true }
+		if len(c.nsPath) > 0
+		{
+			fullNs = c.cloneNsPath()
+			for q = quals { append(fullNs, q) }
+			v2, ok2 = c.globals[qualKey(fullNs, name)]
+			if ok2 { ret v2, true }
+		}
+		ret nil, false
+	}
+	for depth = len(c.nsPath); depth >= 0; depth -= 1
+	{
+		k = qualKey(c.nsPath[:depth], name)
+		v, ok = c.globals[k]
+		if ok { ret v, true }
+	}
+	ret nil, false
+}
+
+fn usualArithmeticType(a:cppparse.Type, b:cppparse.Type) cppparse.Type
+{
+	if a.kind == cppparse.TypeFloat or b.kind == cppparse.TypeFloat
+	{
+		if (a.kind == cppparse.TypeFloat and a.size == 8) or (b.kind == cppparse.TypeFloat and b.size == 8)
+		{
+			ret cppparse.MakeFloatType(8)
+		}
+		ret cppparse.MakeFloatType(4)
+	}
+	// Promote smaller than int to int
+	szA = a.size
+	if szA < 4 { szA = 4 }
+	szB = b.size
+	if szB < 4 { szB = 4 }
+	if szA > szB
+	{
+		if a.size < 4 { ret cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+		ret a.withConst(false)
+	}
+	if szB > szA
+	{
+		if b.size < 4 { ret cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+		ret b.withConst(false)
+	}
+	if a.isUnsigned or b.isUnsigned
+	{
+		if szA == 8 { ret cppparse.MakeIntType(cppparse.IntULong, 8, true) }
+		ret cppparse.MakeIntType(cppparse.IntUInt, 4, true)
+	}
+	if szA == 8 { ret cppparse.MakeIntType(cppparse.IntLong, 8, false) }
+	ret cppparse.MakeIntType(cppparse.IntInt, 4, false)
+}
+
+fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
+{
+	if e == nil
+	{
+		ret cppparse.MakeVoidType()
+	}
+
+	if e.kind == cppparse.ExprIntLit
+	{
+		e.isLValue = false
+		if e.isLongLong
+		{
+			if e.isUnsigned { e.type = cppparse.MakeIntType(cppparse.IntULongLong, 8, true) }
+			else { e.type = cppparse.MakeIntType(cppparse.IntLongLong, 8, false) }
+		}
+		else if e.isLong
+		{
+			lsz = c.opts.longSize
+			if lsz != 4 and lsz != 8 { lsz = 8 }
+			if e.isUnsigned { e.type = cppparse.MakeIntType(cppparse.IntULong, lsz, true) }
+			else { e.type = cppparse.MakeIntType(cppparse.IntLong, lsz, false) }
+		}
+		else if e.isUnsigned
+		{
+			e.type = cppparse.MakeIntType(cppparse.IntUInt, 4, true)
+		}
+		else
+		{
+			if e.intVal > uint64(2147483647)
+			{
+				e.type = cppparse.MakeIntType(cppparse.IntLong, 8, false)
+			}
+			else
+			{
+				e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			}
+		}
+		e.hasConstVal = true
+		e.constIntVal = int64(e.intVal)
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprFloatLit
+	{
+		e.isLValue = false
+		if e.isFloat32 { e.type = cppparse.MakeFloatType(4) }
+		else { e.type = cppparse.MakeFloatType(8) }
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprBoolLit
+	{
+		e.isLValue = false
+		e.type = cppparse.MakeBoolType()
+		e.hasConstVal = true
+		if e.boolVal { e.constIntVal = 1 } else { e.constIntVal = 0 }
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprNullptr
+	{
+		e.isLValue = false
+		e.type = cppparse.MakeNullptrType()
+		e.hasConstVal = true
+		e.constIntVal = 0
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprStringLit
+	{
+		e.isLValue = true
+		cChar = cppparse.MakeIntType(cppparse.IntChar, 1, false).withConst(true)
+		e.type = cppparse.MakePtrType(cChar)
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprThis
+	{
+		e.isLValue = false
+		if c.curClass == nil
+		{
+			c.diags.addError(e.span, "'this' may only be used inside a member function")
+			e.type = cppparse.MakePtrType(cppparse.MakeVoidType())
+			ret e.type
+		}
+		cls = c.curClass
+		if c.curFunc != nil and c.curFunc.isConstMethod
+		{
+			cls = cls.withConst(true)
+		}
+		e.type = cppparse.MakePtrType(cls)
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprIdent
+	{
+		// 1. Enum class enumerator: `EnumName::Enumerator` or `ns::EnumName::Enumerator`
+		if len(e.qualifiers) > 0
+		{
+			enType, ok = lookupType(c, e.qualifiers[:len(e.qualifiers) - 1], e.qualifiers[len(e.qualifiers) - 1])
+			if ok and enType.kind == cppparse.TypeEnum
+			{
+				val, found = enType.findEnumerator(e.name)
+				if !found
+				{
+					c.diags.addError(e.span, "enum '" + enType.name + "' has no enumerator '" + e.name + "'")
+				}
+				e.type = enType
+				e.isLValue = false
+				e.hasConstVal = true
+				e.constIntVal = val
+				ret e.type
+			}
+		}
+
+		// 2. Local variable / parameter (unqualified)
+		if len(e.qualifiers) == 0 and c.scope != nil
+		{
+			lv, ok = c.scope.lookup(e.name)
+			if ok
+			{
+				e.type = lv.type.stripRef()
+				e.isLValue = true
+				if lv.hasConstVal
+				{
+					e.hasConstVal = true
+					e.constIntVal = lv.constIntVal
+				}
+				ret e.type
+			}
+		}
+
+		// 3. Implicit `this->field` inside member function
+		if len(e.qualifiers) == 0 and c.curClass != nil
+		{
+			fld, ok = c.curClass.findField(e.name)
+			if ok
+			{
+				ft = fld.type.stripRef()
+				if c.curFunc != nil and c.curFunc.isConstMethod and !ft.isConst
+				{
+					ft = ft.withConst(true)
+				}
+				e.type = ft
+				e.isLValue = true
+				e.resolvedField = fld
+				e.resolvedFieldIsThis = true
+				ret e.type
+			}
+		}
+
+		// 4. Global variable
+		gv, ok = lookupGlobalVar(c, e.qualifiers, e.name)
+		if ok
+		{
+			e.type = gv.type.stripRef()
+			e.isLValue = true
+			e.resolvedIsGlobal = true
+			e.resolvedGlobalMangled = gv.mangledName
+			if gv.hasConstVal
+			{
+				e.hasConstVal = true
+				e.constIntVal = gv.constIntVal
+			}
+			ret e.type
+		}
+
+		c.diags.addError(e.span, "undeclared identifier '" + qualKey(e.qualifiers, e.name) + "'")
+		e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprSizeofType
+	{
+		rt = resolveType(c, e.targetType, e.span)
+		e.targetType = rt
+		e.type = cppparse.MakeIntType(cppparse.IntULong, 8, true)
+		e.hasConstVal = true
+		e.constIntVal = rt.size
+		e.isLValue = false
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprSizeofExpr
+	{
+		sz:int64 = 0
+		resolvedAsType = false
+		if e.left != nil and e.left.kind == cppparse.ExprIdent
+		{
+			isLocal = false
+			if len(e.left.qualifiers) == 0 and c.scope != nil
+			{
+				_, isLocal = c.scope.lookup(e.left.name)
+			}
+			if !isLocal
+			{
+				tp, ok = lookupType(c, e.left.qualifiers, e.left.name)
+				if ok
+				{
+					sz = tp.size
+					resolvedAsType = true
+				}
+			}
+		}
+		if !resolvedAsType
+		{
+			lt = checkExpr(c, e.left)
+			sz = lt.size
+		}
+		e.type = cppparse.MakeIntType(cppparse.IntULong, 8, true)
+		e.hasConstVal = true
+		e.constIntVal = sz
+		e.isLValue = false
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprAlignofType
+	{
+		rt = resolveType(c, e.targetType, e.span)
+		e.targetType = rt
+		e.type = cppparse.MakeIntType(cppparse.IntULong, 8, true)
+		e.hasConstVal = true
+		e.constIntVal = rt.align
+		e.isLValue = false
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprCast
+	{
+		checkExpr(c, e.left)
+		rt = resolveType(c, e.targetType, e.span)
+		e.targetType = rt
+		e.type = rt.stripRef()
+		e.isLValue = rt.kind == cppparse.TypeRef
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprUnary
+	{
+		lt = checkExpr(c, e.left)
+		if e.op == cppparse.UnaryAddr
+		{
+			e.type = cppparse.MakePtrType(lt)
+			e.isLValue = false
+			ret e.type
+		}
+		if e.op == cppparse.UnaryDeref
+		{
+			if lt.kind == cppparse.TypePtr and lt.elem != nil
+			{
+				e.type = lt.elem
+				e.isLValue = true
+				ret e.type
+			}
+			c.diags.addError(e.span, "cannot dereference non-pointer type")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+		if e.op == cppparse.UnaryNot
+		{
+			e.type = cppparse.MakeBoolType()
+			e.isLValue = false
+			ret e.type
+		}
+		if e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPreDec
+		{
+			e.type = lt
+			e.isLValue = true
+			ret e.type
+		}
+		if e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec
+		{
+			e.type = lt.withConst(false)
+			e.isLValue = false
+			ret e.type
+		}
+		e.type = lt.withConst(false)
+		e.isLValue = false
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprBinary
+	{
+		lt = checkExpr(c, e.left)
+		rt = checkExpr(c, e.right)
+		e.isLValue = false
+
+		if e.op == cppparse.BinComma
+		{
+			e.type = rt
+			e.isLValue = e.right.isLValue
+			ret e.type
+		}
+		if e.op == cppparse.BinLogAnd or e.op == cppparse.BinLogOr or
+			e.op == cppparse.BinEq or e.op == cppparse.BinNe or
+			e.op == cppparse.BinLt or e.op == cppparse.BinLe or
+			e.op == cppparse.BinGt or e.op == cppparse.BinGe
+		{
+			e.type = cppparse.MakeBoolType()
+			ret e.type
+		}
+		if e.op == cppparse.BinAdd
+		{
+			if lt.kind == cppparse.TypePtr { e.type = lt; ret e.type }
+			if lt.kind == cppparse.TypeArray { e.type = cppparse.MakePtrType(lt.elem); ret e.type }
+			if rt.kind == cppparse.TypePtr { e.type = rt; ret e.type }
+			if rt.kind == cppparse.TypeArray { e.type = cppparse.MakePtrType(rt.elem); ret e.type }
+		}
+		if e.op == cppparse.BinSub
+		{
+			if lt.kind == cppparse.TypePtr and rt.kind == cppparse.TypePtr
+			{
+				e.type = cppparse.MakeIntType(cppparse.IntLong, 8, false)
+				ret e.type
+			}
+			if lt.kind == cppparse.TypePtr { e.type = lt; ret e.type }
+			if lt.kind == cppparse.TypeArray { e.type = cppparse.MakePtrType(lt.elem); ret e.type }
+		}
+		if e.op == cppparse.BinShl or e.op == cppparse.BinShr
+		{
+			e.type = lt.withConst(false)
+			ret e.type
+		}
+		e.type = usualArithmeticType(lt, rt)
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprAssign
+	{
+		lt = checkExpr(c, e.left)
+		checkExpr(c, e.right)
+		if lt.isConst
+		{
+			c.diags.addError(e.span, "cannot assign to const-qualified expression")
+		}
+		e.type = lt
+		e.isLValue = true
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprTernary
+	{
+		checkExpr(c, e.cond)
+		t1 = checkExpr(c, e.left)
+		t2 = checkExpr(c, e.right)
+		e.isLValue = false
+		if t1.isArithmetic() and t2.isArithmetic()
+		{
+			e.type = usualArithmeticType(t1, t2)
+		}
+		else
+		{
+			e.type = t1
+		}
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprIndex
+	{
+		lt = checkExpr(c, e.left)
+		checkExpr(c, e.right)
+		if (lt.kind == cppparse.TypePtr or lt.kind == cppparse.TypeArray) and lt.elem != nil
+		{
+			e.type = lt.elem
+			e.isLValue = true
+			ret e.type
+		}
+		c.diags.addError(e.span, "subscripted value is not a pointer or array")
+		e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprMember
+	{
+		lt = checkExpr(c, e.left)
+		base = lt
+		if e.isArrow
+		{
+			if lt.kind != cppparse.TypePtr or lt.elem == nil
+			{
+				c.diags.addError(e.span, "member access with '->' requires pointer type")
+				e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+				ret e.type
+			}
+			base = lt.elem
+		}
+		base = resolveType(c, base, e.span)
+		if base.kind != cppparse.TypeStruct
+		{
+			c.diags.addError(e.span, "member access on non-struct type")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+		fld, ok = base.findField(e.name)
+		if !ok
+		{
+			c.diags.addError(e.span, "struct '" + base.name + "' has no member '" + e.name + "'")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+		checkAccess(c, base, fld.access, fld.name, e.span)
+		ft = fld.type.stripRef()
+		if base.isConst and !ft.isConst
+		{
+			ft = ft.withConst(true)
+		}
+		e.resolvedField = fld
+		e.type = ft
+		e.isLValue = true
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprCall
+	{
+		ret checkCallExpr(c, e)
+	}
+
+	e.type = cppparse.MakeVoidType()
+	ret e.type
+}
+
+fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
+{
+	// Check argument expressions first
+	argTypes = new([]cppparse.Type)
+	argLVals = new([]bool)
+	for a = e.args
+	{
+		at = checkExpr(c, a)
+		append(argTypes, at)
+		append(argLVals, a.isLValue)
+	}
+
+	// Case 1: Method call `obj.m(args...)` or `ptr->m(args...)`
+	if e.left != nil and e.left.kind == cppparse.ExprMember
+	{
+		mem = e.left
+		lt = checkExpr(c, mem.left)
+		base = lt
+		if mem.isArrow
+		{
+			if lt.kind != cppparse.TypePtr or lt.elem == nil
+			{
+				c.diags.addError(e.span, "method call with '->' requires pointer type")
+				e.type = cppparse.MakeVoidType()
+				ret e.type
+			}
+			base = lt.elem
+		}
+		base = resolveType(c, base, e.span)
+		if base.kind != cppparse.TypeStruct
+		{
+			c.diags.addError(e.span, "method call on non-struct type")
+			e.type = cppparse.MakeVoidType()
+			ret e.type
+		}
+		cands = new([]cppparse.FuncSig)
+		for m = base.methods
+		{
+			if m.name == mem.name
+			{
+				if base.isConst and !m.isConstMethod
+				{
+					continue
+				}
+				append(cands, m)
+			}
+		}
+		if len(cands) == 0
+		{
+			c.diags.addError(e.span, "struct '" + base.name + "' has no matching method '" + mem.name + "'")
+			e.type = cppparse.MakeVoidType()
+			ret e.type
+		}
+		sig = resolveOverload(c, cands, argTypes, argLVals, e.span, base.name + "::" + mem.name)
+		if sig != nil
+		{
+			checkAccess(c, base, sig.access, sig.name, e.span)
+			e.resolvedFunc = sig
+			e.type = resolveType(c, sig.retType, e.span).stripRef()
+			e.isLValue = sig.retType.kind == cppparse.TypeRef
+			ret e.type
+		}
+		e.type = cppparse.MakeVoidType()
+		ret e.type
+	}
+
+	// Case 2: Free function call, implicit `this->method(...)`, or temporary construction `Counter(...)`
+	if e.left != nil and e.left.kind == cppparse.ExprIdent
+	{
+		id = e.left
+
+		// 2a. Check if identifier names a struct/class type -> functional construction `Type(args...)`
+		typ, isTyp = lookupType(c, id.qualifiers, id.name)
+		if isTyp and typ.kind == cppparse.TypeStruct
+		{
+			e.kind = cppparse.ExprConstruct
+			e.targetType = typ
+			if len(typ.ctors) > 0
+			{
+				sig = resolveOverload(c, typ.ctors, argTypes, argLVals, e.span, typ.name)
+				if sig != nil
+				{
+					checkAccess(c, typ, sig.access, sig.name, e.span)
+					e.resolvedFunc = sig
+				}
+			}
+			else if len(argTypes) > 0
+			{
+				c.diags.addError(e.span, "struct '" + typ.name + "' has no matching constructor")
+			}
+			e.type = typ
+			e.isLValue = false
+			ret e.type
+		}
+
+		// 2b. Implicit `this->method(...)` inside member function
+		if len(id.qualifiers) == 0 and c.curClass != nil
+		{
+			cands = new([]cppparse.FuncSig)
+			for m = c.curClass.methods
+			{
+				if m.name == id.name
+				{
+					append(cands, m)
+				}
+			}
+			if len(cands) > 0
+			{
+				sig = resolveOverload(c, cands, argTypes, argLVals, e.span, c.curClass.name + "::" + id.name)
+				if sig != nil
+				{
+					e.resolvedFunc = sig
+					e.resolvedFieldIsThis = true
+					e.type = resolveType(c, sig.retType, e.span).stripRef()
+					e.isLValue = sig.retType.kind == cppparse.TypeRef
+					ret e.type
+				}
+				e.type = cppparse.MakeVoidType()
+				ret e.type
+			}
+		}
+
+		// 2c. Free / namespace function overload set
+		cands, found = lookupFuncSet(c, id.qualifiers, id.name)
+		if !found
+		{
+			c.diags.addError(e.span, "undeclared function '" + qualKey(id.qualifiers, id.name) + "'")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+		sig = resolveOverload(c, cands, argTypes, argLVals, e.span, qualKey(id.qualifiers, id.name))
+		if sig != nil
+		{
+			e.resolvedFunc = sig
+			e.type = resolveType(c, sig.retType, e.span).stripRef()
+			e.isLValue = sig.retType.kind == cppparse.TypeRef
+			ret e.type
+		}
+		e.type = cppparse.MakeVoidType()
+		ret e.type
+	}
+
+	c.diags.addError(e.span, "called expression is not callable")
+	e.type = cppparse.MakeVoidType()
+	ret e.type
+}
+
+// evalConstInt evaluates an integer constant expression at compile time.
+fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
+{
+	if e == nil { ret 0, false }
+
+	if e.kind == cppparse.ExprIntLit
+	{
+		ret int64(e.intVal), true
+	}
+	if e.kind == cppparse.ExprBoolLit
+	{
+		if e.boolVal { ret 1, true }
+		ret 0, true
+	}
+	if e.kind == cppparse.ExprNullptr
+	{
+		ret 0, true
+	}
+	if e.kind == cppparse.ExprSizeofType
+	{
+		rt = resolveType(c, e.targetType, e.span)
+		ret rt.size, true
+	}
+	if e.kind == cppparse.ExprSizeofExpr
+	{
+		if e.left != nil and e.left.kind == cppparse.ExprIdent
+		{
+			isLocal = false
+			if len(e.left.qualifiers) == 0 and c.scope != nil
+			{
+				_, isLocal = c.scope.lookup(e.left.name)
+			}
+			if !isLocal
+			{
+				tp, ok = lookupType(c, e.left.qualifiers, e.left.name)
+				if ok
+				{
+					ret tp.size, true
+				}
+			}
+		}
+		lt = checkExpr(c, e.left)
+		ret lt.size, true
+	}
+	if e.kind == cppparse.ExprAlignofType
+	{
+		rt = resolveType(c, e.targetType, e.span)
+		ret rt.align, true
+	}
+	if e.kind == cppparse.ExprIdent
+	{
+		// Enumerator
+		if len(e.qualifiers) > 0
+		{
+			enType, ok = lookupType(c, e.qualifiers[:len(e.qualifiers) - 1], e.qualifiers[len(e.qualifiers) - 1])
+			if ok and enType.kind == cppparse.TypeEnum
+			{
+				val, found = enType.findEnumerator(e.name)
+				if found { ret val, true }
+			}
+		}
+		// Local constexpr/const
+		if len(e.qualifiers) == 0 and c.scope != nil
+		{
+			lv, ok = c.scope.lookup(e.name)
+			if ok and lv.hasConstVal
+			{
+				ret lv.constIntVal, true
+			}
+		}
+		// Global constexpr/const
+		gv, ok = lookupGlobalVar(c, e.qualifiers, e.name)
+		if ok and gv.hasConstVal
+		{
+			ret gv.constIntVal, true
+		}
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprCast
+	{
+		v, ok = evalConstInt(c, e.left)
+		if !ok { ret 0, false }
+		ret v, true
+	}
+	if e.kind == cppparse.ExprUnary
+	{
+		v, ok = evalConstInt(c, e.left)
+		if !ok { ret 0, false }
+		if e.op == cppparse.UnaryNeg { ret -v, true }
+		if e.op == cppparse.UnaryPlus { ret v, true }
+		if e.op == cppparse.UnaryNot { if v == 0 { ret 1, true }; ret 0, true }
+		if e.op == cppparse.UnaryBitNot { ret ~v, true }
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprBinary
+	{
+		lv, okL = evalConstInt(c, e.left)
+		rv, okR = evalConstInt(c, e.right)
+		if !okL or !okR { ret 0, false }
+		if e.op == cppparse.BinAdd { ret lv + rv, true }
+		if e.op == cppparse.BinSub { ret lv - rv, true }
+		if e.op == cppparse.BinMul { ret lv * rv, true }
+		if e.op == cppparse.BinDiv { if rv == 0 { ret 0, false }; ret lv / rv, true }
+		if e.op == cppparse.BinMod { if rv == 0 { ret 0, false }; ret lv % rv, true }
+		if e.op == cppparse.BinBitAnd { ret lv & rv, true }
+		if e.op == cppparse.BinBitOr { ret lv | rv, true }
+		if e.op == cppparse.BinBitXor { ret lv ^ rv, true }
+		if e.op == cppparse.BinShl { ret lv << rv, true }
+		if e.op == cppparse.BinShr { ret lv >> rv, true }
+		if e.op == cppparse.BinEq { if lv == rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinNe { if lv != rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLt { if lv < rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLe { if lv <= rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinGt { if lv > rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinGe { if lv >= rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLogAnd { if lv != 0 and rv != 0 { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLogOr { if lv != 0 or rv != 0 { ret 1, true }; ret 0, true }
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprTernary
+	{
+		cv, okC = evalConstInt(c, e.cond)
+		if !okC { ret 0, false }
+		if cv != 0 { ret evalConstInt(c, e.left) }
+		ret evalConstInt(c, e.right)
+	}
+	ret 0, false
+}

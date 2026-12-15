@@ -1,0 +1,726 @@
+@mod cppsema
+@inc cppparse
+@inc cppmangle
+@inc cppbmi
+@inc diag
+
+// CheckOptions configures target layout and imported binary module interfaces.
+class CheckOptions
+{
+	longSize:int64
+	targetHash:int64
+	importedBMIs:[]cppbmi.ModuleInterface
+
+	fn init(longSize:int64, targetHash:int64)
+	{
+		self.longSize = longSize
+		self.targetHash = targetHash
+		self.importedBMIs = new([]cppbmi.ModuleInterface)
+	}
+}
+
+// VarSym describes a local or global variable symbol.
+class VarSym
+{
+	name:string
+	mangledName:string
+	type:cppparse.Type
+	isGlobal:bool
+	isConst:bool
+	isConstExpr:bool
+	isExternC:bool
+	hasConstVal:bool
+	constIntVal:int64
+	nsPath:[]string
+	ownerModule:string
+
+	fn init(name:string, t:cppparse.Type)
+	{
+		self.name = name
+		self.type = t
+		self.nsPath = new([]string)
+	}
+}
+
+// Scope is a lexical block scope for local variables and parameters.
+class Scope
+{
+	parent:Scope
+	vars:map[string]VarSym
+
+	fn init(parent:Scope)
+	{
+		self.parent = parent
+		self.vars = new(map[string]VarSym)
+	}
+
+	fn lookup(name:string) VarSym, bool
+	{
+		v, ok = self.vars[name]
+		if ok { ret v, true }
+		if self.parent != nil { ret self.parent.lookup(name) }
+		ret nil, false
+	}
+
+	fn define(v:VarSym)
+	{
+		self.vars[v.name] = v
+	}
+}
+
+// Result is the output of semantic analysis for a translation unit.
+class Result
+{
+	unit:cppparse.Unit
+	bmi:cppbmi.ModuleInterface
+	globals:[]VarSym
+
+	fn init(unit:cppparse.Unit)
+	{
+		self.unit = unit
+		self.globals = new([]VarSym)
+	}
+}
+
+class checker
+{
+	diags:diag.List
+	opts:CheckOptions
+	unit:cppparse.Unit
+	moduleName:string
+	isModuleInterface:bool
+
+	types:map[string]cppparse.Type
+	aliases:map[string]cppparse.Type
+	funcs:map[string][]cppparse.FuncSig
+	globals:map[string]VarSym
+
+	// Export tracking for module interfaces
+	exportedTypes:[]cppparse.Type
+	exportedAliases:[]cppbmi.ExportedAlias
+	exportedFuncs:[]cppparse.FuncSig
+	exportedVars:[]cppbmi.ExportedVar
+
+	// Current traversal context
+	nsPath:[]string
+	curClass:cppparse.Type
+	curFunc:cppparse.FuncSig
+	inExternC:bool
+	inExport:bool
+	scope:Scope
+	loopDepth:int64
+	switchDepth:int64
+
+	fn init(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List)
+	{
+		self.unit = unit
+		self.opts = opts
+		self.diags = diags
+		self.moduleName = unit.moduleName
+		self.isModuleInterface = unit.isModuleInterface
+		self.types = new(map[string]cppparse.Type)
+		self.aliases = new(map[string]cppparse.Type)
+		self.funcs = new(map[string][]cppparse.FuncSig)
+		self.globals = new(map[string]VarSym)
+		self.exportedTypes = new([]cppparse.Type)
+		self.exportedAliases = new([]cppbmi.ExportedAlias)
+		self.exportedFuncs = new([]cppparse.FuncSig)
+		self.exportedVars = new([]cppbmi.ExportedVar)
+		self.nsPath = new([]string)
+	}
+
+	fn pushScope()
+	{
+		self.scope = new Scope(self.scope)
+	}
+
+	fn popScope()
+	{
+		if self.scope != nil
+		{
+			self.scope = self.scope.parent
+		}
+	}
+
+	fn cloneNsPath() []string
+	{
+		res = new([]string)
+		for s = self.nsPath
+		{
+			append(res, s)
+		}
+		ret res
+	}
+
+	fn addFuncSig(key:string, sig:cppparse.FuncSig)
+	{
+		list, ok = self.funcs[key]
+		if !ok
+		{
+			list = new([]cppparse.FuncSig)
+		}
+		// Deduplicate identical mangled names (e.g. forward declaration + definition)
+		for i = 0; i < len(list); i += 1
+		{
+			if list[i].mangledName == sig.mangledName
+			{
+				list[i] = sig
+				self.funcs[key] = list
+				ret
+			}
+		}
+		append(list, sig)
+		self.funcs[key] = list
+	}
+}
+
+fn registerBuiltins(c:checker)
+{
+	longSz = c.opts.longSize
+	if longSz != 4 and longSz != 8 { longSz = 8 }
+	i64Kind = cppparse.IntLong
+	u64Kind = cppparse.IntULong
+	if longSz == 4
+	{
+		i64Kind = cppparse.IntLongLong
+		u64Kind = cppparse.IntULongLong
+	}
+
+	c.aliases["int8_t"] = cppparse.MakeIntType(cppparse.IntSChar, 1, false)
+	c.aliases["uint8_t"] = cppparse.MakeIntType(cppparse.IntUChar, 1, true)
+	c.aliases["int16_t"] = cppparse.MakeIntType(cppparse.IntShort, 2, false)
+	c.aliases["uint16_t"] = cppparse.MakeIntType(cppparse.IntUShort, 2, true)
+	c.aliases["int32_t"] = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+	c.aliases["uint32_t"] = cppparse.MakeIntType(cppparse.IntUInt, 4, true)
+	c.aliases["int64_t"] = cppparse.MakeIntType(i64Kind, 8, false)
+	c.aliases["uint64_t"] = cppparse.MakeIntType(u64Kind, 8, true)
+	c.aliases["size_t"] = cppparse.MakeIntType(u64Kind, 8, true)
+	c.aliases["ssize_t"] = cppparse.MakeIntType(i64Kind, 8, false)
+	c.aliases["ptrdiff_t"] = cppparse.MakeIntType(i64Kind, 8, false)
+	c.aliases["intptr_t"] = cppparse.MakeIntType(i64Kind, 8, false)
+	c.aliases["uintptr_t"] = cppparse.MakeIntType(u64Kind, 8, true)
+}
+
+fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
+{
+	if bmi == nil { ret }
+	for t = bmi.types
+	{
+		key = qualKey(t.nsPath, t.name)
+		c.types[key] = t
+	}
+	for al = bmi.aliases
+	{
+		key = qualKey(al.nsPath, al.name)
+		c.aliases[key] = al.target
+	}
+	for f = bmi.funcs
+	{
+		key = qualKey(f.nsPath, f.name)
+		c.addFuncSig(key, f)
+	}
+	for v = bmi.vars
+	{
+		key = qualKey(v.nsPath, v.name)
+		sym = new VarSym(v.name, v.type)
+		sym.mangledName = v.mangledName
+		sym.isGlobal = true
+		sym.isConst = v.isConst
+		sym.isConstExpr = v.isConstExpr
+		sym.isExternC = v.isExternC
+		sym.hasConstVal = v.isConstExpr or v.isConst
+		sym.constIntVal = v.constIntVal
+		sym.nsPath = v.nsPath
+		sym.ownerModule = v.ownerModule
+		c.globals[key] = sym
+	}
+}
+
+// Pass 1: Pre-register all class/struct/enum names in the unit.
+fn pass1RegisterTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
+{
+	for d = decls
+	{
+		exp = isExp or d.isExported
+		if d.kind == cppparse.DeclExportBlock
+		{
+			pass1RegisterTypes(c, d.decls, true)
+			continue
+		}
+		if d.kind == cppparse.DeclNamespace
+		{
+			append(c.nsPath, d.name)
+			pass1RegisterTypes(c, d.decls, exp)
+			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			continue
+		}
+		if d.kind == cppparse.DeclExternC
+		{
+			pass1RegisterTypes(c, d.decls, exp)
+			continue
+		}
+		if d.kind == cppparse.DeclClass
+		{
+			ns = c.cloneNsPath()
+			key = qualKey(ns, d.name)
+			t = new cppparse.Type(cppparse.TypeStruct)
+			t.name = d.name
+			t.nsPath = ns
+			t.ownerModule = c.moduleName
+			t.isClass = d.isClass
+			t.isComplete = false
+			c.types[key] = t
+			d.nsPath = ns
+			d.ownerModule = c.moduleName
+			d.resolvedType = t
+			d.isExported = exp
+		}
+		else if d.kind == cppparse.DeclEnum
+		{
+			ns = c.cloneNsPath()
+			key = qualKey(ns, d.name)
+			t = new cppparse.Type(cppparse.TypeEnum)
+			t.name = d.name
+			t.nsPath = ns
+			t.ownerModule = c.moduleName
+			t.isComplete = false
+			c.types[key] = t
+			d.nsPath = ns
+			d.ownerModule = c.moduleName
+			d.resolvedType = t
+			d.isExported = exp
+		}
+	}
+}
+
+// Pass 2: Resolve `using` aliases, `enum class` items, and `struct`/`class` layouts + member signatures.
+fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
+{
+	for d = decls
+	{
+		exp = isExp or d.isExported
+		if d.kind == cppparse.DeclExportBlock
+		{
+			pass2ResolveTypes(c, d.decls, true)
+			continue
+		}
+		if d.kind == cppparse.DeclNamespace
+		{
+			append(c.nsPath, d.name)
+			pass2ResolveTypes(c, d.decls, exp)
+			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			continue
+		}
+		if d.kind == cppparse.DeclExternC
+		{
+			pass2ResolveTypes(c, d.decls, exp)
+			continue
+		}
+		if d.kind == cppparse.DeclUsing
+		{
+			ns = c.cloneNsPath()
+			rt = resolveType(c, d.type, d.span)
+			key = qualKey(ns, d.name)
+			c.aliases[key] = rt
+			d.nsPath = ns
+			d.ownerModule = c.moduleName
+			d.resolvedType = rt
+			d.isExported = exp
+			if exp and c.isModuleInterface
+			{
+				append(c.exportedAliases, new cppbmi.ExportedAlias(d.name, ns, c.moduleName, rt))
+			}
+		}
+		else if d.kind == cppparse.DeclEnum
+		{
+			t = d.resolvedType
+			under = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			if d.type != nil
+			{
+				under = resolveType(c, d.type, d.span)
+			}
+			t.underlying = under
+			t.size = under.size
+			t.align = under.align
+			t.isUnsigned = under.isUnsigned
+			nextVal:int64 = 0
+			for item = d.enumItems
+			{
+				if item.valueExpr != nil
+				{
+					v, ok = evalConstInt(c, item.valueExpr)
+					if ok
+					{
+						nextVal = v
+					}
+					else
+					{
+						c.diags.addError(item.span, "enumerator value must be a constant expression")
+					}
+				}
+				append(t.enumerators, new cppparse.Enumerator(item.name, nextVal))
+				nextVal += 1
+			}
+			t.isComplete = true
+			if exp and c.isModuleInterface
+			{
+				append(c.exportedTypes, t)
+			}
+		}
+		else if d.kind == cppparse.DeclClass
+		{
+			layoutStruct(c, d.resolvedType, d)
+			if exp and c.isModuleInterface
+			{
+				append(c.exportedTypes, d.resolvedType)
+			}
+		}
+	}
+}
+
+// Pass 3: Register all free functions, out-of-line methods, and global variables.
+fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
+{
+	for d = decls
+	{
+		exp = isExp or d.isExported
+		extC = isExtC or d.isExternC
+		if d.kind == cppparse.DeclExportBlock
+		{
+			pass3RegisterDecls(c, d.decls, true, extC)
+			continue
+		}
+		if d.kind == cppparse.DeclNamespace
+		{
+			append(c.nsPath, d.name)
+			pass3RegisterDecls(c, d.decls, exp, extC)
+			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			continue
+		}
+		if d.kind == cppparse.DeclExternC
+		{
+			pass3RegisterDecls(c, d.decls, exp, true)
+			continue
+		}
+		if d.kind == cppparse.DeclFunc
+		{
+			d.isExported = exp
+			d.isExternC = extC
+			d.nsPath = c.cloneNsPath()
+			d.ownerModule = c.moduleName
+
+			// Check for out-of-line class method definition: `Ret ClassName::method(...)`
+			if len(d.qualifiers) > 0
+			{
+				clsType, foundCls = lookupType(c, d.qualifiers[:len(d.qualifiers) - 1], d.qualifiers[len(d.qualifiers) - 1])
+				if foundCls and clsType.kind == cppparse.TypeStruct
+				{
+					d.ownerClass = clsType
+					sig = buildFuncSig(c, d, clsType)
+					d.resolvedSig = sig
+					d.mangledName = sig.mangledName
+					// Attach to class if not already declared in-class
+					attachOutOfLineMethod(clsType, sig)
+					continue
+				}
+			}
+
+			sig = buildFuncSig(c, d, nil)
+			d.resolvedSig = sig
+			d.mangledName = sig.mangledName
+			key = qualKey(d.nsPath, d.name)
+			c.addFuncSig(key, sig)
+			if exp and c.isModuleInterface
+			{
+				append(c.exportedFuncs, sig)
+			}
+		}
+		else if d.kind == cppparse.DeclVar
+		{
+			d.isExported = exp
+			d.isExternC = extC
+			d.nsPath = c.cloneNsPath()
+			d.ownerModule = c.moduleName
+			rt = resolveType(c, d.type, d.span)
+			if d.isConstexpr { rt = rt.withConst(true) }
+			d.resolvedType = rt
+			d.mangledName = cppmangle.MangleVar(d.name, d.nsPath, c.moduleName, extC)
+
+			sym = new VarSym(d.name, rt)
+			sym.mangledName = d.mangledName
+			sym.isGlobal = true
+			sym.isConst = rt.isConst
+			sym.isConstExpr = d.isConstexpr
+			sym.isExternC = extC
+			sym.nsPath = d.nsPath
+			sym.ownerModule = c.moduleName
+
+			if d.initExpr != nil
+			{
+				cv, ok = evalConstInt(c, d.initExpr)
+				if ok
+				{
+					sym.hasConstVal = true
+					sym.constIntVal = cv
+					d.hasConstVal = true
+					d.constIntVal = cv
+				}
+				else if d.isConstexpr
+				{
+					c.diags.addError(d.span, "constexpr variable '" + d.name + "' must have a constant initialiser")
+				}
+			}
+			key = qualKey(d.nsPath, d.name)
+			c.globals[key] = sym
+
+			if exp and c.isModuleInterface
+			{
+				ev = new cppbmi.ExportedVar(d.name)
+				ev.nsPath = d.nsPath
+				ev.ownerModule = c.moduleName
+				ev.mangledName = d.mangledName
+				ev.type = rt
+				ev.isConst = rt.isConst
+				ev.isConstExpr = d.isConstexpr
+				ev.isExternC = extC
+				ev.constIntVal = sym.constIntVal
+				append(c.exportedVars, ev)
+			}
+		}
+	}
+}
+
+fn attachOutOfLineMethod(cls:cppparse.Type, sig:cppparse.FuncSig)
+{
+	if sig.isCtor
+	{
+		for i = 0; i < len(cls.ctors); i += 1
+		{
+			if cls.ctors[i].mangledName == sig.mangledName
+			{
+				cls.ctors[i] = sig
+				ret
+			}
+		}
+		append(cls.ctors, sig)
+		ret
+	}
+	if sig.isDtor
+	{
+		cls.dtor = sig
+		cls.hasTrivialDtor = false
+		ret
+	}
+	for i = 0; i < len(cls.methods); i += 1
+	{
+		if cls.methods[i].mangledName == sig.mangledName
+		{
+			cls.methods[i] = sig
+			ret
+		}
+	}
+	append(cls.methods, sig)
+}
+
+fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.FuncSig
+{
+	sig = new cppparse.FuncSig(d.name)
+	sig.nsPath = d.nsPath
+	sig.ownerModule = d.ownerModule
+	if ownerCls != nil
+	{
+		sig.ownerClass = ownerCls.name
+		sig.nsPath = ownerCls.nsPath
+		sig.ownerModule = ownerCls.ownerModule
+	}
+	sig.isExternC = d.isExternC
+	sig.isNoReturn = d.isNoReturn
+	sig.isConstMethod = d.isConstMethod
+	sig.isCtor = d.isCtor
+	sig.isDtor = d.isDtor
+	sig.isExported = d.isExported
+	sig.access = d.access
+
+	if d.isCtor or d.isDtor
+	{
+		sig.retType = cppparse.MakeVoidType()
+	}
+	else
+	{
+		sig.retType = resolveType(c, d.type, d.span)
+	}
+
+	minA:int64 = 0
+	seenDefault = false
+	for p = d.params
+	{
+		pt = resolveType(c, p.type, p.span)
+		p.type = pt
+		append(sig.paramTypes, pt)
+		append(sig.paramNames, p.name)
+		append(sig.defaultArgExprs, p.defaultVal)
+		if p.defaultVal != nil
+		{
+			seenDefault = true
+			cv, ok = evalConstInt(c, p.defaultVal)
+			append(sig.hasConstDefaults, ok)
+			append(sig.constDefaultVals, cv)
+		}
+		else
+		{
+			if seenDefault
+			{
+				c.diags.addError(p.span, "parameter '" + p.name + "' missing default argument after previous default")
+			}
+			minA += 1
+			append(sig.hasConstDefaults, false)
+			append(sig.constDefaultVals, 0)
+		}
+	}
+	sig.minArgs = minA
+	sig.mangledName = cppmangle.MangleFunc(sig)
+	ret sig
+}
+
+// Pass 4: Type-check all function/method/ctor/dtor bodies, static_asserts, and variable initialisers.
+fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
+{
+	for d = decls
+	{
+		if d.kind == cppparse.DeclExportBlock or d.kind == cppparse.DeclExternC
+		{
+			pass4CheckBodies(c, d.decls)
+			continue
+		}
+		if d.kind == cppparse.DeclNamespace
+		{
+			append(c.nsPath, d.name)
+			pass4CheckBodies(c, d.decls)
+			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			continue
+		}
+		if d.kind == cppparse.DeclStaticAssert
+		{
+			v, ok = evalConstInt(c, d.assertCond)
+			if !ok
+			{
+				c.diags.addError(d.span, "static_assert condition is not a constant expression")
+			}
+			else if v == 0
+			{
+				msg = "static_assert failed"
+				if d.assertMsg != "" { msg = "static_assert failed: " + d.assertMsg }
+				c.diags.addError(d.span, msg)
+			}
+			continue
+		}
+		if d.kind == cppparse.DeclClass
+		{
+			prevCls = c.curClass
+			c.curClass = d.resolvedType
+			for m = d.methods
+			{
+				checkFuncBody(c, m)
+			}
+			c.curClass = prevCls
+			continue
+		}
+		if d.kind == cppparse.DeclFunc
+		{
+			prevCls = c.curClass
+			if d.ownerClass != nil
+			{
+				c.curClass = d.ownerClass
+			}
+			checkFuncBody(c, d)
+			c.curClass = prevCls
+			continue
+		}
+		if d.kind == cppparse.DeclVar
+		{
+			if d.initExpr != nil
+			{
+				checkExpr(c, d.initExpr)
+			}
+		}
+	}
+}
+
+fn checkFuncBody(c:checker, d:cppparse.Decl)
+{
+	if d.body == nil { ret }
+	prevFunc = c.curFunc
+	c.curFunc = d.resolvedSig
+	c.pushScope()
+
+	// Bind parameters into function scope
+	for i = 0; i < len(d.params); i += 1
+	{
+		p = d.params[i]
+		if p.name != ""
+		{
+			sym = new VarSym(p.name, p.type)
+			sym.isConst = p.type.isConst
+			c.scope.define(sym)
+		}
+	}
+
+	// Check constructor member initialiser list
+	if d.isCtor and c.curClass != nil
+	{
+		for mi = d.memInits
+		{
+			fld, ok = c.curClass.findField(mi.fieldName)
+			if !ok
+			{
+				c.diags.addError(mi.span, "class '" + c.curClass.name + "' has no field '" + mi.fieldName + "'")
+				continue
+			}
+			mi.resolvedField = fld
+			argTypes = new([]cppparse.Type)
+			argLVals = new([]bool)
+			for a = mi.args
+			{
+				at = checkExpr(c, a)
+				append(argTypes, at)
+				append(argLVals, a.isLValue)
+			}
+			if fld.type.kind == cppparse.TypeStruct and len(fld.type.ctors) > 0
+			{
+				mi.resolvedCtor = resolveOverload(c, fld.type.ctors, argTypes, argLVals, mi.span, fld.type.name)
+			}
+		}
+	}
+
+	checkStmt(c, d.body)
+	c.popScope()
+	c.curFunc = prevFunc
+}
+
+// Check runs full semantic analysis on a parsed C++ translation unit.
+fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
+{
+	c = new checker(unit, opts, diags)
+	registerBuiltins(c)
+	for bmi = opts.importedBMIs
+	{
+		importBMI(c, bmi)
+	}
+
+	pass1RegisterTypes(c, unit.decls, false)
+	pass2ResolveTypes(c, unit.decls, false)
+	pass3RegisterDecls(c, unit.decls, false, false)
+	pass4CheckBodies(c, unit.decls)
+
+	res = new Result(unit)
+	if unit.isModuleInterface
+	{
+		bmi = new cppbmi.ModuleInterface(unit.moduleName, opts.targetHash)
+		bmi.types = c.exportedTypes
+		bmi.aliases = c.exportedAliases
+		bmi.funcs = c.exportedFuncs
+		bmi.vars = c.exportedVars
+		res.bmi = bmi
+	}
+	ret res
+}
