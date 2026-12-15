@@ -1,0 +1,372 @@
+@mod cppmangle
+@inc cppparse
+@inc strings
+
+// Itanium C++ ABI name mangling with C++20/26 module attachment (W<len><name>).
+
+class mangler
+{
+	subs:[]string
+
+	fn init()
+	{
+		self.subs = new([]string)
+	}
+
+	fn findSub(key:string) int64
+	{
+		for i = 0; i < len(self.subs); i += 1
+		{
+			if self.subs[i] == key
+			{
+				ret i
+			}
+		}
+		ret -1
+	}
+
+	fn addSub(key:string)
+	{
+		if self.findSub(key) < 0
+		{
+			append(self.subs, key)
+		}
+	}
+
+	fn encodeSubIndex(idx:int64) string
+	{
+		if idx == 0
+		{
+			ret "S_"
+		}
+		// Base-36 encoding of (idx - 1)
+		n = idx - 1
+		digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		if n == 0
+		{
+			ret "S0_"
+		}
+		out = ""
+		for n > 0
+		{
+			d = n % 36
+			out = strings.Substring(digits, d, 1) + out
+			n = n / 36
+		}
+		ret "S" + out + "_"
+	}
+
+	fn encodeSourceName(name:string) string
+	{
+		n:int64 = len(name)
+		ret n.str() + name
+	}
+
+	fn encodeModulePrefix(modName:string) string
+	{
+		if modName == ""
+		{
+			ret ""
+		}
+		parts = strings.Split(modName, ".")
+		out = ""
+		for p = parts
+		{
+			if p != ""
+			{
+				out = out + "W" + self.encodeSourceName(p)
+			}
+		}
+		ret out
+	}
+
+	fn canonTypeKey(t:cppparse.Type) string
+	{
+		if t == nil { ret "v" }
+		if t.isConst and t.kind != cppparse.TypeRef
+		{
+			ret "K" + self.canonTypeKey(t.withConst(false))
+		}
+		if t.kind == cppparse.TypeVoid { ret "v" }
+		if t.kind == cppparse.TypeBool { ret "b" }
+		if t.kind == cppparse.TypeNullptr { ret "Dn" }
+		if t.kind == cppparse.TypeFloat
+		{
+			if t.size == 4 { ret "f" }
+			ret "d"
+		}
+		if t.kind == cppparse.TypeInt
+		{
+			if t.intKind == cppparse.IntChar { ret "c" }
+			if t.intKind == cppparse.IntSChar { ret "a" }
+			if t.intKind == cppparse.IntUChar { ret "h" }
+			if t.intKind == cppparse.IntShort { ret "s" }
+			if t.intKind == cppparse.IntUShort { ret "t" }
+			if t.intKind == cppparse.IntInt { ret "i" }
+			if t.intKind == cppparse.IntUInt { ret "j" }
+			if t.intKind == cppparse.IntLong { ret "l" }
+			if t.intKind == cppparse.IntULong { ret "m" }
+			if t.intKind == cppparse.IntLongLong { ret "x" }
+			if t.intKind == cppparse.IntULongLong { ret "y" }
+			if t.size == 1 { if t.isUnsigned { ret "h" }; ret "c" }
+			if t.size == 2 { if t.isUnsigned { ret "t" }; ret "s" }
+			if t.size == 4 { if t.isUnsigned { ret "j" }; ret "i" }
+			if t.isUnsigned { ret "m" }
+			ret "l"
+		}
+		if t.kind == cppparse.TypePtr { ret "P" + self.canonTypeKey(t.elem) }
+		if t.kind == cppparse.TypeRef { ret "R" + self.canonTypeKey(t.elem) }
+		if t.kind == cppparse.TypeArray { ret "A" + t.arrayLen.str() + "_" + self.canonTypeKey(t.elem) }
+		if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
+		{
+			modPfx = self.encodeModulePrefix(t.ownerModule)
+			if len(t.nsPath) == 0 { ret modPfx + self.encodeSourceName(t.name) }
+			out = "N"
+			for ns = t.nsPath { out = out + self.encodeSourceName(ns) }
+			ret out + modPfx + self.encodeSourceName(t.name) + "E"
+		}
+		ret "v"
+	}
+
+	fn encodeType(t:cppparse.Type) string
+	{
+		if t == nil
+		{
+			ret "v"
+		}
+		// Check substitution before recursing into sub-types (Itanium ABI §5.1.8)
+		isSubstitutable = (t.isConst and t.kind != cppparse.TypeRef) or
+			t.kind == cppparse.TypePtr or t.kind == cppparse.TypeRef or
+			t.kind == cppparse.TypeArray or t.kind == cppparse.TypeStruct or
+			t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
+		ck = ""
+		if isSubstitutable
+		{
+			ck = self.canonTypeKey(t)
+			idx = self.findSub(ck)
+			if idx >= 0
+			{
+				ret self.encodeSubIndex(idx)
+			}
+		}
+
+		// Top-level const on non-ref types
+		if t.isConst and t.kind != cppparse.TypeRef
+		{
+			inner = self.encodeType(t.withConst(false))
+			self.addSub(ck)
+			ret "K" + inner
+		}
+
+		if t.kind == cppparse.TypeVoid { ret "v" }
+		if t.kind == cppparse.TypeBool { ret "b" }
+		if t.kind == cppparse.TypeNullptr { ret "Dn" }
+		if t.kind == cppparse.TypeFloat
+		{
+			if t.size == 4 { ret "f" }
+			ret "d"
+		}
+		if t.kind == cppparse.TypeInt
+		{
+			ret self.canonTypeKey(t)
+		}
+		if t.kind == cppparse.TypePtr
+		{
+			inner = self.encodeType(t.elem)
+			self.addSub(ck)
+			ret "P" + inner
+		}
+		if t.kind == cppparse.TypeRef
+		{
+			inner = self.encodeType(t.elem)
+			self.addSub(ck)
+			ret "R" + inner
+		}
+		if t.kind == cppparse.TypeArray
+		{
+			inner = self.encodeType(t.elem)
+			self.addSub(ck)
+			ret "A" + t.arrayLen.str() + "_" + inner
+		}
+		if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
+		{
+			modPfx = self.encodeModulePrefix(t.ownerModule)
+			if len(t.nsPath) == 0
+			{
+				full = modPfx + self.encodeSourceName(t.name)
+				self.addSub(ck)
+				ret full
+			}
+			// Nested type: N <ns...> <mod><name> E
+			key = "N"
+			out = "N"
+			for i = 0; i < len(t.nsPath); i += 1
+			{
+				seg = self.encodeSourceName(t.nsPath[i])
+				key = key + seg
+				idx = self.findSub(key)
+				if idx >= 0
+				{
+					out = "N" + self.encodeSubIndex(idx)
+				}
+				else
+				{
+					out = out + seg
+					self.addSub(key)
+				}
+			}
+			leaf = modPfx + self.encodeSourceName(t.name)
+			self.addSub(ck)
+			ret out + leaf + "E"
+		}
+		ret "v"
+	}
+
+	fn encodeEntityName(nsPath:[]string, ownerClass:string, ownerModule:string, leafName:string, isConstMethod:bool, specialTag:string) string
+	{
+		modPfx = self.encodeModulePrefix(ownerModule)
+		isNested = len(nsPath) > 0 or ownerClass != ""
+		if !isNested
+		{
+			if specialTag != ""
+			{
+				ret modPfx + specialTag
+			}
+			ret modPfx + self.encodeSourceName(leafName)
+		}
+
+		out = "N"
+		if isConstMethod
+		{
+			out = out + "K"
+		}
+		key = "N"
+		for i = 0; i < len(nsPath); i += 1
+		{
+			seg = self.encodeSourceName(nsPath[i])
+			key = key + seg
+			idx = self.findSub(key)
+			if idx >= 0
+			{
+				// Replace accumulated prefix with substitution
+				pfx = "N"
+				if isConstMethod { pfx = "NK" }
+				out = pfx + self.encodeSubIndex(idx)
+			}
+			else
+			{
+				out = out + seg
+				self.addSub(key)
+			}
+		}
+		if ownerClass != ""
+		{
+			clsSeg = modPfx + self.encodeSourceName(ownerClass)
+			key = key + clsSeg
+			idx = self.findSub(key)
+			if idx >= 0
+			{
+				pfx = "N"
+				if isConstMethod { pfx = "NK" }
+				out = pfx + self.encodeSubIndex(idx)
+			}
+			else
+			{
+				out = out + clsSeg
+				self.addSub(key)
+			}
+			if specialTag != ""
+			{
+				out = out + specialTag
+			}
+			else
+			{
+				out = out + self.encodeSourceName(leafName)
+			}
+		}
+		else
+		{
+			if specialTag != ""
+			{
+				out = out + modPfx + specialTag
+			}
+			else
+			{
+				out = out + modPfx + self.encodeSourceName(leafName)
+			}
+		}
+		ret out + "E"
+	}
+}
+
+// MangleFuncWithTag mangles a function/method/ctor/dtor with an optional Itanium special tag ("C1", "C2", "D1", "D2").
+fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
+{
+	if sig == nil { ret "" }
+	if sig.isExternC
+	{
+		ret sig.name
+	}
+	if len(sig.nsPath) == 0 and sig.ownerClass == "" and sig.name == "main" and specialTag == ""
+	{
+		ret "main"
+	}
+
+	m = new mangler()
+	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerModule, sig.name, sig.isConstMethod, specialTag)
+
+	if len(sig.paramTypes) == 0
+	{
+		out = out + "v"
+	}
+	else
+	{
+		for pt = sig.paramTypes
+		{
+			// Top-level const on by-value parameter is dropped in C++ function signatures
+			pNorm = pt
+			if pNorm != nil and pNorm.isConst and pNorm.kind != cppparse.TypeRef
+			{
+				pNorm = pNorm.withConst(false)
+			}
+			out = out + m.encodeType(pNorm)
+		}
+	}
+	ret out
+}
+
+// MangleFunc returns the primary mangled symbol for a function, method, ctor (C1), or dtor (D1).
+fn MangleFunc(sig:cppparse.FuncSig) string
+{
+	if sig == nil { ret "" }
+	if sig.isCtor { ret MangleFuncWithTag(sig, "C1") }
+	if sig.isDtor { ret MangleFuncWithTag(sig, "D1") }
+	ret MangleFuncWithTag(sig, "")
+}
+
+// MangleCtor returns the mangled symbol for constructor variant "C1" (complete) or "C2" (base).
+fn MangleCtor(sig:cppparse.FuncSig, tag:string) string
+{
+	ret MangleFuncWithTag(sig, tag)
+}
+
+// MangleDtor returns the mangled symbol for destructor variant "D1" (complete) or "D2" (base).
+fn MangleDtor(sig:cppparse.FuncSig, tag:string) string
+{
+	ret MangleFuncWithTag(sig, tag)
+}
+
+// MangleVar returns the mangled symbol for a global variable.
+fn MangleVar(name:string, nsPath:[]string, ownerModule:string, isExternC:bool) string
+{
+	if isExternC
+	{
+		ret name
+	}
+	if len(nsPath) == 0 and ownerModule == ""
+	{
+		ret name
+	}
+	m = new mangler()
+	ret "_Z" + m.encodeEntityName(nsPath, "", ownerModule, name, false, "")
+}

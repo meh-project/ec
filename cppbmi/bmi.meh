@@ -1,0 +1,639 @@
+@mod cppbmi
+@inc cppparse
+
+const BmiMagic0:int64 = 0x45 // 'E'
+const BmiMagic1:int64 = 0x43 // 'C'
+const BmiMagic2:int64 = 0x42 // 'B'
+const BmiMagic3:int64 = 0x4D // 'M'
+const BmiVersion:int64 = 1
+
+// TargetHash computes a deterministic 64-bit FNV-1a hash of a target triple string.
+fn TargetHash(triple:string) int64
+{
+	h:uint64 = 14695981039346656037
+	for i = 0; i < len(triple); i += 1
+	{
+		h = h ^ uint64(triple[i])
+		h = h * 1099511628211
+	}
+	ret int64(h)
+}
+
+// ExportedAlias represents an exported `using Name = Type;` alias.
+class ExportedAlias
+{
+	name:string
+	nsPath:[]string
+	ownerModule:string
+	target:cppparse.Type
+
+	fn init(name:string, nsPath:[]string, ownerModule:string, target:cppparse.Type)
+	{
+		self.name = name
+		self.nsPath = nsPath
+		self.ownerModule = ownerModule
+		self.target = target
+	}
+}
+
+// ExportedVar represents an exported global or constexpr variable.
+class ExportedVar
+{
+	name:string
+	nsPath:[]string
+	ownerModule:string
+	mangledName:string
+	type:cppparse.Type
+	isConst:bool
+	isConstExpr:bool
+	isExternC:bool
+	constIntVal:int64
+
+	fn init(name:string)
+	{
+		self.name = name
+		self.nsPath = new([]string)
+	}
+}
+
+// ModuleInterface is the in-memory representation of a `.bmi` binary module interface.
+class ModuleInterface
+{
+	moduleName:string
+	targetHash:int64
+	types:[]cppparse.Type
+	aliases:[]ExportedAlias
+	funcs:[]cppparse.FuncSig
+	vars:[]ExportedVar
+
+	fn init(moduleName:string, targetHash:int64)
+	{
+		self.moduleName = moduleName
+		self.targetHash = targetHash
+		self.types = new([]cppparse.Type)
+		self.aliases = new([]ExportedAlias)
+		self.funcs = new([]cppparse.FuncSig)
+		self.vars = new([]ExportedVar)
+	}
+}
+
+// --- Binary writer ---
+
+class writer
+{
+	buf:[]byte
+	strs:[]string
+	strMap:map[string]int64
+
+	fn init()
+	{
+		self.buf = new([]byte)
+		self.strs = new([]string)
+		self.strMap = new(map[string]int64)
+		// Reserve index 0 for empty string
+		append(self.strs, "")
+		self.strMap[""] = 0
+	}
+
+	fn intern(s:string) int64
+	{
+		existing, ok = self.strMap[s]
+		if ok
+		{
+			ret existing
+		}
+		idx = len(self.strs)
+		append(self.strs, s)
+		self.strMap[s] = idx
+		ret idx
+	}
+
+	fn u8(v:int64)
+	{
+		append(self.buf, byte(v & 0xFF))
+	}
+
+	fn u32(v:int64)
+	{
+		append(self.buf, byte(v & 0xFF))
+		append(self.buf, byte((v >> 8) & 0xFF))
+		append(self.buf, byte((v >> 16) & 0xFF))
+		append(self.buf, byte((v >> 24) & 0xFF))
+	}
+
+	fn i64(v:int64)
+	{
+		u = uint64(v)
+		for i = 0; i < 8; i += 1
+		{
+			append(self.buf, byte((u >> uint64(i * 8)) & 0xFF))
+		}
+	}
+
+	fn strRef(s:string)
+	{
+		self.u32(self.intern(s))
+	}
+
+	fn strList(xs:[]string)
+	{
+		self.u32(len(xs))
+		for s = xs
+		{
+			self.strRef(s)
+		}
+	}
+
+	fn writeTypeRef(t:cppparse.Type)
+	{
+		if t == nil
+		{
+			self.u8(0)
+			ret
+		}
+		self.u8(t.kind)
+		cFlag:int64 = 0
+		if t.isConst { cFlag = 1 }
+		self.u8(cFlag)
+		self.i64(t.size)
+		self.i64(t.align)
+		self.u8(t.intKind)
+		uFlag:int64 = 0
+		if t.isUnsigned { uFlag = 1 }
+		self.u8(uFlag)
+		self.i64(t.arrayLen)
+		self.strRef(t.name)
+		self.strRef(t.ownerModule)
+		self.strList(t.nsPath)
+		if t.elem != nil
+		{
+			self.u8(1)
+			self.writeTypeRef(t.elem)
+		}
+		else
+		{
+			self.u8(0)
+		}
+	}
+
+	fn writeFuncSig(f:cppparse.FuncSig)
+	{
+		self.strRef(f.name)
+		self.strList(f.nsPath)
+		self.strRef(f.ownerModule)
+		self.strRef(f.ownerClass)
+		self.strRef(f.mangledName)
+		self.writeTypeRef(f.retType)
+		self.u32(len(f.paramTypes))
+		for pt = f.paramTypes
+		{
+			self.writeTypeRef(pt)
+		}
+		self.strList(f.paramNames)
+		self.i64(f.minArgs)
+		self.u32(len(f.hasConstDefaults))
+		for i = 0; i < len(f.hasConstDefaults); i += 1
+		{
+			hc:int64 = 0
+			if f.hasConstDefaults[i] { hc = 1 }
+			self.u8(hc)
+			val:int64 = 0
+			if i < len(f.constDefaultVals) { val = f.constDefaultVals[i] }
+			self.i64(val)
+		}
+		flags:int64 = 0
+		if f.isExternC { flags = flags | 1 }
+		if f.isNoReturn { flags = flags | 2 }
+		if f.isConstMethod { flags = flags | 4 }
+		if f.isCtor { flags = flags | 8 }
+		if f.isDtor { flags = flags | 16 }
+		if f.isExported { flags = flags | 32 }
+		self.u8(flags)
+		self.u8(f.access)
+	}
+
+	fn writeExportedType(t:cppparse.Type)
+	{
+		self.u8(t.kind)
+		self.strRef(t.name)
+		self.strRef(t.ownerModule)
+		self.strList(t.nsPath)
+		self.i64(t.size)
+		self.i64(t.align)
+		flags:int64 = 0
+		if t.isClass { flags = flags | 1 }
+		if t.hasTrivialDtor { flags = flags | 2 }
+		if t.isComplete { flags = flags | 4 }
+		self.u8(flags)
+
+		if t.kind == cppparse.TypeStruct
+		{
+			self.u32(len(t.fields))
+			for fld = t.fields
+			{
+				self.strRef(fld.name)
+				self.i64(fld.offset)
+				self.u8(fld.access)
+				self.writeTypeRef(fld.type)
+			}
+			self.u32(len(t.ctors))
+			for ct = t.ctors
+			{
+				self.writeFuncSig(ct)
+			}
+			self.u32(len(t.methods))
+			for mt = t.methods
+			{
+				self.writeFuncSig(mt)
+			}
+			if t.dtor != nil
+			{
+				self.u8(1)
+				self.writeFuncSig(t.dtor)
+			}
+			else
+			{
+				self.u8(0)
+			}
+		}
+		else if t.kind == cppparse.TypeEnum
+		{
+			self.writeTypeRef(t.underlying)
+			self.u32(len(t.enumerators))
+			for en = t.enumerators
+			{
+				self.strRef(en.name)
+				self.i64(en.value)
+			}
+		}
+	}
+}
+
+// Encode serialises a ModuleInterface into the flat ECBM binary format.
+fn Encode(bmi:ModuleInterface) []byte
+{
+	// First encode the body so all strings are interned.
+	body = new writer()
+	modNameIdx = body.intern(bmi.moduleName)
+
+	for t = bmi.types
+	{
+		body.writeExportedType(t)
+	}
+	for al = bmi.aliases
+	{
+		body.strRef(al.name)
+		body.strList(al.nsPath)
+		body.strRef(al.ownerModule)
+		body.writeTypeRef(al.target)
+	}
+	for f = bmi.funcs
+	{
+		body.writeFuncSig(f)
+	}
+	for v = bmi.vars
+	{
+		body.strRef(v.name)
+		body.strList(v.nsPath)
+		body.strRef(v.ownerModule)
+		body.strRef(v.mangledName)
+		body.writeTypeRef(v.type)
+		vflags:int64 = 0
+		if v.isConst { vflags = vflags | 1 }
+		if v.isConstExpr { vflags = vflags | 2 }
+		if v.isExternC { vflags = vflags | 4 }
+		body.u8(vflags)
+		body.i64(v.constIntVal)
+	}
+
+	// Now assemble final buffer: Header + String Table + Body.
+	out = new writer()
+	out.u8(BmiMagic0)
+	out.u8(BmiMagic1)
+	out.u8(BmiMagic2)
+	out.u8(BmiMagic3)
+	out.u32(BmiVersion)
+	out.i64(bmi.targetHash)
+	out.u32(modNameIdx)
+	out.u32(len(body.strs))
+	out.u32(len(bmi.types))
+	out.u32(len(bmi.aliases))
+	out.u32(len(bmi.funcs))
+	out.u32(len(bmi.vars))
+
+	for s = body.strs
+	{
+		out.u32(len(s))
+		for i = 0; i < len(s); i += 1
+		{
+			append(out.buf, s[i])
+		}
+	}
+	for i = 0; i < len(body.buf); i += 1
+	{
+		append(out.buf, body.buf[i])
+	}
+	ret out.buf
+}
+
+// --- Binary reader ---
+
+class reader
+{
+	data:[]byte
+	pos:int64
+	strs:[]string
+	err:string
+
+	fn init(data:[]byte)
+	{
+		self.data = data
+		self.pos = 0
+		self.strs = new([]string)
+		self.err = ""
+	}
+
+	fn hasErr() bool
+	{
+		ret self.err != ""
+	}
+
+	fn need(n:int64) bool
+	{
+		if self.pos + n > len(self.data)
+		{
+			if self.err == "" { self.err = "unexpected EOF in .bmi" }
+			ret false
+		}
+		ret true
+	}
+
+	fn u8() int64
+	{
+		if !self.need(1) { ret 0 }
+		v = int64(self.data[self.pos])
+		self.pos += 1
+		ret v
+	}
+
+	fn u32() int64
+	{
+		if !self.need(4) { ret 0 }
+		b0 = int64(self.data[self.pos])
+		b1 = int64(self.data[self.pos + 1])
+		b2 = int64(self.data[self.pos + 2])
+		b3 = int64(self.data[self.pos + 3])
+		self.pos += 4
+		ret b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
+	}
+
+	fn i64() int64
+	{
+		if !self.need(8) { ret 0 }
+		u:uint64 = 0
+		for i = 0; i < 8; i += 1
+		{
+			u = u | (uint64(self.data[self.pos + i]) << uint64(i * 8))
+		}
+		self.pos += 8
+		ret int64(u)
+	}
+
+	fn strRef() string
+	{
+		idx = self.u32()
+		if idx < 0 or idx >= len(self.strs)
+		{
+			if self.err == "" { self.err = "string table index out of range in .bmi" }
+			ret ""
+		}
+		ret self.strs[idx]
+	}
+
+	fn strList() []string
+	{
+		n = self.u32()
+		res = new([]string)
+		for i = 0; i < n; i += 1
+		{
+			if self.hasErr() { break }
+			append(res, self.strRef())
+		}
+		ret res
+	}
+
+	fn readTypeRef() cppparse.Type
+	{
+		k = self.u8()
+		if k == 0 or self.hasErr()
+		{
+			ret nil
+		}
+		t = new cppparse.Type(k)
+		t.isConst = self.u8() != 0
+		t.size = self.i64()
+		t.align = self.i64()
+		t.intKind = self.u8()
+		t.isUnsigned = self.u8() != 0
+		t.arrayLen = self.i64()
+		t.name = self.strRef()
+		t.ownerModule = self.strRef()
+		t.nsPath = self.strList()
+		hasElem = self.u8()
+		if hasElem != 0
+		{
+			t.elem = self.readTypeRef()
+		}
+		ret t
+	}
+
+	fn readFuncSig() cppparse.FuncSig
+	{
+		name = self.strRef()
+		f = new cppparse.FuncSig(name)
+		f.nsPath = self.strList()
+		f.ownerModule = self.strRef()
+		f.ownerClass = self.strRef()
+		f.mangledName = self.strRef()
+		f.retType = self.readTypeRef()
+		nParams = self.u32()
+		for i = 0; i < nParams; i += 1
+		{
+			if self.hasErr() { break }
+			append(f.paramTypes, self.readTypeRef())
+		}
+		f.paramNames = self.strList()
+		f.minArgs = self.i64()
+		nDefs = self.u32()
+		for i = 0; i < nDefs; i += 1
+		{
+			if self.hasErr() { break }
+			append(f.hasConstDefaults, self.u8() != 0)
+			append(f.constDefaultVals, self.i64())
+		}
+		flags = self.u8()
+		f.isExternC = (flags & 1) != 0
+		f.isNoReturn = (flags & 2) != 0
+		f.isConstMethod = (flags & 4) != 0
+		f.isCtor = (flags & 8) != 0
+		f.isDtor = (flags & 16) != 0
+		f.isExported = (flags & 32) != 0
+		f.access = self.u8()
+		ret f
+	}
+
+	fn readExportedType() cppparse.Type
+	{
+		k = self.u8()
+		t = new cppparse.Type(k)
+		t.name = self.strRef()
+		t.ownerModule = self.strRef()
+		t.nsPath = self.strList()
+		t.size = self.i64()
+		t.align = self.i64()
+		flags = self.u8()
+		t.isClass = (flags & 1) != 0
+		t.hasTrivialDtor = (flags & 2) != 0
+		t.isComplete = (flags & 4) != 0
+
+		if k == cppparse.TypeStruct
+		{
+			nFields = self.u32()
+			for i = 0; i < nFields; i += 1
+			{
+				if self.hasErr() { break }
+				fname = self.strRef()
+				off = self.i64()
+				acc = self.u8()
+				ft = self.readTypeRef()
+				fld = new cppparse.Field(fname, ft, acc)
+				fld.offset = off
+				append(t.fields, fld)
+			}
+			nCtors = self.u32()
+			for i = 0; i < nCtors; i += 1
+			{
+				if self.hasErr() { break }
+				append(t.ctors, self.readFuncSig())
+			}
+			nMethods = self.u32()
+			for i = 0; i < nMethods; i += 1
+			{
+				if self.hasErr() { break }
+				append(t.methods, self.readFuncSig())
+			}
+			if self.u8() != 0
+			{
+				t.dtor = self.readFuncSig()
+			}
+		}
+		else if k == cppparse.TypeEnum
+		{
+			t.underlying = self.readTypeRef()
+			nEn = self.u32()
+			for i = 0; i < nEn; i += 1
+			{
+				if self.hasErr() { break }
+				ename = self.strRef()
+				eval = self.i64()
+				append(t.enumerators, new cppparse.Enumerator(ename, eval))
+			}
+		}
+		ret t
+	}
+}
+
+// Decode parses a binary `.bmi` payload and validates magic, version, and target hash.
+fn Decode(data:[]byte, expectedTargetHash:int64) ModuleInterface, string
+{
+	r = new reader(data)
+	m0 = r.u8()
+	m1 = r.u8()
+	m2 = r.u8()
+	m3 = r.u8()
+	if r.hasErr() or m0 != BmiMagic0 or m1 != BmiMagic1 or m2 != BmiMagic2 or m3 != BmiMagic3
+	{
+		ret nil, "invalid .bmi magic header"
+	}
+	ver = r.u32()
+	if ver != BmiVersion
+	{
+		ret nil, "unsupported .bmi ABI version " + ver.str()
+	}
+	thash = r.i64()
+	if expectedTargetHash != 0 and thash != expectedTargetHash
+	{
+		ret nil, "incompatible .bmi target triple hash"
+	}
+	modNameIdx = r.u32()
+	nStrs = r.u32()
+	nTypes = r.u32()
+	nAliases = r.u32()
+	nFuncs = r.u32()
+	nVars = r.u32()
+	if r.hasErr()
+	{
+		ret nil, r.err
+	}
+
+	for i = 0; i < nStrs; i += 1
+	{
+		slen = r.u32()
+		if !r.need(slen) { ret nil, r.err }
+		sbytes = new([]byte)
+		for j = 0; j < slen; j += 1
+		{
+			append(sbytes, r.data[r.pos + j])
+		}
+		r.pos += slen
+		append(r.strs, str(sbytes))
+	}
+
+	if modNameIdx < 0 or modNameIdx >= len(r.strs)
+	{
+		ret nil, "invalid module name index in .bmi"
+	}
+	bmi = new ModuleInterface(r.strs[modNameIdx], thash)
+
+	for i = 0; i < nTypes; i += 1
+	{
+		if r.hasErr() { ret nil, r.err }
+		append(bmi.types, r.readExportedType())
+	}
+	for i = 0; i < nAliases; i += 1
+	{
+		if r.hasErr() { ret nil, r.err }
+		aname = r.strRef()
+		ans = r.strList()
+		amod = r.strRef()
+		atgt = r.readTypeRef()
+		append(bmi.aliases, new ExportedAlias(aname, ans, amod, atgt))
+	}
+	for i = 0; i < nFuncs; i += 1
+	{
+		if r.hasErr() { ret nil, r.err }
+		append(bmi.funcs, r.readFuncSig())
+	}
+	for i = 0; i < nVars; i += 1
+	{
+		if r.hasErr() { ret nil, r.err }
+		vname = r.strRef()
+		v = new ExportedVar(vname)
+		v.nsPath = r.strList()
+		v.ownerModule = r.strRef()
+		v.mangledName = r.strRef()
+		v.type = r.readTypeRef()
+		vflags = r.u8()
+		v.isConst = (vflags & 1) != 0
+		v.isConstExpr = (vflags & 2) != 0
+		v.isExternC = (vflags & 4) != 0
+		v.constIntVal = r.i64()
+		append(bmi.vars, v)
+	}
+
+	if r.hasErr()
+	{
+		ret nil, r.err
+	}
+	ret bmi, ""
+}

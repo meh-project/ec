@@ -1,0 +1,87 @@
+@mod cppbmi
+@inc cppparse
+@inc test
+
+fn testBmiRoundTrip(t:test.Tester)
+{
+	th = TargetHash("aarch64-apple-darwin")
+	bmi = new ModuleInterface("counter", th)
+
+	// Exported struct Counter with field, ctor, method, dtor
+	st = new cppparse.Type(cppparse.TypeStruct)
+	st.name = "Counter"
+	st.ownerModule = "counter"
+	st.size = 16
+	st.align = 8
+	st.isComplete = true
+	st.hasTrivialDtor = false
+
+	f1 = new cppparse.Field("val", cppparse.MakeIntType(cppparse.IntInt, 4, false), cppparse.AccessPrivate)
+	f1.offset = 0
+	append(st.fields, f1)
+
+	ct = new cppparse.FuncSig("Counter")
+	ct.ownerModule = "counter"
+	ct.ownerClass = "Counter"
+	ct.mangledName = "_ZNW7counter7CounterC1Ei"
+	ct.isCtor = true
+	ct.isExported = true
+	ct.retType = cppparse.MakeVoidType()
+	append(ct.paramTypes, cppparse.MakeIntType(cppparse.IntInt, 4, false))
+	append(ct.paramNames, "start")
+	ct.minArgs = 1
+	append(st.ctors, ct)
+
+	dt = new cppparse.FuncSig("~Counter")
+	dt.ownerModule = "counter"
+	dt.ownerClass = "Counter"
+	dt.mangledName = "_ZNW7counter7CounterD1Ev"
+	dt.isDtor = true
+	dt.isExported = true
+	dt.retType = cppparse.MakeVoidType()
+	st.dtor = dt
+	append(bmi.types, st)
+
+	// Exported alias
+	append(bmi.aliases, new ExportedAlias("i64", new([]string), "counter", cppparse.MakeIntType(cppparse.IntLong, 8, false)))
+
+	// Exported function
+	fn1 = new cppparse.FuncSig("make")
+	fn1.ownerModule = "counter"
+	fn1.mangledName = "_ZW7counter4makev"
+	fn1.retType = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+	fn1.isExported = true
+	append(bmi.funcs, fn1)
+
+	// Exported constexpr var
+	v1 = new ExportedVar("VERSION")
+	v1.ownerModule = "counter"
+	v1.mangledName = "_ZW7counter7VERSION"
+	v1.type = cppparse.MakeIntType(cppparse.IntInt, 4, false).withConst(true)
+	v1.isConst = true
+	v1.isConstExpr = true
+	v1.constIntVal = 42
+	append(bmi.vars, v1)
+
+	raw = Encode(bmi)
+	t.expect(len(raw) > 32, "encoded bytes non-empty")
+
+	dec, err = Decode(raw, th)
+	t.equalStr(err, "", "decode succeeds")
+	t.equalStr(dec.moduleName, "counter", "module name")
+	t.equal(len(dec.types), 1, "1 type")
+	t.equalStr(dec.types[0].name, "Counter", "struct name")
+	t.equal(dec.types[0].size, 16, "struct size")
+	t.expect(!dec.types[0].hasTrivialDtor, "non-trivial dtor preserved")
+	t.equal(len(dec.types[0].fields), 1, "1 field")
+	t.equal(len(dec.types[0].ctors), 1, "1 ctor")
+	t.expect(dec.types[0].dtor != nil, "dtor present")
+	t.equal(len(dec.aliases), 1, "1 alias")
+	t.equal(len(dec.funcs), 1, "1 func")
+	t.equal(len(dec.vars), 1, "1 var")
+	t.equal(dec.vars[0].constIntVal, 42, "constexpr value preserved")
+
+	// Target mismatch rejected
+	badDec, badErr = Decode(raw, TargetHash("x86_64-linux-musl"))
+	t.expect(badDec == nil and badErr != "", "target mismatch rejected")
+}
