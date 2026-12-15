@@ -119,4 +119,16 @@ export namespace std {
 		print(v);
 		println();
 	}
+
+	template<typename T, typename U, typename... Rest>
+	void print(const T& first, const U& second, const Rest&... rest) {
+		print(first);
+		print(second, rest...);
+	}
+
+	template<typename T, typename U, typename... Rest>
+	void println(const T& first, const U& second, const Rest&... rest) {
+		print(first);
+		println(second, rest...);
+	}
 }

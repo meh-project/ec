@@ -1035,6 +1035,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			ret e.type
 		}
 		cands = new([]cppparse.FuncSig)
+		nonConstCands = new([]cppparse.FuncSig)
 		for m = base.methods
 		{
 			if m.name == mem.name
@@ -1044,6 +1045,15 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					continue
 				}
 				append(cands, m)
+				if !m.isConstMethod { append(nonConstCands, m) }
+			}
+		}
+		if !base.isConst and len(nonConstCands) > 0 and len(nonConstCands) < len(cands)
+		{
+			bestNC, ambigNC = tryResolveOverloadCat(c, nonConstCands, argTypes, argValCats, e.span)
+			if bestNC != nil and !ambigNC
+			{
+				cands = nonConstCands
 			}
 		}
 		if len(cands) == 0 or len(mem.templateArgs) > 0
@@ -1091,6 +1101,35 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.isLValue = false
 			e.valueCat = cppparse.ValXValue
 			ret e.type
+		}
+
+		// 2a-0b. Static method call on template class instantiation: `Tpl<Args...>::method(args...)`
+		if id.targetType != nil
+		{
+			clsT = resolveType(c, id.targetType, e.span)
+			if clsT != nil and clsT.kind == cppparse.TypeStruct
+			{
+				scands = new([]cppparse.FuncSig)
+				for m = clsT.methods
+				{
+					if m.name == id.name and m.isStatic
+					{
+						append(scands, m)
+					}
+				}
+				if len(scands) > 0
+				{
+					sig = resolveOverloadCat(c, scands, argTypes, argValCats, e.span, clsT.name + "::" + id.name)
+					if sig != nil
+					{
+						checkAccess(c, clsT, sig.access, sig.name, e.span)
+						e.resolvedFunc = sig
+						ret applyCallRetType(c, e, sig)
+					}
+					e.type = cppparse.MakeVoidType()
+					ret e.type
+				}
+			}
 		}
 
 		// 2a-1. Qualified static method call: `ClassName::method(args...)`
@@ -1159,12 +1198,36 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		// 2b. Implicit `this->method(...)` (or static method) inside member function
 		if len(id.qualifiers) == 0 and c.curClass != nil
 		{
+			thisIsConst = c.curFunc != nil and c.curFunc.isConstMethod
 			cands = new([]cppparse.FuncSig)
+			nonConstCands = new([]cppparse.FuncSig)
 			for m = c.curClass.methods
 			{
 				if m.name == id.name
 				{
+					if thisIsConst and !m.isConstMethod and !m.isStatic { continue }
 					append(cands, m)
+					if !m.isConstMethod { append(nonConstCands, m) }
+				}
+			}
+			if !thisIsConst and len(nonConstCands) > 0 and len(nonConstCands) < len(cands)
+			{
+				bestNC, ambigNC = tryResolveOverloadCat(c, nonConstCands, argTypes, argValCats, e.span)
+				if bestNC != nil and !ambigNC
+				{
+					cands = nonConstCands
+				}
+			}
+			if len(cands) == 0 or len(id.templateArgs) > 0
+			{
+				recvCls = c.curClass
+				if thisIsConst { recvCls = recvCls.withConst(true) }
+				mSig, okMT = tryInstantiateMemberFuncTemplate(c, recvCls, id.name, id.templateArgs, argTypes, argValCats, e.span)
+				if okMT and mSig != nil
+				{
+					e.resolvedFunc = mSig
+					e.resolvedFieldIsThis = !mSig.isStatic
+					ret applyCallRetType(c, e, mSig)
 				}
 			}
 			if len(cands) > 0
@@ -1426,19 +1489,39 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 	}
 	if e.kind == cppparse.ExprBinary
 	{
+		if e.op == cppparse.BinLogAnd
+		{
+			lv, okL = evalConstInt(c, e.left)
+			if !okL { ret 0, false }
+			if lv == 0 { ret 0, true }
+			rv, okR = evalConstInt(c, e.right)
+			if !okR { ret 0, false }
+			if rv != 0 { ret 1, true }
+			ret 0, true
+		}
+		if e.op == cppparse.BinLogOr
+		{
+			lv, okL = evalConstInt(c, e.left)
+			if !okL { ret 0, false }
+			if lv != 0 { ret 1, true }
+			rv, okR = evalConstInt(c, e.right)
+			if !okR { ret 0, false }
+			if rv != 0 { ret 1, true }
+			ret 0, true
+		}
 		lv, okL = evalConstInt(c, e.left)
 		rv, okR = evalConstInt(c, e.right)
 		if !okL or !okR { ret 0, false }
 		if e.op == cppparse.BinAdd { ret lv + rv, true }
 		if e.op == cppparse.BinSub { ret lv - rv, true }
 		if e.op == cppparse.BinMul { ret lv * rv, true }
-		if e.op == cppparse.BinDiv { if rv == 0 { ret 0, false }; ret lv / rv, true }
-		if e.op == cppparse.BinMod { if rv == 0 { ret 0, false }; ret lv % rv, true }
+		if e.op == cppparse.BinDiv { if rv == 0 or (lv == -9223372036854775807 - 1 and rv == -1) { ret 0, false }; ret lv / rv, true }
+		if e.op == cppparse.BinMod { if rv == 0 or (lv == -9223372036854775807 - 1 and rv == -1) { ret 0, false }; ret lv % rv, true }
 		if e.op == cppparse.BinBitAnd { ret lv & rv, true }
 		if e.op == cppparse.BinBitOr { ret lv | rv, true }
 		if e.op == cppparse.BinBitXor { ret lv ^ rv, true }
-		if e.op == cppparse.BinShl { ret lv << rv, true }
-		if e.op == cppparse.BinShr { ret lv >> rv, true }
+		if e.op == cppparse.BinShl { if rv < 0 or rv >= 64 { ret 0, false }; ret lv << rv, true }
+		if e.op == cppparse.BinShr { if rv < 0 or rv >= 64 { ret 0, false }; ret lv >> rv, true }
 		if e.op == cppparse.BinEq { if lv == rv { ret 1, true }; ret 0, true }
 		if e.op == cppparse.BinNe { if lv != rv { ret 1, true }; ret 0, true }
 		if e.op == cppparse.BinLt { if lv < rv { ret 1, true }; ret 0, true }

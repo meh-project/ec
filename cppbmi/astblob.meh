@@ -153,6 +153,54 @@ fn readBlobType(r:reader) cppparse.Type
 	ret t
 }
 
+fn blobF64ToBits(v:float64) uint64
+{
+	if v == 0.0 { ret uint64(0) }
+	sign:uint64 = 0
+	x = v
+	if x < 0.0
+	{
+		sign = uint64(1) << uint64(63)
+		x = -x
+	}
+	exp:int64 = 1023
+	for x >= 2.0
+	{
+		x = x * 0.5
+		exp += 1
+		if exp >= 2047 { ret sign | (uint64(0x7FF) << uint64(52)) }
+	}
+	for x < 1.0
+	{
+		x = x * 2.0
+		exp -= 1
+		if exp <= 0 { ret sign }
+	}
+	mant = uint64((x - 1.0) * 4503599627370496.0)
+	ret sign | (uint64(exp) << uint64(52)) | (mant & uint64(0x000FFFFFFFFFFFFF))
+}
+
+fn blobBitsToF64(bits:uint64) float64
+{
+	if bits == uint64(0) { ret 0.0 }
+	neg = (bits >> uint64(63)) != uint64(0)
+	exp = int64((bits >> uint64(52)) & uint64(0x7FF)) - 1023
+	mant = bits & uint64(0x000FFFFFFFFFFFFF)
+	val = 1.0 + float64(mant) / 4503599627370496.0
+	for exp > 0
+	{
+		val = val * 2.0
+		exp -= 1
+	}
+	for exp < 0
+	{
+		val = val * 0.5
+		exp += 1
+	}
+	if neg { val = -val }
+	ret val
+}
+
 fn writeBlobExpr(w:writer, e:cppparse.Expr)
 {
 	if e == nil
@@ -163,6 +211,10 @@ fn writeBlobExpr(w:writer, e:cppparse.Expr)
 	w.u8(e.kind)
 	w.u8(e.op)
 	w.i64(int64(e.intVal))
+	if e.kind == cppparse.ExprFloatLit
+	{
+		w.i64(int64(blobF64ToBits(e.floatVal)))
+	}
 	flags:int64 = 0
 	if e.boolVal { flags = flags | 1 }
 	if e.isUnsigned { flags = flags | 2 }
@@ -193,6 +245,10 @@ fn readBlobExpr(r:reader) cppparse.Expr
 	e = new cppparse.Expr(k, new diag.Span("<bmi>", 0, 0))
 	e.op = r.u8()
 	e.intVal = uint64(r.i64())
+	if k == cppparse.ExprFloatLit
+	{
+		e.floatVal = blobBitsToF64(uint64(r.i64()))
+	}
 	flags = r.u8()
 	e.boolVal = (flags & 1) != 0
 	e.isUnsigned = (flags & 2) != 0

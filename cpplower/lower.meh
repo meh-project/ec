@@ -570,7 +570,11 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	for p = d.params
 	{
 		isRef = p.type.isAnyRef()
-		l.defineLocal(p.name, p.type, isRef)
+		pSlot = l.defineLocal(p.name, p.type, isRef)
+		if !isRef and p.type.kind == cppparse.TypeStruct and p.type.dtor != nil and !p.type.hasTrivialDtor
+		{
+			l.registerRAII(pSlot, p.type)
+		}
 		fnIR.paramCount += 1
 		if isRef
 		{
@@ -697,6 +701,10 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 			{
 				emitCtorCallOnAddr(l, varMi.resolvedCtor, fAddr, varMi.args)
 			}
+			else if fld.type.kind == cppparse.TypeStruct and len(varMi.args) == 1
+			{
+				l.emitCopyMem(fAddr, lowerAddr(l, varMi.args[0]), fld.type.size)
+			}
 			else if len(varMi.args) == 1
 			{
 				v = lowerExpr(l, varMi.args[0])
@@ -706,9 +714,28 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		}
 		else if fld.defaultInit != nil
 		{
-			v = lowerExpr(l, fld.defaultInit)
-			v = emitConvert(l, v, fld.defaultInit.type, fld.type)
-			l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+			if fld.type.kind == cppparse.TypeStruct
+			{
+				l.emitCopyMem(fAddr, lowerAddr(l, fld.defaultInit), fld.type.size)
+			}
+			else
+			{
+				v = lowerExpr(l, fld.defaultInit)
+				v = emitConvert(l, v, fld.defaultInit.type, fld.type)
+				l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+			}
+		}
+		else if !ownerCls.isUnion and fld.type.kind == cppparse.TypeStruct
+		{
+			// Default-construct omitted struct fields that have a 0-arg constructor
+			for ct = fld.type.ctors
+			{
+				if ct.minArgs == 0 and !ct.isDeleted
+				{
+					emitCtorCallOnAddr(l, ct, fAddr, new([]cppparse.Expr))
+					break
+				}
+			}
 		}
 	}
 }

@@ -183,9 +183,17 @@ fn ensureBundledStdBuilt(opts:driver.Options, tgt:target.Target, longSize:int64,
 	ext = objExtForTarget(tgt)
 	units = new([]string)
 	append(units, "std-cstdint")
+	append(units, "std-type_traits")
+	append(units, "std-utility")
 	append(units, "std-memory")
 	append(units, "std-string_view")
 	append(units, "std-string")
+	append(units, "std-span")
+	append(units, "std-array")
+	append(units, "std-vector")
+	append(units, "std-optional")
+	append(units, "std-expected")
+	append(units, "std-algorithm")
 	append(units, "std-io")
 	append(units, "std")
 
@@ -195,37 +203,60 @@ fn ensureBundledStdBuilt(opts:driver.Options, tgt:target.Target, longSize:int64,
 		append(stdObjs, os.PathJoin(cacheDir, u + ext))
 	}
 
-	// Fast cache hit check: std.bmi decodes with matching ABI version & target hash, and all objects exist
-	stdBmiPath = os.PathJoin(cacheDir, "std.bmi")
-	cachedBytes, rerr = os.ReadfileBytes(stdBmiPath)
-	if rerr == nil
+	// Compute FNV-1a source hash across all bundled std .cppm files so edits invalidate cache
+	srcHash:uint64 = 14695981039346656037
+	for u = units
 	{
-		dec, derr = cppbmi.Decode(cachedBytes, thash)
-		if derr == "" and dec != nil
+		sp = os.PathJoin(stdDir, u + ".cppm")
+		sbytes, serr = os.ReadfileBytes(sp)
+		if serr == nil
 		{
-			allPresent = true
-			for op = stdObjs
+			for b = sbytes
 			{
-				if !os.Exists(op)
-				{
-					allPresent = false
-					break
-				}
+				srcHash = (srcHash ^ uint64(b)) * uint64(1099511628211)
 			}
-			if allPresent
+		}
+		srcHash = (srcHash ^ uint64(0xff)) * uint64(1099511628211)
+	}
+	wantStamp = srcHash.str() + ":" + thash.str()
+	stampPath = os.PathJoin(cacheDir, "std.stamp")
+
+	// Fast cache hit check: stamp matches, std.bmi decodes with matching ABI version & target hash, and all objects + partition BMIs exist
+	stdBmiPath = os.PathJoin(cacheDir, "std.bmi")
+	gotStamp, stErr = os.Readfile(stampPath)
+	if stErr == nil and gotStamp == wantStamp
+	{
+		cachedBytes, rerr = os.ReadfileBytes(stdBmiPath)
+		if rerr == nil
+		{
+			dec, derr = cppbmi.Decode(cachedBytes, thash)
+			if derr == "" and dec != nil
 			{
-				bmiCache["std"] = dec
-				ret cacheDir, stdObjs, nil
+				allPresent = true
+				for i = 0; i < len(units); i += 1
+				{
+					if !os.Exists(stdObjs[i]) or !os.Exists(os.PathJoin(cacheDir, units[i] + ".bmi"))
+					{
+						allPresent = false
+						break
+					}
+				}
+				if allPresent
+				{
+					bmiCache["std"] = dec
+					ret cacheDir, stdObjs, nil
+				}
 			}
 		}
 	}
 
-	// Cache miss: build all 6 std partitions + primary interface into cacheDir
+	// Cache miss: invalidate stamp and rebuild all std partitions + primary interface into cacheDir
 	mkErr = os.Mkdirall(cacheDir, 0755)
 	if mkErr != nil
 	{
 		ret "", nil, error("ecp: failed to create module cache dir '" + cacheDir + "': " + mkErr.str())
 	}
+	_ = os.Writefile(stampPath, "")
 	cacheSearch = new([]string)
 	append(cacheSearch, cacheDir)
 
@@ -244,6 +275,7 @@ fn ensureBundledStdBuilt(opts:driver.Options, tgt:target.Target, longSize:int64,
 			ret "", nil, cerr
 		}
 	}
+	_ = os.Writefile(stampPath, wantStamp)
 	ret cacheDir, stdObjs, nil
 }
 
@@ -355,7 +387,10 @@ fn Run(args:[]string) error
 					driver.CleanupTemps(tempObjs)
 					ret sErr
 				}
-				append(searchDirs, cDir)
+				newDirs = new([]string)
+				append(newDirs, cDir)
+				for sd = searchDirs { append(newDirs, sd) }
+				searchDirs = newDirs
 				usedBundledStd = true
 				bundledStdObjs = sObjs
 				bmi, berr = findAndLoadBMI(imp, searchDirs, thash, bmiCache)

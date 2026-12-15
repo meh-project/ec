@@ -110,6 +110,13 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 		found, ok = lookupType(c, t.qualifiers, t.name)
 		if !ok
 		{
+			// Check zero-argument variadic class template (e.g. `tuple<>` after empty pack expansion)
+			ctRes, okCT = instantiateClassTemplate(c, t.qualifiers, t.name, new([]cppparse.TemplateArg), sp)
+			if okCT and ctRes != nil
+			{
+				if t.isConst and !ctRes.isConst { ret ctRes.withConst(true) }
+				ret ctRes
+			}
 			c.diags.addError(sp, "unknown type '" + qualKey(t.qualifiers, t.name) + "'")
 			ret cppparse.MakeIntType(cppparse.IntInt, 4, false)
 		}
@@ -194,6 +201,18 @@ fn evalAlignas(c:checker, alignExpr:cppparse.Expr, alignType:cppparse.Type, sp:d
 {
 	if alignType != nil
 	{
+		if alignType.kind == cppparse.TypeNamed
+		{
+			_, isTyp = lookupType(c, alignType.qualifiers, alignType.name)
+			if !isTyp and len(alignType.templateArgs) == 0
+			{
+				ie = new cppparse.Expr(cppparse.ExprIdent, sp)
+				ie.qualifiers = alignType.qualifiers
+				ie.name = alignType.name
+				v, ok = evalConstInt(c, ie)
+				if ok and v > 0 { ret v }
+			}
+		}
 		rt = resolveType(c, alignType, sp)
 		if rt.align > 0 { ret rt.align }
 	}
@@ -351,6 +370,25 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		{
 			append(st.methods, sig)
 		}
+	}
+	if !st.isUnion and !trivialDtor and st.dtor == nil
+	{
+		// Synthesise an implicit defaulted destructor so RAII destroys non-trivial fields
+		impDtor = new cppparse.Decl(cppparse.DeclFunc, "~" + st.name, decl.span)
+		impDtor.isDtor = true
+		impDtor.isDefaulted = true
+		impDtor.isInline = true
+		impDtor.access = cppparse.AccessPublic
+		impDtor.ownerClass = st
+		impDtor.nsPath = st.nsPath
+		impDtor.ownerModule = st.ownerModule
+		impDtor.isExported = decl.isExported
+		impDtor.type = cppparse.MakeVoidType()
+		sig = buildFuncSig(c, impDtor, st)
+		impDtor.resolvedSig = sig
+		impDtor.mangledName = sig.mangledName
+		st.dtor = sig
+		append(decl.methods, impDtor)
 	}
 	c.curClass = prevCls
 	st.hasTrivialDtor = trivialDtor

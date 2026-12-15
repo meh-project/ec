@@ -206,13 +206,32 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			rt = checkExpr(c, s.expr)
 			if c.curFunc != nil and c.curFunc.retType != nil
 			{
-				if c.curFunc.retType.kind == cppparse.TypeAuto
+				if containsAuto(c.curFunc.retType)
 				{
-					c.curFunc.retType = rt.stripRef().withConst(false)
+					c.curFunc.retType = deduceAutoType(c.curFunc.retType, rt, exprValCat(s.expr), s.span, c)
 				}
 				else if c.curFunc.retType.kind != cppparse.TypeVoid
 				{
 					r = conversionRankCat(rt, c.curFunc.retType, exprValCat(s.expr))
+					if r < 0 and c.curFunc.retType.kind == cppparse.TypeStruct and len(c.curFunc.retType.ctors) > 0
+					{
+						// Implicit converting constructor on return: e.g. `return val;` -> `expected<T, E>(val)`
+						aTypes = new([]cppparse.Type)
+						aCats = new([]int64)
+						append(aTypes, rt)
+						append(aCats, exprValCat(s.expr))
+						ctor, ambig = tryResolveOverloadCat(c, c.curFunc.retType.ctors, aTypes, aCats, s.span)
+						if ctor != nil and !ambig and !ctor.isDeleted
+						{
+							ce = new cppparse.Expr(cppparse.ExprConstruct, s.expr.span)
+							ce.targetType = c.curFunc.retType
+							ce.type = c.curFunc.retType
+							ce.resolvedFunc = ctor
+							append(ce.args, s.expr)
+							s.expr = ce
+							r = 2
+						}
+					}
 					if r < 0
 					{
 						c.diags.addError(s.span, "incompatible return value type")

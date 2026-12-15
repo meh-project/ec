@@ -82,7 +82,10 @@ fn parseTemplateParamList(p:parser) []TemplateParam
 			tp.valueType = vt
 			if p.eat(cpplex.TokAssign)
 			{
-				tp.defaultExpr = parseShiftExpr(p)
+				prevInTA = p.inTemplateArgs
+				p.inTemplateArgs = true
+				tp.defaultExpr = parseTernaryExpr(p)
+				p.inTemplateArgs = prevInTA
 			}
 			append(tparams, tp)
 		}
@@ -114,6 +117,7 @@ fn parseAlignas(p:parser) Expr, Type
 		savePos = p.pos
 		saveGT = p.pendingGT
 		saveErrs = len(p.diags.items)
+		saveErrCnt = p.diags.errorCount
 		candT = p.parseType()
 		if len(p.diags.items) == saveErrs and p.peek().kind == cpplex.TokRParen
 		{
@@ -123,6 +127,7 @@ fn parseAlignas(p:parser) Expr, Type
 		p.pos = savePos
 		p.pendingGT = saveGT
 		p.diags.items = p.diags.items[:saveErrs]
+		p.diags.errorCount = saveErrCnt
 	}
 	ae = parseExpr(p)
 	p.expect(cpplex.TokRParen, "')'")
@@ -281,6 +286,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 
 	for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
 	{
+		prevPos = p.pos
 		if p.eat(cpplex.TokPublic)
 		{
 			p.expect(cpplex.TokColon, "':'")
@@ -301,6 +307,27 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		}
 		if p.eat(cpplex.TokSemi)
 		{
+			continue
+		}
+		if p.eat(cpplex.TokStaticAssert)
+		{
+			saSp = p.peek().span
+			p.expect(cpplex.TokLParen, "'('")
+			saCond = parseAssignExpr(p)
+			saMsg = ""
+			if p.eat(cpplex.TokComma)
+			{
+				if p.peek().kind == cpplex.TokStringLit
+				{
+					saMsg = p.advance().text
+				}
+			}
+			p.expect(cpplex.TokRParen, "')'")
+			p.expect(cpplex.TokSemi, "';'")
+			sa = new Decl(DeclStaticAssert, "", saSp)
+			sa.initExpr = saCond
+			sa.assertMsg = saMsg
+			append(d.decls, sa)
 			continue
 		}
 
@@ -447,6 +474,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		}
 		p.expect(cpplex.TokSemi, "';'")
 		append(d.fields, fd)
+		if p.pos == prevPos and !p.atEOF() { p.advance() }
 	}
 	p.expect(cpplex.TokRBrace, "'}'")
 	p.expect(cpplex.TokSemi, "';'")
@@ -509,8 +537,10 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 			eb.isExported = true
 			for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
 			{
+				prevPos = p.pos
 				sub = parseTopLevelDecl(p, true, isExternC)
 				if sub != nil { append(eb.decls, sub) }
+				if p.pos == prevPos and !p.atEOF() { p.advance() }
 			}
 			p.expect(cpplex.TokRBrace, "'}'")
 			ret eb
@@ -536,8 +566,10 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		p.expect(cpplex.TokLBrace, "'{'")
 		for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
 		{
+			prevPos = p.pos
 			sub = parseTopLevelDecl(p, isExported, isExternC)
 			if sub != nil { append(cur.decls, sub) }
+			if p.pos == prevPos and !p.atEOF() { p.advance() }
 		}
 		p.expect(cpplex.TokRBrace, "'}'")
 		ret root
@@ -559,8 +591,10 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 			ec.isExternC = true
 			for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
 			{
+				prevPos = p.pos
 				sub = parseTopLevelDecl(p, isExported, true)
 				if sub != nil { append(ec.decls, sub) }
+				if p.pos == prevPos and !p.atEOF() { p.advance() }
 			}
 			p.expect(cpplex.TokRBrace, "'}'")
 			ret ec

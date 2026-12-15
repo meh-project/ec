@@ -54,7 +54,7 @@ fn lowerRefBinding(l:lowerer, e:cppparse.Expr, refType:cppparse.Type) int64
 	target = refType.elem
 	if e != nil
 	{
-		if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.kind == cppparse.TypeRValueRef
+		if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.isAnyRef()
 		{
 			ret lowerAddr(l, e.left)
 		}
@@ -315,7 +315,7 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		ret l.emitConst(0, 8)
 	}
 
-	if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.kind == cppparse.TypeRValueRef
+	if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.isAnyRef()
 	{
 		ret lowerAddr(l, e.left)
 	}
@@ -557,7 +557,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprCast
 	{
-		if e.targetType != nil and e.targetType.kind == cppparse.TypeRValueRef
+		if e.targetType != nil and e.targetType.isAnyRef()
 		{
 			if e.type != nil and e.type.kind == cppparse.TypeStruct
 			{
@@ -625,6 +625,11 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			if rt.kind == cppparse.TypeStruct and e.resolvedFunc != nil
 			{
 				emitCtorCallOnAddr(l, e.resolvedFunc, ptrV, e.args)
+			}
+			else if rt.kind == cppparse.TypeStruct and len(e.args) == 1
+			{
+				srcAddr = lowerAddr(l, e.args[0])
+				l.emitCopyMem(ptrV, srcAddr, rt.size)
 			}
 			else if len(e.args) == 1
 			{
@@ -839,20 +844,47 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		tLbl = l.fnCur.newLabel()
 		fLbl = l.fnCur.newLabel()
 		endLbl = l.fnCur.newLabel()
-		resSlot = l.defineLocal("", e.type, false)
+		isVoid = e.type == nil or e.type.kind == cppparse.TypeVoid
+		isStruct = e.type != nil and e.type.kind == cppparse.TypeStruct
+		resSlot:int64 = -1
+		if !isVoid { resSlot = l.defineLocal("", e.type, false) }
 		cv = lowerCond(l, e.cond)
 		l.emitCondBr(cv, tLbl, fLbl)
 		l.emitLabel(tLbl)
-		tv = lowerExpr(l, e.left)
-		tv = emitConvert(l, tv, e.left.type, e.type)
-		l.emitStoreLocal(resSlot, tv, e.type.size, e.type.isFloat())
+		if isVoid
+		{
+			lowerExpr(l, e.left)
+		}
+		else if isStruct
+		{
+			l.emitCopyMem(l.emitAddrLocal(resSlot), lowerAddr(l, e.left), e.type.size)
+		}
+		else
+		{
+			tv = lowerExpr(l, e.left)
+			tv = emitConvert(l, tv, e.left.type, e.type)
+			l.emitStoreLocal(resSlot, tv, e.type.size, e.type.isFloat())
+		}
 		l.emitBr(endLbl)
 		l.emitLabel(fLbl)
-		fv = lowerExpr(l, e.right)
-		fv = emitConvert(l, fv, e.right.type, e.type)
-		l.emitStoreLocal(resSlot, fv, e.type.size, e.type.isFloat())
+		if isVoid
+		{
+			lowerExpr(l, e.right)
+		}
+		else if isStruct
+		{
+			l.emitCopyMem(l.emitAddrLocal(resSlot), lowerAddr(l, e.right), e.type.size)
+		}
+		else
+		{
+			fv = lowerExpr(l, e.right)
+			fv = emitConvert(l, fv, e.right.type, e.type)
+			l.emitStoreLocal(resSlot, fv, e.type.size, e.type.isFloat())
+		}
 		l.emitBr(endLbl)
 		l.emitLabel(endLbl)
+		if isVoid { ret -1 }
+		if isStruct { ret l.emitAddrLocal(resSlot) }
 		ret l.emitLoadLocal(resSlot, e.type.size, e.type.isUnsigned, e.type.isFloat())
 	}
 
@@ -1020,6 +1052,40 @@ fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
 		ret dst
 	}
 
+	// Pointer difference: ptr1 - ptr2 -> (ptr1 - ptr2) / sizeof(*ptr1)
+	if e.op == cppparse.BinSub and e.left.type != nil and e.right.type != nil and
+		(e.left.type.kind == cppparse.TypePtr or e.left.type.kind == cppparse.TypeArray) and
+		(e.right.type.kind == cppparse.TypePtr or e.right.type.kind == cppparse.TypeArray)
+	{
+		lv = lowerExpr(l, e.left)
+		rv = lowerExpr(l, e.right)
+		diffV = l.fnCur.newVreg()
+		si = new ir.Inst(ir.OpSub)
+		si.dst = diffV
+		si.src1 = lv
+		si.src2 = rv
+		si.size = 8
+		l.fnCur.emit(si)
+		elemSz:int64 = 1
+		if e.left.type.elem != nil and e.left.type.elem.size > 0
+		{
+			elemSz = e.left.type.elem.size
+		}
+		if elemSz > 1
+		{
+			scV = l.emitConst(elemSz, 8)
+			dv = l.fnCur.newVreg()
+			di = new ir.Inst(ir.OpSDiv)
+			di.dst = dv
+			di.src1 = diffV
+			di.src2 = scV
+			di.size = 8
+			l.fnCur.emit(di)
+			ret dv
+		}
+		ret diffV
+	}
+
 	// Comparisons
 	if e.op == cppparse.BinEq or e.op == cppparse.BinNe or
 		e.op == cppparse.BinLt or e.op == cppparse.BinLe or
@@ -1040,6 +1106,10 @@ fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
 				commonT = cppparse.MakeIntType(cppparse.IntULong, 8, true)
 			}
 			else if rt.size > lt.size
+			{
+				commonT = rt
+			}
+			else if rt.size == lt.size and rt.isUnsigned and !lt.isUnsigned
 			{
 				commonT = rt
 			}

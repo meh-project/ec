@@ -1,5 +1,6 @@
 export module std:memory;
 import :cstdint;
+import :type_traits;
 
 extern "C" {
 	void* malloc(unsigned long n);
@@ -54,5 +55,66 @@ export namespace std {
 
 	[[noreturn]] void exit(int code) {
 		_exit(code);
+	}
+
+	template<typename T>
+	class unique_ptr {
+	private:
+		T* ptr_;
+	public:
+		unique_ptr() : ptr_(nullptr) {}
+		unique_ptr(T* p) : ptr_(p) {}
+
+		unique_ptr(const unique_ptr<T>&) = delete;
+		unique_ptr<T>& operator=(const unique_ptr<T>&) = delete;
+
+		unique_ptr(unique_ptr<T>&& other) : ptr_(other.ptr_) {
+			other.ptr_ = nullptr;
+		}
+
+		unique_ptr<T>& operator=(unique_ptr<T>&& other) {
+			if (this != &other) {
+				if (ptr_ != nullptr) {
+					delete ptr_;
+				}
+				ptr_ = other.ptr_;
+				other.ptr_ = nullptr;
+			}
+			return *this;
+		}
+
+		~unique_ptr() {
+			if (ptr_ != nullptr) {
+				delete ptr_;
+				ptr_ = nullptr;
+			}
+		}
+
+		T* get() const { return ptr_; }
+		bool has_value() const { return ptr_ != nullptr; }
+
+		T& operator*() const { return *ptr_; }
+		T* operator->() const { return ptr_; }
+
+		T* release() {
+			T* p = ptr_;
+			ptr_ = nullptr;
+			return p;
+		}
+
+		void reset(T* p = nullptr) {
+			if (ptr_ != p) {
+				T* old = ptr_;
+				ptr_ = p;
+				if (old != nullptr) {
+					delete old;
+				}
+			}
+		}
+	};
+
+	template<typename T, typename... Args>
+	unique_ptr<T> make_unique(Args&&... args) {
+		return unique_ptr<T>(new T(std::forward<Args>(args)...));
 	}
 }

@@ -111,7 +111,29 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 	}
 	if e.kind == cppparse.ExprCast
 	{
-		ret evalConstExprInFrame(c, e.left, fr)
+		v, ok = evalConstExprInFrame(c, e.left, fr)
+		if !ok { ret 0, false }
+		if e.targetType != nil
+		{
+			tt = resolveType(c, e.targetType, e.span).stripRef()
+			if tt.kind == cppparse.TypeBool
+			{
+				if v != 0 { ret 1, true }
+				ret 0, true
+			}
+			if tt.kind == cppparse.TypeInt and tt.size < 8
+			{
+				bits = tt.size * 8
+				mask = (uint64(1) << uint64(bits)) - uint64(1)
+				uv = uint64(v) & mask
+				if !tt.isUnsigned and (uv & (uint64(1) << uint64(bits - 1))) != uint64(0)
+				{
+					uv = uv | (~mask)
+				}
+				ret int64(uv), true
+			}
+		}
+		ret v, true
 	}
 	if e.kind == cppparse.ExprUnary
 	{
@@ -149,13 +171,13 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 		if e.op == cppparse.AssignAdd { nv = cur + rv }
 		else if e.op == cppparse.AssignSub { nv = cur - rv }
 		else if e.op == cppparse.AssignMul { nv = cur * rv }
-		else if e.op == cppparse.AssignDiv { if rv == 0 { ret 0, false }; nv = cur / rv }
-		else if e.op == cppparse.AssignMod { if rv == 0 { ret 0, false }; nv = cur % rv }
+		else if e.op == cppparse.AssignDiv { if rv == 0 or (cur == -9223372036854775807 - 1 and rv == -1) { ret 0, false }; nv = cur / rv }
+		else if e.op == cppparse.AssignMod { if rv == 0 or (cur == -9223372036854775807 - 1 and rv == -1) { ret 0, false }; nv = cur % rv }
 		else if e.op == cppparse.AssignAnd { nv = cur & rv }
 		else if e.op == cppparse.AssignOr { nv = cur | rv }
 		else if e.op == cppparse.AssignXor { nv = cur ^ rv }
-		else if e.op == cppparse.AssignShl { nv = cur << rv }
-		else if e.op == cppparse.AssignShr { nv = cur >> rv }
+		else if e.op == cppparse.AssignShl { if rv < 0 or rv >= 64 { ret 0, false }; nv = cur << rv }
+		else if e.op == cppparse.AssignShr { if rv < 0 or rv >= 64 { ret 0, false }; nv = cur >> rv }
 		fr.locals[e.left.name] = nv
 		ret nv, true
 	}
@@ -187,13 +209,13 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 		if e.op == cppparse.BinAdd { ret lv + rv, true }
 		if e.op == cppparse.BinSub { ret lv - rv, true }
 		if e.op == cppparse.BinMul { ret lv * rv, true }
-		if e.op == cppparse.BinDiv { if rv == 0 { ret 0, false }; ret lv / rv, true }
-		if e.op == cppparse.BinMod { if rv == 0 { ret 0, false }; ret lv % rv, true }
+		if e.op == cppparse.BinDiv { if rv == 0 or (lv == -9223372036854775807 - 1 and rv == -1) { ret 0, false }; ret lv / rv, true }
+		if e.op == cppparse.BinMod { if rv == 0 or (lv == -9223372036854775807 - 1 and rv == -1) { ret 0, false }; ret lv % rv, true }
 		if e.op == cppparse.BinBitAnd { ret lv & rv, true }
 		if e.op == cppparse.BinBitOr { ret lv | rv, true }
 		if e.op == cppparse.BinBitXor { ret lv ^ rv, true }
-		if e.op == cppparse.BinShl { ret lv << rv, true }
-		if e.op == cppparse.BinShr { ret lv >> rv, true }
+		if e.op == cppparse.BinShl { if rv < 0 or rv >= 64 { ret 0, false }; ret lv << rv, true }
+		if e.op == cppparse.BinShr { if rv < 0 or rv >= 64 { ret 0, false }; ret lv >> rv, true }
 		if e.op == cppparse.BinEq { if lv == rv { ret 1, true }; ret 0, true }
 		if e.op == cppparse.BinNe { if lv != rv { ret 1, true }; ret 0, true }
 		if e.op == cppparse.BinLt { if lv < rv { ret 1, true }; ret 0, true }
@@ -349,7 +371,9 @@ fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) i
 		else { v, ok = evalConstInt(c, a) }
 		if !ok { ret 0, false }
 		append(argVals, v)
-		append(argTypes, cppparse.MakeIntType(cppparse.IntInt, 4, false))
+		at = a.type
+		if at == nil { at = cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+		append(argTypes, at)
 		append(argCats, cppparse.ValPRValue)
 	}
 

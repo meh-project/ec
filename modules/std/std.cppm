@@ -1,6 +1,14 @@
 export module std;
 export import :cstdint;
+export import :type_traits;
+export import :utility;
 export import :memory;
 export import :string_view;
 export import :string;
+export import :span;
+export import :array;
+export import :vector;
+export import :optional;
+export import :expected;
+export import :algorithm;
 export import :io;
