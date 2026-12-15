@@ -1,0 +1,614 @@
+@mod cpplex
+@inc diag
+@inc strings
+
+mut cachedCppKeywords:map[string]int64 = new(map[string]int64)
+
+fn getCppKeywordMap() map[string]int64
+{
+	if len(cachedCppKeywords) == 0
+	{
+		cachedCppKeywords = buildKeywordMap()
+	}
+	ret cachedCppKeywords
+}
+
+fn isAlpha(ch:int64) bool
+{
+	ret (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_'
+}
+
+fn isDigit(ch:int64) bool
+{
+	ret ch >= '0' and ch <= '9'
+}
+
+fn isAlnum(ch:int64) bool
+{
+	ret isAlpha(ch) or isDigit(ch)
+}
+
+fn hexVal(ch:int64) int64
+{
+	if ch >= '0' and ch <= '9' { ret ch - '0' }
+	if ch >= 'a' and ch <= 'f' { ret 10 + (ch - 'a') }
+	if ch >= 'A' and ch <= 'F' { ret 10 + (ch - 'A') }
+	ret -1
+}
+
+class scanner
+{
+	file:string
+	src:string
+	pos:int64
+	line:int64
+	col:int64
+	diags:diag.List
+
+	fn init(file:string, src:string, diags:diag.List)
+	{
+		self.file = file
+		self.src = src
+		self.pos = 0
+		self.line = 1
+		self.col = 1
+		self.diags = diags
+	}
+
+	fn atEnd() bool
+	{
+		ret self.pos >= len(self.src)
+	}
+
+	fn peek() int64
+	{
+		if self.pos >= len(self.src) { ret -1 }
+		ret int64(self.src[self.pos])
+	}
+
+	fn peekAt(off:int64) int64
+	{
+		idx = self.pos + off
+		if idx < 0 or idx >= len(self.src) { ret -1 }
+		ret int64(self.src[idx])
+	}
+
+	fn advance() int64
+	{
+		if self.pos >= len(self.src) { ret -1 }
+		ch = int64(self.src[self.pos])
+		self.pos += 1
+		if ch == 10
+		{
+			self.line += 1
+			self.col = 1
+		}
+		else
+		{
+			self.col += 1
+		}
+		ret ch
+	}
+
+	fn curSpan() diag.Span
+	{
+		ret new diag.Span(self.file, self.line, self.col)
+	}
+
+	fn skipWhitespaceAndComments()
+	{
+		for !self.atEnd()
+		{
+			ch = self.peek()
+			if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 11 or ch == 12
+			{
+				self.advance()
+				continue
+			}
+			if ch == '/' and self.peekAt(1) == '/'
+			{
+				self.advance()
+				self.advance()
+				for !self.atEnd() and self.peek() != 10
+				{
+					self.advance()
+				}
+				continue
+			}
+			if ch == '/' and self.peekAt(1) == '*'
+			{
+				sp = self.curSpan()
+				self.advance()
+				self.advance()
+				closed = false
+				for !self.atEnd()
+				{
+					if self.peek() == '*' and self.peekAt(1) == '/'
+					{
+						self.advance()
+						self.advance()
+						closed = true
+						break
+					}
+					self.advance()
+				}
+				if !closed
+				{
+					self.diags.addError(sp, "unterminated block comment")
+				}
+				continue
+			}
+			break
+		}
+	}
+
+	fn scanEscape(sp:diag.Span) int64
+	{
+		if self.atEnd()
+		{
+			self.diags.addError(sp, "unterminated escape sequence")
+			ret 0
+		}
+		ch = self.advance()
+		if ch == 'n' { ret 10 }
+		if ch == 'r' { ret 13 }
+		if ch == 't' { ret 9 }
+		if ch == '\\' { ret 92 }
+		if ch == '\'' { ret 39 }
+		if ch == '"' { ret 34 }
+		if ch == '0' { ret 0 }
+		if ch == 'a' { ret 7 }
+		if ch == 'b' { ret 8 }
+		if ch == 'f' { ret 12 }
+		if ch == 'v' { ret 11 }
+		if ch == 'x'
+		{
+			val:int64 = 0
+			digits:int64 = 0
+			for !self.atEnd()
+			{
+				hv = hexVal(self.peek())
+				if hv < 0 { break }
+				val = (val << 4) | hv
+				digits += 1
+				self.advance()
+			}
+			if digits == 0
+			{
+				self.diags.addError(sp, "expected hex digits in \\x escape")
+			}
+			ret val & 0xff
+		}
+		ret ch
+	}
+
+	fn scanString(sp:diag.Span) Token
+	{
+		self.advance() // opening '"'
+		buf = bytes(0)
+		closed = false
+		for !self.atEnd()
+		{
+			ch = self.peek()
+			if ch == '"'
+			{
+				self.advance()
+				closed = true
+				break
+			}
+			if ch == 10
+			{
+				break
+			}
+			if ch == '\\'
+			{
+				self.advance()
+				append(buf, byte(self.scanEscape(sp)))
+				continue
+			}
+			append(buf, byte(self.advance()))
+		}
+		if !closed
+		{
+			self.diags.addError(sp, "unterminated string literal")
+		}
+		ret new Token(TokStringLit, str(buf), sp)
+	}
+
+	fn scanChar(sp:diag.Span) Token
+	{
+		self.advance() // opening '\''
+		val:int64 = 0
+		if !self.atEnd() and self.peek() != '\''
+		{
+			if self.peek() == '\\'
+			{
+				self.advance()
+				val = self.scanEscape(sp)
+			}
+			else
+			{
+				val = self.advance()
+			}
+		}
+		if self.peek() == '\''
+		{
+			self.advance()
+		}
+		else
+		{
+			self.diags.addError(sp, "unterminated character literal")
+		}
+		tok = new Token(TokCharLit, "", sp)
+		tok.intVal = uint64(val)
+		ret tok
+	}
+
+	fn scanNumber(sp:diag.Span) Token
+	{
+		start = self.pos
+		isFloat = false
+		base:int64 = 10
+
+		if self.peek() == '0'
+		{
+			nxt = self.peekAt(1)
+			if nxt == 'x' or nxt == 'X'
+			{
+				base = 16
+				self.advance()
+				self.advance()
+			}
+			else if nxt == 'b' or nxt == 'B'
+			{
+				base = 2
+				self.advance()
+				self.advance()
+			}
+			else if nxt >= '0' and nxt <= '7'
+			{
+				base = 8
+			}
+		}
+
+		val:uint64 = uint64(0)
+		if base == 16
+		{
+			for !self.atEnd()
+			{
+				ch = self.peek()
+				if ch == '\''
+				{
+					self.advance()
+					continue
+				}
+				hv = hexVal(ch)
+				if hv < 0 { break }
+				val = (val << uint64(4)) | uint64(hv)
+				self.advance()
+			}
+		}
+		else if base == 2
+		{
+			for !self.atEnd()
+			{
+				ch = self.peek()
+				if ch == '\''
+				{
+					self.advance()
+					continue
+				}
+				if ch != '0' and ch != '1' { break }
+				val = (val << uint64(1)) | uint64(ch - '0')
+				self.advance()
+			}
+		}
+		else
+		{
+			digitBuf = bytes(0)
+			for !self.atEnd()
+			{
+				ch = self.peek()
+				if ch == '\''
+				{
+					self.advance()
+					continue
+				}
+				if !isDigit(ch) { break }
+				append(digitBuf, byte(ch))
+				self.advance()
+			}
+			if self.peek() == '.' and isDigit(self.peekAt(1))
+			{
+				isFloat = true
+				append(digitBuf, byte(self.advance()))
+				for !self.atEnd()
+				{
+					ch = self.peek()
+					if ch == '\''
+					{
+						self.advance()
+						continue
+					}
+					if !isDigit(ch) { break }
+					append(digitBuf, byte(ch))
+					self.advance()
+				}
+			}
+			if self.peek() == 'e' or self.peek() == 'E'
+			{
+				isFloat = true
+				append(digitBuf, byte(self.advance()))
+				if self.peek() == '+' or self.peek() == '-'
+				{
+					append(digitBuf, byte(self.advance()))
+				}
+				for !self.atEnd()
+				{
+					ch = self.peek()
+					if ch == '\''
+					{
+						self.advance()
+						continue
+					}
+					if !isDigit(ch) { break }
+					append(digitBuf, byte(ch))
+					self.advance()
+				}
+			}
+			if isFloat
+			{
+				isF32 = false
+				if self.peek() == 'f' or self.peek() == 'F'
+				{
+					isF32 = true
+					self.advance()
+				}
+				else if self.peek() == 'l' or self.peek() == 'L'
+				{
+					self.advance()
+				}
+				fStr = str(digitBuf)
+				tok = new Token(TokFloatLit, fStr, sp)
+				tok.floatVal = parseFloatSimple(fStr)
+				tok.isFloat32 = isF32
+				ret tok
+			}
+			if base == 8
+			{
+				for i = 0; i < len(digitBuf); i += 1
+				{
+					val = (val << uint64(3)) | uint64(int64(digitBuf[i]) - '0')
+				}
+			}
+			else
+			{
+				for i = 0; i < len(digitBuf); i += 1
+				{
+					val = val * uint64(10) + uint64(int64(digitBuf[i]) - '0')
+				}
+			}
+		}
+
+		// Integer suffixes: u/U, l/L, ll/LL
+		isU = false
+		lCount:int64 = 0
+		for !self.atEnd()
+		{
+			ch = self.peek()
+			if ch == 'u' or ch == 'U'
+			{
+				isU = true
+				self.advance()
+			}
+			else if ch == 'l' or ch == 'L'
+			{
+				lCount += 1
+				self.advance()
+			}
+			else
+			{
+				break
+			}
+		}
+		tok = new Token(TokIntLit, strings.Substring(self.src, start, self.pos - start), sp)
+		tok.intVal = val
+		tok.isUnsigned = isU
+		tok.isLong = lCount == 1
+		tok.isLongLong = lCount >= 2
+		ret tok
+	}
+
+	fn nextToken() Token
+	{
+		self.skipWhitespaceAndComments()
+		sp = self.curSpan()
+		if self.atEnd()
+		{
+			ret new Token(TokEOF, "", sp)
+		}
+		ch = self.peek()
+		if isAlpha(ch)
+		{
+			start = self.pos
+			for !self.atEnd() and isAlnum(self.peek())
+			{
+				self.advance()
+			}
+			text = strings.Substring(self.src, start, self.pos - start)
+			kw, ok = getCppKeywordMap()[text]
+			if ok
+			{
+				ret new Token(kw, text, sp)
+			}
+			ret new Token(TokIdent, text, sp)
+		}
+		if isDigit(ch)
+		{
+			ret self.scanNumber(sp)
+		}
+		if ch == '"'
+		{
+			ret self.scanString(sp)
+		}
+		if ch == '\''
+		{
+			ret self.scanChar(sp)
+		}
+
+		// Multi-character and single-character operators/punctuation
+		n1 = self.peekAt(1)
+		n2 = self.peekAt(2)
+		if ch == '<' and n1 == '<' and n2 == '='
+		{
+			self.advance(); self.advance(); self.advance()
+			ret new Token(TokLShiftAssign, "<<=", sp)
+		}
+		if ch == '>' and n1 == '>' and n2 == '='
+		{
+			self.advance(); self.advance(); self.advance()
+			ret new Token(TokRShiftAssign, ">>=", sp)
+		}
+		if ch == ':' and n1 == ':' { self.advance(); self.advance(); ret new Token(TokColonColon, "::", sp) }
+		if ch == '-' and n1 == '>' { self.advance(); self.advance(); ret new Token(TokArrow, "->", sp) }
+		if ch == '+' and n1 == '+' { self.advance(); self.advance(); ret new Token(TokPlusPlus, "++", sp) }
+		if ch == '-' and n1 == '-' { self.advance(); self.advance(); ret new Token(TokMinusMinus, "--", sp) }
+		if ch == '<' and n1 == '<' { self.advance(); self.advance(); ret new Token(TokLShift, "<<", sp) }
+		if ch == '>' and n1 == '>' { self.advance(); self.advance(); ret new Token(TokRShift, ">>", sp) }
+		if ch == '<' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokLE, "<=", sp) }
+		if ch == '>' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokGE, ">=", sp) }
+		if ch == '=' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokEQ, "==", sp) }
+		if ch == '!' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokNE, "!=", sp) }
+		if ch == '&' and n1 == '&' { self.advance(); self.advance(); ret new Token(TokAndAnd, "&&", sp) }
+		if ch == '|' and n1 == '|' { self.advance(); self.advance(); ret new Token(TokOrOr, "||", sp) }
+		if ch == '+' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokPlusAssign, "+=", sp) }
+		if ch == '-' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokMinusAssign, "-=", sp) }
+		if ch == '*' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokStarAssign, "*=", sp) }
+		if ch == '/' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokSlashAssign, "/=", sp) }
+		if ch == '%' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokPercentAssign, "%=", sp) }
+		if ch == '&' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokAmpAssign, "&=", sp) }
+		if ch == '|' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokPipeAssign, "|=", sp) }
+		if ch == '^' and n1 == '=' { self.advance(); self.advance(); ret new Token(TokCaretAssign, "^=", sp) }
+
+		self.advance()
+		if ch == '(' { ret new Token(TokLParen, "(", sp) }
+		if ch == ')' { ret new Token(TokRParen, ")", sp) }
+		if ch == '{' { ret new Token(TokLBrace, "{", sp) }
+		if ch == '}' { ret new Token(TokRBrace, "}", sp) }
+		if ch == '[' { ret new Token(TokLBracket, "[", sp) }
+		if ch == ']' { ret new Token(TokRBracket, "]", sp) }
+		if ch == ';' { ret new Token(TokSemi, ";", sp) }
+		if ch == ',' { ret new Token(TokComma, ",", sp) }
+		if ch == '.' { ret new Token(TokDot, ".", sp) }
+		if ch == ':' { ret new Token(TokColon, ":", sp) }
+		if ch == '?' { ret new Token(TokQuestion, "?", sp) }
+		if ch == '~' { ret new Token(TokTilde, "~", sp) }
+		if ch == '+' { ret new Token(TokPlus, "+", sp) }
+		if ch == '-' { ret new Token(TokMinus, "-", sp) }
+		if ch == '*' { ret new Token(TokStar, "*", sp) }
+		if ch == '/' { ret new Token(TokSlash, "/", sp) }
+		if ch == '%' { ret new Token(TokPercent, "%", sp) }
+		if ch == '&' { ret new Token(TokAmp, "&", sp) }
+		if ch == '|' { ret new Token(TokPipe, "|", sp) }
+		if ch == '^' { ret new Token(TokCaret, "^", sp) }
+		if ch == '!' { ret new Token(TokBang, "!", sp) }
+		if ch == '=' { ret new Token(TokAssign, "=", sp) }
+		if ch == '<' { ret new Token(TokLT, "<", sp) }
+		if ch == '>' { ret new Token(TokGT, ">", sp) }
+
+		self.diags.addError(sp, "unexpected character in C++ source")
+		ret new Token(TokEOF, "", sp)
+	}
+}
+
+fn parseFloatSimple(s:string) float64
+{
+	val:float64 = 0.0
+	frac:float64 = 0.0
+	fracDiv:float64 = 1.0
+	inFrac = false
+	expSign:int64 = 1
+	expVal:int64 = 0
+	inExp = false
+	for i = 0; i < len(s); i += 1
+	{
+		ch = int64(s[i])
+		if ch == '.'
+		{
+			inFrac = true
+			continue
+		}
+		if ch == 'e' or ch == 'E'
+		{
+			inExp = true
+			if i + 1 < len(s) and int64(s[i + 1]) == '-'
+			{
+				expSign = -1
+				i += 1
+			}
+			else if i + 1 < len(s) and int64(s[i + 1]) == '+'
+			{
+				i += 1
+			}
+			continue
+		}
+		if isDigit(ch)
+		{
+			d = float64(ch - '0')
+			if inExp
+			{
+				expVal = expVal * 10 + (ch - '0')
+			}
+			else if inFrac
+			{
+				fracDiv = fracDiv * 10.0
+				frac = frac + d / fracDiv
+			}
+			else
+			{
+				val = val * 10.0 + d
+			}
+		}
+	}
+	res = val + frac
+	if expVal > 0
+	{
+		scale:float64 = 1.0
+		for e = 0; e < expVal; e += 1
+		{
+			scale = scale * 10.0
+		}
+		if expSign < 0
+		{
+			res = res / scale
+		}
+		else
+		{
+			res = res * scale
+		}
+	}
+	ret res
+}
+
+// Tokenise scans a C++ source string into a token stream ending with TokEOF.
+// Adjacent string literals are concatenated.
+fn Tokenise(file:string, src:string, diags:diag.List) []Token
+{
+	sc = new scanner(file, src, diags)
+	out = new([]Token)
+	for
+	{
+		tok = sc.nextToken()
+		if tok.kind == TokStringLit and len(out) > 0 and out[len(out) - 1].kind == TokStringLit
+		{
+			out[len(out) - 1].text = out[len(out) - 1].text + tok.text
+			continue
+		}
+		append(out, tok)
+		if tok.kind == TokEOF
+		{
+			break
+		}
+	}
+	ret out
+}

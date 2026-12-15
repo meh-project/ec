@@ -1,0 +1,343 @@
+@mod cppparse
+
+// Type kinds
+const TypeVoid:int64 = 1
+const TypeBool:int64 = 2
+const TypeInt:int64 = 3
+const TypeFloat:int64 = 4
+const TypePtr:int64 = 5
+const TypeRef:int64 = 6
+const TypeArray:int64 = 7
+const TypeStruct:int64 = 8
+const TypeEnum:int64 = 9
+const TypeNullptr:int64 = 10
+const TypeNamed:int64 = 11
+
+// Access specifiers
+const AccessPublic:int64 = 0
+const AccessPrivate:int64 = 1
+
+// IntKind distinguishes C++ integer types for Itanium mangling (e.g. int vs long vs long long).
+const IntChar:int64 = 1
+const IntSChar:int64 = 2
+const IntUChar:int64 = 3
+const IntShort:int64 = 4
+const IntUShort:int64 = 5
+const IntInt:int64 = 6
+const IntUInt:int64 = 7
+const IntLong:int64 = 8
+const IntULong:int64 = 9
+const IntLongLong:int64 = 10
+const IntULongLong:int64 = 11
+
+// Field describes a data member of a struct/class.
+class Field
+{
+	name:string
+	type:Type
+	offset:int64
+	access:int64
+	defaultInit:Expr
+
+	fn init(name:string, t:Type, access:int64)
+	{
+		self.name = name
+		self.type = t
+		self.offset = 0
+		self.access = access
+	}
+}
+
+// Enumerator describes a single member of an enum class.
+class Enumerator
+{
+	name:string
+	value:int64
+
+	fn init(name:string, value:int64)
+	{
+		self.name = name
+		self.value = value
+	}
+}
+
+// FuncSig describes a resolved function, method, constructor, or destructor signature.
+class FuncSig
+{
+	name:string
+	nsPath:[]string
+	ownerModule:string
+	ownerClass:string
+	mangledName:string
+	retType:Type
+	paramTypes:[]Type
+	paramNames:[]string
+	defaultArgExprs:[]Expr
+	hasConstDefaults:[]bool
+	constDefaultVals:[]int64
+	minArgs:int64
+	isExternC:bool
+	isNoReturn:bool
+	isConstMethod:bool
+	isCtor:bool
+	isDtor:bool
+	isExported:bool
+	access:int64
+
+	fn init(name:string)
+	{
+		self.name = name
+		self.nsPath = new([]string)
+		self.paramTypes = new([]Type)
+		self.paramNames = new([]string)
+		self.defaultArgExprs = new([]Expr)
+		self.hasConstDefaults = new([]bool)
+		self.constDefaultVals = new([]int64)
+		self.access = AccessPublic
+	}
+}
+
+// Type describes a C++ type (both unresolved parsed types and sema-resolved types).
+class Type
+{
+	kind:int64
+	size:int64
+	align:int64
+	intKind:int64
+	isUnsigned:bool
+	isConst:bool
+	elem:Type
+	arrayLen:int64
+	arrayLenExpr:Expr
+	name:string
+	qualifiers:[]string
+	ownerModule:string
+	nsPath:[]string
+	isClass:bool
+	isComplete:bool
+	fields:[]Field
+	methods:[]FuncSig
+	ctors:[]FuncSig
+	dtor:FuncSig
+	hasTrivialDtor:bool
+	underlying:Type
+	enumerators:[]Enumerator
+
+	fn init(kind:int64)
+	{
+		self.kind = kind
+		self.size = 0
+		self.align = 1
+		self.qualifiers = new([]string)
+		self.nsPath = new([]string)
+		self.fields = new([]Field)
+		self.methods = new([]FuncSig)
+		self.ctors = new([]FuncSig)
+		self.hasTrivialDtor = true
+		self.enumerators = new([]Enumerator)
+	}
+
+	fn clone() Type
+	{
+		c = new Type(self.kind)
+		c.size = self.size
+		c.align = self.align
+		c.intKind = self.intKind
+		c.isUnsigned = self.isUnsigned
+		c.isConst = self.isConst
+		c.elem = self.elem
+		c.arrayLen = self.arrayLen
+		c.arrayLenExpr = self.arrayLenExpr
+		c.name = self.name
+		c.qualifiers = self.qualifiers
+		c.ownerModule = self.ownerModule
+		c.nsPath = self.nsPath
+		c.isClass = self.isClass
+		c.isComplete = self.isComplete
+		c.fields = self.fields
+		c.methods = self.methods
+		c.ctors = self.ctors
+		c.dtor = self.dtor
+		c.hasTrivialDtor = self.hasTrivialDtor
+		c.underlying = self.underlying
+		c.enumerators = self.enumerators
+		ret c
+	}
+
+	fn withConst(v:bool) Type
+	{
+		c = self.clone()
+		c.isConst = v
+		ret c
+	}
+
+	fn isVoid() bool { ret self.kind == TypeVoid }
+	fn isBool() bool { ret self.kind == TypeBool }
+	fn isInt() bool { ret self.kind == TypeInt }
+	fn isFloat() bool { ret self.kind == TypeFloat }
+	fn isPtr() bool { ret self.kind == TypePtr }
+	fn isRef() bool { ret self.kind == TypeRef }
+	fn isArray() bool { ret self.kind == TypeArray }
+	fn isStruct() bool { ret self.kind == TypeStruct }
+	fn isEnum() bool { ret self.kind == TypeEnum }
+	fn isNullptr() bool { ret self.kind == TypeNullptr }
+
+	fn isIntegral() bool
+	{
+		ret self.kind == TypeBool or self.kind == TypeInt
+	}
+
+	fn isArithmetic() bool
+	{
+		ret self.kind == TypeBool or self.kind == TypeInt or self.kind == TypeFloat
+	}
+
+	fn stripRef() Type
+	{
+		if self.kind == TypeRef and self.elem != nil
+		{
+			ret self.elem
+		}
+		ret self
+	}
+
+	fn findField(fname:string) Field, bool
+	{
+		for f = self.fields
+		{
+			if f.name == fname
+			{
+				ret f, true
+			}
+		}
+		ret nil, false
+	}
+
+	fn findEnumerator(ename:string) int64, bool
+	{
+		for en = self.enumerators
+		{
+			if en.name == ename
+			{
+				ret en.value, true
+			}
+		}
+		ret 0, false
+	}
+}
+
+fn MakeVoidType() Type
+{
+	t = new Type(TypeVoid)
+	t.size = 0
+	t.align = 1
+	ret t
+}
+
+fn MakeBoolType() Type
+{
+	t = new Type(TypeBool)
+	t.size = 1
+	t.align = 1
+	t.isUnsigned = true
+	ret t
+}
+
+fn MakeIntType(intKind:int64, size:int64, isUnsigned:bool) Type
+{
+	t = new Type(TypeInt)
+	t.intKind = intKind
+	t.size = size
+	t.align = size
+	t.isUnsigned = isUnsigned
+	ret t
+}
+
+fn MakeFloatType(size:int64) Type
+{
+	t = new Type(TypeFloat)
+	t.size = size
+	t.align = size
+	ret t
+}
+
+fn MakePtrType(elem:Type) Type
+{
+	t = new Type(TypePtr)
+	t.size = 8
+	t.align = 8
+	t.elem = elem
+	t.isUnsigned = true
+	ret t
+}
+
+fn MakeRefType(elem:Type) Type
+{
+	t = new Type(TypeRef)
+	t.size = 8
+	t.align = 8
+	t.elem = elem
+	ret t
+}
+
+fn MakeArrayType(elem:Type, length:int64) Type
+{
+	t = new Type(TypeArray)
+	t.elem = elem
+	t.arrayLen = length
+	if elem != nil
+	{
+		t.size = elem.size * length
+		t.align = elem.align
+	}
+	ret t
+}
+
+fn MakeNullptrType() Type
+{
+	t = new Type(TypeNullptr)
+	t.size = 8
+	t.align = 8
+	t.isUnsigned = true
+	ret t
+}
+
+fn MakeNamedType(qualifiers:[]string, name:string) Type
+{
+	t = new Type(TypeNamed)
+	t.qualifiers = qualifiers
+	t.name = name
+	ret t
+}
+
+// TypesEqualIgnoringTopConst compares two resolved types ignoring top-level const.
+fn TypesEqualIgnoringTopConst(a:Type, b:Type) bool
+{
+	if a == nil or b == nil { ret a == b }
+	if a.kind != b.kind { ret false }
+	if a.kind == TypeVoid or a.kind == TypeBool or a.kind == TypeNullptr { ret true }
+	if a.kind == TypeInt { ret a.intKind == b.intKind and a.size == b.size and a.isUnsigned == b.isUnsigned }
+	if a.kind == TypeFloat { ret a.size == b.size }
+	if a.kind == TypePtr or a.kind == TypeRef
+	{
+		if a.elem == nil or b.elem == nil { ret a.elem == b.elem }
+		if a.elem.isConst != b.elem.isConst { ret false }
+		ret TypesEqualIgnoringTopConst(a.elem, b.elem)
+	}
+	if a.kind == TypeArray
+	{
+		if a.arrayLen != b.arrayLen { ret false }
+		ret TypesEqualIgnoringTopConst(a.elem, b.elem)
+	}
+	if a.kind == TypeStruct or a.kind == TypeEnum
+	{
+		if a.name != b.name or a.ownerModule != b.ownerModule { ret false }
+		if len(a.nsPath) != len(b.nsPath) { ret false }
+		for i = 0; i < len(a.nsPath); i += 1
+		{
+			if a.nsPath[i] != b.nsPath[i] { ret false }
+		}
+		ret true
+	}
+	ret a.name == b.name
+}

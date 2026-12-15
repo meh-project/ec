@@ -1,0 +1,543 @@
+@mod cppparse
+@inc cpplex
+@inc diag
+
+fn parseExpr(p:parser) Expr
+{
+	e = parseAssignExpr(p)
+	for p.eat(cpplex.TokComma)
+	{
+		rhs = parseAssignExpr(p)
+		b = new Expr(ExprBinary, e.span)
+		b.op = BinComma
+		b.left = e
+		b.right = rhs
+		e = b
+	}
+	ret e
+}
+
+fn mapAssignOp(k:int64) int64
+{
+	if k == cpplex.TokAssign { ret AssignEq }
+	if k == cpplex.TokPlusAssign { ret AssignAdd }
+	if k == cpplex.TokMinusAssign { ret AssignSub }
+	if k == cpplex.TokStarAssign { ret AssignMul }
+	if k == cpplex.TokSlashAssign { ret AssignDiv }
+	if k == cpplex.TokPercentAssign { ret AssignMod }
+	if k == cpplex.TokAmpAssign { ret AssignAnd }
+	if k == cpplex.TokPipeAssign { ret AssignOr }
+	if k == cpplex.TokCaretAssign { ret AssignXor }
+	if k == cpplex.TokLShiftAssign { ret AssignShl }
+	if k == cpplex.TokRShiftAssign { ret AssignShr }
+	ret 0
+}
+
+fn parseAssignExpr(p:parser) Expr
+{
+	lhs = parseTernaryExpr(p)
+	aop = mapAssignOp(p.peek().kind)
+	if aop != 0
+	{
+		sp = p.advance().span
+		rhs = parseAssignExpr(p)
+		e = new Expr(ExprAssign, sp)
+		e.op = aop
+		e.left = lhs
+		e.right = rhs
+		ret e
+	}
+	ret lhs
+}
+
+fn parseTernaryExpr(p:parser) Expr
+{
+	c = parseLogOrExpr(p)
+	if p.eat(cpplex.TokQuestion)
+	{
+		thenE = parseExpr(p)
+		p.expect(cpplex.TokColon, "':'")
+		elseE = parseTernaryExpr(p)
+		e = new Expr(ExprTernary, c.span)
+		e.cond = c
+		e.left = thenE
+		e.right = elseE
+		ret e
+	}
+	ret c
+}
+
+fn parseLogOrExpr(p:parser) Expr
+{
+	lhs = parseLogAndExpr(p)
+	for p.eat(cpplex.TokOrOr)
+	{
+		rhs = parseLogAndExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = BinLogOr
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseLogAndExpr(p:parser) Expr
+{
+	lhs = parseBitOrExpr(p)
+	for p.eat(cpplex.TokAndAnd)
+	{
+		rhs = parseBitOrExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = BinLogAnd
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseBitOrExpr(p:parser) Expr
+{
+	lhs = parseBitXorExpr(p)
+	for p.eat(cpplex.TokPipe)
+	{
+		rhs = parseBitXorExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = BinBitOr
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseBitXorExpr(p:parser) Expr
+{
+	lhs = parseBitAndExpr(p)
+	for p.eat(cpplex.TokCaret)
+	{
+		rhs = parseBitAndExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = BinBitXor
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseBitAndExpr(p:parser) Expr
+{
+	lhs = parseEqExpr(p)
+	for p.eat(cpplex.TokAmp)
+	{
+		rhs = parseEqExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = BinBitAnd
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseEqExpr(p:parser) Expr
+{
+	lhs = parseRelExpr(p)
+	for p.peek().kind == cpplex.TokEQ or p.peek().kind == cpplex.TokNE
+	{
+		op = BinEq
+		if p.advance().kind == cpplex.TokNE { op = BinNe }
+		rhs = parseRelExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = op
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseRelExpr(p:parser) Expr
+{
+	lhs = parseShiftExpr(p)
+	for p.peek().kind == cpplex.TokLT or p.peek().kind == cpplex.TokLE or p.peek().kind == cpplex.TokGT or p.peek().kind == cpplex.TokGE
+	{
+		k = p.advance().kind
+		op = BinLt
+		if k == cpplex.TokLE { op = BinLe }
+		else if k == cpplex.TokGT { op = BinGt }
+		else if k == cpplex.TokGE { op = BinGe }
+		rhs = parseShiftExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = op
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseShiftExpr(p:parser) Expr
+{
+	lhs = parseAddExpr(p)
+	for p.peek().kind == cpplex.TokLShift or p.peek().kind == cpplex.TokRShift
+	{
+		op = BinShl
+		if p.advance().kind == cpplex.TokRShift { op = BinShr }
+		rhs = parseAddExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = op
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseAddExpr(p:parser) Expr
+{
+	lhs = parseMulExpr(p)
+	for p.peek().kind == cpplex.TokPlus or p.peek().kind == cpplex.TokMinus
+	{
+		op = BinAdd
+		if p.advance().kind == cpplex.TokMinus { op = BinSub }
+		rhs = parseMulExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = op
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseMulExpr(p:parser) Expr
+{
+	lhs = parseUnaryExpr(p)
+	for p.peek().kind == cpplex.TokStar or p.peek().kind == cpplex.TokSlash or p.peek().kind == cpplex.TokPercent
+	{
+		k = p.advance().kind
+		op = BinMul
+		if k == cpplex.TokSlash { op = BinDiv }
+		else if k == cpplex.TokPercent { op = BinMod }
+		rhs = parseUnaryExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = op
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn looksLikeTypeInParens(p:parser) bool
+{
+	// Called when peek() == '('; checks whether tokens inside `(...)` form a builtin/const type
+	k = p.peekAt(1).kind
+	if k == cpplex.TokConst or p.isBuiltinTypeToken(k)
+	{
+		ret true
+	}
+	ret false
+}
+
+fn parseUnaryExpr(p:parser) Expr
+{
+	sp = p.peek().span
+	k = p.peek().kind
+
+	if k == cpplex.TokMinus
+	{
+		p.advance()
+		e = new Expr(ExprUnary, sp)
+		e.op = UnaryNeg
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokPlus
+	{
+		p.advance()
+		e = new Expr(ExprUnary, sp)
+		e.op = UnaryPlus
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokBang
+	{
+		p.advance()
+		e = new Expr(ExprUnary, sp)
+		e.op = UnaryNot
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokTilde
+	{
+		p.advance()
+		e = new Expr(ExprUnary, sp)
+		e.op = UnaryBitNot
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokStar
+	{
+		p.advance()
+		e = new Expr(ExprUnary, sp)
+		e.op = UnaryDeref
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokAmp
+	{
+		p.advance()
+		e = new Expr(ExprUnary, sp)
+		e.op = UnaryAddr
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokPlusPlus
+	{
+		p.advance()
+		e = new Expr(ExprUnary, sp)
+		e.op = UnaryPreInc
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokMinusMinus
+	{
+		p.advance()
+		e = new Expr(ExprUnary, sp)
+		e.op = UnaryPreDec
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokSizeof
+	{
+		p.advance()
+		if p.peek().kind == cpplex.TokLParen
+		{
+			save = p.pos
+			p.advance()
+			// Heuristic: builtin/const or `(Ident)` / `(Ident*)` / `(ns::Ident)`
+			if p.peek().kind == cpplex.TokConst or p.isBuiltinTypeToken(p.peek().kind) or p.peek().kind == cpplex.TokStruct or p.peek().kind == cpplex.TokClass
+			{
+				t = p.parseType()
+				p.expect(cpplex.TokRParen, "')'")
+				e = new Expr(ExprSizeofType, sp)
+				e.targetType = t
+				ret e
+			}
+			// Try qualified type name followed by optional `*` and `)`
+			idx:int64 = 0
+			isTyp = false
+			if p.peek().kind == cpplex.TokIdent
+			{
+				for
+				{
+					if p.peekAt(idx).kind != cpplex.TokIdent { break }
+					idx += 1
+					if p.peekAt(idx).kind == cpplex.TokColonColon
+					{
+						idx += 1
+						continue
+					}
+					break
+				}
+				for p.peekAt(idx).kind == cpplex.TokStar or p.peekAt(idx).kind == cpplex.TokConst
+				{
+					idx += 1
+				}
+				if p.peekAt(idx).kind == cpplex.TokRParen and idx > 1
+				{
+					isTyp = true
+				}
+			}
+			if isTyp
+			{
+				t = p.parseType()
+				p.expect(cpplex.TokRParen, "')'")
+				e = new Expr(ExprSizeofType, sp)
+				e.targetType = t
+				ret e
+			}
+			p.pos = save
+		}
+		e = new Expr(ExprSizeofExpr, sp)
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	if k == cpplex.TokAlignof
+	{
+		p.advance()
+		p.expect(cpplex.TokLParen, "'('")
+		t = p.parseType()
+		p.expect(cpplex.TokRParen, "')'")
+		e = new Expr(ExprAlignofType, sp)
+		e.targetType = t
+		ret e
+	}
+	// C-style cast `(builtin_type)expr`
+	if k == cpplex.TokLParen and looksLikeTypeInParens(p)
+	{
+		p.advance()
+		t = p.parseType()
+		p.expect(cpplex.TokRParen, "')'")
+		e = new Expr(ExprCast, sp)
+		e.targetType = t
+		e.left = parseUnaryExpr(p)
+		ret e
+	}
+	ret parsePostfixExpr(p)
+}
+
+fn parsePostfixExpr(p:parser) Expr
+{
+	e = parsePrimaryExpr(p)
+	for
+	{
+		sp = p.peek().span
+		k = p.peek().kind
+		if k == cpplex.TokLParen
+		{
+			p.advance()
+			call = new Expr(ExprCall, sp)
+			call.left = e
+			if p.peek().kind != cpplex.TokRParen
+			{
+				for !p.atEOF()
+				{
+					append(call.args, parseAssignExpr(p))
+					if !p.eat(cpplex.TokComma) { break }
+				}
+			}
+			p.expect(cpplex.TokRParen, "')'")
+			e = call
+			continue
+		}
+		if k == cpplex.TokLBracket
+		{
+			p.advance()
+			idx = parseExpr(p)
+			p.expect(cpplex.TokRBracket, "']'")
+			ie = new Expr(ExprIndex, sp)
+			ie.left = e
+			ie.right = idx
+			e = ie
+			continue
+		}
+		if k == cpplex.TokDot or k == cpplex.TokArrow
+		{
+			isArr = p.advance().kind == cpplex.TokArrow
+			mTok = p.expect(cpplex.TokIdent, "member name")
+			me = new Expr(ExprMember, sp)
+			me.left = e
+			me.name = mTok.text
+			me.isArrow = isArr
+			e = me
+			continue
+		}
+		if k == cpplex.TokPlusPlus
+		{
+			p.advance()
+			ue = new Expr(ExprUnary, sp)
+			ue.op = UnaryPostInc
+			ue.left = e
+			e = ue
+			continue
+		}
+		if k == cpplex.TokMinusMinus
+		{
+			p.advance()
+			ue = new Expr(ExprUnary, sp)
+			ue.op = UnaryPostDec
+			ue.left = e
+			e = ue
+			continue
+		}
+		break
+	}
+	ret e
+}
+
+fn parsePrimaryExpr(p:parser) Expr
+{
+	tok = p.peek()
+	sp = tok.span
+	k = tok.kind
+
+	if k == cpplex.TokIntLit or k == cpplex.TokCharLit
+	{
+		p.advance()
+		e = new Expr(ExprIntLit, sp)
+		e.intVal = tok.intVal
+		e.isUnsigned = tok.isUnsigned
+		e.isLong = tok.isLong
+		e.isLongLong = tok.isLongLong
+		ret e
+	}
+	if k == cpplex.TokFloatLit
+	{
+		p.advance()
+		e = new Expr(ExprFloatLit, sp)
+		e.floatVal = tok.floatVal
+		e.isFloat32 = tok.isFloat32
+		ret e
+	}
+	if k == cpplex.TokTrue or k == cpplex.TokFalse
+	{
+		p.advance()
+		e = new Expr(ExprBoolLit, sp)
+		e.boolVal = k == cpplex.TokTrue
+		ret e
+	}
+	if k == cpplex.TokNullptr
+	{
+		p.advance()
+		ret new Expr(ExprNullptr, sp)
+	}
+	if k == cpplex.TokStringLit
+	{
+		p.advance()
+		e = new Expr(ExprStringLit, sp)
+		e.strVal = tok.text
+		ret e
+	}
+	if k == cpplex.TokThis
+	{
+		p.advance()
+		ret new Expr(ExprThis, sp)
+	}
+	if k == cpplex.TokStaticCast or k == cpplex.TokReinterpretCast
+	{
+		p.advance()
+		p.expect(cpplex.TokLT, "'<'")
+		t = p.parseType()
+		p.expect(cpplex.TokGT, "'>'")
+		p.expect(cpplex.TokLParen, "'('")
+		sub = parseExpr(p)
+		p.expect(cpplex.TokRParen, "')'")
+		e = new Expr(ExprCast, sp)
+		e.targetType = t
+		e.left = sub
+		ret e
+	}
+	if k == cpplex.TokLParen
+	{
+		p.advance()
+		sub = parseExpr(p)
+		p.expect(cpplex.TokRParen, "')'")
+		ret sub
+	}
+	if k == cpplex.TokIdent
+	{
+		quals, name = p.parseQualifiedIdent()
+		e = new Expr(ExprIdent, sp)
+		e.qualifiers = quals
+		e.name = name
+		ret e
+	}
+	p.diags.addError(sp, "unexpected token '" + tok.text + "' in expression")
+	p.advance()
+	ret new Expr(ExprIntLit, sp)
+}

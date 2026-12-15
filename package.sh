@@ -37,7 +37,7 @@ for entry in "${TARGETS[@]}"; do
 done
 
 # Clean up any cross-built binaries left in the working tree.
-rm -f "$ROOT/ec.exe" "$ROOT/ecup.exe"
+rm -f "$ROOT/ec.exe" "$ROOT/ecup.exe" "$ROOT/ecp.exe"
 
 echo ""
 echo "Packages created in ${DIST_DIR}/:"

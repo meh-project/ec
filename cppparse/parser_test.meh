@@ -1,0 +1,48 @@
+@mod cppparse
+@inc cpplex
+@inc diag
+@inc test
+
+fn testParseModuleAndClass(t:test.Tester)
+{
+	src = "export module counter;\nimport std;\nexport struct Counter {\nprivate:\n  int val;\npublic:\n  Counter(int v) : val(v) {}\n  ~Counter() { val = 0; }\n  void inc(int d = 1) { val += d; }\n  int get() const { return val; }\n};\n"
+	diags = new diag.List
+	toks = cpplex.Tokenise("counter.cppm", src, diags)
+	u = Parse("counter.cppm", toks, diags, 8)
+	t.expect(!diags.hasErrors(), "no parse errors")
+	t.expect(u.isModuleInterface, "isModuleInterface")
+	t.equalStr(u.moduleName, "counter", "module name")
+	t.equal(len(u.imports), 1, "1 import")
+	t.equalStr(u.imports[0], "std", "import std")
+	t.equal(len(u.decls), 1, "1 top-level decl")
+	cls = u.decls[0]
+	t.equal(cls.kind, DeclClass, "DeclClass")
+	t.expect(cls.isExported, "exported")
+	t.equal(len(cls.fields), 1, "1 field")
+	t.equal(cls.fields[0].access, AccessPrivate, "field is private")
+	t.equal(len(cls.methods), 4, "ctor + dtor + 2 methods")
+	t.expect(cls.methods[0].isCtor and len(cls.methods[0].memInits) == 1, "ctor with memInit")
+	t.expect(cls.methods[1].isDtor, "dtor")
+	t.expect(cls.methods[2].params[0].defaultVal != nil, "default arg")
+	t.expect(cls.methods[3].isConstMethod, "const method")
+}
+
+fn testParseNamespaceExternCAndStmts(t:test.Tester)
+{
+	src = "export module std;\nextern \"C\" { long write(int fd, const void* buf, unsigned long n); }\nexport namespace std {\n  using size_t = unsigned long;\n  enum class Mode : int { Fast = 1, Slow = 2 };\n  [[noreturn]] void die();\n  constexpr int kMax = 42;\n  static_assert(sizeof(int) == 4, \"int32\");\n  int f(const int& x) { int sum = 0; for (int i = 0; i < x; ++i) { if (i == 2) continue; sum += i; } return sum; }\n}\n"
+	diags = new diag.List
+	toks = cpplex.Tokenise("std.cppm", src, diags)
+	u = Parse("std.cppm", toks, diags, 8)
+	t.expect(!diags.hasErrors(), "no parse errors")
+	t.equal(len(u.decls), 2, "extern C + namespace")
+	t.equal(u.decls[0].kind, DeclExternC, "DeclExternC")
+	ns = u.decls[1]
+	t.equal(ns.kind, DeclNamespace, "DeclNamespace")
+	t.equal(len(ns.decls), 6, "6 decls in namespace std")
+	t.equal(ns.decls[0].kind, DeclUsing, "using alias")
+	t.equal(ns.decls[1].kind, DeclEnum, "enum class")
+	t.expect(ns.decls[2].isNoReturn, "[[noreturn]]")
+	t.expect(ns.decls[3].isConstexpr, "constexpr")
+	t.equal(ns.decls[4].kind, DeclStaticAssert, "static_assert")
+	t.equal(ns.decls[5].kind, DeclFunc, "function f")
+}

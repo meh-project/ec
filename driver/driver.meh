@@ -363,68 +363,26 @@ fn collectDWARFFuncs(mod:ir.Module) []backend.DWARFFunc
 	ret out
 }
 
-fn compileSourceToProgram(path:string, opts:Options, tgt:target.Target) arm64obj.Program, error
+// OptimizeIR runs EC's IR optimiser according to the driver options.
+fn OptimizeIR(irMod:ir.Module, opts:Options)
 {
-	irMod, e = compileSourceToIR(path, opts, tgt)
-	if e != nil
+	if opts.optLevel > 0
 	{
-		ret nil, e
+		ir.OptimizeWithOpts(irMod, opts.optLevel, opts.optSize, opts.noInline)
 	}
-	prog = arm64cg.EmitWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
-	if opts.debugInfo
-	{
-		backend.AttachMachODWARF(prog, path, "ec " + Version, collectDWARFFuncs(irMod))
-	}
-	ret prog, nil
 }
 
-fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, error
+// ResolveEffectiveSysroot returns the effective sysroot path and any missing toolchain id hint.
+fn ResolveEffectiveSysroot(opts:Options, tgt:target.Target) string, string
 {
-	isAsmWithCpp = strings.HasSuffix(path, ".S") or opts.inputLang == "assembler-with-cpp"
-	isAsmRaw = strings.HasSuffix(path, ".s") or opts.inputLang == "assembler"
-	if isAsmWithCpp or isAsmRaw
-	{
-		asmText = ""
-		if isAsmWithCpp
-		{
-			diags = new diag.List
-			pre, pe = preprocessFile(path, opts, tgt, diags)
-			if pe != nil
-			{
-				ret nil, pe
-			}
-			asmText = pre
-		}
-		else
-		{
-			raw, re = os.Readfile(path)
-			if re != nil
-			{
-				ret nil, error("ec: cannot read '" + path + "': " + re.str())
-			}
-			asmText = raw
-		}
-		if tgt.objectFormat == target.FormatELF
-		{
-			ret backend.AssembleELFAssembly(path, asmText, tgt.triple, opts.assembler, opts.verbose)
-		}
-		if tgt.os == target.OSDarwin
-		{
-			ret backend.AssembleDarwinObject(path, asmText, opts.assembler, opts.verbose)
-		}
-		ret nil, error("ec: raw assembly input not supported for target '" + tgt.triple + "'")
-	}
-	if opts.verbose
-	{
-		eprintln("ec: compile: " + path + " (" + tgt.triple + ")")
-	}
+	ret resolveEffectiveSysroot(opts, tgt)
+}
+
+// EmitObjectFromIR lowers an optimised IR module to object bytes for the target.
+fn EmitObjectFromIR(irMod:ir.Module, path:string, tgt:target.Target, opts:Options) []byte, error
+{
 	if opts.emitPooka or tgt.objectFormat == target.FormatPOOKA
 	{
-		irMod, e = compileSourceToIR(path, opts, tgt)
-		if e != nil
-		{
-			ret nil, e
-		}
 		if opts.verbose
 		{
 			eprintln("ec: emit (arm64obj -> POOKA): " + path)
@@ -438,12 +396,8 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	}
 	if tgt.objectFormat == target.FormatELF
 	{
-		irMod, e = compileSourceToIR(path, opts, tgt)
-		if e != nil
-		{
-			ret nil, e
-		}
 		objBytes:[]byte = nil
+		e:error = nil
 		if tgt.arch == target.ArchAMD64
 		{
 			if opts.verbose
@@ -497,11 +451,6 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	}
 	if tgt.objectFormat == target.FormatCOFF
 	{
-		irMod, e = compileSourceToIR(path, opts, tgt)
-		if e != nil
-		{
-			ret nil, e
-		}
 		coffProg = amd64cg.EmitELFWithOpts(irMod, tgt, buildAMD64EmitOpts(opts))
 		if len(opts.assembler) == 0 or opts.assembler == "internal"
 		{
@@ -518,10 +467,10 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 		}
 		ret backend.AssembleAMD64COFFObject(path, asmText, opts.assembler, opts.verbose)
 	}
-	prog, e = compileSourceToProgram(path, opts, tgt)
-	if e != nil
+	prog = arm64cg.EmitWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
+	if opts.debugInfo
 	{
-		ret nil, e
+		backend.AttachMachODWARF(prog, path, "ec " + Version, collectDWARFFuncs(irMod))
 	}
 	if len(opts.assembler) == 0 or opts.assembler == "internal"
 	{
@@ -537,6 +486,199 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 		ret nil, e
 	}
 	ret backend.AssembleDarwinObject(path, asmText, opts.assembler, opts.verbose)
+}
+
+// EmitAssemblyFromIR lowers an optimised IR module to assembly text for the target.
+fn EmitAssemblyFromIR(irMod:ir.Module, tgt:target.Target, opts:Options) string, error
+{
+	if tgt.objectFormat == target.FormatPOOKA or tgt.objectFormat == target.FormatELF or tgt.objectFormat == target.FormatCOFF
+	{
+		if tgt.arch == target.ArchAMD64
+		{
+			amdProg = amd64cg.EmitELFWithOpts(irMod, tgt, buildAMD64EmitOpts(opts))
+			ret backend.FormatAMD64ELFAssembly(amdProg)
+		}
+		armProg = arm64cg.EmitELFWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
+		if tgt.objectFormat == target.FormatELF
+		{
+			ret backend.FormatARM64ELFAssembly(armProg, irMod.rawAsms, irMod.topLevelAsms)
+		}
+		ret backend.FormatPOOKAAssembly(armProg)
+	}
+	prog = arm64cg.EmitWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
+	ret backend.FormatDarwinAssembly(prog)
+}
+
+// LinkObjects links object/archive paths into an executable or shared object for the target.
+fn LinkObjects(objPaths:[]string, tgt:target.Target, opts:Options, missingTC:string) error
+{
+	if tgt.objectFormat == target.FormatPOOKA
+	{
+		ennuiOpts = new backend.EnnuiLinkOptions
+		ennuiOpts.outputPath = opts.outputPath
+		if len(ennuiOpts.outputPath) == 0
+		{
+			if opts.emitEnbu
+			{
+				ennuiOpts.outputPath = "a.enbu"
+			}
+			else
+			{
+				ennuiOpts.outputPath = "a.encl"
+			}
+		}
+		ennuiOpts.objectPaths = objPaths
+		ennuiOpts.entry = opts.entrySymbol
+		ennuiOpts.chunked = !opts.enclLegacy
+		ennuiOpts.bundle = opts.emitEnbu
+		ennuiOpts.verbose = opts.verbose
+		ret backend.LinkEnnuiExecutable(ennuiOpts)
+	}
+
+	if tgt.objectFormat == target.FormatELF
+	{
+		elfOpts = new backend.ELFLinkOptions
+		elfOpts.outputPath = opts.outputPath
+		if len(elfOpts.outputPath) == 0
+		{
+			elfOpts.outputPath = "a.out"
+		}
+		elfOpts.objectPaths = objPaths
+		elfOpts.libDirs = opts.libDirs
+		elfOpts.libs = opts.libs
+		elfOpts.entry = opts.entrySymbol
+		if tgt.arch == target.ArchAMD64
+		{
+			elfOpts.machine = elfobj.MachineAMD64
+		}
+		else
+		{
+			elfOpts.machine = elfobj.MachineARM64
+		}
+		if tgt.os == target.OSFreeBSD
+		{
+			elfOpts.osABI = target.ELFOSABI_FREEBSD
+			elfOpts.isLinux = false
+		}
+		else
+		{
+			elfOpts.osABI = target.ELFOSABI_SYSV
+			elfOpts.isLinux = true
+		}
+		elfOpts.isStatic = opts.isStatic
+		elfOpts.isShared = opts.isShared
+		elfOpts.relocatable = opts.relocatable
+		elfOpts.gcSections = opts.gcSections
+		elfOpts.wholeArchive = opts.wholeArchive
+		elfOpts.noStdLib = opts.noStdLib
+		elfOpts.sysroot = opts.sysroot
+		elfOpts.soname = opts.soname
+		elfOpts.runpath = opts.runpath
+		elfOpts.interpreter = opts.interpreter
+		elfOpts.linker = opts.linker
+		elfOpts.verbose = opts.verbose
+		linkErr = backend.LinkELFExecutable(elfOpts)
+		if opts.noStdLib
+		{
+			ret linkErr
+		}
+		ret withMissingSysrootHint(linkErr, missingTC)
+	}
+
+	if tgt.objectFormat == target.FormatCOFF
+	{
+		peOpts = new backend.PELinkOptions
+		peOpts.outputPath = opts.outputPath
+		if len(peOpts.outputPath) == 0
+		{
+			peOpts.outputPath = "a.exe"
+		}
+		peOpts.objectPaths = objPaths
+		peOpts.libDirs = opts.libDirs
+		peOpts.libs = opts.libs
+		peOpts.entry = opts.entrySymbol
+		if len(opts.subsystem) > 0
+		{
+			peOpts.subsystem = opts.subsystem
+		}
+		peOpts.linker = opts.linker
+		peOpts.verbose = opts.verbose
+		ret backend.LinkPEExecutable(peOpts)
+	}
+
+	linkOpts = new backend.LinkOptions
+	linkOpts.outputPath = opts.outputPath
+	if len(linkOpts.outputPath) == 0
+	{
+		linkOpts.outputPath = "a.out"
+	}
+	linkOpts.objectPaths = objPaths
+	linkOpts.libDirs = opts.libDirs
+	linkOpts.libs = opts.libs
+	linkOpts.frameworkDirs = opts.frameworkDirs
+	linkOpts.frameworks = opts.frameworks
+	linkOpts.sysroot = opts.sysroot
+	linkOpts.linker = opts.linker
+	linkOpts.isShared = opts.isShared
+	linkOpts.isBundle = opts.isBundle
+	linkOpts.bundleLoader = opts.bundleLoader
+	linkOpts.exportedSymbolsList = opts.exportedSymbolsList
+	linkOpts.undefinedMode = opts.undefinedMode
+	linkOpts.installName = opts.installName
+	linkOpts.compatVersion = opts.compatVersion
+	linkOpts.currentVersion = opts.currentVersion
+	linkOpts.noStdLib = opts.noStdLib
+	linkOpts.verbose = opts.verbose
+
+	ret backend.LinkDarwinExecutable(linkOpts)
+}
+
+fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, error
+{
+	isAsmWithCpp = strings.HasSuffix(path, ".S") or opts.inputLang == "assembler-with-cpp"
+	isAsmRaw = strings.HasSuffix(path, ".s") or opts.inputLang == "assembler"
+	if isAsmWithCpp or isAsmRaw
+	{
+		asmText = ""
+		if isAsmWithCpp
+		{
+			diags = new diag.List
+			pre, pe = preprocessFile(path, opts, tgt, diags)
+			if pe != nil
+			{
+				ret nil, pe
+			}
+			asmText = pre
+		}
+		else
+		{
+			raw, re = os.Readfile(path)
+			if re != nil
+			{
+				ret nil, error("ec: cannot read '" + path + "': " + re.str())
+			}
+			asmText = raw
+		}
+		if tgt.objectFormat == target.FormatELF
+		{
+			ret backend.AssembleELFAssembly(path, asmText, tgt.triple, opts.assembler, opts.verbose)
+		}
+		if tgt.os == target.OSDarwin
+		{
+			ret backend.AssembleDarwinObject(path, asmText, opts.assembler, opts.verbose)
+		}
+		ret nil, error("ec: raw assembly input not supported for target '" + tgt.triple + "'")
+	}
+	if opts.verbose
+	{
+		eprintln("ec: compile: " + path + " (" + tgt.triple + ")")
+	}
+	irMod, e = compileSourceToIR(path, opts, tgt)
+	if e != nil
+	{
+		ret nil, e
+	}
+	ret EmitObjectFromIR(irMod, path, tgt, opts)
 }
 
 fn writeDepFile(depFile:string, targetName:string, input:string) error
@@ -677,52 +819,19 @@ fn Run(args:[]string) error
 		}
 		for input = opts.inputs
 		{
-			asmText = ""
-			if tgt.objectFormat == target.FormatPOOKA or tgt.objectFormat == target.FormatELF or tgt.objectFormat == target.FormatCOFF
+			irMod, err = compileSourceToIR(input, opts, tgt)
+			if err != nil
 			{
-				irMod, err = compileSourceToIR(input, opts, tgt)
-				if err != nil
+				if err.str() == "preprocessing failed" and !opts.noStdInc
 				{
-					if err.str() == "preprocessing failed" and !opts.noStdInc
-					{
-						ret withMissingSysrootHint(err, missingTC)
-					}
-					ret err
+					ret withMissingSysrootHint(err, missingTC)
 				}
-				if tgt.arch == target.ArchAMD64
-				{
-					amdProg = amd64cg.EmitELFWithOpts(irMod, tgt, buildAMD64EmitOpts(opts))
-					asmText, err = backend.FormatAMD64ELFAssembly(amdProg)
-				}
-				else
-				{
-					armProg = arm64cg.EmitELFWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
-					if tgt.objectFormat == target.FormatELF
-					{
-						asmText, err = backend.FormatARM64ELFAssembly(armProg, irMod.rawAsms, irMod.topLevelAsms)
-					}
-					else
-					{
-						asmText, err = backend.FormatPOOKAAssembly(armProg)
-					}
-				}
-				if err != nil
-				{
-					ret err
-				}
+				ret err
 			}
-			else
+			asmText, err = EmitAssemblyFromIR(irMod, tgt, opts)
+			if err != nil
 			{
-				prog, err = compileSourceToProgram(input, opts, tgt)
-				if err != nil
-				{
-					ret err
-				}
-				asmText, err = backend.FormatDarwinAssembly(prog)
-				if err != nil
-				{
-					ret err
-				}
+				ret err
 			}
 			outPath = opts.outputPath
 			if len(outPath) == 0
@@ -827,130 +936,7 @@ fn Run(args:[]string) error
 		append(objPaths, tmpPath)
 	}
 
-	if tgt.objectFormat == target.FormatPOOKA
-	{
-		ennuiOpts = new backend.EnnuiLinkOptions
-		ennuiOpts.outputPath = opts.outputPath
-		if len(ennuiOpts.outputPath) == 0
-		{
-			if opts.emitEnbu
-			{
-				ennuiOpts.outputPath = "a.enbu"
-			}
-			else
-			{
-				ennuiOpts.outputPath = "a.encl"
-			}
-		}
-		ennuiOpts.objectPaths = objPaths
-		ennuiOpts.entry = opts.entrySymbol
-		ennuiOpts.chunked = !opts.enclLegacy
-		ennuiOpts.bundle = opts.emitEnbu
-		ennuiOpts.verbose = opts.verbose
-		linkErr = backend.LinkEnnuiExecutable(ennuiOpts)
-		cleanupTemps(tempObjs)
-		ret linkErr
-	}
-
-	if tgt.objectFormat == target.FormatELF
-	{
-		elfOpts = new backend.ELFLinkOptions
-		elfOpts.outputPath = opts.outputPath
-		if len(elfOpts.outputPath) == 0
-		{
-			elfOpts.outputPath = "a.out"
-		}
-		elfOpts.objectPaths = objPaths
-		elfOpts.libDirs = opts.libDirs
-		elfOpts.libs = opts.libs
-		elfOpts.entry = opts.entrySymbol
-		if tgt.arch == target.ArchAMD64
-		{
-			elfOpts.machine = elfobj.MachineAMD64
-		}
-		else
-		{
-			elfOpts.machine = elfobj.MachineARM64
-		}
-		if tgt.os == target.OSFreeBSD
-		{
-			elfOpts.osABI = target.ELFOSABI_FREEBSD
-			elfOpts.isLinux = false
-		}
-		else
-		{
-			elfOpts.osABI = target.ELFOSABI_SYSV
-			elfOpts.isLinux = true
-		}
-		elfOpts.isStatic = opts.isStatic
-		elfOpts.isShared = opts.isShared
-		elfOpts.relocatable = opts.relocatable
-		elfOpts.gcSections = opts.gcSections
-		elfOpts.wholeArchive = opts.wholeArchive
-		elfOpts.noStdLib = opts.noStdLib
-		elfOpts.sysroot = opts.sysroot
-		elfOpts.soname = opts.soname
-		elfOpts.runpath = opts.runpath
-		elfOpts.interpreter = opts.interpreter
-		elfOpts.linker = opts.linker
-		elfOpts.verbose = opts.verbose
-		linkErr = backend.LinkELFExecutable(elfOpts)
-		cleanupTemps(tempObjs)
-		if opts.noStdLib
-		{
-			ret linkErr
-		}
-		ret withMissingSysrootHint(linkErr, missingTC)
-	}
-
-	if tgt.objectFormat == target.FormatCOFF
-	{
-		peOpts = new backend.PELinkOptions
-		peOpts.outputPath = opts.outputPath
-		if len(peOpts.outputPath) == 0
-		{
-			peOpts.outputPath = "a.exe"
-		}
-		peOpts.objectPaths = objPaths
-		peOpts.libDirs = opts.libDirs
-		peOpts.libs = opts.libs
-		peOpts.entry = opts.entrySymbol
-		if len(opts.subsystem) > 0
-		{
-			peOpts.subsystem = opts.subsystem
-		}
-		peOpts.linker = opts.linker
-		peOpts.verbose = opts.verbose
-		linkErr = backend.LinkPEExecutable(peOpts)
-		cleanupTemps(tempObjs)
-		ret linkErr
-	}
-
-	linkOpts = new backend.LinkOptions
-	linkOpts.outputPath = opts.outputPath
-	if len(linkOpts.outputPath) == 0
-	{
-		linkOpts.outputPath = "a.out"
-	}
-	linkOpts.objectPaths = objPaths
-	linkOpts.libDirs = opts.libDirs
-	linkOpts.libs = opts.libs
-	linkOpts.frameworkDirs = opts.frameworkDirs
-	linkOpts.frameworks = opts.frameworks
-	linkOpts.sysroot = opts.sysroot
-	linkOpts.linker = opts.linker
-	linkOpts.isShared = opts.isShared
-	linkOpts.isBundle = opts.isBundle
-	linkOpts.bundleLoader = opts.bundleLoader
-	linkOpts.exportedSymbolsList = opts.exportedSymbolsList
-	linkOpts.undefinedMode = opts.undefinedMode
-	linkOpts.installName = opts.installName
-	linkOpts.compatVersion = opts.compatVersion
-	linkOpts.currentVersion = opts.currentVersion
-	linkOpts.noStdLib = opts.noStdLib
-	linkOpts.verbose = opts.verbose
-
-	linkErr = backend.LinkDarwinExecutable(linkOpts)
+	linkErr = LinkObjects(objPaths, tgt, opts, missingTC)
 	cleanupTemps(tempObjs)
 	ret linkErr
 }

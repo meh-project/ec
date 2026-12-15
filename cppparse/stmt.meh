@@ -1,0 +1,285 @@
+@mod cppparse
+@inc cpplex
+@inc diag
+
+fn looksLikeVarDecl(p:parser) bool
+{
+	k = p.peek().kind
+	if k == cpplex.TokConst or k == cpplex.TokConstexpr or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokEnum
+	{
+		ret true
+	}
+	if k != cpplex.TokIdent
+	{
+		ret false
+	}
+	// Scan past qualified type name `a::b::Type`
+	idx:int64 = 0
+	for
+	{
+		if p.peekAt(idx).kind != cpplex.TokIdent { ret false }
+		idx += 1
+		if p.peekAt(idx).kind == cpplex.TokColonColon
+		{
+			idx += 1
+			continue
+		}
+		break
+	}
+	// After type name: optional `const`, `*`, `&`
+	hasPtrOrRef = false
+	for
+	{
+		nk = p.peekAt(idx).kind
+		if nk == cpplex.TokConst
+		{
+			idx += 1
+			continue
+		}
+		if nk == cpplex.TokStar or nk == cpplex.TokAmp
+		{
+			hasPtrOrRef = true
+			idx += 1
+			continue
+		}
+		break
+	}
+	// Must be followed by an identifier (the variable name)
+	if p.peekAt(idx).kind != cpplex.TokIdent
+	{
+		ret false
+	}
+	if hasPtrOrRef
+	{
+		// Disambiguate `a * b;` (multiplication) vs `Type* p = ...;` / `Type* p;`
+		afterVar = p.peekAt(idx + 1).kind
+		ret afterVar == cpplex.TokAssign or afterVar == cpplex.TokSemi or afterVar == cpplex.TokLParen or afterVar == cpplex.TokLBrace or afterVar == cpplex.TokLBracket
+	}
+	// `Type varName ...`
+	ret true
+}
+
+fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
+{
+	sp = p.peek().span
+	isConstexpr = p.eat(cpplex.TokConstexpr)
+	ty = p.parseType()
+	if isConstexpr
+	{
+		ty = ty.withConst(true)
+	}
+	nameTok = p.expect(cpplex.TokIdent, "variable name")
+	ty = p.parseArraySuffixes(ty)
+
+	s = new Stmt(StmtVarDecl, sp)
+	s.varName = nameTok.text
+	s.varType = ty
+	s.isConstexpr = isConstexpr
+
+	if p.eat(cpplex.TokAssign)
+	{
+		s.varInit = parseAssignExpr(p)
+	}
+	else if p.eat(cpplex.TokLParen)
+	{
+		s.hasDirectInit = true
+		if p.peek().kind != cpplex.TokRParen
+		{
+			for !p.atEOF()
+			{
+				append(s.varInitArgs, parseAssignExpr(p))
+				if !p.eat(cpplex.TokComma) { break }
+			}
+		}
+		p.expect(cpplex.TokRParen, "')'")
+	}
+	else if p.eat(cpplex.TokLBrace)
+	{
+		s.hasDirectInit = true
+		if p.peek().kind != cpplex.TokRBrace
+		{
+			for !p.atEOF()
+			{
+				append(s.varInitArgs, parseAssignExpr(p))
+				if !p.eat(cpplex.TokComma) { break }
+			}
+		}
+		p.expect(cpplex.TokRBrace, "'}'")
+	}
+	if eatSemi
+	{
+		p.expect(cpplex.TokSemi, "';'")
+	}
+	ret s
+}
+
+fn parseBlock(p:parser) Stmt
+{
+	sp = p.peek().span
+	p.expect(cpplex.TokLBrace, "'{'")
+	blk = new Stmt(StmtBlock, sp)
+	for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
+	{
+		s = parseStmt(p)
+		if s != nil
+		{
+			append(blk.stmts, s)
+		}
+	}
+	p.expect(cpplex.TokRBrace, "'}'")
+	ret blk
+}
+
+fn parseStmt(p:parser) Stmt
+{
+	sp = p.peek().span
+	k = p.peek().kind
+
+	if k == cpplex.TokLBrace
+	{
+		ret parseBlock(p)
+	}
+	if k == cpplex.TokSemi
+	{
+		p.advance()
+		ret new Stmt(StmtExpr, sp)
+	}
+	if k == cpplex.TokStaticAssert
+	{
+		p.advance()
+		p.expect(cpplex.TokLParen, "'('")
+		cond = parseAssignExpr(p)
+		msg = ""
+		if p.eat(cpplex.TokComma)
+		{
+			msg = p.expect(cpplex.TokStringLit, "static_assert message").text
+		}
+		p.expect(cpplex.TokRParen, "')'")
+		p.expect(cpplex.TokSemi, "';'")
+		s = new Stmt(StmtStaticAssert, sp)
+		s.cond = cond
+		s.assertMsg = msg
+		ret s
+	}
+	if k == cpplex.TokReturn
+	{
+		p.advance()
+		s = new Stmt(StmtReturn, sp)
+		if p.peek().kind != cpplex.TokSemi
+		{
+			s.expr = parseExpr(p)
+		}
+		p.expect(cpplex.TokSemi, "';'")
+		ret s
+	}
+	if k == cpplex.TokBreak
+	{
+		p.advance()
+		p.expect(cpplex.TokSemi, "';'")
+		ret new Stmt(StmtBreak, sp)
+	}
+	if k == cpplex.TokContinue
+	{
+		p.advance()
+		p.expect(cpplex.TokSemi, "';'")
+		ret new Stmt(StmtContinue, sp)
+	}
+	if k == cpplex.TokIf
+	{
+		p.advance()
+		p.expect(cpplex.TokLParen, "'('")
+		cond = parseExpr(p)
+		p.expect(cpplex.TokRParen, "')'")
+		thenBr = parseStmt(p)
+		elseBr:Stmt = nil
+		if p.eat(cpplex.TokElse)
+		{
+			elseBr = parseStmt(p)
+		}
+		s = new Stmt(StmtIf, sp)
+		s.cond = cond
+		s.thenBranch = thenBr
+		s.elseBranch = elseBr
+		ret s
+	}
+	if k == cpplex.TokWhile
+	{
+		p.advance()
+		p.expect(cpplex.TokLParen, "'('")
+		cond = parseExpr(p)
+		p.expect(cpplex.TokRParen, "')'")
+		body = parseStmt(p)
+		s = new Stmt(StmtWhile, sp)
+		s.cond = cond
+		s.thenBranch = body
+		ret s
+	}
+	if k == cpplex.TokFor
+	{
+		p.advance()
+		p.expect(cpplex.TokLParen, "'('")
+		s = new Stmt(StmtFor, sp)
+		if !p.eat(cpplex.TokSemi)
+		{
+			if looksLikeVarDecl(p)
+			{
+				s.initStmt = parseVarDeclStmt(p, true)
+			}
+			else
+			{
+				initE = new Stmt(StmtExpr, p.peek().span)
+				initE.expr = parseExpr(p)
+				p.expect(cpplex.TokSemi, "';'")
+				s.initStmt = initE
+			}
+		}
+		if p.peek().kind != cpplex.TokSemi
+		{
+			s.cond = parseExpr(p)
+		}
+		p.expect(cpplex.TokSemi, "';'")
+		if p.peek().kind != cpplex.TokRParen
+		{
+			s.postExpr = parseExpr(p)
+		}
+		p.expect(cpplex.TokRParen, "')'")
+		s.thenBranch = parseStmt(p)
+		ret s
+	}
+	if k == cpplex.TokSwitch
+	{
+		p.advance()
+		p.expect(cpplex.TokLParen, "'('")
+		cond = parseExpr(p)
+		p.expect(cpplex.TokRParen, "')'")
+		body = parseBlock(p)
+		s = new Stmt(StmtSwitch, sp)
+		s.cond = cond
+		s.thenBranch = body
+		ret s
+	}
+	if k == cpplex.TokCase
+	{
+		p.advance()
+		s = new Stmt(StmtCase, sp)
+		s.caseExpr = parseExpr(p)
+		p.expect(cpplex.TokColon, "':'")
+		ret s
+	}
+	if k == cpplex.TokDefault
+	{
+		p.advance()
+		p.expect(cpplex.TokColon, "':'")
+		ret new Stmt(StmtDefault, sp)
+	}
+
+	if looksLikeVarDecl(p)
+	{
+		ret parseVarDeclStmt(p, true)
+	}
+
+	s = new Stmt(StmtExpr, sp)
+	s.expr = parseExpr(p)
+	p.expect(cpplex.TokSemi, "';'")
+	ret s
+}

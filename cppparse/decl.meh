@@ -1,0 +1,518 @@
+@mod cppparse
+@inc cpplex
+@inc diag
+
+fn parseParamList(p:parser) []Param
+{
+	params = new([]Param)
+	p.expect(cpplex.TokLParen, "'('")
+	if p.eat(cpplex.TokRParen)
+	{
+		ret params
+	}
+	// Handle `(void)` as zero parameters
+	if p.peek().kind == cpplex.TokVoid and p.peekAt(1).kind == cpplex.TokRParen
+	{
+		p.advance()
+		p.advance()
+		ret params
+	}
+	for !p.atEOF()
+	{
+		sp = p.peek().span
+		pt = p.parseType()
+		pname = ""
+		if p.peek().kind == cpplex.TokIdent
+		{
+			pname = p.advance().text
+		}
+		pt = p.parseArraySuffixes(pt)
+		pr = new Param(pname, pt, sp)
+		if p.eat(cpplex.TokAssign)
+		{
+			pr.defaultVal = parseAssignExpr(p)
+		}
+		append(params, pr)
+		if !p.eat(cpplex.TokComma)
+		{
+			break
+		}
+	}
+	p.expect(cpplex.TokRParen, "')'")
+	ret params
+}
+
+fn parseMemInitList(p:parser) []MemInit
+{
+	inits = new([]MemInit)
+	if !p.eat(cpplex.TokColon)
+	{
+		ret inits
+	}
+	for !p.atEOF()
+	{
+		ft = p.expect(cpplex.TokIdent, "member name in initialiser list")
+		mi = new MemInit(ft.text, ft.span)
+		if p.eat(cpplex.TokLParen)
+		{
+			if p.peek().kind != cpplex.TokRParen
+			{
+				for !p.atEOF()
+				{
+					append(mi.args, parseAssignExpr(p))
+					if !p.eat(cpplex.TokComma) { break }
+				}
+			}
+			p.expect(cpplex.TokRParen, "')'")
+		}
+		else if p.eat(cpplex.TokLBrace)
+		{
+			if p.peek().kind != cpplex.TokRBrace
+			{
+				for !p.atEOF()
+				{
+					append(mi.args, parseAssignExpr(p))
+					if !p.eat(cpplex.TokComma) { break }
+				}
+			}
+			p.expect(cpplex.TokRBrace, "'}'")
+		}
+		append(inits, mi)
+		if !p.eat(cpplex.TokComma)
+		{
+			break
+		}
+	}
+	ret inits
+}
+
+fn parseClassDecl(p:parser, isClass:bool, isExported:bool, sp:diag.Span) Decl
+{
+	nameTok = p.expect(cpplex.TokIdent, "class or struct name")
+	d = new Decl(DeclClass, nameTok.text, sp)
+	d.isClass = isClass
+	d.isExported = isExported
+	if p.eat(cpplex.TokSemi)
+	{
+		ret d // forward declaration
+	}
+	p.expect(cpplex.TokLBrace, "'{'")
+	curAccess = AccessPublic
+	if isClass { curAccess = AccessPrivate }
+
+	for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
+	{
+		if p.eat(cpplex.TokPublic)
+		{
+			p.expect(cpplex.TokColon, "':'")
+			curAccess = AccessPublic
+			continue
+		}
+		if p.eat(cpplex.TokPrivate)
+		{
+			p.expect(cpplex.TokColon, "':'")
+			curAccess = AccessPrivate
+			continue
+		}
+		if p.eat(cpplex.TokSemi)
+		{
+			continue
+		}
+
+		msp = p.peek().span
+		isNoRet = p.parseAttributes()
+		isExplicit = false
+		isInline = false
+		isStatic = false
+		isConstexpr = false
+		for
+		{
+			k = p.peek().kind
+			if k == cpplex.TokExplicit { isExplicit = true; p.advance(); continue }
+			if k == cpplex.TokInline { isInline = true; p.advance(); continue }
+			if k == cpplex.TokStatic { isStatic = true; p.advance(); continue }
+			if k == cpplex.TokConstexpr { isConstexpr = true; p.advance(); continue }
+			break
+		}
+
+		// Destructor: `~ClassName() { ... }` or `~ClassName();`
+		if p.eat(cpplex.TokTilde)
+		{
+			dtTok = p.expect(cpplex.TokIdent, "destructor class name")
+			md = new Decl(DeclFunc, "~" + dtTok.text, msp)
+			md.isDtor = true
+			md.access = curAccess
+			md.type = MakeVoidType()
+			md.params = parseParamList(p)
+			if p.peek().kind == cpplex.TokLBrace
+			{
+				md.body = parseBlock(p)
+			}
+			else
+			{
+				p.expect(cpplex.TokSemi, "';'")
+			}
+			append(d.methods, md)
+			continue
+		}
+
+		// Constructor: `ClassName(...) [: ...] { ... }`
+		if p.peek().kind == cpplex.TokIdent and p.peek().text == nameTok.text and p.peekAt(1).kind == cpplex.TokLParen
+		{
+			p.advance()
+			md = new Decl(DeclFunc, nameTok.text, msp)
+			md.isCtor = true
+			md.access = curAccess
+			md.type = MakeVoidType()
+			md.params = parseParamList(p)
+			md.memInits = parseMemInitList(p)
+			if p.peek().kind == cpplex.TokLBrace
+			{
+				md.body = parseBlock(p)
+			}
+			else
+			{
+				p.expect(cpplex.TokSemi, "';'")
+			}
+			append(d.methods, md)
+			continue
+		}
+
+		// Method or data member
+		mt = p.parseType()
+		mnameTok = p.expect(cpplex.TokIdent, "member name")
+		if p.peek().kind == cpplex.TokLParen
+		{
+			md = new Decl(DeclFunc, mnameTok.text, msp)
+			md.access = curAccess
+			md.type = mt
+			md.isNoReturn = isNoRet
+			md.isInline = isInline
+			md.isStatic = isStatic
+			md.params = parseParamList(p)
+			if p.eat(cpplex.TokConst)
+			{
+				md.isConstMethod = true
+			}
+			if p.peek().kind == cpplex.TokLBrace
+			{
+				md.body = parseBlock(p)
+			}
+			else
+			{
+				p.expect(cpplex.TokSemi, "';'")
+			}
+			append(d.methods, md)
+			continue
+		}
+
+		// Data member
+		mt = p.parseArraySuffixes(mt)
+		fd = new Decl(DeclVar, mnameTok.text, msp)
+		fd.access = curAccess
+		fd.type = mt
+		fd.isConstexpr = isConstexpr
+		if p.eat(cpplex.TokAssign)
+		{
+			fd.initExpr = parseAssignExpr(p)
+		}
+		else if p.eat(cpplex.TokLBrace)
+		{
+			if p.peek().kind != cpplex.TokRBrace
+			{
+				fd.initExpr = parseAssignExpr(p)
+			}
+			p.expect(cpplex.TokRBrace, "'}'")
+		}
+		p.expect(cpplex.TokSemi, "';'")
+		append(d.fields, fd)
+	}
+	p.expect(cpplex.TokRBrace, "'}'")
+	p.expect(cpplex.TokSemi, "';'")
+	ret d
+}
+
+fn parseEnumClassDecl(p:parser, isExported:bool, sp:diag.Span) Decl
+{
+	// `enum class Name [: underlying] { A = 1, B };`
+	if !p.eat(cpplex.TokClass) and !p.eat(cpplex.TokStruct)
+	{
+		// Allow plain enum too if encountered
+	}
+	nameTok = p.expect(cpplex.TokIdent, "enum name")
+	d = new Decl(DeclEnum, nameTok.text, sp)
+	d.isExported = isExported
+	if p.eat(cpplex.TokColon)
+	{
+		d.type = p.parseType()
+	}
+	else
+	{
+		d.type = MakeIntType(IntInt, 4, false)
+	}
+	p.expect(cpplex.TokLBrace, "'{'")
+	for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
+	{
+		et = p.expect(cpplex.TokIdent, "enumerator name")
+		item = new EnumItem(et.text, et.span)
+		if p.eat(cpplex.TokAssign)
+		{
+			item.valueExpr = parseAssignExpr(p)
+		}
+		append(d.enumItems, item)
+		if !p.eat(cpplex.TokComma)
+		{
+			break
+		}
+	}
+	p.expect(cpplex.TokRBrace, "'}'")
+	p.expect(cpplex.TokSemi, "';'")
+	ret d
+}
+
+fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
+{
+	for p.eat(cpplex.TokSemi) {}
+	if p.atEOF() { ret nil }
+
+	sp = p.peek().span
+	isExported = inheritedExport
+	isExternC = inheritedExternC
+
+	// `export { ... }` or `export <decl>`
+	if p.eat(cpplex.TokExport)
+	{
+		if p.eat(cpplex.TokLBrace)
+		{
+			eb = new Decl(DeclExportBlock, "", sp)
+			eb.isExported = true
+			for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
+			{
+				sub = parseTopLevelDecl(p, true, isExternC)
+				if sub != nil { append(eb.decls, sub) }
+			}
+			p.expect(cpplex.TokRBrace, "'}'")
+			ret eb
+		}
+		isExported = true
+	}
+
+	// `namespace a::b { ... }`
+	if p.eat(cpplex.TokNamespace)
+	{
+		nsTok = p.expect(cpplex.TokIdent, "namespace name")
+		root = new Decl(DeclNamespace, nsTok.text, sp)
+		root.isExported = isExported
+		cur = root
+		for p.eat(cpplex.TokColonColon)
+		{
+			subTok = p.expect(cpplex.TokIdent, "nested namespace name")
+			sub = new Decl(DeclNamespace, subTok.text, subTok.span)
+			sub.isExported = isExported
+			append(cur.decls, sub)
+			cur = sub
+		}
+		p.expect(cpplex.TokLBrace, "'{'")
+		for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
+		{
+			sub = parseTopLevelDecl(p, isExported, isExternC)
+			if sub != nil { append(cur.decls, sub) }
+		}
+		p.expect(cpplex.TokRBrace, "'}'")
+		ret root
+	}
+
+	// `extern "C" { ... }` or `extern "C" <decl>`
+	if p.peek().kind == cpplex.TokExtern and p.peekAt(1).kind == cpplex.TokStringLit
+	{
+		p.advance() // extern
+		abi = p.advance().text
+		if abi != "C"
+		{
+			p.diags.addError(sp, "unsupported linkage specification '" + abi + "'")
+		}
+		if p.eat(cpplex.TokLBrace)
+		{
+			ec = new Decl(DeclExternC, "", sp)
+			ec.isExported = isExported
+			ec.isExternC = true
+			for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
+			{
+				sub = parseTopLevelDecl(p, isExported, true)
+				if sub != nil { append(ec.decls, sub) }
+			}
+			p.expect(cpplex.TokRBrace, "'}'")
+			ret ec
+		}
+		ret parseTopLevelDecl(p, isExported, true)
+	}
+
+	// `static_assert(cond[, "msg"]);`
+	if p.eat(cpplex.TokStaticAssert)
+	{
+		p.expect(cpplex.TokLParen, "'('")
+		cond = parseAssignExpr(p)
+		msg = ""
+		if p.eat(cpplex.TokComma)
+		{
+			msg = p.expect(cpplex.TokStringLit, "static_assert message").text
+		}
+		p.expect(cpplex.TokRParen, "')'")
+		p.expect(cpplex.TokSemi, "';'")
+		d = new Decl(DeclStaticAssert, "", sp)
+		d.assertCond = cond
+		d.assertMsg = msg
+		ret d
+	}
+
+	// `using Alias = Type;`
+	if p.eat(cpplex.TokUsing)
+	{
+		aliasTok = p.expect(cpplex.TokIdent, "type alias name")
+		p.expect(cpplex.TokAssign, "'='")
+		targetT = p.parseType()
+		targetT = p.parseArraySuffixes(targetT)
+		p.expect(cpplex.TokSemi, "';'")
+		d = new Decl(DeclUsing, aliasTok.text, sp)
+		d.isExported = isExported
+		d.type = targetT
+		ret d
+	}
+
+	// `struct Name { ... };` / `class Name { ... };` (only when followed by ident + `{` or `;`)
+	if (p.peek().kind == cpplex.TokStruct or p.peek().kind == cpplex.TokClass) and p.peekAt(1).kind == cpplex.TokIdent and (p.peekAt(2).kind == cpplex.TokLBrace or p.peekAt(2).kind == cpplex.TokSemi)
+	{
+		isCls = p.advance().kind == cpplex.TokClass
+		ret parseClassDecl(p, isCls, isExported, sp)
+	}
+
+	// `enum class Name { ... };`
+	if p.peek().kind == cpplex.TokEnum
+	{
+		p.advance()
+		ret parseEnumClassDecl(p, isExported, sp)
+	}
+
+	// Attributes & storage specifiers
+	isNoRet = p.parseAttributes()
+	isExtern = false
+	isStatic = false
+	isConstexpr = false
+	isInline = false
+	for
+	{
+		k = p.peek().kind
+		if k == cpplex.TokExtern { isExtern = true; p.advance(); continue }
+		if k == cpplex.TokStatic { isStatic = true; p.advance(); continue }
+		if k == cpplex.TokConstexpr { isConstexpr = true; p.advance(); continue }
+		if k == cpplex.TokInline { isInline = true; p.advance(); continue }
+		break
+	}
+	if p.peek().kind == cpplex.TokLBracket and p.peekAt(1).kind == cpplex.TokLBracket
+	{
+		if p.parseAttributes() { isNoRet = true }
+	}
+
+	// Out-of-line constructor `ClassName::ClassName(...)` or destructor `ClassName::~ClassName()`
+	if p.peek().kind == cpplex.TokIdent and p.peekAt(1).kind == cpplex.TokColonColon
+	{
+		if p.peekAt(2).kind == cpplex.TokTilde and p.peekAt(3).kind == cpplex.TokIdent
+		{
+			clsName = p.advance().text
+			p.advance() // ::
+			p.advance() // ~
+			dtName = p.advance().text
+			d = new Decl(DeclFunc, "~" + dtName, sp)
+			append(d.qualifiers, clsName)
+			d.isDtor = true
+			d.isExported = isExported
+			d.type = MakeVoidType()
+			d.params = parseParamList(p)
+			if p.peek().kind == cpplex.TokLBrace { d.body = parseBlock(p) }
+			else { p.expect(cpplex.TokSemi, "';'") }
+			ret d
+		}
+		if p.peekAt(2).kind == cpplex.TokIdent and p.peekAt(2).text == p.peek().text and p.peekAt(3).kind == cpplex.TokLParen
+		{
+			clsName = p.advance().text
+			p.advance() // ::
+			p.advance() // clsName
+			d = new Decl(DeclFunc, clsName, sp)
+			append(d.qualifiers, clsName)
+			d.isCtor = true
+			d.isExported = isExported
+			d.type = MakeVoidType()
+			d.params = parseParamList(p)
+			d.memInits = parseMemInitList(p)
+			if p.peek().kind == cpplex.TokLBrace { d.body = parseBlock(p) }
+			else { p.expect(cpplex.TokSemi, "';'") }
+			ret d
+		}
+	}
+
+	// Function or global variable declaration
+	ty = p.parseType()
+	quals, name = p.parseQualifiedIdent()
+
+	if p.peek().kind == cpplex.TokLParen
+	{
+		d = new Decl(DeclFunc, name, sp)
+		d.qualifiers = quals
+		d.type = ty
+		d.isExported = isExported
+		d.isExternC = isExternC
+		d.isExtern = isExtern
+		d.isStatic = isStatic
+		d.isConstexpr = isConstexpr
+		d.isInline = isInline
+		d.isNoReturn = isNoRet
+		d.params = parseParamList(p)
+		if p.eat(cpplex.TokConst)
+		{
+			d.isConstMethod = true
+		}
+		if p.peek().kind == cpplex.TokLBrace
+		{
+			d.body = parseBlock(p)
+		}
+		else
+		{
+			p.expect(cpplex.TokSemi, "';'")
+		}
+		ret d
+	}
+
+	// Global variable
+	ty = p.parseArraySuffixes(ty)
+	if isConstexpr
+	{
+		ty = ty.withConst(true)
+	}
+	d = new Decl(DeclVar, name, sp)
+	d.qualifiers = quals
+	d.type = ty
+	d.isExported = isExported
+	d.isExternC = isExternC
+	d.isExtern = isExtern
+	d.isStatic = isStatic
+	d.isConstexpr = isConstexpr
+	if p.eat(cpplex.TokAssign)
+	{
+		d.initExpr = parseAssignExpr(p)
+	}
+	else if p.eat(cpplex.TokLBrace)
+	{
+		d.hasDirectInit = true
+		if p.peek().kind != cpplex.TokRBrace
+		{
+			for !p.atEOF()
+			{
+				append(d.initArgs, parseAssignExpr(p))
+				if !p.eat(cpplex.TokComma) { break }
+			}
+		}
+		p.expect(cpplex.TokRBrace, "'}'")
+	}
+	p.expect(cpplex.TokSemi, "';'")
+	ret d
+}

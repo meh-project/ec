@@ -1,0 +1,341 @@
+@mod cppparse
+@inc cpplex
+@inc diag
+
+class parser
+{
+	file:string
+	tokens:[]cpplex.Token
+	pos:int64
+	diags:diag.List
+	longSize:int64
+
+	fn init(file:string, tokens:[]cpplex.Token, diags:diag.List, longSize:int64)
+	{
+		self.file = file
+		self.tokens = tokens
+		self.pos = 0
+		self.diags = diags
+		self.longSize = longSize
+	}
+
+	fn peek() cpplex.Token
+	{
+		if self.pos >= len(self.tokens)
+		{
+			ret self.tokens[len(self.tokens) - 1]
+		}
+		ret self.tokens[self.pos]
+	}
+
+	fn peekAt(off:int64) cpplex.Token
+	{
+		idx = self.pos + off
+		if idx < 0 or idx >= len(self.tokens)
+		{
+			ret self.tokens[len(self.tokens) - 1]
+		}
+		ret self.tokens[idx]
+	}
+
+	fn atEOF() bool
+	{
+		ret self.peek().kind == cpplex.TokEOF
+	}
+
+	fn advance() cpplex.Token
+	{
+		t = self.peek()
+		if self.pos + 1 < len(self.tokens)
+		{
+			self.pos += 1
+		}
+		ret t
+	}
+
+	fn eat(kind:int64) bool
+	{
+		if self.peek().kind == kind
+		{
+			self.advance()
+			ret true
+		}
+		ret false
+	}
+
+	fn expect(kind:int64, what:string) cpplex.Token
+	{
+		t = self.peek()
+		if t.kind == kind
+		{
+			self.advance()
+			ret t
+		}
+		self.diags.addError(t.span, "expected " + what + ", got '" + t.text + "'")
+		ret t
+	}
+
+	fn isContextual(kw:string) bool
+	{
+		t = self.peek()
+		ret t.kind == cpplex.TokIdent and t.text == kw
+	}
+
+	fn parseAttributes() bool
+	{
+		isNoReturn = false
+		for self.peek().kind == cpplex.TokLBracket and self.peekAt(1).kind == cpplex.TokLBracket
+		{
+			self.advance()
+			self.advance()
+			for !self.atEOF()
+			{
+				if self.peek().kind == cpplex.TokRBracket and self.peekAt(1).kind == cpplex.TokRBracket
+				{
+					self.advance()
+					self.advance()
+					break
+				}
+				if self.peek().kind == cpplex.TokIdent and self.peek().text == "noreturn"
+				{
+					isNoReturn = true
+				}
+				self.advance()
+			}
+		}
+		ret isNoReturn
+	}
+
+	fn parseModuleName() string
+	{
+		t = self.expect(cpplex.TokIdent, "module name")
+		name = t.text
+		for self.eat(cpplex.TokDot)
+		{
+			part = self.expect(cpplex.TokIdent, "module name component")
+			name = name + "." + part.text
+		}
+		ret name
+	}
+
+	fn parseQualifiedIdent() []string, string
+	{
+		quals = new([]string)
+		first = self.expect(cpplex.TokIdent, "identifier")
+		cur = first.text
+		for self.eat(cpplex.TokColonColon)
+		{
+			append(quals, cur)
+			nxt = self.expect(cpplex.TokIdent, "identifier after '::'")
+			cur = nxt.text
+		}
+		ret quals, cur
+	}
+
+	fn isBuiltinTypeToken(kind:int64) bool
+	{
+		ret kind == cpplex.TokVoid or kind == cpplex.TokBool or kind == cpplex.TokChar or
+			kind == cpplex.TokShort or kind == cpplex.TokInt or kind == cpplex.TokLong or
+			kind == cpplex.TokSigned or kind == cpplex.TokUnsigned or
+			kind == cpplex.TokFloat or kind == cpplex.TokDouble
+	}
+
+	fn parseBaseType() Type
+	{
+		isConst = false
+		for self.peek().kind == cpplex.TokConst
+		{
+			isConst = true
+			self.advance()
+		}
+
+		// Builtin primitive type specifiers
+		if self.isBuiltinTypeToken(self.peek().kind)
+		{
+			hasSigned = false
+			hasUnsigned = false
+			hasChar = false
+			hasShort = false
+			hasInt = false
+			longCount:int64 = 0
+			hasVoid = false
+			hasBool = false
+			hasFloat = false
+			hasDouble = false
+
+			for
+			{
+				k = self.peek().kind
+				if k == cpplex.TokConst { isConst = true; self.advance(); continue }
+				if k == cpplex.TokSigned { hasSigned = true; self.advance(); continue }
+				if k == cpplex.TokUnsigned { hasUnsigned = true; self.advance(); continue }
+				if k == cpplex.TokChar { hasChar = true; self.advance(); continue }
+				if k == cpplex.TokShort { hasShort = true; self.advance(); continue }
+				if k == cpplex.TokInt { hasInt = true; self.advance(); continue }
+				if k == cpplex.TokLong { longCount += 1; self.advance(); continue }
+				if k == cpplex.TokVoid { hasVoid = true; self.advance(); continue }
+				if k == cpplex.TokBool { hasBool = true; self.advance(); continue }
+				if k == cpplex.TokFloat { hasFloat = true; self.advance(); continue }
+				if k == cpplex.TokDouble { hasDouble = true; self.advance(); continue }
+				break
+			}
+
+			t:Type = nil
+			if hasVoid { t = MakeVoidType() }
+			else if hasBool { t = MakeBoolType() }
+			else if hasFloat { t = MakeFloatType(4) }
+			else if hasDouble { t = MakeFloatType(8) }
+			else if hasChar
+			{
+				if hasUnsigned { t = MakeIntType(IntUChar, 1, true) }
+				else if hasSigned { t = MakeIntType(IntSChar, 1, false) }
+				else { t = MakeIntType(IntChar, 1, false) }
+			}
+			else if hasShort
+			{
+				if hasUnsigned { t = MakeIntType(IntUShort, 2, true) }
+				else { t = MakeIntType(IntShort, 2, false) }
+			}
+			else if longCount >= 2
+			{
+				if hasUnsigned { t = MakeIntType(IntULongLong, 8, true) }
+				else { t = MakeIntType(IntLongLong, 8, false) }
+			}
+			else if longCount == 1
+			{
+				if hasUnsigned { t = MakeIntType(IntULong, self.longSize, true) }
+				else { t = MakeIntType(IntLong, self.longSize, false) }
+			}
+			else
+			{
+				if hasUnsigned { t = MakeIntType(IntUInt, 4, true) }
+				else { t = MakeIntType(IntInt, 4, false) }
+			}
+			t.isConst = isConst
+			ret t
+		}
+
+		// Optional elaborated type specifier: struct Foo / class Foo / enum Foo
+		if self.peek().kind == cpplex.TokStruct or self.peek().kind == cpplex.TokClass or self.peek().kind == cpplex.TokEnum
+		{
+			self.advance()
+		}
+
+		quals, name = self.parseQualifiedIdent()
+		t = MakeNamedType(quals, name)
+		for self.peek().kind == cpplex.TokConst
+		{
+			isConst = true
+			self.advance()
+		}
+		t.isConst = isConst
+		ret t
+	}
+
+	fn parseType() Type
+	{
+		t = self.parseBaseType()
+		for
+		{
+			if self.eat(cpplex.TokStar)
+			{
+				t = MakePtrType(t)
+				for self.peek().kind == cpplex.TokConst
+				{
+					t.isConst = true
+					self.advance()
+				}
+				continue
+			}
+			if self.eat(cpplex.TokAmp)
+			{
+				t = MakeRefType(t)
+				continue
+			}
+			break
+		}
+		ret t
+	}
+
+	fn parseArraySuffixes(base:Type) Type
+	{
+		t = base
+		for self.eat(cpplex.TokLBracket)
+		{
+			lenExpr:Expr = nil
+			if self.peek().kind != cpplex.TokRBracket
+			{
+				lenExpr = parseExpr(self)
+			}
+			self.expect(cpplex.TokRBracket, "']'")
+			at = new Type(TypeArray)
+			at.elem = t
+			at.arrayLen = -1
+			at.arrayLenExpr = lenExpr
+			t = at
+		}
+		ret t
+	}
+
+	fn parseUnit() Unit
+	{
+		u = new Unit(self.file)
+
+		// Optional leading `export module <name>;`
+		if self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "module"
+		{
+			self.advance() // export
+			self.advance() // module
+			u.moduleName = self.parseModuleName()
+			u.isModuleInterface = true
+			self.expect(cpplex.TokSemi, "';'")
+		}
+		else if self.isContextual("module") and self.peekAt(1).kind == cpplex.TokIdent
+		{
+			self.advance() // module
+			u.moduleName = self.parseModuleName()
+			self.expect(cpplex.TokSemi, "';'")
+		}
+
+		for !self.atEOF()
+		{
+			// Module import declaration: `[export] import <name>;`
+			if self.isContextual("import") and self.peekAt(1).kind == cpplex.TokIdent
+			{
+				self.advance()
+				mname = self.parseModuleName()
+				self.expect(cpplex.TokSemi, "';'")
+				append(u.imports, mname)
+				continue
+			}
+			if self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "import"
+			{
+				self.advance()
+				self.advance()
+				mname = self.parseModuleName()
+				self.expect(cpplex.TokSemi, "';'")
+				append(u.imports, mname)
+				continue
+			}
+
+			d = parseTopLevelDecl(self, false, false)
+			if d != nil
+			{
+				append(u.decls, d)
+			}
+			else if !self.atEOF()
+			{
+				self.advance()
+			}
+		}
+		ret u
+	}
+}
+
+// Parse parses a C++ token stream into a translation Unit.
+// longSize should be 8 on LP64 targets (macOS/Linux/FreeBSD) and 4 on Windows LLP64.
+fn Parse(file:string, tokens:[]cpplex.Token, diags:diag.List, longSize:int64) Unit
+{
+	p = new parser(file, tokens, diags, longSize)
+	ret p.parseUnit()
+}
