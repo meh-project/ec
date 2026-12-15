@@ -93,3 +93,60 @@ fn testParseM2Syntax(t:test.Tester)
 	t.equal(fnD.body.stmts[3].kind, StmtVarDecl, "arr decl")
 	t.equal(fnD.body.stmts[4].kind, StmtRangeFor, "range-for stmt")
 }
+
+fn testParseM3TemplatesAndSyntax(t:test.Tester)
+{
+	src = "export module m3;\n" +
+		"export template<typename T, unsigned long N = 4>\n" +
+		"struct Box {\n" +
+		"  alignas(T) char storage[sizeof(T)];\n" +
+		"  using value_type = T;\n" +
+		"  constexpr unsigned long size() const { return N; }\n" +
+		"  template<typename... Args>\n" +
+		"  unsigned long count(Args... args) { return sizeof...(Args); }\n" +
+		"};\n" +
+		"export template<typename T>\n" +
+		"struct Box<T, 0> {\n" +
+		"  constexpr unsigned long size() const { return 0; }\n" +
+		"};\n" +
+		"export template<typename T>\n" +
+		"concept Integral = true;\n" +
+		"export template<typename T> requires Integral<T>\n" +
+		"constexpr T add_one(T x) {\n" +
+		"  if constexpr (sizeof(T) >= 4) { return x + 1; }\n" +
+		"  else { return x; }\n" +
+		"}\n" +
+		"export union U { int i; double d; };\n" +
+		"export void use(Box<Box<int, 2>, 3>* p) {\n" +
+		"  decltype(p->size()) n = p->size();\n" +
+		"  p->~Box<Box<int, 2>, 3>();\n" +
+		"  auto v = add_one<int>(41);\n" +
+		"}\n"
+	diags = new diag.List
+	toks = cpplex.Tokenise("m3.cppm", src, diags)
+	u = Parse("m3.cppm", toks, diags, 8)
+	t.expect(!diags.hasErrors(), "no parse errors on M3 syntax")
+	t.equal(len(u.decls), 6, "6 top-level M3 decls")
+	box = u.decls[0]
+	t.equal(len(box.templateParams), 2, "Box has 2 template params")
+	t.expect(box.templateParams[0].isType, "T is type param")
+	t.expect(!box.templateParams[1].isType and box.templateParams[1].defaultExpr != nil, "N is non-type param with default")
+	t.equal(len(box.fields), 1, "Box has 1 field")
+	t.expect(box.fields[0].alignType != nil, "alignas(T) on field")
+	t.equal(len(box.decls), 1, "member using alias")
+	t.equal(len(box.methods), 2, "2 methods on Box")
+	t.expect(box.methods[0].isConstexpr, "constexpr method")
+	t.expect(len(box.methods[1].templateParams) == 1 and box.methods[1].templateParams[0].isPack, "variadic member template")
+	spec = u.decls[1]
+	t.equal(len(spec.specArgs), 2, "partial specialisation has 2 specArgs")
+	con = u.decls[2]
+	t.equal(con.kind, DeclConcept, "concept decl")
+	fnD = u.decls[3]
+	t.expect(fnD.isConstexpr and fnD.requiresClause != nil, "constexpr fn with requires")
+	t.expect(fnD.body.stmts[0].isConstexprIf, "if constexpr parsed")
+	uni = u.decls[4]
+	t.expect(uni.isUnion and len(uni.fields) == 2, "union with 2 fields")
+	useFn = u.decls[5]
+	t.equal(useFn.body.stmts[0].varType.kind, TypeDecltype, "decltype var decl")
+	t.equal(useFn.body.stmts[1].expr.kind, ExprExplicitDtor, "explicit dtor call")
+}

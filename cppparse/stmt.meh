@@ -5,7 +5,7 @@
 fn looksLikeVarDecl(p:parser) bool
 {
 	k = p.peek().kind
-	if k == cpplex.TokConst or k == cpplex.TokConstexpr or k == cpplex.TokAuto or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokEnum
+	if k == cpplex.TokConst or k == cpplex.TokConstexpr or k == cpplex.TokAuto or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokUnion or k == cpplex.TokEnum or k == cpplex.TokAlignas or k == cpplex.TokDecltype or k == cpplex.TokTypename
 	{
 		ret true
 	}
@@ -13,12 +13,34 @@ fn looksLikeVarDecl(p:parser) bool
 	{
 		ret false
 	}
-	// Scan past qualified type name `a::b::Type`
+	// Scan past qualified type name `a::b::Type<...>::nested`
 	idx:int64 = 0
 	for
 	{
 		if p.peekAt(idx).kind != cpplex.TokIdent { ret false }
 		idx += 1
+		// Optional template arguments `<...>`
+		if p.peekAt(idx).kind == cpplex.TokLT
+		{
+			depth:int64 = 1
+			idx += 1
+			for depth > 0
+			{
+				tk = p.peekAt(idx).kind
+				if tk == cpplex.TokEOF or tk == cpplex.TokSemi or tk == cpplex.TokLBrace or tk == cpplex.TokRBrace
+				{
+					ret false
+				}
+				if tk == cpplex.TokLT { depth += 1 }
+				else if tk == cpplex.TokGT { depth -= 1 }
+				else if tk == cpplex.TokRShift
+				{
+					depth -= 2
+					if depth < 0 { depth = 0 }
+				}
+				idx += 1
+			}
+		}
 		if p.peekAt(idx).kind == cpplex.TokColonColon
 		{
 			idx += 1
@@ -62,6 +84,7 @@ fn looksLikeVarDecl(p:parser) bool
 fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 {
 	sp = p.peek().span
+	alignE, alignT = parseAlignas(p)
 	isConstexpr = p.eat(cpplex.TokConstexpr)
 	ty = p.parseType()
 	if isConstexpr
@@ -75,6 +98,8 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 	s.varName = nameTok.text
 	s.varType = ty
 	s.isConstexpr = isConstexpr
+	s.alignExpr = alignE
+	s.alignType = alignT
 
 	if p.eat(cpplex.TokAssign)
 	{
@@ -187,6 +212,7 @@ fn parseStmt(p:parser) Stmt
 	if k == cpplex.TokIf
 	{
 		p.advance()
+		isCexprIf = p.eat(cpplex.TokConstexpr)
 		p.expect(cpplex.TokLParen, "'('")
 		cond = parseExpr(p)
 		p.expect(cpplex.TokRParen, "')'")
@@ -197,6 +223,7 @@ fn parseStmt(p:parser) Stmt
 			elseBr = parseStmt(p)
 		}
 		s = new Stmt(StmtIf, sp)
+		s.isConstexprIf = isCexprIf
 		s.cond = cond
 		s.thenBranch = thenBr
 		s.elseBranch = elseBr
@@ -222,6 +249,7 @@ fn parseStmt(p:parser) Stmt
 		if looksLikeVarDecl(p)
 		{
 			savePos = p.pos
+			saveGT = p.pendingGT
 			rType = p.parseType()
 			if p.peek().kind == cpplex.TokIdent and p.peekAt(1).kind == cpplex.TokColon
 			{
@@ -238,6 +266,7 @@ fn parseStmt(p:parser) Stmt
 				ret rs
 			}
 			p.pos = savePos
+			p.pendingGT = saveGT
 		}
 		s = new Stmt(StmtFor, sp)
 		if !p.eat(cpplex.TokSemi)

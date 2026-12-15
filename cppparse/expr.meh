@@ -45,7 +45,13 @@ fn parseAssignExpr(p:parser) Expr
 		e.op = aop
 		e.left = lhs
 		e.right = rhs
-		ret e
+		lhs = e
+	}
+	if p.eat(cpplex.TokEllipsis)
+	{
+		pe = new Expr(ExprPackExpand, lhs.span)
+		pe.left = lhs
+		ret pe
 	}
 	ret lhs
 }
@@ -315,12 +321,24 @@ fn parseUnaryExpr(p:parser) Expr
 	if k == cpplex.TokSizeof
 	{
 		p.advance()
+		// `sizeof...(Args)`
+		if p.eat(cpplex.TokEllipsis)
+		{
+			p.expect(cpplex.TokLParen, "'('")
+			packTok = p.expect(cpplex.TokIdent, "parameter pack name")
+			p.expect(cpplex.TokRParen, "')'")
+			e = new Expr(ExprSizeofPack, sp)
+			e.name = packTok.text
+			ret e
+		}
 		if p.peek().kind == cpplex.TokLParen
 		{
 			save = p.pos
+			saveGT = p.pendingGT
 			p.advance()
-			// Heuristic: builtin/const or `(Ident)` / `(Ident*)` / `(ns::Ident)`
-			if p.peek().kind == cpplex.TokConst or p.isBuiltinTypeToken(p.peek().kind) or p.peek().kind == cpplex.TokStruct or p.peek().kind == cpplex.TokClass
+			// Heuristic: builtin/const or `(Ident)` / `(Ident*)` / `(ns::Ident<T>)`
+			pk = p.peek().kind
+			if pk == cpplex.TokConst or p.isBuiltinTypeToken(pk) or pk == cpplex.TokStruct or pk == cpplex.TokClass or pk == cpplex.TokUnion or pk == cpplex.TokTypename or pk == cpplex.TokDecltype
 			{
 				t = p.parseType()
 				p.expect(cpplex.TokRParen, "')'")
@@ -328,15 +346,35 @@ fn parseUnaryExpr(p:parser) Expr
 				e.targetType = t
 				ret e
 			}
-			// Try qualified type name followed by optional `*` and `)`
+			// Try qualified type name (with optional `<...>` template args) followed by optional `*` and `)`
 			idx:int64 = 0
 			isTyp = false
+			hasTempl = false
 			if p.peek().kind == cpplex.TokIdent
 			{
 				for
 				{
 					if p.peekAt(idx).kind != cpplex.TokIdent { break }
 					idx += 1
+					if p.peekAt(idx).kind == cpplex.TokLT
+					{
+						hasTempl = true
+						depth:int64 = 1
+						idx += 1
+						for depth > 0
+						{
+							tk = p.peekAt(idx).kind
+							if tk == cpplex.TokEOF or tk == cpplex.TokSemi { break }
+							if tk == cpplex.TokLT { depth += 1 }
+							else if tk == cpplex.TokGT { depth -= 1 }
+							else if tk == cpplex.TokRShift
+							{
+								depth -= 2
+								if depth < 0 { depth = 0 }
+							}
+							idx += 1
+						}
+					}
 					if p.peekAt(idx).kind == cpplex.TokColonColon
 					{
 						idx += 1
@@ -348,7 +386,7 @@ fn parseUnaryExpr(p:parser) Expr
 				{
 					idx += 1
 				}
-				if p.peekAt(idx).kind == cpplex.TokRParen and idx > 1
+				if p.peekAt(idx).kind == cpplex.TokRParen and (idx > 1 or hasTempl)
 				{
 					isTyp = true
 				}
@@ -362,6 +400,7 @@ fn parseUnaryExpr(p:parser) Expr
 				ret e
 			}
 			p.pos = save
+			p.pendingGT = saveGT
 		}
 		e = new Expr(ExprSizeofExpr, sp)
 		e.left = parseUnaryExpr(p)
@@ -485,6 +524,25 @@ fn parsePostfixExpr(p:parser) Expr
 		if k == cpplex.TokDot or k == cpplex.TokArrow
 		{
 			isArr = p.advance().kind == cpplex.TokArrow
+			// Explicit destructor call: `ptr->~T()` or `obj.~T()`
+			if p.eat(cpplex.TokTilde)
+			{
+				dtName = p.expect(cpplex.TokIdent, "destructor type name").text
+				dtArgs = new([]TemplateArg)
+				if p.peek().kind == cpplex.TokLT
+				{
+					dtArgs = p.parseTemplateArgList()
+				}
+				p.expect(cpplex.TokLParen, "'('")
+				p.expect(cpplex.TokRParen, "')'")
+				de = new Expr(ExprExplicitDtor, sp)
+				de.left = e
+				de.name = dtName
+				de.isArrow = isArr
+				de.templateArgs = dtArgs
+				e = de
+				continue
+			}
 			mTok = p.expect(cpplex.TokIdent, "member name")
 			me = new Expr(ExprMember, sp)
 			me.left = e
@@ -492,6 +550,47 @@ fn parsePostfixExpr(p:parser) Expr
 			me.isArrow = isArr
 			e = me
 			continue
+		}
+		// Explicit template arguments on a call or scoped static member:
+		// `foo<int, 4>(x)`, `obj.get<int>()`, `std::is_same<T, U>::value`, `Integral<T>`
+		if k == cpplex.TokLT and (e.kind == ExprIdent or e.kind == ExprMember) and len(e.templateArgs) == 0
+		{
+			savePos = p.pos
+			saveGT = p.pendingGT
+			saveErrs = len(p.diags.items)
+			saveErrCnt = p.diags.errorCount
+			targs = p.parseTemplateArgList()
+			if len(p.diags.items) == saveErrs and len(targs) > 0
+			{
+				nk = p.peek().kind
+				if nk == cpplex.TokColonColon and e.kind == ExprIdent
+				{
+					p.advance() // ::
+					memTok = p.expect(cpplex.TokIdent, "member name")
+					tt = new Type(TypeStruct)
+					tt.qualifiers = e.qualifiers
+					tt.name = e.name
+					tt.templateArgs = targs
+					se = new Expr(ExprIdent, sp)
+					se.targetType = tt
+					se.name = memTok.text
+					e = se
+					continue
+				}
+				if nk != cpplex.TokIntLit and nk != cpplex.TokFloatLit and nk != cpplex.TokCharLit and nk != cpplex.TokNullptr and nk != cpplex.TokTrue and nk != cpplex.TokFalse
+				{
+					e.templateArgs = targs
+					continue
+				}
+			}
+			// Not a template argument list (e.g. `a < b`) — backtrack cleanly
+			p.pos = savePos
+			p.pendingGT = saveGT
+			if len(p.diags.items) > saveErrs
+			{
+				p.diags.items = p.diags.items[:saveErrs]
+				p.diags.errorCount = saveErrCnt
+			}
 		}
 		if k == cpplex.TokPlusPlus
 		{
@@ -569,7 +668,7 @@ fn parsePrimaryExpr(p:parser) Expr
 		p.advance()
 		p.expect(cpplex.TokLT, "'<'")
 		t = p.parseType()
-		p.expect(cpplex.TokGT, "'>'")
+		p.expectTemplateClose()
 		p.expect(cpplex.TokLParen, "'('")
 		sub = parseExpr(p)
 		p.expect(cpplex.TokRParen, "')'")

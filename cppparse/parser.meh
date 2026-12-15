@@ -9,6 +9,7 @@ class parser
 	pos:int64
 	diags:diag.List
 	longSize:int64
+	pendingGT:bool
 
 	fn init(file:string, tokens:[]cpplex.Token, diags:diag.List, longSize:int64)
 	{
@@ -17,10 +18,16 @@ class parser
 		self.pos = 0
 		self.diags = diags
 		self.longSize = longSize
+		self.pendingGT = false
 	}
 
 	fn peek() cpplex.Token
 	{
+		if self.pendingGT
+		{
+			sp = self.tokens[self.pos - 1].span
+			ret new cpplex.Token(cpplex.TokGT, ">", sp)
+		}
 		if self.pos >= len(self.tokens)
 		{
 			ret self.tokens[len(self.tokens) - 1]
@@ -30,6 +37,11 @@ class parser
 
 	fn peekAt(off:int64) cpplex.Token
 	{
+		if self.pendingGT
+		{
+			if off == 0 { ret self.peek() }
+			off -= 1
+		}
 		idx = self.pos + off
 		if idx < 0 or idx >= len(self.tokens)
 		{
@@ -45,12 +57,54 @@ class parser
 
 	fn advance() cpplex.Token
 	{
+		if self.pendingGT
+		{
+			self.pendingGT = false
+			sp = self.tokens[self.pos - 1].span
+			ret new cpplex.Token(cpplex.TokGT, ">", sp)
+		}
 		t = self.peek()
 		if self.pos + 1 < len(self.tokens)
 		{
 			self.pos += 1
 		}
 		ret t
+	}
+
+	fn atTemplateClose() bool
+	{
+		if self.pendingGT { ret true }
+		k = self.peek().kind
+		ret k == cpplex.TokGT or k == cpplex.TokRShift
+	}
+
+	fn eatTemplateClose() bool
+	{
+		if self.pendingGT
+		{
+			self.pendingGT = false
+			ret true
+		}
+		if self.peek().kind == cpplex.TokGT
+		{
+			self.advance()
+			ret true
+		}
+		if self.peek().kind == cpplex.TokRShift
+		{
+			self.advance()
+			self.pendingGT = true
+			ret true
+		}
+		ret false
+	}
+
+	fn expectTemplateClose()
+	{
+		if !self.eatTemplateClose()
+		{
+			self.diags.addError(self.peek().span, "expected '>' to close template list, got '" + self.peek().text + "'")
+		}
 	}
 
 	fn eat(kind:int64) bool
@@ -228,14 +282,39 @@ class parser
 			ret t
 		}
 
-		// Optional elaborated type specifier: struct Foo / class Foo / enum Foo
-		if self.peek().kind == cpplex.TokStruct or self.peek().kind == cpplex.TokClass or self.peek().kind == cpplex.TokEnum
+		// `decltype(expr)`
+		if self.eat(cpplex.TokDecltype)
+		{
+			self.expect(cpplex.TokLParen, "'('")
+			de = parseExpr(self)
+			self.expect(cpplex.TokRParen, "')'")
+			t = new Type(TypeDecltype)
+			t.decltypeExpr = de
+			t.isConst = isConst
+			ret t
+		}
+
+		// Optional elaborated or dependent type specifier: typename / struct / class / union / enum
+		if self.peek().kind == cpplex.TokTypename or self.peek().kind == cpplex.TokStruct or
+			self.peek().kind == cpplex.TokClass or self.peek().kind == cpplex.TokUnion or
+			self.peek().kind == cpplex.TokEnum
 		{
 			self.advance()
 		}
 
 		quals, name = self.parseQualifiedIdent()
 		t = MakeNamedType(quals, name)
+		if self.peek().kind == cpplex.TokLT
+		{
+			t.templateArgs = self.parseTemplateArgList()
+		}
+		// Nested member type after template instantiation: `foo<T>::type`
+		for self.eat(cpplex.TokColonColon)
+		{
+			nxt = self.expect(cpplex.TokIdent, "nested type name")
+			append(t.qualifiers, t.name)
+			t.name = nxt.text
+		}
 		for self.peek().kind == cpplex.TokConst
 		{
 			isConst = true
@@ -243,6 +322,68 @@ class parser
 		}
 		t.isConst = isConst
 		ret t
+	}
+
+	fn parseTemplateArgList() []TemplateArg
+	{
+		args = new([]TemplateArg)
+		if !self.eat(cpplex.TokLT) { ret args }
+		if self.eatTemplateClose() { ret args }
+		for !self.atEOF()
+		{
+			k = self.peek().kind
+			// Unambiguous non-type expression starter
+			if k == cpplex.TokIntLit or k == cpplex.TokFloatLit or k == cpplex.TokCharLit or
+				k == cpplex.TokStringLit or k == cpplex.TokTrue or k == cpplex.TokFalse or
+				k == cpplex.TokNullptr or k == cpplex.TokMinus or k == cpplex.TokPlus or
+				k == cpplex.TokBang or k == cpplex.TokTilde or k == cpplex.TokSizeof or
+				k == cpplex.TokAlignof or k == cpplex.TokLParen
+			{
+				ta = new TemplateArg(false)
+				ta.exprArg = parseShiftExpr(self)
+				append(args, ta)
+			}
+			else if self.isBuiltinTypeToken(k) or k == cpplex.TokConst or k == cpplex.TokStruct or
+				k == cpplex.TokClass or k == cpplex.TokUnion or k == cpplex.TokEnum or
+				k == cpplex.TokTypename or k == cpplex.TokAuto or k == cpplex.TokDecltype
+			{
+				ta = new TemplateArg(true)
+				ta.typeArg = self.parseType()
+				append(args, ta)
+			}
+			else
+			{
+				// Identifier-started: speculatively parse as Type; if not followed by ',' or '>' / '>>', parse as expr
+				savePos = self.pos
+				saveGT = self.pendingGT
+				saveErrs = len(self.diags.items)
+				saveErrCnt = self.diags.errorCount
+				candT = self.parseType()
+				if len(self.diags.items) == saveErrs and (self.peek().kind == cpplex.TokComma or self.atTemplateClose())
+				{
+					ta = new TemplateArg(true)
+					ta.typeArg = candT
+					append(args, ta)
+				}
+				else
+				{
+					self.pos = savePos
+					self.pendingGT = saveGT
+					self.diags.items = self.diags.items[:saveErrs]
+					self.diags.errorCount = saveErrCnt
+					ta = new TemplateArg(false)
+					ta.exprArg = parseShiftExpr(self)
+					append(args, ta)
+				}
+			}
+			if self.eat(cpplex.TokComma)
+			{
+				continue
+			}
+			break
+		}
+		self.expectTemplateClose()
+		ret args
 	}
 
 	fn parseType() Type
@@ -271,6 +412,10 @@ class parser
 				continue
 			}
 			break
+		}
+		if self.eat(cpplex.TokEllipsis)
+		{
+			t.isPack = true
 		}
 		ret t
 	}
