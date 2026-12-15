@@ -38,7 +38,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 	if s.kind == cppparse.StmtVarDecl
 	{
 		vt = s.varType
-		isRef = vt.kind == cppparse.TypeRef
+		isRef = vt.isAnyRef()
 		slot = l.defineLocal(s.varName, vt, isRef)
 
 		if isRef
@@ -86,12 +86,14 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 	if s.kind == cppparse.StmtReturn
 	{
 		retV:int64 = -1
+		retV2:int64 = -1
 		retSz:int64 = 0
 		retIsF = false
+		skipCleanupSlot:int64 = -1
 		if l.curSig != nil and l.curSig.retType != nil and l.curSig.retType.kind != cppparse.TypeVoid
 		{
 			rt = l.curSig.retType
-			if rt.kind == cppparse.TypeRef
+			if rt.isAnyRef()
 			{
 				retSz = 8
 				if s.expr != nil
@@ -105,17 +107,54 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				if s.expr != nil
 				{
 					// Evaluate struct return value before running local dtors
+					srcAddr:int64 = -1
 					if s.expr.kind == cppparse.ExprConstruct and s.expr.resolvedFunc != nil
 					{
 						tmpSlot = l.defineLocal("", rt, false)
-						tmpAddr = l.emitAddrLocal(tmpSlot)
-						emitCtorCallOnAddr(l, s.expr.resolvedFunc, tmpAddr, s.expr.args)
-						retV = l.emitLoadLocal(tmpSlot, rt.size, false, false)
+						srcAddr = l.emitAddrLocal(tmpSlot)
+						emitCtorCallOnAddr(l, s.expr.resolvedFunc, srcAddr, s.expr.args)
 					}
 					else
 					{
+						// NRVO / implicit move: if returning a local struct variable directly,
+						// skip destroying it on this return path so ownership transfers cleanly.
+						if s.expr.kind == cppparse.ExprIdent and len(s.expr.qualifiers) == 0 and !s.expr.resolvedIsGlobal and !s.expr.resolvedFieldIsThis
+						{
+							lv, ok = l.lookupLocal(s.expr.name)
+							if ok and !lv.isRef
+							{
+								skipCleanupSlot = lv.slotIndex
+							}
+						}
 						srcAddr = lowerAddr(l, s.expr)
-						retV = l.emitLoadMem(srcAddr, rt.size, false, false)
+					}
+
+					if rt.size > 16
+					{
+						// Hidden sret return: OpRet src1 is the struct address; codegen copies retSize bytes to sret pointer
+						if skipCleanupSlot < 0 and s.expr.kind != cppparse.ExprConstruct
+						{
+							// Copy into a non-RAII temp slot before running local cleanups
+							tmpSlot = l.defineLocal("", rt, false)
+							tmpAddr = l.emitAddrLocal(tmpSlot)
+							l.emitCopyMem(tmpAddr, srcAddr, rt.size)
+							srcAddr = tmpAddr
+						}
+						retV = srcAddr
+					}
+					else if rt.size > 8
+					{
+						// 9..16 B struct return in two 64-bit registers (x0/x1 or rax/rdx)
+						retV = l.emitLoadMem(srcAddr, 8, true, false)
+						addr2 = l.emitPtrAddConst(srcAddr, 8)
+						rem = rt.size - 8
+						if rem != 1 and rem != 2 and rem != 4 and rem != 8 { rem = 8 }
+						retV2 = l.emitLoadMem(addr2, rem, true, false)
+					}
+					else
+					{
+						// <= 8 B struct return in a single register
+						retV = l.emitLoadMem(srcAddr, rt.size, true, false)
 					}
 				}
 			}
@@ -136,12 +175,13 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		}
 
 		// Deterministic RAII: unwind ALL enclosing scopes before returning
-		emitCleanupsDownTo(l, 0)
+		emitCleanupsDownToExcept(l, 0, skipCleanupSlot)
 
 		ri = new ir.Inst(ir.OpRet)
 		if retV >= 0
 		{
 			ri.src1 = retV
+			ri.src2 = retV2
 			ri.size = retSz
 			ri.isFloat = retIsF
 		}
@@ -196,6 +236,113 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		l.emitLabel(endLbl)
 
 		l.ctrlStack = l.ctrlStack[:len(l.ctrlStack) - 1]
+		ret
+	}
+
+	if s.kind == cppparse.StmtRangeFor
+	{
+		l.pushScope()
+		rt = s.expr.type
+		i64T = cppparse.MakeIntType(cppparse.IntLong, 8, false)
+		ptrT = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false))
+		elemVT = s.varType
+		elemIsRef = elemVT.isAnyRef()
+		elemBaseT = elemVT.stripRef()
+		elemSz = elemBaseT.size
+		if elemSz <= 0 { elemSz = 1 }
+
+		condLbl = l.fnCur.newLabel()
+		bodyLbl = l.fnCur.newLabel()
+		postLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+
+		itSlot = l.defineLocal("", ptrT, false)
+		endSlot = l.defineLocal("", ptrT, false)
+
+		if rt != nil and rt.kind == cppparse.TypeArray
+		{
+			basePtr = lowerAddr(l, s.expr)
+			totalBytes = rt.arrayLen * elemSz
+			endPtr = l.emitPtrAddConst(basePtr, totalBytes)
+			l.emitStoreLocal(itSlot, basePtr, 8, false)
+			l.emitStoreLocal(endSlot, endPtr, 8, false)
+		}
+		else if rt != nil and rt.kind == cppparse.TypeStruct and s.rangeBegin != nil and s.rangeEnd != nil
+		{
+			rangeAddr = lowerAddr(l, s.expr)
+			l.noteCallee(s.rangeBegin.mangledName)
+			cb = new ir.Inst(ir.OpCall)
+			cb.callee = s.rangeBegin.mangledName
+			append(cb.args, rangeAddr)
+			append(cb.argIsFloat, false)
+			append(cb.argSizes, 8)
+			cb.dst = l.fnCur.newVreg()
+			cb.size = 8
+			l.fnCur.emit(cb)
+			l.emitStoreLocal(itSlot, cb.dst, 8, false)
+
+			l.noteCallee(s.rangeEnd.mangledName)
+			ce = new ir.Inst(ir.OpCall)
+			ce.callee = s.rangeEnd.mangledName
+			append(ce.args, rangeAddr)
+			append(ce.argIsFloat, false)
+			append(ce.argSizes, 8)
+			ce.dst = l.fnCur.newVreg()
+			ce.size = 8
+			l.fnCur.emit(ce)
+			l.emitStoreLocal(endSlot, ce.dst, 8, false)
+		}
+
+		bodyDepth = len(l.cleanupScopes)
+		append(l.ctrlStack, new ctrlTarget(endLbl, postLbl, bodyDepth, true))
+
+		l.emitBr(condLbl)
+		l.emitLabel(condLbl)
+		itV = l.emitLoadLocal(itSlot, 8, true, false)
+		endV = l.emitLoadLocal(endSlot, 8, true, false)
+		cmpV = l.fnCur.newVreg()
+		ci = new ir.Inst(ir.OpCmpNe)
+		ci.dst = cmpV
+		ci.src1 = itV
+		ci.src2 = endV
+		ci.size = 8
+		ci.isUnsigned = true
+		l.fnCur.emit(ci)
+		l.emitCondBr(cmpV, bodyLbl, endLbl)
+
+		l.emitLabel(bodyLbl)
+		l.pushScope()
+		curPtr = l.emitLoadLocal(itSlot, 8, true, false)
+		elemSlot = l.defineLocal(s.varName, elemVT, elemIsRef)
+		if elemIsRef
+		{
+			l.emitStoreLocal(elemSlot, curPtr, 8, false)
+		}
+		else if elemBaseT.kind == cppparse.TypeStruct
+		{
+			dstAddr = l.emitAddrLocal(elemSlot)
+			l.emitCopyMem(dstAddr, curPtr, elemBaseT.size)
+			l.registerRAII(elemSlot, elemBaseT)
+		}
+		else
+		{
+			ev = l.emitLoadMem(curPtr, elemBaseT.size, elemBaseT.isUnsigned, elemBaseT.isFloat())
+			l.emitStoreLocal(elemSlot, ev, elemBaseT.size, elemBaseT.isFloat())
+		}
+		lowerStmt(l, s.thenBranch)
+		l.popScopeWithCleanup()
+
+		l.emitBr(postLbl)
+		l.emitLabel(postLbl)
+		curIt = l.emitLoadLocal(itSlot, 8, true, false)
+		nextIt = l.emitPtrAddConst(curIt, elemSz)
+		l.emitStoreLocal(itSlot, nextIt, 8, false)
+		l.emitBr(condLbl)
+		l.emitLabel(endLbl)
+
+		l.ctrlStack = l.ctrlStack[:len(l.ctrlStack) - 1]
+		l.popScopeWithCleanup()
+		_ = i64T
 		ret
 	}
 

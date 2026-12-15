@@ -287,13 +287,14 @@ class lowerer
 	}
 }
 
-fn emitCleanupScope(l:lowerer, depth:int64)
+fn emitCleanupScopeExcept(l:lowerer, depth:int64, skipSlot:int64)
 {
 	if depth < 0 or depth >= len(l.cleanupScopes) { ret }
 	entries = l.cleanupScopes[depth]
 	for i = len(entries) - 1; i >= 0; i -= 1
 	{
 		ent = entries[i]
+		if skipSlot >= 0 and ent.slotIndex == skipSlot { continue }
 		if ent.structType != nil and ent.structType.dtor != nil
 		{
 			addr = l.emitAddrLocal(ent.slotIndex)
@@ -302,12 +303,22 @@ fn emitCleanupScope(l:lowerer, depth:int64)
 	}
 }
 
-fn emitCleanupsDownTo(l:lowerer, targetDepth:int64)
+fn emitCleanupScope(l:lowerer, depth:int64)
+{
+	emitCleanupScopeExcept(l, depth, -1)
+}
+
+fn emitCleanupsDownToExcept(l:lowerer, targetDepth:int64, skipSlot:int64)
 {
 	for d = len(l.cleanupScopes) - 1; d >= targetDepth; d -= 1
 	{
-		emitCleanupScope(l, d)
+		emitCleanupScopeExcept(l, d, skipSlot)
 	}
+}
+
+fn emitCleanupsDownTo(l:lowerer, targetDepth:int64)
+{
+	emitCleanupsDownToExcept(l, targetDepth, -1)
 }
 
 fn emitConvert(l:lowerer, v:int64, from:cppparse.Type, to:cppparse.Type) int64
@@ -457,7 +468,9 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			if sz <= 0 { sz = 8 }
 			al = rt.align
 			if al <= 0 { al = 1 }
-			gv = new ir.GlobalVar(d.mangledName, sz, al, d.isStatic)
+			gvStatic = d.isStatic
+			if d.ownerClass != nil { gvStatic = false }
+			gv = new ir.GlobalVar(d.mangledName, sz, al, gvStatic)
 			gv.isConst = rt.isConst
 			if d.hasConstVal
 			{
@@ -477,7 +490,7 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 		{
 			for m = d.methods
 			{
-				if m.body != nil
+				if m.body != nil or (m.isDefaulted and !m.isDeleted)
 				{
 					lowerFuncDecl(l, m, d.resolvedType)
 				}
@@ -486,7 +499,7 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 		}
 		if d.kind == cppparse.DeclFunc
 		{
-			if d.body != nil
+			if d.body != nil or (d.isDefaulted and !d.isDeleted)
 			{
 				lowerFuncDecl(l, d, d.ownerClass)
 			}
@@ -504,7 +517,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	retIsU = false
 	if retT != nil and retT.kind != cppparse.TypeVoid
 	{
-		if retT.kind == cppparse.TypeRef
+		if retT.isAnyRef()
 		{
 			retSz = 8
 			retIsU = true
@@ -518,7 +531,11 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	}
 
 	isStatic = d.isStatic
+	if ownerCls != nil { isStatic = false }
+	isWeak = d.isInline or sig.isInline or d.isDefaulted
+	if isWeak { isStatic = false }
 	fnIR = new ir.Function(sig.mangledName, isStatic, retSz, retIsF)
+	fnIR.isWeak = isWeak
 	fnIR.retIsUnsigned = retIsU
 	fnIR.declLine = d.span.line
 
@@ -532,8 +549,8 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 
 	l.pushScope()
 
-	// Hidden `this` pointer as parameter 0 for member functions/ctors/dtors
-	if ownerCls != nil
+	// Hidden `this` pointer as parameter 0 for non-static member functions/ctors/dtors
+	if ownerCls != nil and !d.isStatic
 	{
 		thisPtrT = cppparse.MakePtrType(ownerCls)
 		l.thisSlot = l.defineLocal("this", thisPtrT, false)
@@ -545,7 +562,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	// Explicit parameters
 	for p = d.params
 	{
-		isRef = p.type.kind == cppparse.TypeRef
+		isRef = p.type.isAnyRef()
 		l.defineLocal(p.name, p.type, isRef)
 		fnIR.paramCount += 1
 		if isRef
@@ -568,16 +585,37 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		emitCtorMemberInits(l, d, ownerCls)
 	}
 
-	// Lower body
-	lowerStmt(l, d.body)
+	// Lower body (or synthesise `= default` special member body)
+	if d.body != nil
+	{
+		lowerStmt(l, d.body)
+	}
+	else if d.isDefaulted and ownerCls != nil and !d.isStatic
+	{
+		if (d.isCtor or d.opKind == cppparse.OpAssign) and len(d.params) == 1
+		{
+			// Defaulted copy/move ctor or copy/move assignment: bitwise copy from param 0 (`this` is slot 0, param 0 is slot 1)
+			thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+			otherV = l.emitLoadLocal(1, 8, true, false)
+			l.emitCopyMem(thisV, otherV, ownerCls.size)
+			if d.opKind == cppparse.OpAssign
+			{
+				ri = new ir.Inst(ir.OpRet)
+				ri.src1 = thisV
+				ri.size = 8
+				fnIR.emit(ri)
+			}
+		}
+	}
 
-	// Destructor: tear down non-trivial fields in reverse declaration order
+	// Destructor: tear down non-trivial non-static fields in reverse declaration order
 	if d.isDtor and ownerCls != nil
 	{
 		thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
 		for fi = len(ownerCls.fields) - 1; fi >= 0; fi -= 1
 		{
 			fld = ownerCls.fields[fi]
+			if fld.isStatic { continue }
 			if fld.type != nil and fld.type.kind == cppparse.TypeStruct and !fld.type.hasTrivialDtor and fld.type.dtor != nil
 			{
 				fAddr = l.emitPtrAddConst(thisV, fld.offset)
@@ -616,7 +654,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		c2 = cppmangle.MangleCtor(sig, "C2")
 		if c2 != sig.mangledName
 		{
-			append(l.mod.aliases, new ir.SymbolAlias(c2, sig.mangledName, false, isStatic))
+			append(l.mod.aliases, new ir.SymbolAlias(c2, sig.mangledName, isWeak, isStatic))
 		}
 	}
 	else if d.isDtor
@@ -624,7 +662,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		d2 = cppmangle.MangleDtor(sig, "D2")
 		if d2 != sig.mangledName
 		{
-			append(l.mod.aliases, new ir.SymbolAlias(d2, sig.mangledName, false, isStatic))
+			append(l.mod.aliases, new ir.SymbolAlias(d2, sig.mangledName, isWeak, isStatic))
 		}
 	}
 }
@@ -634,6 +672,7 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
 	for fld = ownerCls.fields
 	{
+		if fld.isStatic { continue }
 		// Check if explicitly initialised in memInits
 		varMi:cppparse.MemInit = nil
 		for mi = d.memInits

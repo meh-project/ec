@@ -52,19 +52,146 @@ fn f64ToBits(v:float64) uint64
 fn lowerRefBinding(l:lowerer, e:cppparse.Expr, refType:cppparse.Type) int64
 {
 	target = refType.elem
-	if e != nil and e.isLValue and cppparse.TypesEqualIgnoringTopConst(e.type.stripRef(), target)
+	if e != nil
 	{
-		ret lowerAddr(l, e)
+		if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.kind == cppparse.TypeRValueRef
+		{
+			ret lowerAddr(l, e.left)
+		}
+		if (e.isLValue or e.valueCat == cppparse.ValXValue) and cppparse.TypesEqualIgnoringTopConst(e.type.stripRef(), target)
+		{
+			ret lowerAddr(l, e)
+		}
+		if target.kind == cppparse.TypeStruct and cppparse.TypesEqualIgnoringTopConst(e.type.stripRef(), target)
+		{
+			// Struct prvalue (e.g. ExprConstruct or struct-returning call) already lives in a temp slot
+			ret lowerAddr(l, e)
+		}
 	}
-	// Materialise a temporary local slot for const T& binding to rvalue or converted value
+	// Materialise a temporary local slot for const T& / T&& binding to scalar rvalue or converted value
 	tmpSlot = l.defineLocal("", target, false)
 	if e != nil
 	{
-		v = lowerExpr(l, e)
-		v = emitConvert(l, v, e.type, target)
-		l.emitStoreLocal(tmpSlot, v, target.size, target.isFloat())
+		if target.kind == cppparse.TypeStruct
+		{
+			srcAddr = lowerAddr(l, e)
+			dstAddr = l.emitAddrLocal(tmpSlot)
+			l.emitCopyMem(dstAddr, srcAddr, target.size)
+		}
+		else
+		{
+			v = lowerExpr(l, e)
+			v = emitConvert(l, v, e.type, target)
+			l.emitStoreLocal(tmpSlot, v, target.size, target.isFloat())
+		}
 	}
 	ret l.emitAddrLocal(tmpSlot)
+}
+
+fn emitCallAndReturn(l:lowerer, call:ir.Inst, retT:cppparse.Type, wantAddr:bool) int64
+{
+	if retT == nil or retT.kind == cppparse.TypeVoid
+	{
+		call.size = 0
+		l.fnCur.emit(call)
+		ret -1
+	}
+
+	if retT.isAnyRef()
+	{
+		dst = l.fnCur.newVreg()
+		call.dst = dst
+		call.size = 8
+		l.fnCur.emit(call)
+		if wantAddr or (retT.elem != nil and retT.elem.kind == cppparse.TypeStruct)
+		{
+			ret dst
+		}
+		ret l.emitLoadMem(dst, retT.elem.size, retT.elem.isUnsigned, retT.elem.isFloat())
+	}
+
+	if retT.kind == cppparse.TypeStruct
+	{
+		if retT.size > 16
+		{
+			// Hidden sret return: allocate temp slot, pass address in call.sretVreg
+			slot = l.defineLocal("", retT, false)
+			sretAddr = l.emitAddrLocal(slot)
+			call.sretVreg = sretAddr
+			call.size = retT.size
+			l.fnCur.emit(call)
+			l.registerRAII(slot, retT)
+			ret sretAddr
+		}
+		if retT.size > 8
+		{
+			// 9..16 B struct return in two 64-bit registers (dst + dst2)
+			call.dst = l.fnCur.newVreg()
+			call.dst2 = l.fnCur.newVreg()
+			call.size = retT.size
+			l.fnCur.emit(call)
+			slot = l.defineLocal("", retT, false)
+			addr = l.emitAddrLocal(slot)
+			l.emitStoreMem(addr, call.dst, 8, false)
+			addr2 = l.emitPtrAddConst(addr, 8)
+			rem = retT.size - 8
+			if rem != 1 and rem != 2 and rem != 4 and rem != 8 { rem = 8 }
+			l.emitStoreMem(addr2, call.dst2, rem, false)
+			l.registerRAII(slot, retT)
+			ret addr
+		}
+		// <= 8 B struct return in a single register
+		call.dst = l.fnCur.newVreg()
+		call.size = retT.size
+		l.fnCur.emit(call)
+		slot = l.defineLocal("", retT, false)
+		l.emitStoreLocal(slot, call.dst, retT.size, false)
+		l.registerRAII(slot, retT)
+		ret l.emitAddrLocal(slot)
+	}
+
+	dst = l.fnCur.newVreg()
+	call.dst = dst
+	call.size = retT.size
+	call.isFloat = retT.isFloat()
+	call.isUnsigned = retT.isUnsigned
+	l.fnCur.emit(call)
+	ret dst
+}
+
+fn emitOpCall(l:lowerer, sig:cppparse.FuncSig, lhsExpr:cppparse.Expr, rhsExpr:cppparse.Expr, isPostfixInt:bool, wantAddr:bool) int64
+{
+	l.noteCallee(sig.mangledName)
+	call = new ir.Inst(ir.OpCall)
+	call.callee = sig.mangledName
+	opArgs = new([]cppparse.Expr)
+	if sig.ownerClass != ""
+	{
+		// Member operator: `this` is arg 0
+		objAddr = lowerAddr(l, lhsExpr)
+		append(call.args, objAddr)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+		if rhsExpr != nil
+		{
+			append(opArgs, rhsExpr)
+		}
+		else if isPostfixInt
+		{
+			dummy = new cppparse.Expr(cppparse.ExprIntLit, lhsExpr.span)
+			dummy.intVal = 0
+			dummy.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			append(opArgs, dummy)
+		}
+	}
+	else
+	{
+		// Free operator: lhs and optional rhs
+		if lhsExpr != nil { append(opArgs, lhsExpr) }
+		if rhsExpr != nil { append(opArgs, rhsExpr) }
+	}
+	appendCallArgs(l, call, sig, opArgs)
+	ret emitCallAndReturn(l, call, sig.retType, wantAddr)
 }
 
 fn emitCtorCallOnAddr(l:lowerer, ctorSig:cppparse.FuncSig, objAddr:int64, args:[]cppparse.Expr)
@@ -92,7 +219,7 @@ fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse
 		if i < len(args)
 		{
 			a = args[i]
-			if pt.kind == cppparse.TypeRef
+			if pt.isAnyRef()
 			{
 				av = lowerRefBinding(l, a, pt)
 				append(call.args, av)
@@ -188,6 +315,37 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		ret l.emitConst(0, 8)
 	}
 
+	if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.kind == cppparse.TypeRValueRef
+	{
+		ret lowerAddr(l, e.left)
+	}
+
+	if e.kind == cppparse.ExprConstruct
+	{
+		ret lowerExpr(l, e)
+	}
+
+	if e.kind == cppparse.ExprCall
+	{
+		ret lowerCallExprMode(l, e, true)
+	}
+
+	if e.kind == cppparse.ExprUnary and e.resolvedOp != nil
+	{
+		isPost = e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec
+		ret emitOpCall(l, e.resolvedOp, e.left, nil, isPost, true)
+	}
+
+	if e.kind == cppparse.ExprBinary and e.resolvedOp != nil
+	{
+		ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, true)
+	}
+
+	if e.kind == cppparse.ExprAssign and e.resolvedOp != nil
+	{
+		ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, true)
+	}
+
 	if e.kind == cppparse.ExprUnary and e.op == cppparse.UnaryDeref
 	{
 		ret lowerExpr(l, e.left)
@@ -198,7 +356,14 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		baseAddr:int64 = -1
 		if e.isArrow
 		{
-			baseAddr = lowerExpr(l, e.left)
+			if e.resolvedOp != nil
+			{
+				baseAddr = emitOpCall(l, e.resolvedOp, e.left, nil, false, false)
+			}
+			else
+			{
+				baseAddr = lowerExpr(l, e.left)
+			}
 		}
 		else
 		{
@@ -209,6 +374,10 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprIndex
 	{
+		if e.resolvedOp != nil
+		{
+			ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, true)
+		}
 		basePtr:int64 = -1
 		elemSz:int64 = 1
 		if e.left.type != nil and e.left.type.elem != nil
@@ -370,12 +539,125 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprCast
 	{
+		if e.targetType != nil and e.targetType.kind == cppparse.TypeRValueRef
+		{
+			if e.type != nil and e.type.kind == cppparse.TypeStruct
+			{
+				ret lowerAddr(l, e.left)
+			}
+			ret lowerExpr(l, e.left)
+		}
 		v = lowerExpr(l, e.left)
 		ret emitConvert(l, v, e.left.type, e.targetType)
 	}
 
+	if e.kind == cppparse.ExprNew
+	{
+		rt = e.targetType
+		elemSz = rt.size
+		if elemSz <= 0 { elemSz = 1 }
+		ptrV:int64 = -1
+		if e.placementExpr != nil
+		{
+			if e.placementExpr.type != nil and e.placementExpr.type.kind == cppparse.TypeArray
+			{
+				ptrV = lowerAddr(l, e.placementExpr)
+			}
+			else
+			{
+				ptrV = lowerExpr(l, e.placementExpr)
+			}
+		}
+		else
+		{
+			totalSz = l.emitConst(elemSz, 8)
+			if e.arrayCountExpr != nil
+			{
+				cntV = lowerExpr(l, e.arrayCountExpr)
+				cntV = emitConvert(l, cntV, e.arrayCountExpr.type, cppparse.MakeIntType(cppparse.IntULong, 8, true))
+				if elemSz > 1
+				{
+					mulV = l.fnCur.newVreg()
+					mi = new ir.Inst(ir.OpMul)
+					mi.dst = mulV
+					mi.src1 = cntV
+					mi.src2 = totalSz
+					mi.size = 8
+					l.fnCur.emit(mi)
+					totalSz = mulV
+				}
+				else
+				{
+					totalSz = cntV
+				}
+			}
+			l.noteCallee("malloc")
+			mc = new ir.Inst(ir.OpCall)
+			mc.callee = "malloc"
+			append(mc.args, totalSz)
+			append(mc.argIsFloat, false)
+			append(mc.argSizes, 8)
+			mc.dst = l.fnCur.newVreg()
+			mc.size = 8
+			l.fnCur.emit(mc)
+			ptrV = mc.dst
+		}
+		if !e.isArrayNewDel
+		{
+			if rt.kind == cppparse.TypeStruct and e.resolvedFunc != nil
+			{
+				emitCtorCallOnAddr(l, e.resolvedFunc, ptrV, e.args)
+			}
+			else if len(e.args) == 1
+			{
+				v = lowerExpr(l, e.args[0])
+				v = emitConvert(l, v, e.args[0].type, rt)
+				l.emitStoreMem(ptrV, v, rt.size, rt.isFloat())
+			}
+		}
+		ret ptrV
+	}
+
+	if e.kind == cppparse.ExprDelete
+	{
+		ptrV = lowerExpr(l, e.left)
+		nonNullLbl = l.fnCur.newLabel()
+		doneLbl = l.fnCur.newLabel()
+		zv = l.emitConst(0, 8)
+		cmpV = l.fnCur.newVreg()
+		ci = new ir.Inst(ir.OpCmpNe)
+		ci.dst = cmpV
+		ci.src1 = ptrV
+		ci.src2 = zv
+		ci.size = 8
+		ci.isUnsigned = true
+		l.fnCur.emit(ci)
+		l.emitCondBr(cmpV, nonNullLbl, doneLbl)
+		l.emitLabel(nonNullLbl)
+		if !e.isArrayNewDel and e.targetType != nil and e.targetType.kind == cppparse.TypeStruct and !e.targetType.hasTrivialDtor and e.targetType.dtor != nil
+		{
+			l.emitCallDtor(e.targetType.dtor.mangledName, ptrV)
+		}
+		l.noteCallee("free")
+		fc = new ir.Inst(ir.OpCall)
+		fc.callee = "free"
+		append(fc.args, ptrV)
+		append(fc.argIsFloat, false)
+		append(fc.argSizes, 8)
+		fc.size = 0
+		l.fnCur.emit(fc)
+		l.emitBr(doneLbl)
+		l.emitLabel(doneLbl)
+		ret -1
+	}
+
 	if e.kind == cppparse.ExprUnary
 	{
+		if e.resolvedOp != nil
+		{
+			isPost = e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec
+			ret emitOpCall(l, e.resolvedOp, e.left, nil, isPost, false)
+		}
 		if e.op == cppparse.UnaryAddr
 		{
 			ret lowerAddr(l, e.left)
@@ -474,6 +756,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprIndex
 	{
+		if e.resolvedOp != nil
+		{
+			ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, false)
+		}
 		addr = lowerAddr(l, e)
 		if e.type != nil and e.type.kind == cppparse.TypeStruct
 		{
@@ -484,6 +770,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprAssign
 	{
+		if e.resolvedOp != nil
+		{
+			ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, false)
+		}
 		addr = lowerAddr(l, e.left)
 		lt = e.left.type
 		if e.op == cppparse.AssignEq
@@ -519,6 +809,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprBinary
 	{
+		if e.resolvedOp != nil
+		{
+			ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, false)
+		}
 		ret lowerBinaryExpr(l, e)
 	}
 
@@ -566,6 +860,26 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 
 fn lowerCallExpr(l:lowerer, e:cppparse.Expr) int64
 {
+	ret lowerCallExprMode(l, e, false)
+}
+
+fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
+{
+	// Overloaded `operator()` functor call
+	if e.resolvedOp != nil
+	{
+		sig = e.resolvedOp
+		l.noteCallee(sig.mangledName)
+		call = new ir.Inst(ir.OpCall)
+		call.callee = sig.mangledName
+		objAddr = lowerAddr(l, e.left)
+		append(call.args, objAddr)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+		appendCallArgs(l, call, sig, e.args)
+		ret emitCallAndReturn(l, call, sig.retType, wantAddr)
+	}
+
 	sig = e.resolvedFunc
 	if sig == nil { ret l.emitConst(0, 8) }
 	l.noteCallee(sig.mangledName)
@@ -573,54 +887,42 @@ fn lowerCallExpr(l:lowerer, e:cppparse.Expr) int64
 	call = new ir.Inst(ir.OpCall)
 	call.callee = sig.mangledName
 
-	// Method call: pass `this` pointer as arg 0
-	if e.left != nil and e.left.kind == cppparse.ExprMember
+	// Non-static method call: pass `this` pointer as arg 0
+	if !sig.isStatic
 	{
-		objAddr:int64 = -1
-		if e.left.isArrow
+		if e.left != nil and e.left.kind == cppparse.ExprMember
 		{
-			objAddr = lowerExpr(l, e.left.left)
+			objAddr:int64 = -1
+			if e.left.isArrow
+			{
+				if e.left.resolvedOp != nil
+				{
+					objAddr = emitOpCall(l, e.left.resolvedOp, e.left.left, nil, false, false)
+				}
+				else
+				{
+					objAddr = lowerExpr(l, e.left.left)
+				}
+			}
+			else
+			{
+				objAddr = lowerAddr(l, e.left.left)
+			}
+			append(call.args, objAddr)
+			append(call.argIsFloat, false)
+			append(call.argSizes, 8)
 		}
-		else
+		else if e.resolvedFieldIsThis and l.thisSlot >= 0
 		{
-			objAddr = lowerAddr(l, e.left.left)
+			thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+			append(call.args, thisV)
+			append(call.argIsFloat, false)
+			append(call.argSizes, 8)
 		}
-		append(call.args, objAddr)
-		append(call.argIsFloat, false)
-		append(call.argSizes, 8)
-	}
-	else if e.resolvedFieldIsThis and l.thisSlot >= 0
-	{
-		thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
-		append(call.args, thisV)
-		append(call.argIsFloat, false)
-		append(call.argSizes, 8)
 	}
 
 	appendCallArgs(l, call, sig, e.args)
-
-	retT = sig.retType
-	if retT == nil or retT.kind == cppparse.TypeVoid
-	{
-		call.size = 0
-		l.fnCur.emit(call)
-		ret -1
-	}
-
-	dst = l.fnCur.newVreg()
-	call.dst = dst
-	if retT.kind == cppparse.TypeRef
-	{
-		call.size = 8
-		l.fnCur.emit(call)
-		// Dereference returned reference if used as value
-		ret l.emitLoadMem(dst, retT.elem.size, retT.elem.isUnsigned, retT.elem.isFloat())
-	}
-	call.size = retT.size
-	call.isFloat = retT.isFloat()
-	call.isUnsigned = retT.isUnsigned
-	l.fnCur.emit(call)
-	ret dst
+	ret emitCallAndReturn(l, call, sig.retType, wantAddr)
 }
 
 fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64

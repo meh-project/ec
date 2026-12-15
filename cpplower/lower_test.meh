@@ -76,3 +76,66 @@ fn testLowerCtorDtorAliasesAndRAII(t:test.Tester)
 	dtorCalls = countCalls(runFn, "_ZNW7counter5GuardD1Ev")
 	t.expect(dtorCalls >= 7, "deterministic RAII emits dtor on all exit paths")
 }
+
+fn testLowerM2AggregateReturnAndWeakInline(t:test.Tester)
+{
+	src = "export module demo;\n" +
+		"export struct View16 { const char* p; unsigned long n; };\n" +
+		"export struct Str24 { char* p; unsigned long n; unsigned long cap; };\n" +
+		"export inline View16 make16(const char* s, unsigned long n) {\n" +
+		"  View16 v; v.p = s; v.n = n; return v;\n" +
+		"}\n" +
+		"export Str24 make24(char* p, unsigned long n) {\n" +
+		"  Str24 s; s.p = p; s.n = n; s.cap = n; return s;\n" +
+		"}\n" +
+		"export unsigned long use_both(const char* s) {\n" +
+		"  auto v = make16(s, 5);\n" +
+		"  auto b = make24(nullptr, 9);\n" +
+		"  return v.n + b.cap;\n" +
+		"}\n"
+
+	diags = new diag.List
+	toks = cpplex.Tokenise("demo.cppm", src, diags)
+	unit = cppparse.Parse("demo.cppm", toks, diags, 8)
+	opts = new cppsema.CheckOptions(8, cppbmi.TargetHash("aarch64-apple-darwin"))
+	cppsema.Check(unit, opts, diags)
+	t.expect(!diags.hasErrors(), "M2 lowering test sema succeeds")
+
+	mod = Lower(unit)
+	t.equal(len(mod.functions), 3, "3 lowered functions")
+
+	foundWeak16 = false
+	foundRet16Pair = false
+	foundRet24Sret = false
+	foundCallDst2 = false
+	foundCallSret = false
+
+	for f = mod.functions
+	{
+		if f.name == "_ZW4demo6make16PKcm"
+		{
+			foundWeak16 = f.isWeak and f.retSize == 16
+			for inst = f.insts
+			{
+				if inst.op == ir.OpRet and inst.src2 >= 0 { foundRet16Pair = true }
+			}
+		}
+		if f.name == "_ZW4demo6make24Pcm"
+		{
+			foundRet24Sret = f.retSize == 24
+		}
+		if f.name == "_ZW4demo8use_bothPKc"
+		{
+			for inst = f.insts
+			{
+				if inst.op == ir.OpCall and inst.dst2 >= 0 { foundCallDst2 = true }
+				if inst.op == ir.OpCall and inst.sretVreg >= 0 { foundCallSret = true }
+			}
+		}
+	}
+	t.expect(foundWeak16, "inline make16 has isWeak=true and retSize=16")
+	t.expect(foundRet16Pair, "16B struct return emits OpRet with src1 + src2")
+	t.expect(foundRet24Sret, "24B struct return has retSize=24")
+	t.expect(foundCallDst2, "16B struct call emits dst + dst2")
+	t.expect(foundCallSret, "24B struct call emits sretVreg")
+}
