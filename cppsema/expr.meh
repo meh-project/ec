@@ -24,6 +24,12 @@ fn lookupFuncSet(c:checker, quals:[]string, name:string) []cppparse.FuncSig, boo
 		list, ok = c.funcs[k]
 		if ok { ret list, true }
 	}
+	for uns = c.usingNamespaces
+	{
+		k = qualKey(uns, name)
+		list, ok = c.funcs[k]
+		if ok { ret list, true }
+	}
 	ret nil, false
 }
 
@@ -76,6 +82,12 @@ fn binOpToOpKind(op:int64) int64
 	if op == cppparse.BinSub { ret cppparse.OpSub }
 	if op == cppparse.BinMul { ret cppparse.OpMul }
 	if op == cppparse.BinDiv { ret cppparse.OpDiv }
+	if op == cppparse.BinShl { ret cppparse.OpShl }
+	if op == cppparse.BinShr { ret cppparse.OpShr }
+	if op == cppparse.BinMod { ret cppparse.OpMod }
+	if op == cppparse.BinBitAnd { ret cppparse.OpBitAnd }
+	if op == cppparse.BinBitOr { ret cppparse.OpBitOr }
+	if op == cppparse.BinBitXor { ret cppparse.OpBitXor }
 	ret cppparse.OpNone
 }
 
@@ -108,6 +120,12 @@ fn opKindToName(ok:int64) string
 	if ok == cppparse.OpArrow { ret "operator->" }
 	if ok == cppparse.OpAssign { ret "operator=" }
 	if ok == cppparse.OpCall { ret "operator()" }
+	if ok == cppparse.OpShl { ret "operator<<" }
+	if ok == cppparse.OpShr { ret "operator>>" }
+	if ok == cppparse.OpMod { ret "operator%" }
+	if ok == cppparse.OpBitAnd { ret "operator&" }
+	if ok == cppparse.OpBitOr { ret "operator|" }
+	if ok == cppparse.OpBitXor { ret "operator^" }
 	ret ""
 }
 
@@ -152,6 +170,12 @@ fn lookupGlobalVar(c:checker, quals:[]string, name:string) VarSym, bool
 	for depth = len(c.nsPath); depth >= 0; depth -= 1
 	{
 		k = qualKey(c.nsPath[:depth], name)
+		v, ok = c.globals[k]
+		if ok { ret v, true }
+	}
+	for uns = c.usingNamespaces
+	{
+		k = qualKey(uns, name)
 		v, ok = c.globals[k]
 		if ok { ret v, true }
 	}
@@ -202,6 +226,11 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	if e.kind == cppparse.ExprIntLit
 	{
 		e.isLValue = false
+		if e.isChar
+		{
+			e.type = cppparse.MakeIntType(cppparse.IntChar, 1, false)
+			ret e.type
+		}
 		if e.isLongLong
 		{
 			if e.isUnsigned { e.type = cppparse.MakeIntType(cppparse.IntULongLong, 8, true) }
@@ -1223,7 +1252,19 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	{
 		id = e.left
 
-		// 2a-0. Compiler-intrinsic `std::move(x)` -> cast to T&& (xvalue)
+		// 2a-0. Compiler intrinsics: `std::move`, `__builtin_va_start`, `__builtin_va_end`, `__builtin_expect`
+		if len(id.qualifiers) == 0 and (id.name == "__builtin_va_start" or id.name == "__builtin_va_end")
+		{
+			e.type = cppparse.MakeVoidType()
+			e.isLValue = false
+			ret e.type
+		}
+		if len(id.qualifiers) == 0 and id.name == "__builtin_expect" and len(e.args) >= 1
+		{
+			e.type = cppparse.MakeIntType(cppparse.IntLong, 8, false)
+			e.isLValue = false
+			ret e.type
+		}
 		isStdMove = (len(id.qualifiers) == 1 and id.qualifiers[0] == "std" and id.name == "move") or
 			(len(id.qualifiers) == 0 and id.name == "move" and len(c.nsPath) == 1 and c.nsPath[0] == "std")
 		if isStdMove and len(e.args) == 1

@@ -56,7 +56,12 @@ class lowerer
 	thisSlot:int64
 	scopes:[]map[string]localVar
 	cleanupScopes:[][]raiiEntry
+	cleanupScopeIds:[]int64
 	ctrlStack:[]ctrlTarget
+	userLabels:map[string]int64
+	labelScopePath:map[string][]int64
+	labelRaiiPath:map[string][]int64
+	nextPreScopeId:int64
 	externSet:map[string]bool
 	definedSet:map[string]bool
 	emittedFuncs:map[string]bool
@@ -67,16 +72,27 @@ class lowerer
 		self.thisSlot = -1
 		self.scopes = new([]map[string]localVar)
 		self.cleanupScopes = new([][]raiiEntry)
+		self.cleanupScopeIds = new([]int64)
 		self.ctrlStack = new([]ctrlTarget)
+		self.userLabels = new(map[string]int64)
+		self.labelScopePath = new(map[string][]int64)
+		self.labelRaiiPath = new(map[string][]int64)
+		self.nextPreScopeId = 1
 		self.externSet = new(map[string]bool)
 		self.definedSet = new(map[string]bool)
 		self.emittedFuncs = new(map[string]bool)
 	}
 
-	fn pushScope()
+	fn pushScopeWithId(sid:int64)
 	{
 		append(self.scopes, new(map[string]localVar))
 		append(self.cleanupScopes, new([]raiiEntry))
+		append(self.cleanupScopeIds, sid)
+	}
+
+	fn pushScope()
+	{
+		self.pushScopeWithId(-1)
 	}
 
 	fn popScopeWithCleanup()
@@ -86,6 +102,10 @@ class lowerer
 		{
 			emitCleanupScope(self, depth)
 			self.cleanupScopes = self.cleanupScopes[:depth]
+		}
+		if len(self.cleanupScopeIds) > 0
+		{
+			self.cleanupScopeIds = self.cleanupScopeIds[:len(self.cleanupScopeIds) - 1]
 		}
 		if len(self.scopes) > 0
 		{
@@ -98,6 +118,10 @@ class lowerer
 		if len(self.cleanupScopes) > 0
 		{
 			self.cleanupScopes = self.cleanupScopes[:len(self.cleanupScopes) - 1]
+		}
+		if len(self.cleanupScopeIds) > 0
+		{
+			self.cleanupScopeIds = self.cleanupScopeIds[:len(self.cleanupScopeIds) - 1]
 		}
 		if len(self.scopes) > 0
 		{
@@ -286,6 +310,103 @@ class lowerer
 		append(call.argIsFloat, false)
 		append(call.argSizes, 8)
 		self.fnCur.emit(call)
+	}
+}
+
+fn isNonTrivialVarStmt(s:cppparse.Stmt) bool
+{
+	if s == nil or s.kind != cppparse.StmtVarDecl { ret false }
+	ret s.varType != nil and !s.varType.isAnyRef() and s.varType.kind == cppparse.TypeStruct and !s.varType.hasTrivialDtor and s.varType.dtor != nil
+}
+
+fn cloneInt64Slice(xs:[]int64) []int64
+{
+	out = new([]int64)
+	for x = xs { append(out, x) }
+	ret out
+}
+
+fn prescanLabels(l:lowerer, s:cppparse.Stmt, curScopes:[]int64, curRaii:[]int64)
+{
+	if s == nil { ret }
+	if s.kind == cppparse.StmtBlock
+	{
+		sid = l.nextPreScopeId
+		l.nextPreScopeId += 1
+		s.scopeId = sid
+		bScopes = cloneInt64Slice(curScopes)
+		append(bScopes, sid)
+		bRaii = cloneInt64Slice(curRaii)
+		append(bRaii, 0)
+		top = len(bRaii) - 1
+		for sub = s.stmts
+		{
+			if sub == nil { continue }
+			if isNonTrivialVarStmt(sub)
+			{
+				bRaii[top] += 1
+				continue
+			}
+			prescanLabels(l, sub, bScopes, bRaii)
+		}
+		ret
+	}
+	if s.kind == cppparse.StmtLabel
+	{
+		l.userLabels[s.varName] = l.fnCur.newLabel()
+		l.labelScopePath[s.varName] = cloneInt64Slice(curScopes)
+		l.labelRaiiPath[s.varName] = cloneInt64Slice(curRaii)
+		if isNonTrivialVarStmt(s.thenBranch)
+		{
+			if len(curRaii) > 0 { curRaii[len(curRaii) - 1] += 1 }
+			ret
+		}
+		prescanLabels(l, s.thenBranch, curScopes, curRaii)
+		ret
+	}
+	if s.kind == cppparse.StmtIf
+	{
+		prescanLabels(l, s.thenBranch, curScopes, curRaii)
+		prescanLabels(l, s.elseBranch, curScopes, curRaii)
+		ret
+	}
+	if s.kind == cppparse.StmtWhile or s.kind == cppparse.StmtDoWhile or s.kind == cppparse.StmtSwitch or s.kind == cppparse.StmtCase or s.kind == cppparse.StmtDefault
+	{
+		prescanLabels(l, s.thenBranch, curScopes, curRaii)
+		ret
+	}
+	if s.kind == cppparse.StmtFor
+	{
+		sid = l.nextPreScopeId
+		l.nextPreScopeId += 1
+		s.scopeId = sid
+		fScopes = cloneInt64Slice(curScopes)
+		append(fScopes, sid)
+		fRaii = cloneInt64Slice(curRaii)
+		append(fRaii, 0)
+		if isNonTrivialVarStmt(s.initStmt) { fRaii[len(fRaii) - 1] += 1 }
+		prescanLabels(l, s.thenBranch, fScopes, fRaii)
+		ret
+	}
+	if s.kind == cppparse.StmtRangeFor
+	{
+		sid = l.nextPreScopeId
+		l.nextPreScopeId += 2
+		s.scopeId = sid
+		// Outer range-for scope + inner element scope (matching lowerStmt)
+		rScopes = cloneInt64Slice(curScopes)
+		append(rScopes, sid)
+		append(rScopes, sid + 1)
+		rRaii = cloneInt64Slice(curRaii)
+		append(rRaii, 0)
+		elemNT:int64 = 0
+		if s.varType != nil and !s.varType.isAnyRef() and s.varType.kind == cppparse.TypeStruct and !s.varType.hasTrivialDtor and s.varType.dtor != nil
+		{
+			elemNT = 1
+		}
+		append(rRaii, elemNT)
+		prescanLabels(l, s.thenBranch, rScopes, rRaii)
+		ret
 	}
 }
 
@@ -588,9 +709,22 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	l.thisSlot = -1
 	l.scopes = new([]map[string]localVar)
 	l.cleanupScopes = new([][]raiiEntry)
+	l.cleanupScopeIds = new([]int64)
 	l.ctrlStack = new([]ctrlTarget)
+	l.userLabels = new(map[string]int64)
+	l.labelScopePath = new(map[string][]int64)
+	l.labelRaiiPath = new(map[string][]int64)
+	l.nextPreScopeId = 2
 
-	l.pushScope()
+	l.pushScopeWithId(1)
+	if d.body != nil
+	{
+		initScopes = new([]int64)
+		append(initScopes, 1)
+		initRaii = new([]int64)
+		append(initRaii, 0)
+		prescanLabels(l, d.body, initScopes, initRaii)
+	}
 
 	// Hidden `this` pointer as parameter 0 for non-static member functions/ctors/dtors
 	if ownerCls != nil and !d.isStatic

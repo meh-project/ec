@@ -17,7 +17,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 
 	if s.kind == cppparse.StmtBlock
 	{
-		l.pushScope()
+		l.pushScopeWithId(s.scopeId)
 		for st = s.stmts
 		{
 			lowerStmt(l, st)
@@ -302,9 +302,86 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		ret
 	}
 
+	if s.kind == cppparse.StmtDoWhile
+	{
+		bodyLbl = l.fnCur.newLabel()
+		condLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+
+		depth = len(l.cleanupScopes)
+		append(l.ctrlStack, new ctrlTarget(endLbl, condLbl, depth, true))
+
+		l.emitBr(bodyLbl)
+		l.emitLabel(bodyLbl)
+		lowerStmt(l, s.thenBranch)
+		l.emitBr(condLbl)
+		l.emitLabel(condLbl)
+		cv = lowerCond(l, s.cond)
+		l.emitCondBr(cv, bodyLbl, endLbl)
+		l.emitLabel(endLbl)
+
+		l.ctrlStack = l.ctrlStack[:len(l.ctrlStack) - 1]
+		ret
+	}
+
+	if s.kind == cppparse.StmtLabel
+	{
+		lblId, ok = l.userLabels[s.varName]
+		if !ok
+		{
+			lblId = l.fnCur.newLabel()
+			l.userLabels[s.varName] = lblId
+		}
+		l.emitBr(lblId)
+		l.emitLabel(lblId)
+		if s.thenBranch != nil
+		{
+			lowerStmt(l, s.thenBranch)
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtGoto
+	{
+		lblId, ok = l.userLabels[s.varName]
+		if ok
+		{
+			tgtScopes = l.labelScopePath[s.varName]
+			tgtRaii = l.labelRaiiPath[s.varName]
+			// Find lowest common ancestor (LCA) between current cleanupScopeIds and target's scope path
+			lca:int64 = -1
+			for k = 0; k < len(l.cleanupScopeIds) and k < len(tgtScopes); k += 1
+			{
+				if l.cleanupScopeIds[k] != tgtScopes[k] or l.cleanupScopeIds[k] < 0 { break }
+				lca = k
+			}
+			// Unwind all active scopes strictly deeper than LCA
+			for d = len(l.cleanupScopes) - 1; d > lca; d -= 1
+			{
+				emitCleanupScopeExcept(l, d, -1)
+			}
+			// Unwind any RAII variables in LCA declared after the target label's position
+			if lca >= 0 and lca < len(l.cleanupScopes) and lca < len(tgtRaii)
+			{
+				entries = l.cleanupScopes[lca]
+				for ei = len(entries) - 1; ei >= tgtRaii[lca]; ei -= 1
+				{
+					ent = entries[ei]
+					if ent.structType != nil and ent.structType.dtor != nil
+					{
+						addr = l.emitAddrLocal(ent.slotIndex)
+						l.emitCallDtor(ent.structType.dtor.mangledName, addr)
+					}
+				}
+			}
+			l.emitBr(lblId)
+		}
+		ret
+	}
+
 	if s.kind == cppparse.StmtRangeFor
 	{
-		l.pushScope()
+		l.pushScopeWithId(s.scopeId)
 		rt = s.expr.type
 		i64T = cppparse.MakeIntType(cppparse.IntLong, 8, false)
 		ptrT = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false))
@@ -374,7 +451,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		l.emitCondBr(cmpV, bodyLbl, endLbl)
 
 		l.emitLabel(bodyLbl)
-		l.pushScope()
+		l.pushScopeWithId(s.scopeId + 1)
 		curPtr = l.emitLoadLocal(itSlot, 8, true, false)
 		elemSlot = l.defineLocal(s.varName, elemVT, elemIsRef)
 		if elemIsRef
@@ -411,7 +488,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 
 	if s.kind == cppparse.StmtFor
 	{
-		l.pushScope()
+		l.pushScopeWithId(s.scopeId)
 		if s.initStmt != nil
 		{
 			lowerStmt(l, s.initStmt)

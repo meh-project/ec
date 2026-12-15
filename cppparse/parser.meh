@@ -177,6 +177,7 @@ class parser
 	fn parseQualifiedIdent() []string, string
 	{
 		quals = new([]string)
+		self.eat(cpplex.TokColonColon)
 		first = self.expect(cpplex.TokIdent, "identifier")
 		cur = first.text
 		for self.eat(cpplex.TokColonColon)
@@ -288,7 +289,10 @@ class parser
 		if self.eat(cpplex.TokDecltype)
 		{
 			self.expect(cpplex.TokLParen, "'('")
+			prevInTA = self.inTemplateArgs
+			self.inTemplateArgs = false
 			de = parseExpr(self)
+			self.inTemplateArgs = prevInTA
 			self.expect(cpplex.TokRParen, "')'")
 			t = new Type(TypeDecltype)
 			t.decltypeExpr = de
@@ -531,8 +535,17 @@ class parser
 	{
 		u = new Unit(self.file)
 
+		// Optional leading global module fragment (`module;`)
+		inGlobalFrag = false
+		if self.isContextual("module") and self.peekAt(1).kind == cpplex.TokSemi
+		{
+			self.advance() // module
+			self.advance() // ;
+			inGlobalFrag = true
+		}
+
 		// Optional leading `export module <name>[:<part>];`
-		if self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "module"
+		if !inGlobalFrag and self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "module"
 		{
 			self.advance() // export
 			self.advance() // module
@@ -542,7 +555,7 @@ class parser
 			u.isModuleInterface = true
 			self.expect(cpplex.TokSemi, "';'")
 		}
-		else if self.isContextual("module") and self.peekAt(1).kind == cpplex.TokIdent
+		else if !inGlobalFrag and self.isContextual("module") and self.peekAt(1).kind == cpplex.TokIdent
 		{
 			self.advance() // module
 			mname, part = self.parseModuleDeclName()
@@ -553,6 +566,30 @@ class parser
 
 		for !self.atEOF()
 		{
+			// Module declaration following a global module fragment (`module; ... export module M;`)
+			if inGlobalFrag and self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "module"
+			{
+				self.advance() // export
+				self.advance() // module
+				mname, part = self.parseModuleDeclName()
+				u.moduleName = mname
+				u.partitionName = part
+				u.isModuleInterface = true
+				inGlobalFrag = false
+				self.expect(cpplex.TokSemi, "';'")
+				continue
+			}
+			if inGlobalFrag and self.isContextual("module") and self.peekAt(1).kind == cpplex.TokIdent
+			{
+				self.advance() // module
+				mname, part = self.parseModuleDeclName()
+				u.moduleName = mname
+				u.partitionName = part
+				inGlobalFrag = false
+				self.expect(cpplex.TokSemi, "';'")
+				continue
+			}
+
 			// Module import declaration: `[export] import <name> | :<part>;`
 			if self.isContextual("import") and (self.peekAt(1).kind == cpplex.TokIdent or self.peekAt(1).kind == cpplex.TokColon)
 			{
@@ -577,6 +614,7 @@ class parser
 			d = parseTopLevelDecl(self, false, false)
 			if d != nil
 			{
+				if inGlobalFrag { d.isGlobalModuleFrag = true }
 				append(u.decls, d)
 			}
 			if self.pos == prevPos and !self.atEOF()

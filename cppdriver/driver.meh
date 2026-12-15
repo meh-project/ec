@@ -5,6 +5,7 @@
 @inc cppsema
 @inc cpplower
 @inc driver
+@inc preproc
 @inc backend
 @inc target
 @inc diag
@@ -299,6 +300,35 @@ fn buildSearchDirs(opts:driver.Options) []string
 	ret dirs
 }
 
+fn preprocessCppFile(inPath:string, opts:driver.Options, tgt:target.Target, diags:diag.List) string, error
+{
+	srcText, rerr = os.Readfile(inPath)
+	if rerr != nil
+	{
+		ret "", error("ecp: cannot read '" + inPath + "': " + rerr.str())
+	}
+	po = driver.BuildPreprocOptions(opts, tgt)
+	po.isCpp = true
+	po.cppExceptions = opts.cppExceptions
+	po.cppRtti = opts.cppRtti
+	// Prepend bundled C++11-17 compatibility headers (`include/ecxx`) ahead of OS libc headers
+	ecxxDir = driver.FindBundledResourceDir(opts.exePath, "ECP_INCLUDE", "include/ecxx")
+	if len(ecxxDir) > 0 and !opts.noStdInc
+	{
+		newSys = new([]string)
+		append(newSys, ecxxDir)
+		for sd = po.systemDirs { append(newSys, sd) }
+		po.systemDirs = newSys
+	}
+	outText = preproc.Run(inPath, srcText, po, diags)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret "", error("ecp: preprocessing failed for '" + inPath + "'")
+	}
+	ret outText, nil
+}
+
 // Run executes the ecp C++ compiler driver.
 fn Run(args:[]string) error
 {
@@ -311,7 +341,10 @@ fn Run(args:[]string) error
 	{
 		println("Usage: ecp [options] <inputs...>")
 		println("  -c                           Compile to object file (.o) and emit .bmi for module interfaces")
+		println("  -E                           Preprocess only")
 		println("  -S                           Emit assembly (.s)")
+		println("  -I<dir> / -isystem <dir>     Add header search directory")
+		println("  -D<name>[=<val>] / -U<name>  Define or undefine preprocessor macro")
 		println("  -o <file>                    Output file path")
 		println("  -O0|-O1|-O2|-O3|-Os|-Oz      Optimisation level")
 		println("  --target=<triple>            Target triple (e.g. aarch64-apple-darwin, x86_64-linux-musl)")
@@ -365,13 +398,30 @@ fn Run(args:[]string) error
 			continue
 		}
 
-		srcText, rerr = os.Readfile(inPath)
-		if rerr != nil
+		diags = new diag.List
+		srcText, perr = preprocessCppFile(inPath, opts, tgt, diags)
+		if perr != nil
 		{
 			driver.CleanupTemps(tempObjs)
-			ret error("ecp: cannot read '" + inPath + "': " + rerr.str())
+			ret perr
 		}
-		diags = new diag.List
+		if opts.mode == driver.ModePreprocessOnly
+		{
+			if opts.outputPath != "" and opts.outputPath != "-"
+			{
+				werr = os.Writefile(opts.outputPath, srcText)
+				if werr != nil
+				{
+					driver.CleanupTemps(tempObjs)
+					ret error("ecp: failed to write '" + opts.outputPath + "': " + werr.str())
+				}
+			}
+			else
+			{
+				print(srcText)
+			}
+			continue
+		}
 		toks = cpplex.Tokenise(inPath, srcText, diags)
 		unit = cppparse.Parse(inPath, toks, diags, longSize)
 		if diags.hasErrors()
@@ -498,7 +548,7 @@ fn Run(args:[]string) error
 		append(objPaths, tmpPath)
 	}
 
-	if opts.mode == driver.ModeCompileOnly or opts.mode == driver.ModeAssemblyOnly
+	if opts.mode == driver.ModeCompileOnly or opts.mode == driver.ModeAssemblyOnly or opts.mode == driver.ModePreprocessOnly
 	{
 		ret nil
 	}

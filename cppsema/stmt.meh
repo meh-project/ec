@@ -1,6 +1,7 @@
 @mod cppsema
 @inc cppparse
 @inc diag
+@inc strings
 
 fn checkStmt(c:checker, s:cppparse.Stmt)
 {
@@ -9,11 +10,41 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 	if s.kind == cppparse.StmtBlock
 	{
 		c.pushScope()
+		savedUsingLen = len(c.usingNamespaces)
+		savedAliasNames = new([]string)
+		savedAliasPrev = new([]cppparse.Type)
+		savedAliasHad = new([]bool)
 		for st = s.stmts
 		{
+			if st != nil and st.kind == cppparse.StmtTypeAlias
+			{
+				prevT, hadT = c.types[st.varName]
+				append(savedAliasNames, st.varName)
+				append(savedAliasPrev, prevT)
+				append(savedAliasHad, hadT)
+			}
 			checkStmt(c, st)
 		}
+		for ai = len(savedAliasNames) - 1; ai >= 0; ai -= 1
+		{
+			if savedAliasHad[ai] { c.types[savedAliasNames[ai]] = savedAliasPrev[ai] }
+			else { delete(c.types, savedAliasNames[ai]) }
+		}
+		c.usingNamespaces = c.usingNamespaces[:savedUsingLen]
 		c.popScope()
+		ret
+	}
+
+	if s.kind == cppparse.StmtUsingNamespace
+	{
+		append(c.usingNamespaces, strings.Split(s.varName, "::"))
+		ret
+	}
+
+	if s.kind == cppparse.StmtTypeAlias
+	{
+		rt = resolveType(c, s.varType, s.span)
+		c.types[s.varName] = rt
 		ret
 	}
 
@@ -313,6 +344,26 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		ret
 	}
 
+	if s.kind == cppparse.StmtDoWhile
+	{
+		c.loopDepth += 1
+		checkStmt(c, s.thenBranch)
+		c.loopDepth -= 1
+		checkExpr(c, s.cond)
+		ret
+	}
+
+	if s.kind == cppparse.StmtLabel
+	{
+		if s.thenBranch != nil { checkStmt(c, s.thenBranch) }
+		ret
+	}
+
+	if s.kind == cppparse.StmtGoto
+	{
+		ret
+	}
+
 	if s.kind == cppparse.StmtRangeFor
 	{
 		rt = checkExpr(c, s.expr)
@@ -441,5 +492,157 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			c.diags.addError(s.span, "'continue' statement not in loop")
 		}
 		ret
+	}
+}
+
+class gotoScopePos
+{
+	blockIds:[]int64
+	nonTrivCounts:[]int64
+	name:string
+	span:diag.Span
+
+	fn init(name:string, sp:diag.Span, bids:[]int64, nts:[]int64)
+	{
+		self.name = name
+		self.span = sp
+		self.blockIds = new([]int64)
+		for b = bids { append(self.blockIds, b) }
+		self.nonTrivCounts = new([]int64)
+		for n = nts { append(self.nonTrivCounts, n) }
+	}
+}
+
+class gotoValidator
+{
+	nextBlockId:int64
+	curBlocks:[]int64
+	curNonTrivs:[]int64
+	labels:map[string]gotoScopePos
+	dupLabels:[]gotoScopePos
+	gotos:[]gotoScopePos
+
+	fn init()
+	{
+		self.nextBlockId = 1
+		self.curBlocks = new([]int64)
+		self.curNonTrivs = new([]int64)
+		self.labels = new(map[string]gotoScopePos)
+		self.dupLabels = new([]gotoScopePos)
+		self.gotos = new([]gotoScopePos)
+	}
+
+	fn walk(s:cppparse.Stmt)
+	{
+		if s == nil { ret }
+		if s.kind == cppparse.StmtBlock
+		{
+			bid = self.nextBlockId
+			self.nextBlockId += 1
+			append(self.curBlocks, bid)
+			append(self.curNonTrivs, 0)
+			for sub = s.stmts { self.walk(sub) }
+			self.curBlocks = self.curBlocks[:len(self.curBlocks) - 1]
+			self.curNonTrivs = self.curNonTrivs[:len(self.curNonTrivs) - 1]
+			ret
+		}
+		if s.kind == cppparse.StmtVarDecl
+		{
+			if s.varType != nil and !s.varType.isAnyRef() and s.varType.kind == cppparse.TypeStruct and !s.varType.hasTrivialDtor
+			{
+				if len(self.curNonTrivs) > 0
+				{
+					self.curNonTrivs[len(self.curNonTrivs) - 1] += 1
+				}
+			}
+			ret
+		}
+		if s.kind == cppparse.StmtLabel
+		{
+			_, dup = self.labels[s.varName]
+			if dup
+			{
+				append(self.dupLabels, new gotoScopePos(s.varName, s.span, self.curBlocks, self.curNonTrivs))
+			}
+			else
+			{
+				self.labels[s.varName] = new gotoScopePos(s.varName, s.span, self.curBlocks, self.curNonTrivs)
+			}
+			self.walk(s.thenBranch)
+			ret
+		}
+		if s.kind == cppparse.StmtGoto
+		{
+			append(self.gotos, new gotoScopePos(s.varName, s.span, self.curBlocks, self.curNonTrivs))
+			ret
+		}
+		if s.kind == cppparse.StmtIf
+		{
+			self.walk(s.thenBranch)
+			self.walk(s.elseBranch)
+			ret
+		}
+		if s.kind == cppparse.StmtWhile or s.kind == cppparse.StmtDoWhile or s.kind == cppparse.StmtSwitch or s.kind == cppparse.StmtCase or s.kind == cppparse.StmtDefault
+		{
+			self.walk(s.thenBranch)
+			ret
+		}
+		if s.kind == cppparse.StmtFor or s.kind == cppparse.StmtRangeFor
+		{
+			bid = self.nextBlockId
+			self.nextBlockId += 1
+			append(self.curBlocks, bid)
+			append(self.curNonTrivs, 0)
+			if s.kind == cppparse.StmtRangeFor and s.varType != nil and !s.varType.isAnyRef() and s.varType.kind == cppparse.TypeStruct and !s.varType.hasTrivialDtor
+			{
+				self.curNonTrivs[len(self.curNonTrivs) - 1] += 1
+			}
+			self.walk(s.initStmt)
+			self.walk(s.thenBranch)
+			self.curBlocks = self.curBlocks[:len(self.curBlocks) - 1]
+			self.curNonTrivs = self.curNonTrivs[:len(self.curNonTrivs) - 1]
+			ret
+		}
+	}
+}
+
+fn validateGotos(c:checker, body:cppparse.Stmt)
+{
+	if body == nil { ret }
+	gv = new gotoValidator()
+	gv.walk(body)
+	for dl = gv.dupLabels
+	{
+		c.diags.addError(dl.span, "redefinition of label '" + dl.name + "'")
+	}
+	for g = gv.gotos
+	{
+		tgt, ok = gv.labels[g.name]
+		if !ok
+		{
+			c.diags.addError(g.span, "use of undeclared label '" + g.name + "'")
+			continue
+		}
+		// Find deepest common ancestor block
+		lca:int64 = 0
+		for lca < len(g.blockIds) and lca < len(tgt.blockIds) and g.blockIds[lca] == tgt.blockIds[lca]
+		{
+			lca += 1
+		}
+		// 1. Jumping forward over a non-trivial variable in the deepest common ancestor block
+		if lca > 0 and tgt.nonTrivCounts[lca - 1] > g.nonTrivCounts[lca - 1]
+		{
+			c.diags.addError(g.span, "goto jumps over non-trivial variable initialisation to label '" + g.name + "'")
+			continue
+		}
+		// 2. Jumping into any nested block past a non-trivial variable declared before the label
+		for d = lca; d < len(tgt.blockIds); d += 1
+		{
+			if tgt.nonTrivCounts[d] > 0
+			{
+				c.diags.addError(g.span, "goto jumps into scope past non-trivial variable initialisation to label '" + g.name + "'")
+				break
+			}
+		}
 	}
 }

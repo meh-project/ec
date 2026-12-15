@@ -28,6 +28,9 @@ class Options
 	pthread:bool
 	shortWchar:bool
 	isAssembler:bool
+	isCpp:bool
+	cppExceptions:bool
+	cppRtti:bool
 	dumpMacros:bool
 	noLineMarkers:bool
 	tgt:target.Target
@@ -224,6 +227,50 @@ class engine
 		{
 			self.defineObject("__ASSEMBLER__", "1")
 		}
+		if self.opts.isCpp
+		{
+			self.defineObject("__ECP__", "1")
+			cppStd = strings.ToLower(self.opts.std)
+			if cppStd == "c++11" or cppStd == "gnu++11"
+			{
+				self.defineObject("__cplusplus", "201103L")
+			}
+			else if cppStd == "c++14" or cppStd == "gnu++14"
+			{
+				self.defineObject("__cplusplus", "201402L")
+			}
+			else if cppStd == "c++17" or cppStd == "gnu++17"
+			{
+				self.defineObject("__cplusplus", "201703L")
+			}
+			else if cppStd == "c++23" or cppStd == "gnu++23" or cppStd == "c++26" or cppStd == "gnu++26"
+			{
+				self.defineObject("__cplusplus", "202302L")
+			}
+			else
+			{
+				self.defineObject("__cplusplus", "202002L")
+			}
+			if self.opts.cppExceptions
+			{
+				self.defineObject("__cpp_exceptions", "199711L")
+				self.defineObject("__EXCEPTIONS", "1")
+			}
+			if self.opts.cppRtti
+			{
+				self.defineObject("__cpp_rtti", "199711L")
+				self.defineObject("__GXX_RTTI", "1")
+			}
+			self.defineObject("__cpp_constexpr", "201907L")
+			self.defineObject("__cpp_concepts", "201907L")
+			self.defineObject("__cpp_if_constexpr", "201606L")
+			self.defineObject("__cpp_lambdas", "200907L")
+			self.defineObject("__cpp_modules", "201907L")
+			self.defineObject("__cpp_variadic_templates", "200704L")
+			self.defineObject("__cpp_rvalue_references", "200610L")
+			self.defineObject("__cpp_static_assert", "201411L")
+			self.defineObject("__cpp_alias_templates", "200704L")
+		}
 		self.defineObject("__GNUC_STDC_INLINE__", "1")
 		self.defineObject("__CHAR_BIT__", "8")
 		self.defineObject("__SCHAR_MAX__", "127")
@@ -294,21 +341,24 @@ class engine
 			self.defineObject("__GNUC_MINOR__", "2")
 			self.defineObject("__GNUC_PATCHLEVEL__", "1")
 		}
-		if std == "c99" or std == "gnu99"
+		if !self.opts.isCpp
 		{
-			self.defineObject("__STDC_VERSION__", "199901L")
-		}
-		else if std == "c11" or std == "gnu11"
-		{
-			self.defineObject("__STDC_VERSION__", "201112L")
-		}
-		else if std == "c17" or std == "c18" or std == "gnu17" or std == "gnu18"
-		{
-			self.defineObject("__STDC_VERSION__", "201710L")
-		}
-		else if std != "c89" and std != "c90" and std != "gnu89" and std != "gnu90"
-		{
-			self.defineObject("__STDC_VERSION__", "202311L")
+			if std == "c99" or std == "gnu99"
+			{
+				self.defineObject("__STDC_VERSION__", "199901L")
+			}
+			else if std == "c11" or std == "gnu11"
+			{
+				self.defineObject("__STDC_VERSION__", "201112L")
+			}
+			else if std == "c17" or std == "c18" or std == "gnu17" or std == "gnu18"
+			{
+				self.defineObject("__STDC_VERSION__", "201710L")
+			}
+			else if std != "c89" and std != "c90" and std != "gnu89" and std != "gnu90"
+			{
+				self.defineObject("__STDC_VERSION__", "202311L")
+			}
 		}
 		if self.opts.tgt != nil
 		{
@@ -592,6 +642,32 @@ class engine
 				pendingBlanks += 1
 				idx += 1
 				continue
+			}
+			// C++20 header unit import: `[export] import <header>;` or `[export] import "header";`
+			if self.opts.isCpp and (strings.HasPrefix(trimmed, "import ") or strings.HasPrefix(trimmed, "export import "))
+			{
+				huRest = trimmed
+				if strings.HasPrefix(huRest, "export ")
+				{
+					huRest = trimLeftSpaces(strings.Substring(huRest, 7, len(huRest) - 7))
+				}
+				if strings.HasPrefix(huRest, "import ")
+				{
+					huArg = trimLeftSpaces(strings.Substring(huRest, 7, len(huRest) - 7))
+					if len(huArg) >= 3 and (huArg[0] == byte('<') or huArg[0] == byte('"'))
+					{
+						huArg = strings.Trim(huArg)
+						if len(huArg) > 0 and huArg[len(huArg) - 1] == byte(';')
+						{
+							huArg = strings.Trim(strings.Substring(huArg, 0, len(huArg) - 1))
+						}
+						prevOutLen = len(self.outLines)
+						self.handleDirective(file, self.curLine, "include " + huArg, stack)
+						if len(self.outLines) == prevOutLen { pendingBlanks += 1 } else { pendingBlanks = 0 }
+						idx += 1
+						continue
+					}
+				}
 			}
 			if guardValid and (guardState == 0 or guardState == 2)
 			{

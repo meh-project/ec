@@ -287,6 +287,189 @@ fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse
 			append(call.argSizes, psz)
 		}
 	}
+	// Trailing variadic arguments (`...`): apply C default argument promotions
+	if sig.isVariadic and len(args) > nParams
+	{
+		for i = nParams; i < len(args); i += 1
+		{
+			a = args[i]
+			at = a.type
+			if at != nil and at.kind == cppparse.TypeFloat and at.size == 4
+			{
+				av = lowerExpr(l, a)
+				av = emitConvert(l, av, at, cppparse.MakeFloatType(8))
+				append(call.args, av)
+				append(call.argIsFloat, true)
+				append(call.argSizes, 8)
+			}
+			else if at != nil and at.isIntegral() and at.size < 4
+			{
+				av = lowerExpr(l, a)
+				av = emitConvert(l, av, at, cppparse.MakeIntType(cppparse.IntInt, 4, false))
+				append(call.args, av)
+				append(call.argIsFloat, false)
+				append(call.argSizes, 4)
+			}
+			else if at != nil and at.kind == cppparse.TypeArray
+			{
+				av = lowerAddr(l, a)
+				append(call.args, av)
+				append(call.argIsFloat, false)
+				append(call.argSizes, 8)
+			}
+			else
+			{
+				av = lowerExpr(l, a)
+				psz:int64 = 8
+				isF = false
+				if at != nil
+				{
+					if at.size > 0 { psz = at.size }
+					isF = at.isFloat()
+				}
+				append(call.args, av)
+				append(call.argIsFloat, isF)
+				append(call.argSizes, psz)
+			}
+		}
+	}
+}
+
+fn emitLoadBitfield(l:lowerer, addr:int64, fld:cppparse.Field) int64
+{
+	sz = fld.type.size
+	if sz <= 0 { sz = 4 }
+	raw = l.emitLoadMem(addr, sz, true, false)
+	bits = sz * 8
+	bw = fld.bitWidth
+	if bw <= 0 or bw >= bits { ret raw }
+	v = raw
+	if fld.bitOffset > 0
+	{
+		sh = l.fnCur.newVreg()
+		si = new ir.Inst(ir.OpLShr)
+		si.dst = sh
+		si.src1 = v
+		si.src2 = l.emitConst(fld.bitOffset, sz)
+		si.size = sz
+		si.isUnsigned = true
+		l.fnCur.emit(si)
+		v = sh
+	}
+	maskVal:uint64 = (uint64(1) << uint64(bw)) - uint64(1)
+	mv = l.fnCur.newVreg()
+	mi = new ir.Inst(ir.OpAnd)
+	mi.dst = mv
+	mi.src1 = v
+	mi.src2 = l.emitConst(int64(maskVal), sz)
+	mi.size = sz
+	mi.isUnsigned = true
+	l.fnCur.emit(mi)
+	if !fld.type.isUnsigned
+	{
+		opSz = sz
+		if opSz < 4 { opSz = 4 }
+		opBits = opSz * 8
+		shift = opBits - bw
+		sv1 = l.fnCur.newVreg()
+		shl = new ir.Inst(ir.OpShl)
+		shl.dst = sv1
+		shl.src1 = mv
+		shl.src2 = l.emitConst(shift, opSz)
+		shl.size = opSz
+		l.fnCur.emit(shl)
+		sv2 = l.fnCur.newVreg()
+		ashr = new ir.Inst(ir.OpAShr)
+		ashr.dst = sv2
+		ashr.src1 = sv1
+		ashr.src2 = l.emitConst(shift, opSz)
+		ashr.size = opSz
+		l.fnCur.emit(ashr)
+		ret sv2
+	}
+	ret mv
+}
+
+fn emitStoreBitfield(l:lowerer, addr:int64, fld:cppparse.Field, valV:int64) int64
+{
+	sz = fld.type.size
+	if sz <= 0 { sz = 4 }
+	bits = sz * 8
+	bw = fld.bitWidth
+	if bw <= 0 or bw >= bits
+	{
+		l.emitStoreMem(addr, valV, sz, false)
+		ret valV
+	}
+	maskVal:uint64 = (uint64(1) << uint64(bw)) - uint64(1)
+	shiftedMask:uint64 = maskVal << uint64(fld.bitOffset)
+	clearMask:uint64 = ~shiftedMask
+
+	oldV = l.emitLoadMem(addr, sz, true, false)
+	cleared = l.fnCur.newVreg()
+	ci = new ir.Inst(ir.OpAnd)
+	ci.dst = cleared
+	ci.src1 = oldV
+	ci.src2 = l.emitConst(int64(clearMask), sz)
+	ci.size = sz
+	ci.isUnsigned = true
+	l.fnCur.emit(ci)
+
+	masked = l.fnCur.newVreg()
+	mi = new ir.Inst(ir.OpAnd)
+	mi.dst = masked
+	mi.src1 = valV
+	mi.src2 = l.emitConst(int64(maskVal), sz)
+	mi.size = sz
+	mi.isUnsigned = true
+	l.fnCur.emit(mi)
+
+	ins = masked
+	if fld.bitOffset > 0
+	{
+		sh = l.fnCur.newVreg()
+		si = new ir.Inst(ir.OpShl)
+		si.dst = sh
+		si.src1 = masked
+		si.src2 = l.emitConst(fld.bitOffset, sz)
+		si.size = sz
+		l.fnCur.emit(si)
+		ins = sh
+	}
+
+	comb = l.fnCur.newVreg()
+	oi = new ir.Inst(ir.OpOr)
+	oi.dst = comb
+	oi.src1 = cleared
+	oi.src2 = ins
+	oi.size = sz
+	oi.isUnsigned = true
+	l.fnCur.emit(oi)
+
+	l.emitStoreMem(addr, comb, sz, false)
+	if !fld.type.isUnsigned
+	{
+		opSz = sz
+		if opSz < 4 { opSz = 4 }
+		opBits = opSz * 8
+		shift = opBits - bw
+		sv1 = l.fnCur.newVreg()
+		shl = new ir.Inst(ir.OpShl)
+		shl.dst = sv1
+		shl.src1 = masked
+		shl.src2 = l.emitConst(shift, opSz)
+		shl.size = opSz
+		l.fnCur.emit(shl)
+		sv2 = l.fnCur.newVreg()
+		ashr = new ir.Inst(ir.OpAShr)
+		ashr.dst = sv2
+		ashr.src1 = sv1
+		ashr.src2 = l.emitConst(shift, opSz)
+		ashr.size = opSz
+		l.fnCur.emit(ashr)
+		ret sv2
+	}
+	ret masked
 }
 
 fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
@@ -652,6 +835,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			ret l.emitConst(e.constIntVal, e.type.size)
 		}
 		addr = lowerAddr(l, e)
+		if e.resolvedField != nil and e.resolvedField.isBitfield
+		{
+			ret emitLoadBitfield(l, addr, e.resolvedField)
+		}
 		if e.type != nil and e.type.kind == cppparse.TypeStruct
 		{
 			ret addr
@@ -878,7 +1065,16 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		{
 			addr = lowerAddr(l, e.left)
 			t = e.left.type
-			oldV = l.emitLoadMem(addr, t.size, t.isUnsigned, t.isFloat())
+			isBitfield = e.left.resolvedField != nil and e.left.resolvedField.isBitfield
+			oldV:int64 = -1
+			if isBitfield
+			{
+				oldV = emitLoadBitfield(l, addr, e.left.resolvedField)
+			}
+			else
+			{
+				oldV = l.emitLoadMem(addr, t.size, t.isUnsigned, t.isFloat())
+			}
 			step:int64 = 1
 			if t.kind == cppparse.TypePtr and t.elem != nil and t.elem.size > 0
 			{
@@ -897,7 +1093,14 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			ai.src2 = stepV
 			ai.size = t.size
 			l.fnCur.emit(ai)
-			l.emitStoreMem(addr, newV, t.size, t.isFloat())
+			if isBitfield
+			{
+				newV = emitStoreBitfield(l, addr, e.left.resolvedField, newV)
+			}
+			else
+			{
+				l.emitStoreMem(addr, newV, t.size, t.isFloat())
+			}
 			if e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec
 			{
 				ret oldV
@@ -909,6 +1112,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 	if e.kind == cppparse.ExprMember
 	{
 		addr = lowerAddr(l, e)
+		if e.resolvedField != nil and e.resolvedField.isBitfield
+		{
+			ret emitLoadBitfield(l, addr, e.resolvedField)
+		}
 		if e.type != nil and (e.type.kind == cppparse.TypeStruct or e.type.kind == cppparse.TypeArray)
 		{
 			ret addr
@@ -923,6 +1130,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, false)
 		}
 		addr = lowerAddr(l, e)
+		if e.resolvedField != nil and e.resolvedField.isBitfield
+		{
+			ret emitLoadBitfield(l, addr, e.resolvedField)
+		}
 		if e.type != nil and e.type.kind == cppparse.TypeStruct
 		{
 			ret addr
@@ -938,6 +1149,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		}
 		addr = lowerAddr(l, e.left)
 		lt = e.left.type
+		isBitfield = e.left.resolvedField != nil and e.left.resolvedField.isBitfield
 		if e.op == cppparse.AssignEq
 		{
 			if lt.kind == cppparse.TypeStruct
@@ -948,11 +1160,23 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			}
 			rv = lowerExpr(l, e.right)
 			rv = emitConvert(l, rv, e.right.type, lt)
+			if isBitfield
+			{
+				ret emitStoreBitfield(l, addr, e.left.resolvedField, rv)
+			}
 			l.emitStoreMem(addr, rv, lt.size, lt.isFloat())
 			ret rv
 		}
 		// Compound assignment
-		curV = l.emitLoadMem(addr, lt.size, lt.isUnsigned, lt.isFloat())
+		curV:int64 = -1
+		if isBitfield
+		{
+			curV = emitLoadBitfield(l, addr, e.left.resolvedField)
+		}
+		else
+		{
+			curV = l.emitLoadMem(addr, lt.size, lt.isUnsigned, lt.isFloat())
+		}
 		rv = lowerExpr(l, e.right)
 		rv = emitConvert(l, rv, e.right.type, lt)
 		binOp = mapCompoundToIROp(e.op, lt.isUnsigned, lt.isFloat())
@@ -965,6 +1189,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		bi.isUnsigned = lt.isUnsigned
 		bi.isFloat = lt.isFloat()
 		l.fnCur.emit(bi)
+		if isBitfield
+		{
+			ret emitStoreBitfield(l, addr, e.left.resolvedField, res)
+		}
 		l.emitStoreMem(addr, res, lt.size, lt.isFloat())
 		ret res
 	}
@@ -1093,6 +1321,12 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 		append(call.args, objAddr)
 		append(call.argIsFloat, false)
 		append(call.argSizes, 8)
+		if sig.isVariadic
+		{
+			call.isVariadic = true
+			call.fixedArgCount = len(sig.paramTypes)
+			if objAddr >= 0 { call.fixedArgCount += 1 }
+		}
 		appendCallArgs(l, call, sig, e.args)
 		ret emitCallAndReturn(l, call, sig.retType, wantAddr)
 	}
@@ -1100,6 +1334,30 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 	sig = e.resolvedFunc
 	if sig == nil
 	{
+		// Compiler intrinsics (`__builtin_va_start`, `__builtin_va_end`, `__builtin_expect`)
+		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.qualifiers) == 0
+		{
+			if e.left.name == "__builtin_va_start" and len(e.args) >= 1
+			{
+				apAddr = lowerAddr(l, e.args[0])
+				vaPtr = l.fnCur.newVreg()
+				vi = new ir.Inst(ir.OpVaStart)
+				vi.dst = vaPtr
+				vi.size = 8
+				l.fnCur.emit(vi)
+				l.emitStoreMem(apAddr, vaPtr, 8, false)
+				ret l.emitConst(0, 8)
+			}
+			if e.left.name == "__builtin_va_end"
+			{
+				ret l.emitConst(0, 8)
+			}
+			if e.left.name == "__builtin_expect" and len(e.args) >= 1
+			{
+				v = lowerExpr(l, e.args[0])
+				ret emitConvert(l, v, e.args[0].type, cppparse.MakeIntType(cppparse.IntLong, 8, false))
+			}
+		}
 		// Indirect call through function pointer (`fnPtr(args...)`)
 		if e.left != nil and e.left.type != nil
 		{
@@ -1209,6 +1467,12 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 		append(call.argSizes, 8)
 	}
 
+	if sig.isVariadic
+	{
+		call.isVariadic = true
+		call.fixedArgCount = len(sig.paramTypes)
+		if objAddr >= 0 { call.fixedArgCount += 1 }
+	}
 	appendCallArgs(l, call, sig, e.args)
 	ret emitCallAndReturn(l, call, sig.retType, wantAddr)
 }

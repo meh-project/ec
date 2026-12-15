@@ -120,6 +120,9 @@ class checker
 
 	// Current traversal context
 	nsPath:[]string
+	usingNamespaces:[][]string
+	inBodyPass:bool
+	pendingInstClasses:[]cppparse.Decl
 	curClass:cppparse.Type
 	lambdaOuterClass:cppparse.Type
 	curFunc:cppparse.FuncSig
@@ -159,6 +162,8 @@ class checker
 		self.exportedTemplates = new([]cppbmi.ExportedTemplate)
 		self.exportedBlobs = new([][]byte)
 		self.nsPath = new([]string)
+		self.usingNamespaces = new([][]string)
+		self.pendingInstClasses = new([]cppparse.Decl)
 	}
 
 	fn addExportedBlob(blob:[]byte) int64
@@ -238,6 +243,10 @@ fn registerBuiltins(c:checker)
 	c.aliases["ptrdiff_t"] = cppparse.MakeIntType(i64Kind, 8, false)
 	c.aliases["intptr_t"] = cppparse.MakeIntType(i64Kind, 8, false)
 	c.aliases["uintptr_t"] = cppparse.MakeIntType(u64Kind, 8, true)
+	vaPtrT = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false))
+	c.aliases["va_list"] = vaPtrT
+	c.aliases["__builtin_va_list"] = vaPtrT
+	c.aliases["__gnuc_va_list"] = vaPtrT
 }
 
 fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
@@ -426,27 +435,46 @@ fn pass1RegisterTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 {
 	for d = decls
 	{
+		prevMod = c.moduleName
+		if d.isGlobalModuleFrag { c.moduleName = "" }
 		exp = isExp or d.isExported
+		if d.kind == cppparse.DeclUsingNamespace
+		{
+			append(c.usingNamespaces, d.qualifiers)
+			c.moduleName = prevMod
+			continue
+		}
 		if d.kind == cppparse.DeclExportBlock
 		{
 			pass1RegisterTypes(c, d.decls, true)
+			c.moduleName = prevMod
 			continue
 		}
 		if d.kind == cppparse.DeclNamespace
 		{
-			append(c.nsPath, d.name)
-			pass1RegisterTypes(c, d.decls, exp)
-			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			if d.name != "" and !d.isInline
+			{
+				append(c.nsPath, d.name)
+				pass1RegisterTypes(c, d.decls, exp)
+				c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			}
+			else
+			{
+				pass1RegisterTypes(c, d.decls, exp)
+			}
+			c.moduleName = prevMod
 			continue
 		}
 		if d.kind == cppparse.DeclExternC
 		{
 			pass1RegisterTypes(c, d.decls, exp)
+			c.moduleName = prevMod
 			continue
 		}
 		if isTemplateOrConceptDecl(d)
 		{
 			registerTemplateDecl(c, d, exp)
+			c.moduleName = prevMod
 			continue
 		}
 		if d.kind == cppparse.DeclClass
@@ -469,18 +497,23 @@ fn pass1RegisterTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 		else if d.kind == cppparse.DeclEnum
 		{
 			ns = c.cloneNsPath()
-			key = qualKey(ns, d.name)
 			t = new cppparse.Type(cppparse.TypeEnum)
 			t.name = d.name
 			t.nsPath = ns
 			t.ownerModule = c.moduleName
+			t.isClass = d.isClass
 			t.isComplete = false
-			c.types[key] = t
+			if d.name != ""
+			{
+				key = qualKey(ns, d.name)
+				c.types[key] = t
+			}
 			d.nsPath = ns
 			d.ownerModule = c.moduleName
 			d.resolvedType = t
 			d.isExported = exp
 		}
+		c.moduleName = prevMod
 	}
 }
 
@@ -489,25 +522,42 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 {
 	for d = decls
 	{
+		prevMod = c.moduleName
+		if d.isGlobalModuleFrag { c.moduleName = "" }
 		exp = isExp or d.isExported
+		if d.kind == cppparse.DeclUsingNamespace
+		{
+			c.moduleName = prevMod
+			continue
+		}
 		if d.kind == cppparse.DeclExportBlock
 		{
 			pass2ResolveTypes(c, d.decls, true)
+			c.moduleName = prevMod
 			continue
 		}
 		if d.kind == cppparse.DeclNamespace
 		{
-			append(c.nsPath, d.name)
-			pass2ResolveTypes(c, d.decls, exp)
-			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			if d.name != "" and !d.isInline
+			{
+				append(c.nsPath, d.name)
+				pass2ResolveTypes(c, d.decls, exp)
+				c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			}
+			else
+			{
+				pass2ResolveTypes(c, d.decls, exp)
+			}
+			c.moduleName = prevMod
 			continue
 		}
 		if d.kind == cppparse.DeclExternC
 		{
 			pass2ResolveTypes(c, d.decls, exp)
+			c.moduleName = prevMod
 			continue
 		}
-		if isTemplateOrConceptDecl(d) { continue }
+		if isTemplateOrConceptDecl(d) { c.moduleName = prevMod; continue }
 		if d.kind == cppparse.DeclUsing
 		{
 			ns = c.cloneNsPath()
@@ -551,6 +601,18 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 					}
 				}
 				append(t.enumerators, new cppparse.Enumerator(item.name, nextVal))
+				if !d.isClass
+				{
+					esym = new VarSym(item.name, under.withConst(true))
+					esym.isGlobal = true
+					esym.isConst = true
+					esym.isConstExpr = true
+					esym.hasConstVal = true
+					esym.constIntVal = nextVal
+					esym.nsPath = d.nsPath
+					esym.ownerModule = c.moduleName
+					c.globals[qualKey(d.nsPath, item.name)] = esym
+				}
 				nextVal += 1
 			}
 			t.isComplete = true
@@ -567,6 +629,7 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				append(c.exportedTypes, d.resolvedType)
 			}
 		}
+		c.moduleName = prevMod
 	}
 }
 
@@ -575,26 +638,43 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 {
 	for d = decls
 	{
+		prevMod = c.moduleName
+		if d.isGlobalModuleFrag { c.moduleName = "" }
 		exp = isExp or d.isExported
 		extC = isExtC or d.isExternC
+		if d.kind == cppparse.DeclUsingNamespace
+		{
+			c.moduleName = prevMod
+			continue
+		}
 		if d.kind == cppparse.DeclExportBlock
 		{
 			pass3RegisterDecls(c, d.decls, true, extC)
+			c.moduleName = prevMod
 			continue
 		}
 		if d.kind == cppparse.DeclNamespace
 		{
-			append(c.nsPath, d.name)
-			pass3RegisterDecls(c, d.decls, exp, extC)
-			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			if d.name != "" and !d.isInline
+			{
+				append(c.nsPath, d.name)
+				pass3RegisterDecls(c, d.decls, exp, extC)
+				c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			}
+			else
+			{
+				pass3RegisterDecls(c, d.decls, exp, extC)
+			}
+			c.moduleName = prevMod
 			continue
 		}
 		if d.kind == cppparse.DeclExternC
 		{
 			pass3RegisterDecls(c, d.decls, exp, true)
+			c.moduleName = prevMod
 			continue
 		}
-		if isTemplateOrConceptDecl(d) { continue }
+		if isTemplateOrConceptDecl(d) { c.moduleName = prevMod; continue }
 		if d.kind == cppparse.DeclFunc
 		{
 			d.isExported = exp
@@ -696,6 +776,7 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 				append(c.exportedVars, ev)
 			}
 		}
+		c.moduleName = prevMod
 	}
 }
 
@@ -759,6 +840,7 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	sig.isOverride = d.isOverride
 	sig.isFinal = d.isFinal
 	sig.isNoexcept = d.isNoexcept
+	sig.isVariadic = d.isVariadic
 	if d.isNoexcept and d.noexceptExpr != nil
 	{
 		nev, okNE = evalConstInt(c, d.noexceptExpr)
@@ -828,9 +910,16 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 		}
 		if d.kind == cppparse.DeclNamespace
 		{
-			append(c.nsPath, d.name)
-			pass4CheckBodies(c, d.decls)
-			c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			if d.name != "" and !d.isInline
+			{
+				append(c.nsPath, d.name)
+				pass4CheckBodies(c, d.decls)
+				c.nsPath = c.nsPath[:len(c.nsPath) - 1]
+			}
+			else
+			{
+				pass4CheckBodies(c, d.decls)
+			}
 			continue
 		}
 		if isTemplateOrConceptDecl(d) { continue }
@@ -958,6 +1047,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 	}
 
 	checkStmt(c, d.body)
+	validateGotos(c, d.body)
 	if c.curFunc != nil and c.curFunc.retType != nil and containsAuto(c.curFunc.retType)
 	{
 		c.curFunc.retType = cppparse.MakeVoidType()
@@ -978,7 +1068,35 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 
 	pass1RegisterTypes(c, unit.decls, false)
 	pass2ResolveTypes(c, unit.decls, false)
+	// Recompute layout of any template classes instantiated while a recursive enclosing struct was incomplete
+	for iter = 0; iter < 4; iter += 1
+	{
+		anyChanged = false
+		for pi = 0; pi < len(c.pendingInstClasses); pi += 1
+		{
+			if recomputeStructSize(c.pendingInstClasses[pi].resolvedType)
+			{
+				anyChanged = true
+			}
+		}
+		if !anyChanged { break }
+	}
 	pass3RegisterDecls(c, unit.decls, false, false)
+	c.inBodyPass = true
+	for pi = 0; pi < len(c.pendingInstClasses); pi += 1
+	{
+		instD = c.pendingInstClasses[pi]
+		prevNs = c.nsPath
+		prevCls = c.curClass
+		c.nsPath = instD.nsPath
+		c.curClass = instD.resolvedType
+		for md = instD.methods
+		{
+			checkFuncBody(c, md)
+		}
+		c.nsPath = prevNs
+		c.curClass = prevCls
+	}
 	pass4CheckBodies(c, unit.decls)
 
 	// Append all monomorphised template instantiations to unit.decls for lowering

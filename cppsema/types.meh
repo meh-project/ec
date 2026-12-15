@@ -51,6 +51,14 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		al, ok2 = c.aliases[k]
 		if ok2 { ret al, true }
 	}
+	for uns = c.usingNamespaces
+	{
+		k = qualKey(uns, name)
+		t, ok = c.types[k]
+		if ok { ret t, true }
+		al, ok2 = c.aliases[k]
+		if ok2 { ret al, true }
+	}
 	ret nil, false
 }
 
@@ -280,6 +288,10 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	sAlignOv = evalAlignas(c, decl.alignExpr, decl.alignType, decl.span)
 	if sAlignOv > maxAlign { maxAlign = sAlignOv }
 
+	curBitUnitOff:int64 = 0
+	curBitUnitSize:int64 = 0
+	curBitUsed:int64 = 0
+
 	for fd = decl.fields
 	{
 		ft = resolveType(c, fd.type, fd.span)
@@ -330,8 +342,56 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			if ft.size > maxSize { maxSize = ft.size }
 			if fAlign > maxAlign { maxAlign = fAlign }
 		}
+		else if fd.bitWidthExpr != nil
+		{
+			bw, okBW = evalConstInt(c, fd.bitWidthExpr)
+			if !okBW or bw < 0
+			{
+				c.diags.addError(fd.span, "bitfield width must be a non-negative constant integer")
+				bw = 1
+			}
+			unitBits = ft.size * 8
+			if bw == 0
+			{
+				if fAlign > maxAlign { maxAlign = fAlign }
+				off = alignUp(off, fAlign)
+				curBitUnitSize = 0
+				curBitUsed = 0
+				continue
+			}
+			if bw > unitBits { bw = unitBits }
+			if curBitUnitSize > 0 and curBitUnitSize == ft.size and curBitUsed + bw <= unitBits
+			{
+				fld = new cppparse.Field(fd.name, ft, fd.access)
+				fld.offset = curBitUnitOff
+				fld.isBitfield = true
+				fld.bitWidth = bw
+				fld.bitOffset = curBitUsed
+				fld.defaultInit = fd.initExpr
+				append(st.fields, fld)
+				curBitUsed += bw
+			}
+			else
+			{
+				off = alignUp(off, fAlign)
+				curBitUnitOff = off
+				curBitUnitSize = ft.size
+				curBitUsed = bw
+				fld = new cppparse.Field(fd.name, ft, fd.access)
+				fld.offset = curBitUnitOff
+				fld.isBitfield = true
+				fld.bitWidth = bw
+				fld.bitOffset = 0
+				fld.defaultInit = fd.initExpr
+				append(st.fields, fld)
+				off += ft.size
+				if fAlign > maxAlign { maxAlign = fAlign }
+			}
+		}
 		else
 		{
+			curBitUnitSize = 0
+			curBitUsed = 0
 			off = alignUp(off, fAlign)
 			fld = new cppparse.Field(fd.name, ft, fd.access)
 			fld.offset = off
@@ -464,6 +524,39 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	buildClassVtable(c, st, decl)
 	c.curClass = prevCls
 	st.hasTrivialDtor = trivialDtor
+}
+
+fn recomputeStructSize(st:cppparse.Type) bool
+{
+	if st == nil or st.kind != cppparse.TypeStruct or st.isUnion or len(st.bases) > 0 or st.hasVtable
+	{
+		ret false
+	}
+	for f = st.fields
+	{
+		if f.isBitfield { ret false }
+	}
+	off:int64 = 0
+	maxAlign:int64 = 1
+	for f = st.fields
+	{
+		if f.isStatic { continue }
+		fa = f.type.align
+		if fa < 1 { fa = 1 }
+		fs = f.type.size
+		if f.type.isAnyRef() { fa = 8; fs = 8 }
+		if fa > maxAlign { maxAlign = fa }
+		off = alignUp(off, fa)
+		f.offset = off
+		off += fs
+	}
+	if st.alignOverride > maxAlign { maxAlign = st.alignOverride }
+	newSz = alignUp(off, maxAlign)
+	if newSz == 0 { newSz = 1 }
+	changed = newSz != st.size or maxAlign != st.align
+	st.size = newSz
+	st.align = maxAlign
+	ret changed
 }
 
 fn exprValCat(e:cppparse.Expr) int64
@@ -695,14 +788,16 @@ fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cpppars
 	for cand = cands
 	{
 		nParams = len(cand.paramTypes)
-		if nArgs < cand.minArgs or nArgs > nParams
+		if nArgs < cand.minArgs or (!cand.isVariadic and nArgs > nParams)
 		{
 			continue
 		}
 		viable = true
 		worst:int64 = 0
 		total:int64 = 0
-		for i = 0; i < nArgs; i += 1
+		nCheck = nArgs
+		if nCheck > nParams { nCheck = nParams }
+		for i = 0; i < nCheck; i += 1
 		{
 			pt = resolveType(c, cand.paramTypes[i], sp)
 			r = conversionRankCat(argTypes[i], pt, argValCats[i])
@@ -713,6 +808,12 @@ fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cpppars
 			}
 			if r > worst { worst = r }
 			total += r
+		}
+		if viable and cand.isVariadic and nArgs > nParams
+		{
+			// Ellipsis conversion ranks worse than any standard conversion
+			if 4 > worst { worst = 4 }
+			total += (nArgs - nParams) * 4
 		}
 		if !viable
 		{
