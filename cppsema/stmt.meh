@@ -48,6 +48,44 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		ret
 	}
 
+	if s.kind == cppparse.StmtLocalClass
+	{
+		cd = s.localDecl
+		if cd != nil
+		{
+			st = new cppparse.Type(cppparse.TypeStruct)
+			st.name = cd.name
+			st.isClass = cd.isClass
+			st.isUnion = cd.isUnion
+			localNs = new([]string)
+			for ns = c.nsPath { append(localNs, ns) }
+			c.lambdaCounter += 1
+			append(localNs, "__local_" + c.lambdaCounter.str())
+			st.nsPath = localNs
+			cd.nsPath = localNs
+			cd.resolvedType = st
+			c.types[cd.name] = st
+			prevScope = c.scope
+			prevCls = c.curClass
+			c.scope = nil
+			c.curClass = st
+			layoutStruct(c, st, cd)
+			for m = cd.methods
+			{
+				if m.body != nil
+				{
+					m.isInline = true
+					if m.resolvedSig != nil { m.resolvedSig.isInline = true }
+					checkFuncBody(c, m)
+				}
+			}
+			c.scope = prevScope
+			c.curClass = prevCls
+			append(c.instantiatedDecls, cd)
+		}
+		ret
+	}
+
 	if s.kind == cppparse.StmtStaticAssert
 	{
 		v, ok = evalConstInt(c, s.cond)
@@ -176,7 +214,12 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		{
 			it = varInitType
 			if !checkedInit { it = checkExpr(c, s.varInit) }
-			if vt.kind == cppparse.TypeStruct and len(vt.ctors) > 0
+			if vt.kind != cppparse.TypeStruct and it.kind == cppparse.TypeStruct
+			{
+				vi, _ = tryApplyConvOp(s.varInit, vt, false)
+				s.varInit = vi
+			}
+			else if vt.kind == cppparse.TypeStruct and len(vt.ctors) > 0
 			{
 				// Copy/move construction (`T b = a;`, `T b = std::move(a);`) or converting ctor (`Counter c = 5;`)
 				aTypes = new([]cppparse.Type)
@@ -287,6 +330,15 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 							r = 2
 						}
 					}
+					if r < 0 and rt.kind == cppparse.TypeStruct
+					{
+						convExpr, okConv = tryApplyConvOp(s.expr, c.curFunc.retType, false)
+						if okConv
+						{
+							s.expr = convExpr
+							r = 2
+						}
+					}
 					if r < 0
 					{
 						c.diags.addError(s.span, "incompatible return value type")
@@ -327,6 +379,8 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			ret
 		}
 		checkExpr(c, s.cond)
+		sc, _ = tryApplyConvOp(s.cond, cppparse.MakeBoolType(), true)
+		s.cond = sc
 		checkStmt(c, s.thenBranch)
 		if s.elseBranch != nil
 		{
@@ -338,6 +392,8 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 	if s.kind == cppparse.StmtWhile
 	{
 		checkExpr(c, s.cond)
+		sc, _ = tryApplyConvOp(s.cond, cppparse.MakeBoolType(), true)
+		s.cond = sc
 		c.loopDepth += 1
 		checkStmt(c, s.thenBranch)
 		c.loopDepth -= 1
@@ -350,6 +406,8 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		checkStmt(c, s.thenBranch)
 		c.loopDepth -= 1
 		checkExpr(c, s.cond)
+		sc, _ = tryApplyConvOp(s.cond, cppparse.MakeBoolType(), true)
+		s.cond = sc
 		ret
 	}
 

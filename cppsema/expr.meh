@@ -216,6 +216,52 @@ fn usualArithmeticType(a:cppparse.Type, b:cppparse.Type) cppparse.Type
 	ret cppparse.MakeIntType(cppparse.IntInt, 4, false)
 }
 
+fn findConvOp(srcT:cppparse.Type, dstT:cppparse.Type, allowExplicit:bool) cppparse.FuncSig
+{
+	if srcT == nil or dstT == nil or srcT.kind != cppparse.TypeStruct { ret nil }
+	wantT = dstT.stripRef()
+	best:cppparse.FuncSig = nil
+	for m = srcT.methods
+	{
+		if m.opKind != cppparse.OpConv or len(m.paramTypes) != 0 { continue }
+		if m.isExplicit and !allowExplicit { continue }
+		if srcT.isConst and !m.isConstMethod { continue }
+		if m.retType == nil { continue }
+		if cppparse.TypesEqualIgnoringTopConst(m.retType.stripRef(), wantT)
+		{
+			ret m
+		}
+		if best == nil and conversionRank(m.retType.stripRef(), wantT, false) >= 0
+		{
+			best = m
+		}
+	}
+	for bs = srcT.bases
+	{
+		if bs.baseType != nil
+		{
+			bm = findConvOp(bs.baseType, dstT, allowExplicit)
+			if bm != nil { ret bm }
+		}
+	}
+	ret best
+}
+
+fn tryApplyConvOp(e:cppparse.Expr, dstT:cppparse.Type, allowExplicit:bool) cppparse.Expr, bool
+{
+	if e == nil or e.type == nil or dstT == nil { ret e, false }
+	if e.type.kind != cppparse.TypeStruct { ret e, false }
+	if cppparse.TypesEqualIgnoringTopConst(e.type, dstT.stripRef()) { ret e, false }
+	conv = findConvOp(e.type, dstT, allowExplicit)
+	if conv == nil { ret e, false }
+	ce = new cppparse.Expr(cppparse.ExprCast, e.span)
+	ce.left = e
+	ce.targetType = dstT
+	ce.type = dstT.stripRef()
+	ce.resolvedOp = conv
+	ret ce, true
+}
+
 fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 {
 	if e == nil
@@ -653,6 +699,14 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		rt = resolveType(c, e.targetType, e.span)
 		e.targetType = rt
 		e.type = rt.stripRef()
+		if lt.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(lt, rt.stripRef())
+		{
+			conv = findConvOp(lt, rt.stripRef(), true)
+			if conv != nil
+			{
+				e.resolvedOp = conv
+			}
+		}
 		// Record pointer/reference base-class offset adjustment for upcasts & downcasts
 		if lt.kind == cppparse.TypePtr and rt.kind == cppparse.TypePtr and lt.elem != nil and rt.elem != nil
 		{
@@ -811,6 +865,11 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if e.op == cppparse.UnaryNot
 		{
+			if lt.kind == cppparse.TypeStruct
+			{
+				cl, _ = tryApplyConvOp(e.left, cppparse.MakeBoolType(), true)
+				e.left = cl
+			}
 			e.type = cppparse.MakeBoolType()
 			e.isLValue = false
 			ret e.type
@@ -900,8 +959,22 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.isLValue = e.right.isLValue
 			ret e.type
 		}
-		if e.op == cppparse.BinLogAnd or e.op == cppparse.BinLogOr or
-			e.op == cppparse.BinEq or e.op == cppparse.BinNe or
+		if e.op == cppparse.BinLogAnd or e.op == cppparse.BinLogOr
+		{
+			if lt.kind == cppparse.TypeStruct
+			{
+				cl, _ = tryApplyConvOp(e.left, cppparse.MakeBoolType(), true)
+				e.left = cl
+			}
+			if rt.kind == cppparse.TypeStruct
+			{
+				cr, _ = tryApplyConvOp(e.right, cppparse.MakeBoolType(), true)
+				e.right = cr
+			}
+			e.type = cppparse.MakeBoolType()
+			ret e.type
+		}
+		if e.op == cppparse.BinEq or e.op == cppparse.BinNe or
 			e.op == cppparse.BinLt or e.op == cppparse.BinLe or
 			e.op == cppparse.BinGt or e.op == cppparse.BinGe
 		{
@@ -1000,6 +1073,8 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	if e.kind == cppparse.ExprTernary
 	{
 		checkExpr(c, e.cond)
+		cc, _ = tryApplyConvOp(e.cond, cppparse.MakeBoolType(), true)
+		e.cond = cc
 		t1 = checkExpr(c, e.left)
 		t2 = checkExpr(c, e.right)
 		e.isLValue = false

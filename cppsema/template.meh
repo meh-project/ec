@@ -99,6 +99,7 @@ fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppars
 				idE = new cppparse.Expr(cppparse.ExprIdent, sp)
 				idE.qualifiers = ra.typeArg.qualifiers
 				idE.name = ra.typeArg.name
+				idE.targetType = ra.typeArg.elem
 				cv, ok = evalConstInt(c, idE)
 			}
 			if !ok { ret nil, false }
@@ -1123,6 +1124,35 @@ fn instantiateFuncFromEntry(c:checker, entry:TemplateEntry, ownerCls:cppparse.Ty
 	ret sig
 }
 
+fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.TemplateArg, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) substEnv, []cppparse.TemplateArg, bool
+{
+	prevDiags = c.diags
+	prevNs = c.nsPath
+	prevCls = c.curClass
+	probe = new diag.List
+	c.diags = probe
+	if len(entry.nsPath) > 0 and len(fnDecl.nsPath) == 0 { fnDecl.nsPath = entry.nsPath }
+	env, concreteArgs, ok = deduceFuncArgs(c, fnDecl, explicitRaw, argTypes, argCats, sp)
+	if ok and !probe.hasErrors()
+	{
+		// SFINAE signature probe: verify substituted return type and parameter types resolve cleanly
+		instDecl = substDecl(fnDecl, env)
+		instDecl.templateParams = new([]cppparse.TemplateParam)
+		instDecl.nsPath = entry.nsPath
+		instDecl.ownerModule = entry.ownerModule
+		instDecl.ownerClass = ownerCls
+		c.nsPath = entry.nsPath
+		c.curClass = ownerCls
+		_ = buildFuncSig(c, instDecl, ownerCls)
+	}
+	failed = !ok or probe.hasErrors()
+	c.diags = prevDiags
+	c.nsPath = prevNs
+	c.curClass = prevCls
+	if failed { ret nil, nil, false }
+	ret env, concreteArgs, true
+}
+
 fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRaw:[]cppparse.TemplateArg, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
 {
 	entries = lookupFuncTemplates(c, quals, name, argTypes)
@@ -1133,10 +1163,7 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 	{
 		fnDecl = entry.getDecl()
 		if fnDecl == nil { continue }
-		prevNs = c.nsPath
-		if len(entry.nsPath) > 0 and len(fnDecl.nsPath) == 0 { fnDecl.nsPath = entry.nsPath }
-		env, concreteArgs, ok = deduceFuncArgs(c, fnDecl, explicitRaw, argTypes, argCats, sp)
-		c.nsPath = prevNs
+		env, concreteArgs, ok = probeFuncTemplateSubst(c, entry, nil, fnDecl, explicitRaw, argTypes, argCats, sp)
 		if !ok { continue }
 		sig = instantiateFuncFromEntry(c, entry, nil, env, concreteArgs)
 		if sig != nil { append(cands, sig) }
@@ -1165,7 +1192,7 @@ fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:stri
 		fnDecl = entry.getDecl()
 		if fnDecl == nil { continue }
 		if ownerCls.isConst and !fnDecl.isConstMethod and !fnDecl.isStatic { continue }
-		env, concreteArgs, okD = deduceFuncArgs(c, fnDecl, explicitRaw, argTypes, argCats, sp)
+		env, concreteArgs, okD = probeFuncTemplateSubst(c, entry, ownerCls, fnDecl, explicitRaw, argTypes, argCats, sp)
 		if !okD { continue }
 		sig = instantiateFuncFromEntry(c, entry, ownerCls, env, concreteArgs)
 		if sig != nil { append(cands, sig) }
