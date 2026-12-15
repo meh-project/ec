@@ -212,33 +212,34 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 	{
 		ret false
 	}
-	hasCTAssert = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and funcHasCompiletimeAssert(callee)
+	isInlinable = callee.isStatic or callee.isLinkOnce
+	hasCTAssert = allowSmallStatic and isInlinable and !callee.isConstructor and !callee.isDestructor and funcHasCompiletimeAssert(callee)
 	isSmallStaticInline = false
 	isLoopStatic = false
 	isOutParamStatic = false
 	isTinyStatic = false
 	if optSize
 	{
-		isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= inlineSmallInstsMax or (singleCall and len(callee.insts) <= inlineSingleCallInstsMax and len(caller.insts) < inlineCallerSingleMax))
-		isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= inlineTinyOptSizeInstsMax and len(caller.insts) < inlineCallerLargeMax) or (singleCall and len(callee.insts) <= inlineSingleCallInstsMax and len(caller.insts) < inlineCallerSingleMax) or (hasCTAssert and len(callee.insts) <= inlineCTAssertInstsMax))
+		isSmallStaticInline = isInlinable and (callee.isInline or callee.isLinkOnce) and (len(callee.insts) <= inlineSmallInstsMax or (singleCall and len(callee.insts) <= inlineSingleCallInstsMax and len(caller.insts) < inlineCallerSingleMax))
+		isTinyStatic = allowSmallStatic and isInlinable and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= inlineTinyOptSizeInstsMax and len(caller.insts) < inlineCallerLargeMax) or (singleCall and len(callee.insts) <= inlineSingleCallInstsMax and len(caller.insts) < inlineCallerSingleMax) or (hasCTAssert and len(callee.insts) <= inlineCTAssertInstsMax))
 	}
 	else
 	{
-		isSmallStaticInline = callee.isStatic and callee.isInline and (len(callee.insts) <= inlineSmallInstsMax or (len(callee.insts) <= inlineMediumInstsMax and len(caller.insts) < inlineCallerSmallMax) or (inLoop and len(callee.insts) <= inlineLoopInlineInstsMax and len(caller.insts) < inlineCallerLargeMax))
-		isLoopStatic = allowSmallStatic and inLoop and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= inlineLoopStaticInstsMax and len(caller.insts) < inlineCallerLargeMax) or (len(callee.insts) <= inlineLoopStaticSmallCallerMax and len(caller.insts) < inlineCallerLoopMedMax))
-		isOutParamStatic = allowSmallStatic and hasAddrLocalArg and callee.isStatic and !callee.isConstructor and !callee.isDestructor and len(callee.insts) <= inlineOutParamInstsMax and len(caller.insts) < inlineCallerSmallMax
-		isTinyStatic = allowSmallStatic and callee.isStatic and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= inlineTinyInstsMax and len(caller.insts) < inlineCallerLargeMax) or (len(callee.insts) <= inlineTinySmallCallerMax and len(caller.insts) < inlineCallerMedMax) or (singleCall and len(callee.insts) <= inlineSingleCallInstsMax and len(caller.insts) < inlineCallerSingleMax) or (hasCTAssert and len(callee.insts) <= inlineCTAssertInstsMax))
+		isSmallStaticInline = isInlinable and (callee.isInline or callee.isLinkOnce) and (len(callee.insts) <= inlineSmallInstsMax or (len(callee.insts) <= inlineMediumInstsMax and len(caller.insts) < inlineCallerSmallMax) or (inLoop and len(callee.insts) <= inlineLoopInlineInstsMax and len(caller.insts) < inlineCallerLargeMax))
+		isLoopStatic = allowSmallStatic and inLoop and isInlinable and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= inlineLoopStaticInstsMax and len(caller.insts) < inlineCallerLargeMax) or (len(callee.insts) <= inlineLoopStaticSmallCallerMax and len(caller.insts) < inlineCallerLoopMedMax))
+		isOutParamStatic = allowSmallStatic and hasAddrLocalArg and isInlinable and !callee.isConstructor and !callee.isDestructor and len(callee.insts) <= inlineOutParamInstsMax and len(caller.insts) < inlineCallerSmallMax
+		isTinyStatic = allowSmallStatic and isInlinable and !callee.isConstructor and !callee.isDestructor and ((len(callee.insts) <= inlineTinyInstsMax and len(caller.insts) < inlineCallerLargeMax) or (len(callee.insts) <= inlineTinySmallCallerMax and len(caller.insts) < inlineCallerMedMax) or (singleCall and len(callee.insts) <= inlineSingleCallInstsMax and len(caller.insts) < inlineCallerSingleMax) or (hasCTAssert and len(callee.insts) <= inlineCTAssertInstsMax))
 	}
 	if !callee.isAlwaysInline and !needsImmAsm and !isSmallStaticInline and !isTinyStatic and !isLoopStatic and !isOutParamStatic
 	{
 		ret false
 	}
-	if !callee.isStatic and !callee.isInline
+	if !isInlinable and !callee.isInline
 	{
 		ret false
 	}
 	maxInsts:int64 = inlineDefaultInstsMax
-	if singleCall and callee.isStatic
+	if singleCall and isInlinable
 	{
 		maxInsts = inlineSingleCallInstsMax
 	}
@@ -466,7 +467,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 				{
 					maxNew = 20000
 				}
-				if ok and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
+				if ok and inst.sretVreg < 0 and (!allowSmallStatic or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
@@ -642,19 +643,28 @@ fn propagateAsmImmediates(f:Function)
 	}
 }
 
+// PruneDeadSymbols removes unreachable static and linkonce_odr functions, globals, aliases, strings, and externs.
+fn PruneDeadSymbols(mod:Module)
+{
+	if mod == nil { ret }
+	pruneDeadStaticInlines(mod)
+}
+
 fn pruneDeadStaticInlines(mod:Module)
 {
 	fnByName = new(map[string]Function)
 	gvByName = new(map[string]GlobalVar)
+	aliasTarget = new(map[string]string)
 	liveFn = new(map[string]bool)
 	liveGv = new(map[string]bool)
+	liveAlias = new(map[string]bool)
 	fnWork = new([]string)
 	gvWork = new([]string)
 
 	for f = mod.functions
 	{
 		fnByName[f.name] = f
-		isPrunableStatic = f.isStatic and (len(f.sectionName) == 0 or strings.HasSuffix(f.sectionName, ".text")) and !f.isConstructor and !f.isDestructor
+		isPrunableStatic = (f.isStatic or (f.isLinkOnce and !mod.keepLinkOnce)) and (len(f.sectionName) == 0 or strings.HasSuffix(f.sectionName, ".text")) and !f.isConstructor and !f.isDestructor
 		if !isPrunableStatic
 		{
 			liveFn[f.name] = true
@@ -676,7 +686,7 @@ fn pruneDeadStaticInlines(mod:Module)
 	for gv = mod.globals
 	{
 		gvByName[gv.name] = gv
-		isPrunableGv = gv.isStatic and len(gv.sectionName) == 0
+		isPrunableGv = (gv.isStatic or (gv.isLinkOnce and !mod.keepLinkOnce)) and len(gv.sectionName) == 0
 		if !isPrunableGv
 		{
 			liveGv[gv.name] = true
@@ -699,17 +709,22 @@ fn pruneDeadStaticInlines(mod:Module)
 	{
 		if len(al.target) > 0
 		{
-			_, isFn = fnByName[al.target]
-			if isFn and !liveFn[al.target]
+			aliasTarget[al.name] = al.target
+			if !al.isLinkOnce or mod.keepLinkOnce
 			{
-				liveFn[al.target] = true
-				append(fnWork, al.target)
-			}
-			_, isGv = gvByName[al.target]
-			if isGv and !liveGv[al.target]
-			{
-				liveGv[al.target] = true
-				append(gvWork, al.target)
+				liveAlias[al.name] = true
+				_, isFn = fnByName[al.target]
+				if isFn and !liveFn[al.target]
+				{
+					liveFn[al.target] = true
+					append(fnWork, al.target)
+				}
+				_, isGv = gvByName[al.target]
+				if isGv and !liveGv[al.target]
+				{
+					liveGv[al.target] = true
+					append(gvWork, al.target)
+				}
 			}
 		}
 	}
@@ -731,17 +746,24 @@ fn pruneDeadStaticInlines(mod:Module)
 			{
 				if !r.isStr and len(r.symName) > 0
 				{
-					_, isFn = fnByName[r.symName]
-					if isFn and !liveFn[r.symName]
+					refSym = r.symName
+					tSym, isAl = aliasTarget[refSym]
+					if isAl
 					{
-						liveFn[r.symName] = true
-						append(fnWork, r.symName)
+						liveAlias[refSym] = true
+						refSym = tSym
 					}
-					_, isGv = gvByName[r.symName]
-					if isGv and !liveGv[r.symName]
+					_, isFn = fnByName[refSym]
+					if isFn and !liveFn[refSym]
 					{
-						liveGv[r.symName] = true
-						append(gvWork, r.symName)
+						liveFn[refSym] = true
+						append(fnWork, refSym)
+					}
+					_, isGv = gvByName[refSym]
+					if isGv and !liveGv[refSym]
+					{
+						liveGv[refSym] = true
+						append(gvWork, refSym)
 					}
 				}
 			}
@@ -768,6 +790,12 @@ fn pruneDeadStaticInlines(mod:Module)
 				}
 				if len(ref) > 0
 				{
+					tSym, isAl = aliasTarget[ref]
+					if isAl
+					{
+						liveAlias[ref] = true
+						ref = tSym
+					}
 					_, isFn = fnByName[ref]
 					if isFn and !liveFn[ref]
 					{
@@ -787,17 +815,24 @@ fn pruneDeadStaticInlines(mod:Module)
 					{
 						if len(aa.immSym) > 0
 						{
-							_, isFn = fnByName[aa.immSym]
-							if isFn and !liveFn[aa.immSym]
+							refSym = aa.immSym
+							tSym, isAl = aliasTarget[refSym]
+							if isAl
 							{
-								liveFn[aa.immSym] = true
-								append(fnWork, aa.immSym)
+								liveAlias[refSym] = true
+								refSym = tSym
 							}
-							_, isGv = gvByName[aa.immSym]
-							if isGv and !liveGv[aa.immSym]
+							_, isFn = fnByName[refSym]
+							if isFn and !liveFn[refSym]
 							{
-								liveGv[aa.immSym] = true
-								append(gvWork, aa.immSym)
+								liveFn[refSym] = true
+								append(fnWork, refSym)
+							}
+							_, isGv = gvByName[refSym]
+							if isGv and !liveGv[refSym]
+							{
+								liveGv[refSym] = true
+								append(gvWork, refSym)
 							}
 						}
 					}
@@ -845,7 +880,85 @@ fn pruneDeadStaticInlines(mod:Module)
 	}
 	mod.globals = keptGv
 
+	if len(mod.aliases) > 0
+	{
+		keptAl = new([]SymbolAlias)
+		for al = mod.aliases
+		{
+			if !al.isLinkOnce or mod.keepLinkOnce or liveAlias[al.name]
+			{
+				append(keptAl, al)
+			}
+		}
+		mod.aliases = keptAl
+	}
+
+	pruneDeadStrings(mod)
 	pruneDeadExterns(mod)
+}
+
+fn pruneDeadStrings(mod:Module)
+{
+	if len(mod.strings) == 0 { ret }
+	used = new(map[int64]bool)
+	for f = mod.functions
+	{
+		for inst = f.insts
+		{
+			if inst.op == OpAddrString and inst.strIndex >= 0
+			{
+				used[inst.strIndex] = true
+			}
+		}
+	}
+	for gv = mod.globals
+	{
+		for r = gv.relocs
+		{
+			if r.isStr and r.strIndex >= 0
+			{
+				used[r.strIndex] = true
+			}
+		}
+	}
+	if len(used) == len(mod.strings) { ret }
+	remap = new(map[int64]int64)
+	kept = new([]StringConst)
+	for i = 0; i < len(mod.strings); i += 1
+	{
+		if used[i]
+		{
+			newIdx = len(kept)
+			remap[i] = newIdx
+			sc = mod.strings[i]
+			sc.index = newIdx
+			append(kept, sc)
+		}
+	}
+	for f = mod.functions
+	{
+		for inst = f.insts
+		{
+			if inst.op == OpAddrString and inst.strIndex >= 0
+			{
+				ni, ok = remap[inst.strIndex]
+				if ok { inst.strIndex = ni }
+			}
+		}
+	}
+	for gv = mod.globals
+	{
+		for r = gv.relocs
+		{
+			if r.isStr and r.strIndex >= 0
+			{
+				ni, ok = remap[r.strIndex]
+				if ok { r.strIndex = ni }
+			}
+		}
+	}
+	mod.strings = kept
+	mod.stringBuckets = new(map[uint64][]int64)
 }
 
 fn pruneDeadExterns(mod:Module)
@@ -991,7 +1104,7 @@ fn inlineSmallStaticsAtO2(mod:Module, optSize:bool)
 	}
 	inlSeq = new([]int64)
 	append(inlSeq, 100000)
-	for round = 0; round < 2; round += 1
+	for round = 0; round < 4; round += 1
 	{
 		if !inlineOneRound(mod, fnByName, inlSeq, true, optSize, false)
 		{
