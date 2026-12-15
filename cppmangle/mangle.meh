@@ -83,7 +83,7 @@ class mangler
 	fn canonTypeKey(t:cppparse.Type) string
 	{
 		if t == nil { ret "v" }
-		if t.isConst and t.kind != cppparse.TypeRef
+		if t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
 		{
 			ret "K" + self.canonTypeKey(t.withConst(false))
 		}
@@ -116,6 +116,7 @@ class mangler
 		}
 		if t.kind == cppparse.TypePtr { ret "P" + self.canonTypeKey(t.elem) }
 		if t.kind == cppparse.TypeRef { ret "R" + self.canonTypeKey(t.elem) }
+		if t.kind == cppparse.TypeRValueRef { ret "O" + self.canonTypeKey(t.elem) }
 		if t.kind == cppparse.TypeArray { ret "A" + t.arrayLen.str() + "_" + self.canonTypeKey(t.elem) }
 		if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
 		{
@@ -135,8 +136,8 @@ class mangler
 			ret "v"
 		}
 		// Check substitution before recursing into sub-types (Itanium ABI §5.1.8)
-		isSubstitutable = (t.isConst and t.kind != cppparse.TypeRef) or
-			t.kind == cppparse.TypePtr or t.kind == cppparse.TypeRef or
+		isSubstitutable = (t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef) or
+			t.kind == cppparse.TypePtr or t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef or
 			t.kind == cppparse.TypeArray or t.kind == cppparse.TypeStruct or
 			t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
 		ck = ""
@@ -151,7 +152,7 @@ class mangler
 		}
 
 		// Top-level const on non-ref types
-		if t.isConst and t.kind != cppparse.TypeRef
+		if t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
 		{
 			inner = self.encodeType(t.withConst(false))
 			self.addSub(ck)
@@ -181,6 +182,12 @@ class mangler
 			inner = self.encodeType(t.elem)
 			self.addSub(ck)
 			ret "R" + inner
+		}
+		if t.kind == cppparse.TypeRValueRef
+		{
+			inner = self.encodeType(t.elem)
+			self.addSub(ck)
+			ret "O" + inner
 		}
 		if t.kind == cppparse.TypeArray
 		{
@@ -262,8 +269,13 @@ class mangler
 		if ownerClass != ""
 		{
 			clsSeg = modPfx + self.encodeSourceName(ownerClass)
+			clsKey = clsSeg
+			if len(nsPath) > 0
+			{
+				clsKey = key + clsSeg + "E"
+			}
 			key = key + clsSeg
-			idx = self.findSub(key)
+			idx = self.findSub(clsKey)
 			if idx >= 0
 			{
 				pfx = "N"
@@ -273,7 +285,7 @@ class mangler
 			else
 			{
 				out = out + clsSeg
-				self.addSub(key)
+				self.addSub(clsKey)
 			}
 			if specialTag != ""
 			{
@@ -299,7 +311,31 @@ class mangler
 	}
 }
 
-// MangleFuncWithTag mangles a function/method/ctor/dtor with an optional Itanium special tag ("C1", "C2", "D1", "D2").
+fn OperatorCode(opKind:int64) string
+{
+	if opKind == cppparse.OpIndex { ret "ix" }
+	if opKind == cppparse.OpEq { ret "eq" }
+	if opKind == cppparse.OpNe { ret "ne" }
+	if opKind == cppparse.OpLt { ret "lt" }
+	if opKind == cppparse.OpLe { ret "le" }
+	if opKind == cppparse.OpGt { ret "gt" }
+	if opKind == cppparse.OpGe { ret "ge" }
+	if opKind == cppparse.OpAdd { ret "pl" }
+	if opKind == cppparse.OpSub { ret "mi" }
+	if opKind == cppparse.OpMul { ret "ml" }
+	if opKind == cppparse.OpDiv { ret "dv" }
+	if opKind == cppparse.OpAddAssign { ret "pL" }
+	if opKind == cppparse.OpSubAssign { ret "mI" }
+	if opKind == cppparse.OpInc { ret "pp" }
+	if opKind == cppparse.OpDec { ret "mm" }
+	if opKind == cppparse.OpDeref { ret "de" }
+	if opKind == cppparse.OpArrow { ret "pt" }
+	if opKind == cppparse.OpAssign { ret "aS" }
+	if opKind == cppparse.OpCall { ret "cl" }
+	ret ""
+}
+
+// MangleFuncWithTag mangles a function/method/ctor/dtor with an optional Itanium special tag ("C1", "C2", "D1", "D2", or operator code).
 fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 {
 	if sig == nil { ret "" }
@@ -312,8 +348,14 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 		ret "main"
 	}
 
+	tag = specialTag
+	if tag == "" and sig.opKind != cppparse.OpNone
+	{
+		tag = OperatorCode(sig.opKind)
+	}
+
 	m = new mangler()
-	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerModule, sig.name, sig.isConstMethod, specialTag)
+	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerModule, sig.name, sig.isConstMethod, tag)
 
 	if len(sig.paramTypes) == 0
 	{
@@ -325,7 +367,7 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 		{
 			// Top-level const on by-value parameter is dropped in C++ function signatures
 			pNorm = pt
-			if pNorm != nil and pNorm.isConst and pNorm.kind != cppparse.TypeRef
+			if pNorm != nil and pNorm.isConst and pNorm.kind != cppparse.TypeRef and pNorm.kind != cppparse.TypeRValueRef
 			{
 				pNorm = pNorm.withConst(false)
 			}
@@ -354,6 +396,13 @@ fn MangleCtor(sig:cppparse.FuncSig, tag:string) string
 fn MangleDtor(sig:cppparse.FuncSig, tag:string) string
 {
 	ret MangleFuncWithTag(sig, tag)
+}
+
+// MangleStaticMember returns the mangled symbol for a static class data member.
+fn MangleStaticMember(cls:cppparse.Type, fieldName:string) string
+{
+	m = new mangler()
+	ret "_Z" + m.encodeEntityName(cls.nsPath, cls.name, cls.ownerModule, fieldName, false, "")
 }
 
 // MangleVar returns the mangled symbol for a global variable.

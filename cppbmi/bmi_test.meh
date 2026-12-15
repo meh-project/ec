@@ -85,3 +85,57 @@ fn testBmiRoundTrip(t:test.Tester)
 	badDec, badErr = Decode(raw, TargetHash("x86_64-linux-musl"))
 	t.expect(badDec == nil and badErr != "", "target mismatch rejected")
 }
+
+fn testBmiV2LazyBlobsAndReExports(t:test.Tester)
+{
+	th = TargetHash("aarch64-apple-darwin")
+	bmi = new ModuleInterface("std", th)
+	append(bmi.reExports, "std:string_view")
+	append(bmi.reExports, "std:string")
+
+	// Construct a tiny compound statement: { return x + 1; }
+	body = new cppparse.Stmt(cppparse.StmtBlock, nil)
+	retStmt = new cppparse.Stmt(cppparse.StmtReturn, nil)
+	addExpr = new cppparse.Expr(cppparse.ExprBinary, nil)
+	addExpr.op = cppparse.BinAdd
+	lhs = new cppparse.Expr(cppparse.ExprIdent, nil)
+	lhs.name = "x"
+	rhs = new cppparse.Expr(cppparse.ExprIntLit, nil)
+	rhs.intVal = 1
+	addExpr.left = lhs
+	addExpr.right = rhs
+	retStmt.expr = addExpr
+	append(body.stmts, retStmt)
+
+	blobIdx = bmi.addBodyBlob(EncodeStmtBlob(body))
+	t.equal(blobIdx, 0, "first blob index is 0")
+
+	fn1 = new cppparse.FuncSig("inc")
+	fn1.ownerModule = "std"
+	fn1.mangledName = "_ZW3std3inci"
+	fn1.retType = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+	fn1.isInline = true
+	fn1.isExported = true
+	fn1.opKind = cppparse.OpAdd
+	fn1.bodyBlobIdx = blobIdx
+	append(bmi.funcs, fn1)
+
+	raw = Encode(bmi)
+	dec, err = Decode(raw, th)
+	t.equalStr(err, "", "v2 decode succeeds")
+	t.equal(len(dec.reExports), 2, "2 reExports")
+	t.equalStr(dec.reExports[0], "std:string_view", "reExport[0]")
+	t.equal(len(dec.bodyBlobs), 1, "1 lazy blob")
+	t.expect(dec.funcs[0].isInline, "isInline preserved")
+	t.equal(dec.funcs[0].opKind, cppparse.OpAdd, "opKind preserved")
+	t.equal(dec.funcs[0].bodyBlobIdx, 0, "bodyBlobIdx preserved")
+
+	// Decode AST lazily on demand
+	astBody = DecodeBodyBlob(dec, dec.funcs[0].bodyBlobIdx)
+	t.expect(astBody != nil and astBody.kind == cppparse.StmtBlock, "block stmt decoded")
+	t.equal(len(astBody.stmts), 1, "1 child stmt")
+	t.equal(astBody.stmts[0].kind, cppparse.StmtReturn, "return stmt decoded")
+	t.expect(astBody.stmts[0].expr != nil and astBody.stmts[0].expr.kind == cppparse.ExprBinary, "binary expr decoded")
+	t.equalStr(astBody.stmts[0].expr.left.name, "x", "lhs ident preserved")
+	t.equal(int64(astBody.stmts[0].expr.right.intVal), 1, "rhs int lit preserved")
+}

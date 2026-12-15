@@ -5,7 +5,7 @@ const BmiMagic0:int64 = 0x45 // 'E'
 const BmiMagic1:int64 = 0x43 // 'C'
 const BmiMagic2:int64 = 0x42 // 'B'
 const BmiMagic3:int64 = 0x4D // 'M'
-const BmiVersion:int64 = 1
+const BmiVersion:int64 = 2
 
 // TargetHash computes a deterministic 64-bit FNV-1a hash of a target triple string.
 fn TargetHash(triple:string) int64
@@ -61,19 +61,39 @@ class ModuleInterface
 {
 	moduleName:string
 	targetHash:int64
+	reExports:[]string
 	types:[]cppparse.Type
 	aliases:[]ExportedAlias
 	funcs:[]cppparse.FuncSig
 	vars:[]ExportedVar
+	bodyBlobs:[][]byte
 
 	fn init(moduleName:string, targetHash:int64)
 	{
 		self.moduleName = moduleName
 		self.targetHash = targetHash
+		self.reExports = new([]string)
 		self.types = new([]cppparse.Type)
 		self.aliases = new([]ExportedAlias)
 		self.funcs = new([]cppparse.FuncSig)
 		self.vars = new([]ExportedVar)
+		self.bodyBlobs = new([][]byte)
+	}
+
+	fn addBodyBlob(blob:[]byte) int64
+	{
+		idx = len(self.bodyBlobs)
+		append(self.bodyBlobs, blob)
+		ret idx
+	}
+
+	fn getBodyBlob(idx:int64) []byte
+	{
+		if idx < 0 or idx >= len(self.bodyBlobs)
+		{
+			ret nil
+		}
+		ret self.bodyBlobs[idx]
 	}
 }
 
@@ -208,8 +228,14 @@ class writer
 		if f.isCtor { flags = flags | 8 }
 		if f.isDtor { flags = flags | 16 }
 		if f.isExported { flags = flags | 32 }
-		self.u8(flags)
+		if f.isStatic { flags = flags | 64 }
+		if f.isInline { flags = flags | 128 }
+		if f.isDefaulted { flags = flags | 256 }
+		if f.isDeleted { flags = flags | 512 }
+		self.u32(flags)
 		self.u8(f.access)
+		self.u8(f.opKind)
+		self.i64(f.bodyBlobIdx)
 	}
 
 	fn writeExportedType(t:cppparse.Type)
@@ -234,6 +260,10 @@ class writer
 				self.strRef(fld.name)
 				self.i64(fld.offset)
 				self.u8(fld.access)
+				sf:int64 = 0
+				if fld.isStatic { sf = 1 }
+				self.u8(sf)
+				self.strRef(fld.mangledName)
 				self.writeTypeRef(fld.type)
 			}
 			self.u32(len(t.ctors))
@@ -276,6 +306,10 @@ fn Encode(bmi:ModuleInterface) []byte
 	body = new writer()
 	modNameIdx = body.intern(bmi.moduleName)
 
+	for re = bmi.reExports
+	{
+		body.strRef(re)
+	}
 	for t = bmi.types
 	{
 		body.writeExportedType(t)
@@ -306,7 +340,7 @@ fn Encode(bmi:ModuleInterface) []byte
 		body.i64(v.constIntVal)
 	}
 
-	// Now assemble final buffer: Header + String Table + Body.
+	// Now assemble final buffer: Header + String Table + Body + Lazy AST-Blob Table.
 	out = new writer()
 	out.u8(BmiMagic0)
 	out.u8(BmiMagic1)
@@ -316,10 +350,12 @@ fn Encode(bmi:ModuleInterface) []byte
 	out.i64(bmi.targetHash)
 	out.u32(modNameIdx)
 	out.u32(len(body.strs))
+	out.u32(len(bmi.reExports))
 	out.u32(len(bmi.types))
 	out.u32(len(bmi.aliases))
 	out.u32(len(bmi.funcs))
 	out.u32(len(bmi.vars))
+	out.u32(len(bmi.bodyBlobs))
 
 	for s = body.strs
 	{
@@ -332,6 +368,21 @@ fn Encode(bmi:ModuleInterface) []byte
 	for i = 0; i < len(body.buf); i += 1
 	{
 		append(out.buf, body.buf[i])
+	}
+	// Indexed lazy AST-blob directory: [offset, length] pairs followed by concatenated blob bytes.
+	blobOff:int64 = 0
+	for bl = bmi.bodyBlobs
+	{
+		out.u32(blobOff)
+		out.u32(len(bl))
+		blobOff += len(bl)
+	}
+	for bl = bmi.bodyBlobs
+	{
+		for i = 0; i < len(bl); i += 1
+		{
+			append(out.buf, bl[i])
+		}
 	}
 	ret out.buf
 }
@@ -471,14 +522,20 @@ class reader
 			append(f.hasConstDefaults, self.u8() != 0)
 			append(f.constDefaultVals, self.i64())
 		}
-		flags = self.u8()
+		flags = self.u32()
 		f.isExternC = (flags & 1) != 0
 		f.isNoReturn = (flags & 2) != 0
 		f.isConstMethod = (flags & 4) != 0
 		f.isCtor = (flags & 8) != 0
 		f.isDtor = (flags & 16) != 0
 		f.isExported = (flags & 32) != 0
+		f.isStatic = (flags & 64) != 0
+		f.isInline = (flags & 128) != 0
+		f.isDefaulted = (flags & 256) != 0
+		f.isDeleted = (flags & 512) != 0
 		f.access = self.u8()
+		f.opKind = self.u8()
+		f.bodyBlobIdx = self.i64()
 		ret f
 	}
 
@@ -505,9 +562,13 @@ class reader
 				fname = self.strRef()
 				off = self.i64()
 				acc = self.u8()
+				isSt = self.u8() != 0
+				mname = self.strRef()
 				ft = self.readTypeRef()
 				fld = new cppparse.Field(fname, ft, acc)
 				fld.offset = off
+				fld.isStatic = isSt
+				fld.mangledName = mname
 				append(t.fields, fld)
 			}
 			nCtors = self.u32()
@@ -567,10 +628,12 @@ fn Decode(data:[]byte, expectedTargetHash:int64) ModuleInterface, string
 	}
 	modNameIdx = r.u32()
 	nStrs = r.u32()
+	nReExports = r.u32()
 	nTypes = r.u32()
 	nAliases = r.u32()
 	nFuncs = r.u32()
 	nVars = r.u32()
+	nBlobs = r.u32()
 	if r.hasErr()
 	{
 		ret nil, r.err
@@ -595,6 +658,11 @@ fn Decode(data:[]byte, expectedTargetHash:int64) ModuleInterface, string
 	}
 	bmi = new ModuleInterface(r.strs[modNameIdx], thash)
 
+	for i = 0; i < nReExports; i += 1
+	{
+		if r.hasErr() { ret nil, r.err }
+		append(bmi.reExports, r.strRef())
+	}
 	for i = 0; i < nTypes; i += 1
 	{
 		if r.hasErr() { ret nil, r.err }
@@ -629,6 +697,32 @@ fn Decode(data:[]byte, expectedTargetHash:int64) ModuleInterface, string
 		v.isExternC = (vflags & 4) != 0
 		v.constIntVal = r.i64()
 		append(bmi.vars, v)
+	}
+
+	// Read lazy AST-blob directory and slice raw payload bytes without decoding ASTs.
+	blobOffs = new([]int64)
+	blobLens = new([]int64)
+	for i = 0; i < nBlobs; i += 1
+	{
+		if r.hasErr() { ret nil, r.err }
+		append(blobOffs, r.u32())
+		append(blobLens, r.u32())
+	}
+	blobBase = r.pos
+	for i = 0; i < nBlobs; i += 1
+	{
+		start = blobBase + blobOffs[i]
+		blen = blobLens[i]
+		if start < blobBase or start + blen > len(r.data)
+		{
+			ret nil, "corrupt AST blob table in .bmi"
+		}
+		bl = new([]byte)
+		for j = 0; j < blen; j += 1
+		{
+			append(bl, r.data[start + j])
+		}
+		append(bmi.bodyBlobs, bl)
 	}
 
 	if r.hasErr()

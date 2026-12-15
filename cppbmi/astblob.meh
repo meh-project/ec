@@ -1,0 +1,255 @@
+@mod cppbmi
+@inc cppparse
+@inc diag
+
+// Lazy, indexed AST-blob codec for inline function bodies (M2) and templates (M3).
+// Blobs are stored as opaque byte slices inside `.bmi` and decoded only on demand.
+
+fn writeInlineStr(w:writer, s:string)
+{
+	w.u32(len(s))
+	for i = 0; i < len(s); i += 1
+	{
+		append(w.buf, s[i])
+	}
+}
+
+fn readInlineStr(r:reader) string
+{
+	n = r.u32()
+	if !r.need(n) { ret "" }
+	b = new([]byte)
+	for i = 0; i < n; i += 1
+	{
+		append(b, r.data[r.pos + i])
+	}
+	r.pos += n
+	ret str(b)
+}
+
+fn writeInlineStrList(w:writer, xs:[]string)
+{
+	w.u32(len(xs))
+	for s = xs { writeInlineStr(w, s) }
+}
+
+fn readInlineStrList(r:reader) []string
+{
+	n = r.u32()
+	res = new([]string)
+	for i = 0; i < n; i += 1
+	{
+		if r.hasErr() { break }
+		append(res, readInlineStr(r))
+	}
+	ret res
+}
+
+fn writeBlobType(w:writer, t:cppparse.Type)
+{
+	if t == nil
+	{
+		w.u8(0)
+		ret
+	}
+	w.u8(t.kind)
+	cF:int64 = 0
+	if t.isConst { cF = 1 }
+	w.u8(cF)
+	w.i64(t.size)
+	w.i64(t.align)
+	w.u8(t.intKind)
+	uF:int64 = 0
+	if t.isUnsigned { uF = 1 }
+	w.u8(uF)
+	w.i64(t.arrayLen)
+	writeInlineStr(w, t.name)
+	writeInlineStrList(w, t.qualifiers)
+	writeInlineStr(w, t.ownerModule)
+	writeInlineStrList(w, t.nsPath)
+	if t.elem != nil
+	{
+		w.u8(1)
+		writeBlobType(w, t.elem)
+	}
+	else
+	{
+		w.u8(0)
+	}
+}
+
+fn readBlobType(r:reader) cppparse.Type
+{
+	k = r.u8()
+	if k == 0 or r.hasErr() { ret nil }
+	t = new cppparse.Type(k)
+	t.isConst = r.u8() != 0
+	t.size = r.i64()
+	t.align = r.i64()
+	t.intKind = r.u8()
+	t.isUnsigned = r.u8() != 0
+	t.arrayLen = r.i64()
+	t.name = readInlineStr(r)
+	t.qualifiers = readInlineStrList(r)
+	t.ownerModule = readInlineStr(r)
+	t.nsPath = readInlineStrList(r)
+	if r.u8() != 0
+	{
+		t.elem = readBlobType(r)
+	}
+	ret t
+}
+
+fn writeBlobExpr(w:writer, e:cppparse.Expr)
+{
+	if e == nil
+	{
+		w.u8(0)
+		ret
+	}
+	w.u8(e.kind)
+	w.u8(e.op)
+	w.i64(int64(e.intVal))
+	flags:int64 = 0
+	if e.boolVal { flags = flags | 1 }
+	if e.isUnsigned { flags = flags | 2 }
+	if e.isLong { flags = flags | 4 }
+	if e.isLongLong { flags = flags | 8 }
+	if e.isFloat32 { flags = flags | 16 }
+	if e.isArrow { flags = flags | 32 }
+	if e.isArrayNewDel { flags = flags | 64 }
+	w.u8(flags)
+	writeInlineStr(w, e.strVal)
+	writeInlineStr(w, e.name)
+	writeInlineStrList(w, e.qualifiers)
+	writeBlobExpr(w, e.left)
+	writeBlobExpr(w, e.right)
+	writeBlobExpr(w, e.cond)
+	writeBlobExpr(w, e.placementExpr)
+	writeBlobExpr(w, e.arrayCountExpr)
+	w.u32(len(e.args))
+	for a = e.args { writeBlobExpr(w, a) }
+	writeBlobType(w, e.targetType)
+}
+
+fn readBlobExpr(r:reader) cppparse.Expr
+{
+	k = r.u8()
+	if k == 0 or r.hasErr() { ret nil }
+	e = new cppparse.Expr(k, new diag.Span("<bmi>", 0, 0))
+	e.op = r.u8()
+	e.intVal = uint64(r.i64())
+	flags = r.u8()
+	e.boolVal = (flags & 1) != 0
+	e.isUnsigned = (flags & 2) != 0
+	e.isLong = (flags & 4) != 0
+	e.isLongLong = (flags & 8) != 0
+	e.isFloat32 = (flags & 16) != 0
+	e.isArrow = (flags & 32) != 0
+	e.isArrayNewDel = (flags & 64) != 0
+	e.strVal = readInlineStr(r)
+	e.name = readInlineStr(r)
+	e.qualifiers = readInlineStrList(r)
+	e.left = readBlobExpr(r)
+	e.right = readBlobExpr(r)
+	e.cond = readBlobExpr(r)
+	e.placementExpr = readBlobExpr(r)
+	e.arrayCountExpr = readBlobExpr(r)
+	nArgs = r.u32()
+	for i = 0; i < nArgs; i += 1
+	{
+		if r.hasErr() { break }
+		append(e.args, readBlobExpr(r))
+	}
+	e.targetType = readBlobType(r)
+	ret e
+}
+
+fn writeBlobStmt(w:writer, s:cppparse.Stmt)
+{
+	if s == nil
+	{
+		w.u8(0)
+		ret
+	}
+	w.u8(s.kind)
+	flags:int64 = 0
+	if s.hasDirectInit { flags = flags | 1 }
+	if s.isConstexpr { flags = flags | 2 }
+	w.u8(flags)
+	writeInlineStr(w, s.varName)
+	writeBlobType(w, s.varType)
+	writeBlobExpr(w, s.expr)
+	writeBlobExpr(w, s.cond)
+	writeBlobExpr(w, s.postExpr)
+	writeBlobExpr(w, s.caseExpr)
+	writeBlobExpr(w, s.varInit)
+	w.u32(len(s.varInitArgs))
+	for a = s.varInitArgs { writeBlobExpr(w, a) }
+	writeBlobStmt(w, s.initStmt)
+	writeBlobStmt(w, s.thenBranch)
+	writeBlobStmt(w, s.elseBranch)
+	w.u32(len(s.stmts))
+	for st = s.stmts { writeBlobStmt(w, st) }
+	writeInlineStr(w, s.assertMsg)
+}
+
+fn readBlobStmt(r:reader) cppparse.Stmt
+{
+	k = r.u8()
+	if k == 0 or r.hasErr() { ret nil }
+	s = new cppparse.Stmt(k, new diag.Span("<bmi>", 0, 0))
+	flags = r.u8()
+	s.hasDirectInit = (flags & 1) != 0
+	s.isConstexpr = (flags & 2) != 0
+	s.varName = readInlineStr(r)
+	s.varType = readBlobType(r)
+	s.expr = readBlobExpr(r)
+	s.cond = readBlobExpr(r)
+	s.postExpr = readBlobExpr(r)
+	s.caseExpr = readBlobExpr(r)
+	s.varInit = readBlobExpr(r)
+	nArgs = r.u32()
+	for i = 0; i < nArgs; i += 1
+	{
+		if r.hasErr() { break }
+		append(s.varInitArgs, readBlobExpr(r))
+	}
+	s.initStmt = readBlobStmt(r)
+	s.thenBranch = readBlobStmt(r)
+	s.elseBranch = readBlobStmt(r)
+	nStmts = r.u32()
+	for i = 0; i < nStmts; i += 1
+	{
+		if r.hasErr() { break }
+		append(s.stmts, readBlobStmt(r))
+	}
+	s.assertMsg = readInlineStr(r)
+	ret s
+}
+
+// EncodeStmtBlob serialises a statement/function body into a self-contained binary AST blob.
+fn EncodeStmtBlob(s:cppparse.Stmt) []byte
+{
+	w = new writer()
+	writeBlobStmt(w, s)
+	ret w.buf
+}
+
+// DecodeStmtBlob deserialises a binary AST blob back into a cppparse.Stmt on demand.
+fn DecodeStmtBlob(raw:[]byte) cppparse.Stmt
+{
+	if len(raw) == 0 { ret nil }
+	r = new reader(raw)
+	ret readBlobStmt(r)
+}
+
+// DecodeBodyBlob lazily decodes bodyBlobs[idx] from a loaded ModuleInterface.
+fn DecodeBodyBlob(bmi:ModuleInterface, idx:int64) cppparse.Stmt
+{
+	if bmi == nil or idx < 0 or idx >= len(bmi.bodyBlobs)
+	{
+		ret nil
+	}
+	ret DecodeStmtBlob(bmi.bodyBlobs[idx])
+}
