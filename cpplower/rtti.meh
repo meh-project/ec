@@ -342,12 +342,110 @@ fn emitDynamicCastHelpers(l:lowerer)
 	l.fnCur = prevFn
 }
 
+// emitThrowStdExc allocates and throws std::bad_cast or std::bad_typeid (or aborts if !enableExceptions).
+fn emitThrowStdExc(l:lowerer, clsName:string)
+{
+	if !l.enableExceptions
+	{
+		l.noteCallee("abort")
+		ab = new ir.Inst(ir.OpCall)
+		ab.callee = "abort"
+		ab.dst = -1
+		ab.size = 0
+		l.fnCur.emit(ab)
+		ret
+	}
+	excType:cppparse.Type = nil
+	if clsName == "bad_cast" { excType = l.stdBadCast }
+	else if clsName == "bad_typeid" { excType = l.stdBadTypeid }
+	if excType == nil
+	{
+		excType = new cppparse.Type(cppparse.TypeStruct)
+		excType.name = clsName
+		append(excType.nsPath, "std")
+		excType.size = 8
+		excType.align = 8
+		baseExc = l.stdException
+		if baseExc == nil
+		{
+			baseExc = new cppparse.Type(cppparse.TypeStruct)
+			baseExc.name = "exception"
+			append(baseExc.nsPath, "std")
+			baseExc.size = 8
+			baseExc.align = 8
+		}
+		bs = new cppparse.BaseSpec(baseExc, cppparse.AccessPublic, 0)
+		append(excType.bases, bs)
+	}
+	sz = excType.size
+	if sz <= 0 { sz = 8 }
+	tiSym = emitTypeInfo(l, excType)
+	l.noteCallee("__cxa_allocate_exception")
+	al = new ir.Inst(ir.OpCall)
+	al.callee = "__cxa_allocate_exception"
+	al.dst = l.fnCur.newVreg()
+	al.size = 8
+	al.isUnsigned = true
+	append(al.args, l.emitConst(sz, 8))
+	append(al.argIsFloat, false); append(al.argSizes, 8)
+	l.fnCur.emit(al)
+	// Initialise vptr if the class has a vtable so virtual calls (e.g. e.what()) work
+	if excType.hasVtable
+	{
+		vtSym = cppmangle.MangleVtable(excType)
+		l.noteCallee(vtSym)
+		vtV = l.fnCur.newVreg()
+		gvt = new ir.Inst(ir.OpAddrGlobal)
+		gvt.dst = vtV
+		gvt.globalName = vtSym
+		gvt.size = 8
+		gvt.isUnsigned = true
+		l.fnCur.emit(gvt)
+		l.emitStoreMem(al.dst, l.emitPtrAddConst(vtV, 16), 8, false)
+	}
+	l.noteCallee(tiSym)
+	tiV = l.fnCur.newVreg()
+	giTi = new ir.Inst(ir.OpAddrGlobal)
+	giTi.dst = tiV
+	giTi.globalName = tiSym
+	giTi.size = 8
+	giTi.isUnsigned = true
+	l.fnCur.emit(giTi)
+	l.noteCallee("__cxa_throw")
+	th = new ir.Inst(ir.OpCall)
+	th.callee = "__cxa_throw"
+	th.dst = -1
+	th.size = 0
+	append(th.args, al.dst)
+	append(th.argIsFloat, false); append(th.argSizes, 8)
+	append(th.args, tiV)
+	append(th.argIsFloat, false); append(th.argSizes, 8)
+	append(th.args, l.emitConst(0, 8))
+	append(th.argIsFloat, false); append(th.argSizes, 8)
+	l.emitCall(th)
+}
+
 // lowerTypeidPtr lowers `typeid(T)` or `typeid(expr)` to a `const std::type_info*`.
 fn lowerTypeidPtr(l:lowerer, e:cppparse.Expr) int64
 {
 	if e.left != nil and e.targetType != nil and e.targetType.kind == cppparse.TypeStruct and e.targetType.hasVtable
 	{
 		objAddr = lowerAddr(l, e.left)
+		nullLbl = l.fnCur.newLabel()
+		okLbl = l.fnCur.newLabel()
+		cmpZ = l.fnCur.newVreg()
+		ci = new ir.Inst(ir.OpCmpEq)
+		ci.dst = cmpZ
+		ci.src1 = objAddr
+		ci.src2 = l.emitConst(0, 8)
+		ci.size = 8
+		ci.isUnsigned = true
+		l.fnCur.emit(ci)
+		l.emitCondBr(cmpZ, nullLbl, okLbl)
+		l.emitLabel(nullLbl)
+		emitThrowStdExc(l, "bad_typeid")
+		l.emitBr(okLbl)
+		l.emitLabel(okLbl)
 		vptr = l.emitLoadMem(objAddr, 8, true, false)
 		ret l.emitLoadMem(l.emitPtrAddConst(vptr, -8), 8, true, false)
 	}
@@ -480,53 +578,7 @@ fn lowerDynamicCast(l:lowerer, e:cppparse.Expr) int64
 		l.fnCur.emit(ci)
 		l.emitCondBr(cmpV, failLbl, okLbl)
 		l.emitLabel(failLbl)
-		if l.enableExceptions
-		{
-			bcType = new cppparse.Type(cppparse.TypeStruct)
-			bcType.name = "bad_cast"
-			append(bcType.nsPath, "std")
-			bcType.size = 8
-			bcType.align = 8
-			tiSym = emitTypeInfo(l, bcType)
-			l.noteCallee("__cxa_allocate_exception")
-			al = new ir.Inst(ir.OpCall)
-			al.callee = "__cxa_allocate_exception"
-			al.dst = l.fnCur.newVreg()
-			al.size = 8
-			al.isUnsigned = true
-			append(al.args, l.emitConst(8, 8))
-			append(al.argIsFloat, false); append(al.argSizes, 8)
-			l.fnCur.emit(al)
-			l.noteCallee(tiSym)
-			tiBc = l.fnCur.newVreg()
-			giBc = new ir.Inst(ir.OpAddrGlobal)
-			giBc.dst = tiBc
-			giBc.globalName = tiSym
-			giBc.size = 8
-			giBc.isUnsigned = true
-			l.fnCur.emit(giBc)
-			l.noteCallee("__cxa_throw")
-			thBc = new ir.Inst(ir.OpCall)
-			thBc.callee = "__cxa_throw"
-			thBc.dst = -1
-			thBc.size = 0
-			append(thBc.args, al.dst)
-			append(thBc.argIsFloat, false); append(thBc.argSizes, 8)
-			append(thBc.args, tiBc)
-			append(thBc.argIsFloat, false); append(thBc.argSizes, 8)
-			append(thBc.args, l.emitConst(0, 8))
-			append(thBc.argIsFloat, false); append(thBc.argSizes, 8)
-			l.emitCall(thBc)
-		}
-		else
-		{
-			l.noteCallee("abort")
-			ab = new ir.Inst(ir.OpCall)
-			ab.callee = "abort"
-			ab.dst = -1
-			ab.size = 0
-			l.fnCur.emit(ab)
-		}
+		emitThrowStdExc(l, "bad_cast")
 		l.emitBr(okLbl)
 		l.emitLabel(okLbl)
 	}

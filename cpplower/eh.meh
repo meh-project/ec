@@ -3,6 +3,9 @@
 @inc cppmangle
 @inc ir
 
+const ehHeaderSize:int64 = 80
+const ehExcClass:int64 = 4990931438090955520 // "ECXXC++\0"
+
 class tryFrame
 {
 	excSlot:int64
@@ -29,6 +32,7 @@ class deferredPad
 	trySnap:[]tryFrame
 	cleanupSnap:[][]raiiEntry
 	isNoexceptTerm:bool
+	isNoexcept:bool
 	ehPad:ir.EHLandingPad
 	snapKey:string
 
@@ -66,7 +70,24 @@ fn ehSnapKey(l:lowerer) string
 	key += "|"
 	for sc = l.cleanupScopes
 	{
-		key += len(sc).str() + ","
+		key += len(sc).str() + "["
+		for ent = sc
+		{
+			if ent.isEndCatch
+			{
+				key += "E;"
+			}
+			else
+			{
+				tname = ""
+				if ent.structType != nil
+				{
+					tname = ent.structType.name
+				}
+				key += ent.slotIndex.str() + ":" + tname + ";"
+			}
+		}
+		key += "],"
 	}
 	if l.curSig != nil and l.curSig.isNoexcept
 	{
@@ -127,6 +148,7 @@ fn attachLandingPad(l:lowerer, inst:ir.Inst)
 		append(dp.cleanupSnap, scCopy)
 	}
 	dp.isNoexceptTerm = !hasTry and isNoexcept
+	dp.isNoexcept = isNoexcept
 
 	ehPad = new ir.EHLandingPad(lbl, !hasTry and !isNoexcept)
 	ehPad.hasCleanup = hasCleanups
@@ -141,14 +163,23 @@ fn attachLandingPad(l:lowerer, inst:ir.Inst)
 	else if hasTry
 	{
 		// Innermost-to-outermost catch clauses
+		hasCatchAll = false
 		for ti = len(l.tryStack) - 1; ti >= 0; ti -= 1
 		{
 			tf = l.tryStack[ti]
 			for ci = 0; ci < len(tf.catchSelectors); ci += 1
 			{
+				if tf.catchTypes[ci] == "" { hasCatchAll = true }
 				append(ehPad.catchTypes, tf.catchTypes[ci])
 				append(ehPad.catchSelectors, tf.catchSelectors[ci])
 			}
+		}
+		if isNoexcept and !hasCatchAll
+		{
+			// Ensure Phase 1 stops at this noexcept frame so unmatched exceptions abort()
+			sel = registerEHType(l, "")
+			append(ehPad.catchTypes, "")
+			append(ehPad.catchSelectors, sel)
 		}
 	}
 	dp.ehPad = ehPad
@@ -253,6 +284,19 @@ fn emitDeferredPads(l:lowerer)
 		{
 			emitSnapshotCleanups(l, dp.cleanupSnap, curDepth, 0)
 		}
+		if dp.isNoexcept
+		{
+			l.noteCallee("abort")
+			abN = new ir.Inst(ir.OpCall)
+			abN.callee = "abort"
+			abN.dst = -1
+			abN.size = 0
+			l.fnCur.emit(abN)
+			rN = new ir.Inst(ir.OpRet)
+			rN.size = 0
+			l.fnCur.emit(rN)
+			continue
+		}
 		l.noteCallee("_Unwind_Resume")
 		ur = new ir.Inst(ir.OpCall)
 		ur.callee = "_Unwind_Resume"
@@ -333,9 +377,7 @@ fn lowerTryStmt(l:lowerer, s:cppparse.Stmt)
 			{
 				slot = l.defineLocal(cc.paramName, pt, false)
 				dstAddr = l.emitAddrLocal(slot)
-				sz = pt.size
-				if sz <= 0 { sz = 8 }
-				l.emitCopyMem(dstAddr, bc.dst, sz)
+				emitEHCopyStruct(l, pt, dstAddr, bc.dst)
 				l.registerRAII(slot, pt)
 			}
 			else
@@ -357,6 +399,34 @@ fn lowerTryStmt(l:lowerer, s:cppparse.Stmt)
 	}
 
 	l.emitLabel(afterLbl)
+}
+
+// emitEHCopyStruct copies a struct from srcAddr into dstAddr using its copy constructor if present.
+fn emitEHCopyStruct(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:int64)
+{
+	if st != nil and len(st.ctors) > 0
+	{
+		for ct = st.ctors
+		{
+			if !ct.isDeleted and len(ct.paramTypes) == 1 and ct.paramTypes[0].kind == cppparse.TypeRef and cppparse.TypesEqualIgnoringTopConst(ct.paramTypes[0].elem, st)
+			{
+				l.noteCallee(ct.mangledName)
+				cc = new ir.Inst(ir.OpCall)
+				cc.callee = ct.mangledName
+				cc.dst = -1
+				cc.size = 0
+				append(cc.args, dstAddr)
+				append(cc.argIsFloat, false); append(cc.argSizes, 8)
+				append(cc.args, srcAddr)
+				append(cc.argIsFloat, false); append(cc.argSizes, 8)
+				l.emitCall(cc)
+				ret
+			}
+		}
+	}
+	sz:int64 = 8
+	if st != nil and st.size > 0 { sz = st.size }
+	l.emitCopyMem(dstAddr, srcAddr, sz)
 }
 
 // lowerThrowExpr lowers `throw expr` or `throw;`.
@@ -393,8 +463,19 @@ fn lowerThrowExpr(l:lowerer, e:cppparse.Expr) int64
 
 	if cleanT.kind == cppparse.TypeStruct
 	{
-		srcAddr = lowerAddr(l, e.left)
-		l.emitCopyMem(buf, srcAddr, sz)
+		if e.left.kind == cppparse.ExprConstruct and e.left.resolvedFunc != nil
+		{
+			emitCtorCallOnAddr(l, e.left.resolvedFunc, buf, e.left.args)
+		}
+		else if e.left.kind == cppparse.ExprConstruct
+		{
+			// __cxa_allocate_exception uses calloc, so buf is already zero-initialised
+		}
+		else
+		{
+			srcAddr = lowerAddr(l, e.left)
+			emitEHCopyStruct(l, cleanT, buf, srcAddr)
+		}
 	}
 	else
 	{
@@ -486,7 +567,7 @@ fn emitEHRuntime(l:lowerer, isDarwin:bool)
 	append(fAlloc.paramIsFloat, false)
 	append(fAlloc.paramSizes, 8)
 	l.noteCallee("calloc")
-	totSz = l.emitPtrAddConst(l.emitLoadLocal(0, 8, true, false), 64)
+	totSz = l.emitPtrAddConst(l.emitLoadLocal(0, 8, true, false), ehHeaderSize)
 	cal = new ir.Inst(ir.OpCall)
 	cal.callee = "calloc"
 	cal.dst = fAlloc.newVreg()
@@ -500,7 +581,7 @@ fn emitEHRuntime(l:lowerer, isDarwin:bool)
 	append(cal.argSizes, 8)
 	fAlloc.emit(cal)
 	ra = new ir.Inst(ir.OpRet)
-	ra.src1 = l.emitPtrAddConst(cal.dst, 64)
+	ra.src1 = l.emitPtrAddConst(cal.dst, ehHeaderSize)
 	ra.size = 8
 	fAlloc.emit(ra)
 	append(l.mod.functions, fAlloc)
@@ -520,7 +601,7 @@ fn emitEHRuntime(l:lowerer, isDarwin:bool)
 	fr.callee = "free"
 	fr.dst = -1
 	fr.size = 0
-	append(fr.args, l.emitPtrAddConst(l.emitLoadLocal(0, 8, true, false), -64))
+	append(fr.args, l.emitPtrAddConst(l.emitLoadLocal(0, 8, true, false), -ehHeaderSize))
 	append(fr.argIsFloat, false)
 	append(fr.argSizes, 8)
 	fFree.emit(fr)
@@ -546,13 +627,14 @@ fn emitEHRuntime(l:lowerer, isDarwin:bool)
 		append(fThr.paramSizes, 8)
 	}
 	objV = l.emitLoadLocal(0, 8, true, false)
-	hdrV = l.emitPtrAddConst(objV, -64)
+	hdrV = l.emitPtrAddConst(objV, -ehHeaderSize)
 	// +0: unwind_class = "ECXXC++\0" = 0x45435858432b2b00
-	l.emitStoreMem(hdrV, l.emitConst(4990931438090955520, 8), 8, false)
+	l.emitStoreMem(hdrV, l.emitConst(ehExcClass, 8), 8, false)
 	l.emitStoreMem(l.emitPtrAddConst(hdrV, 32), l.emitLoadLocal(1, 8, true, false), 8, false)
 	l.emitStoreMem(l.emitPtrAddConst(hdrV, 40), l.emitLoadLocal(2, 8, true, false), 8, false)
 	l.emitStoreMem(l.emitPtrAddConst(hdrV, 48), objV, 8, false)
 	l.emitStoreMem(l.emitPtrAddConst(hdrV, 56), l.emitConst(0, 8), 8, false)
+	l.emitStoreMem(l.emitPtrAddConst(hdrV, 64), l.emitConst(0, 8), 8, false)
 	l.noteCallee("_Unwind_RaiseException")
 	ur1 = new ir.Inst(ir.OpCall)
 	ur1.callee = "_Unwind_RaiseException"
@@ -639,7 +721,23 @@ fn emitEHRuntime(l:lowerer, isDarwin:bool)
 	giCe2.size = 8
 	giCe2.isUnsigned = true
 	fBeg.emit(giCe2)
+	prevCur = l.emitLoadMem(ceA2, 8, true, false)
+	pushLbl = fBeg.newLabel()
+	afterPushLbl = fBeg.newLabel()
+	cDiff = fBeg.newVreg()
+	cd1 = new ir.Inst(ir.OpCmpNe)
+	cd1.dst = cDiff
+	cd1.src1 = hBeg
+	cd1.src2 = prevCur
+	cd1.size = 8
+	cd1.isUnsigned = true
+	fBeg.emit(cd1)
+	l.emitCondBr(cDiff, pushLbl, afterPushLbl)
+	l.emitLabel(pushLbl)
+	l.emitStoreMem(l.emitPtrAddConst(hBeg, 64), prevCur, 8, false)
 	l.emitStoreMem(ceA2, hBeg, 8, false)
+	l.emitBr(afterPushLbl)
+	l.emitLabel(afterPushLbl)
 	l.emitStoreMem(l.emitPtrAddConst(hBeg, 56), l.emitConst(1, 8), 8, false)
 	adjP = l.emitLoadMem(l.emitPtrAddConst(hBeg, 48), 8, true, false)
 	rb = new ir.Inst(ir.OpRet)
@@ -679,8 +777,11 @@ fn emitEHRuntime(l:lowerer, isDarwin:bool)
 	fEnd.emit(ce0)
 	l.emitCondBr(cEnd0, endDoneLbl, endChkLbl)
 	l.emitLabel(endChkLbl)
-	l.emitStoreMem(ceA3, l.emitConst(0, 8), 8, false)
-	hc = l.emitLoadMem(l.emitPtrAddConst(l.emitLoadLocal(0, 8, true, false), 56), 8, false, false)
+	hdrEnd = l.emitLoadLocal(0, 8, true, false)
+	nextH = l.emitLoadMem(l.emitPtrAddConst(hdrEnd, 64), 8, true, false)
+	l.emitStoreMem(ceA3, nextH, 8, false)
+	l.emitStoreMem(l.emitPtrAddConst(hdrEnd, 64), l.emitConst(0, 8), 8, false)
+	hc = l.emitLoadMem(l.emitPtrAddConst(hdrEnd, 56), 8, false, false)
 	cRethr = fEnd.newVreg()
 	ce1 = new ir.Inst(ir.OpCmpSLt)
 	ce1.dst = cRethr
@@ -705,7 +806,7 @@ fn emitEHRuntime(l:lowerer, isDarwin:bool)
 	dtCall.src1 = dtPtr
 	dtCall.dst = -1
 	dtCall.size = 0
-	append(dtCall.args, l.emitPtrAddConst(l.emitLoadLocal(0, 8, true, false), 64))
+	append(dtCall.args, l.emitPtrAddConst(l.emitLoadLocal(0, 8, true, false), ehHeaderSize))
 	append(dtCall.argIsFloat, false)
 	append(dtCall.argSizes, 8)
 	fEnd.emit(dtCall)
@@ -1261,6 +1362,26 @@ fn emitPersonalityFunc(l:lowerer)
 	l.emitBr(actNextLbl)
 
 	l.emitLabel(actCheckTypeLbl)
+	// Under _UA_FORCE_UNWIND (8), never match catch handlers (only run cleanups).
+	actFrc = l.emitLoadLocal(1, 4, false, false)
+	isFrc = f.newVreg()
+	anFrc = new ir.Inst(ir.OpAnd)
+	anFrc.dst = isFrc
+	anFrc.src1 = actFrc
+	anFrc.src2 = l.emitConst(8, 4)
+	anFrc.size = 4
+	f.emit(anFrc)
+	cFrc = f.newVreg()
+	ciFrc = new ir.Inst(ir.OpCmpNe)
+	ciFrc.dst = cFrc
+	ciFrc.src1 = isFrc
+	ciFrc.src2 = l.emitConst(0, 4)
+	ciFrc.size = 4
+	f.emit(ciFrc)
+	actNotFrcLbl = f.newLabel()
+	l.emitCondBr(cFrc, actNextLbl, actNotFrcLbl)
+
+	l.emitLabel(actNotFrcLbl)
 	// Load catchTi = *(void**)(ttypeEnd - tiIdx * 8)
 	mul8 = f.newVreg()
 	m8 = new ir.Inst(ir.OpMul)
@@ -1290,13 +1411,27 @@ fn emitPersonalityFunc(l:lowerer)
 
 	l.emitLabel(actCatchAllLbl)
 	l.emitStoreLocal(15, tiIdx, 8, false)
-	l.emitStoreLocal(16, l.emitPtrAddConst(l.emitLoadLocal(3, 8, true, false), 64), 8, false)
+	l.emitStoreLocal(16, l.emitPtrAddConst(l.emitLoadLocal(3, 8, true, false), ehHeaderSize), 8, false)
 	l.emitBr(actDoneLbl)
 
 	l.emitLabel(actRttiLbl)
+	// Only match typed catches against EC C++ exceptions (guard foreign exceptions)
 	hdrCur = l.emitLoadLocal(3, 8, true, false)
+	ecCls = l.emitLoadMem(hdrCur, 8, true, false)
+	cOwn = f.newVreg()
+	ciOwn = new ir.Inst(ir.OpCmpEq)
+	ciOwn.dst = cOwn
+	ciOwn.src1 = ecCls
+	ciOwn.src2 = l.emitConst(ehExcClass, 8)
+	ciOwn.size = 8
+	ciOwn.isUnsigned = true
+	f.emit(ciOwn)
+	actOwnLbl = f.newLabel()
+	l.emitCondBr(cOwn, actOwnLbl, actNextLbl)
+
+	l.emitLabel(actOwnLbl)
 	thrownTi = l.emitLoadMem(l.emitPtrAddConst(hdrCur, 32), 8, true, false)
-	objP = l.emitPtrAddConst(hdrCur, 64)
+	objP = l.emitPtrAddConst(hdrCur, ehHeaderSize)
 	cFind = new ir.Inst(ir.OpCall)
 	cFind.callee = "__ecxx_rtti_find"
 	cFind.dst = f.newVreg()
