@@ -80,6 +80,64 @@ class mangler
 		ret out
 	}
 
+	fn canonTemplateArgsKey(targs:[]cppparse.TemplateArg) string
+	{
+		if len(targs) == 0 { ret "" }
+		out = "I"
+		for ta = targs
+		{
+			if ta.isType
+			{
+				out = out + self.canonTypeKey(ta.typeArg)
+			}
+			else
+			{
+				tc = "m"
+				if ta.typeArg != nil { tc = self.canonTypeKey(ta.typeArg) }
+				v = ta.constVal
+				if v < 0
+				{
+					nv = 0 - v
+					out = out + "L" + tc + "n" + nv.str() + "E"
+				}
+				else
+				{
+					out = out + "L" + tc + v.str() + "E"
+				}
+			}
+		}
+		ret out + "E"
+	}
+
+	fn encodeTemplateArgs(targs:[]cppparse.TemplateArg) string
+	{
+		if len(targs) == 0 { ret "" }
+		out = "I"
+		for ta = targs
+		{
+			if ta.isType
+			{
+				out = out + self.encodeType(ta.typeArg)
+			}
+			else
+			{
+				tc = "m"
+				if ta.typeArg != nil { tc = self.encodeType(ta.typeArg) }
+				v = ta.constVal
+				if v < 0
+				{
+					nv = 0 - v
+					out = out + "L" + tc + "n" + nv.str() + "E"
+				}
+				else
+				{
+					out = out + "L" + tc + v.str() + "E"
+				}
+			}
+		}
+		ret out + "E"
+	}
+
 	fn canonTypeKey(t:cppparse.Type) string
 	{
 		if t == nil { ret "v" }
@@ -121,10 +179,11 @@ class mangler
 		if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
 		{
 			modPfx = self.encodeModulePrefix(t.ownerModule)
-			if len(t.nsPath) == 0 { ret modPfx + self.encodeSourceName(t.name) }
+			taKey = self.canonTemplateArgsKey(t.templateArgs)
+			if len(t.nsPath) == 0 { ret modPfx + self.encodeSourceName(t.name) + taKey }
 			out = "N"
 			for ns = t.nsPath { out = out + self.encodeSourceName(ns) }
-			ret out + modPfx + self.encodeSourceName(t.name) + "E"
+			ret out + modPfx + self.encodeSourceName(t.name) + taKey + "E"
 		}
 		ret "v"
 	}
@@ -200,11 +259,11 @@ class mangler
 			modPfx = self.encodeModulePrefix(t.ownerModule)
 			if len(t.nsPath) == 0
 			{
-				full = modPfx + self.encodeSourceName(t.name)
+				full = modPfx + self.encodeSourceName(t.name) + self.encodeTemplateArgs(t.templateArgs)
 				self.addSub(ck)
 				ret full
 			}
-			// Nested type: N <ns...> <mod><name> E
+			// Nested type: N <ns...> <mod><name>[I<targs>E] E
 			key = "N"
 			out = "N"
 			for i = 0; i < len(t.nsPath); i += 1
@@ -222,14 +281,14 @@ class mangler
 					self.addSub(key)
 				}
 			}
-			leaf = modPfx + self.encodeSourceName(t.name)
+			leaf = modPfx + self.encodeSourceName(t.name) + self.encodeTemplateArgs(t.templateArgs)
 			self.addSub(ck)
 			ret out + leaf + "E"
 		}
 		ret "v"
 	}
 
-	fn encodeEntityName(nsPath:[]string, ownerClass:string, ownerModule:string, leafName:string, isConstMethod:bool, specialTag:string) string
+	fn encodeEntityName(nsPath:[]string, ownerClass:string, clsTArgs:[]cppparse.TemplateArg, ownerModule:string, leafName:string, fnTArgs:[]cppparse.TemplateArg, isConstMethod:bool, specialTag:string) string
 	{
 		modPfx = self.encodeModulePrefix(ownerModule)
 		isNested = len(nsPath) > 0 or ownerClass != ""
@@ -237,9 +296,9 @@ class mangler
 		{
 			if specialTag != ""
 			{
-				ret modPfx + specialTag
+				ret modPfx + specialTag + self.encodeTemplateArgs(fnTArgs)
 			}
-			ret modPfx + self.encodeSourceName(leafName)
+			ret modPfx + self.encodeSourceName(leafName) + self.encodeTemplateArgs(fnTArgs)
 		}
 
 		out = "N"
@@ -268,11 +327,12 @@ class mangler
 		}
 		if ownerClass != ""
 		{
-			clsSeg = modPfx + self.encodeSourceName(ownerClass)
-			clsKey = clsSeg
+			clsTaKey = self.canonTemplateArgsKey(clsTArgs)
+			clsSeg = modPfx + self.encodeSourceName(ownerClass) + self.encodeTemplateArgs(clsTArgs)
+			clsKey = modPfx + self.encodeSourceName(ownerClass) + clsTaKey
 			if len(nsPath) > 0
 			{
-				clsKey = key + clsSeg + "E"
+				clsKey = key + clsKey + "E"
 			}
 			key = key + clsSeg
 			idx = self.findSub(clsKey)
@@ -295,6 +355,7 @@ class mangler
 			{
 				out = out + self.encodeSourceName(leafName)
 			}
+			out = out + self.encodeTemplateArgs(fnTArgs)
 		}
 		else
 		{
@@ -306,6 +367,7 @@ class mangler
 			{
 				out = out + modPfx + self.encodeSourceName(leafName)
 			}
+			out = out + self.encodeTemplateArgs(fnTArgs)
 		}
 		ret out + "E"
 	}
@@ -355,8 +417,12 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 	}
 
 	m = new mangler()
-	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerModule, sig.name, sig.isConstMethod, tag)
+	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerClassTArgs, sig.ownerModule, sig.name, sig.templateArgs, sig.isConstMethod, tag)
 
+	if len(sig.templateArgs) > 0 and !sig.isCtor and !sig.isDtor
+	{
+		out = out + m.encodeType(sig.retType)
+	}
 	if len(sig.paramTypes) == 0
 	{
 		out = out + "v"
@@ -402,7 +468,7 @@ fn MangleDtor(sig:cppparse.FuncSig, tag:string) string
 fn MangleStaticMember(cls:cppparse.Type, fieldName:string) string
 {
 	m = new mangler()
-	ret "_Z" + m.encodeEntityName(cls.nsPath, cls.name, cls.ownerModule, fieldName, false, "")
+	ret "_Z" + m.encodeEntityName(cls.nsPath, cls.name, cls.templateArgs, cls.ownerModule, fieldName, nil, false, "")
 }
 
 // MangleVar returns the mangled symbol for a global variable.
@@ -417,5 +483,5 @@ fn MangleVar(name:string, nsPath:[]string, ownerModule:string, isExternC:bool) s
 		ret name
 	}
 	m = new mangler()
-	ret "_Z" + m.encodeEntityName(nsPath, "", ownerModule, name, false, "")
+	ret "_Z" + m.encodeEntityName(nsPath, "", nil, ownerModule, name, nil, false, "")
 }

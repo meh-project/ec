@@ -45,6 +45,46 @@ fn readInlineStrList(r:reader) []string
 	ret res
 }
 
+fn writeBlobTemplateArg(w:writer, ta:cppparse.TemplateArg)
+{
+	flags:int64 = 0
+	if ta.isType { flags = flags | 1 }
+	if ta.hasConstVal { flags = flags | 2 }
+	w.u8(flags)
+	writeBlobType(w, ta.typeArg)
+	writeBlobExpr(w, ta.exprArg)
+	w.i64(ta.constVal)
+}
+
+fn readBlobTemplateArg(r:reader) cppparse.TemplateArg
+{
+	flags = r.u8()
+	ta = new cppparse.TemplateArg((flags & 1) != 0)
+	ta.hasConstVal = (flags & 2) != 0
+	ta.typeArg = readBlobType(r)
+	ta.exprArg = readBlobExpr(r)
+	ta.constVal = r.i64()
+	ret ta
+}
+
+fn writeBlobTemplateArgList(w:writer, xs:[]cppparse.TemplateArg)
+{
+	w.u32(len(xs))
+	for ta = xs { writeBlobTemplateArg(w, ta) }
+}
+
+fn readBlobTemplateArgList(r:reader) []cppparse.TemplateArg
+{
+	n = r.u32()
+	res = new([]cppparse.TemplateArg)
+	for i = 0; i < n; i += 1
+	{
+		if r.hasErr() { break }
+		append(res, readBlobTemplateArg(r))
+	}
+	ret res
+}
+
 fn writeBlobType(w:writer, t:cppparse.Type)
 {
 	if t == nil
@@ -54,19 +94,25 @@ fn writeBlobType(w:writer, t:cppparse.Type)
 	}
 	w.u8(t.kind)
 	cF:int64 = 0
-	if t.isConst { cF = 1 }
+	if t.isConst { cF = cF | 1 }
+	if t.isUnion { cF = cF | 2 }
+	if t.isPack { cF = cF | 4 }
 	w.u8(cF)
 	w.i64(t.size)
 	w.i64(t.align)
+	w.i64(t.alignOverride)
 	w.u8(t.intKind)
 	uF:int64 = 0
 	if t.isUnsigned { uF = 1 }
 	w.u8(uF)
 	w.i64(t.arrayLen)
+	writeBlobExpr(w, t.arrayLenExpr)
+	writeBlobExpr(w, t.decltypeExpr)
 	writeInlineStr(w, t.name)
 	writeInlineStrList(w, t.qualifiers)
 	writeInlineStr(w, t.ownerModule)
 	writeInlineStrList(w, t.nsPath)
+	writeBlobTemplateArgList(w, t.templateArgs)
 	if t.elem != nil
 	{
 		w.u8(1)
@@ -83,16 +129,23 @@ fn readBlobType(r:reader) cppparse.Type
 	k = r.u8()
 	if k == 0 or r.hasErr() { ret nil }
 	t = new cppparse.Type(k)
-	t.isConst = r.u8() != 0
+	cF = r.u8()
+	t.isConst = (cF & 1) != 0
+	t.isUnion = (cF & 2) != 0
+	t.isPack = (cF & 4) != 0
 	t.size = r.i64()
 	t.align = r.i64()
+	t.alignOverride = r.i64()
 	t.intKind = r.u8()
 	t.isUnsigned = r.u8() != 0
 	t.arrayLen = r.i64()
+	t.arrayLenExpr = readBlobExpr(r)
+	t.decltypeExpr = readBlobExpr(r)
 	t.name = readInlineStr(r)
 	t.qualifiers = readInlineStrList(r)
 	t.ownerModule = readInlineStr(r)
 	t.nsPath = readInlineStrList(r)
+	t.templateArgs = readBlobTemplateArgList(r)
 	if r.u8() != 0
 	{
 		t.elem = readBlobType(r)
@@ -130,6 +183,7 @@ fn writeBlobExpr(w:writer, e:cppparse.Expr)
 	w.u32(len(e.args))
 	for a = e.args { writeBlobExpr(w, a) }
 	writeBlobType(w, e.targetType)
+	writeBlobTemplateArgList(w, e.templateArgs)
 }
 
 fn readBlobExpr(r:reader) cppparse.Expr
@@ -162,6 +216,7 @@ fn readBlobExpr(r:reader) cppparse.Expr
 		append(e.args, readBlobExpr(r))
 	}
 	e.targetType = readBlobType(r)
+	e.templateArgs = readBlobTemplateArgList(r)
 	ret e
 }
 
@@ -176,9 +231,12 @@ fn writeBlobStmt(w:writer, s:cppparse.Stmt)
 	flags:int64 = 0
 	if s.hasDirectInit { flags = flags | 1 }
 	if s.isConstexpr { flags = flags | 2 }
+	if s.isConstexprIf { flags = flags | 4 }
 	w.u8(flags)
 	writeInlineStr(w, s.varName)
 	writeBlobType(w, s.varType)
+	writeBlobExpr(w, s.alignExpr)
+	writeBlobType(w, s.alignType)
 	writeBlobExpr(w, s.expr)
 	writeBlobExpr(w, s.cond)
 	writeBlobExpr(w, s.postExpr)
@@ -202,8 +260,11 @@ fn readBlobStmt(r:reader) cppparse.Stmt
 	flags = r.u8()
 	s.hasDirectInit = (flags & 1) != 0
 	s.isConstexpr = (flags & 2) != 0
+	s.isConstexprIf = (flags & 4) != 0
 	s.varName = readInlineStr(r)
 	s.varType = readBlobType(r)
+	s.alignExpr = readBlobExpr(r)
+	s.alignType = readBlobType(r)
 	s.expr = readBlobExpr(r)
 	s.cond = readBlobExpr(r)
 	s.postExpr = readBlobExpr(r)
@@ -252,4 +313,228 @@ fn DecodeBodyBlob(bmi:ModuleInterface, idx:int64) cppparse.Stmt
 		ret nil
 	}
 	ret DecodeStmtBlob(bmi.bodyBlobs[idx])
+}
+
+fn writeBlobTemplateParam(w:writer, tp:cppparse.TemplateParam)
+{
+	flags:int64 = 0
+	if tp.isType { flags = flags | 1 }
+	if tp.isPack { flags = flags | 2 }
+	w.u8(flags)
+	writeInlineStr(w, tp.name)
+	writeBlobType(w, tp.valueType)
+	writeBlobType(w, tp.defaultType)
+	writeBlobExpr(w, tp.defaultExpr)
+}
+
+fn readBlobTemplateParam(r:reader) cppparse.TemplateParam
+{
+	flags = r.u8()
+	name = readInlineStr(r)
+	tp = new cppparse.TemplateParam(name, (flags & 1) != 0, new diag.Span("<bmi>", 0, 0))
+	tp.isPack = (flags & 2) != 0
+	tp.valueType = readBlobType(r)
+	tp.defaultType = readBlobType(r)
+	tp.defaultExpr = readBlobExpr(r)
+	ret tp
+}
+
+fn writeBlobParam(w:writer, p:cppparse.Param)
+{
+	pf:int64 = 0
+	if p.isPack { pf = 1 }
+	w.u8(pf)
+	writeInlineStr(w, p.name)
+	writeBlobType(w, p.type)
+	writeBlobExpr(w, p.defaultVal)
+}
+
+fn readBlobParam(r:reader) cppparse.Param
+{
+	pf = r.u8()
+	name = readInlineStr(r)
+	ty = readBlobType(r)
+	p = new cppparse.Param(name, ty, new diag.Span("<bmi>", 0, 0))
+	p.isPack = pf != 0
+	p.defaultVal = readBlobExpr(r)
+	ret p
+}
+
+fn writeBlobMemInit(w:writer, mi:cppparse.MemInit)
+{
+	writeInlineStr(w, mi.fieldName)
+	w.u32(len(mi.args))
+	for a = mi.args { writeBlobExpr(w, a) }
+}
+
+fn readBlobMemInit(r:reader) cppparse.MemInit
+{
+	fnm = readInlineStr(r)
+	mi = new cppparse.MemInit(fnm, new diag.Span("<bmi>", 0, 0))
+	n = r.u32()
+	for i = 0; i < n; i += 1
+	{
+		if r.hasErr() { break }
+		append(mi.args, readBlobExpr(r))
+	}
+	ret mi
+}
+
+fn writeBlobDecl(w:writer, d:cppparse.Decl)
+{
+	if d == nil
+	{
+		w.u8(0)
+		ret
+	}
+	w.u8(d.kind)
+	writeInlineStr(w, d.name)
+	writeInlineStrList(w, d.qualifiers)
+	flags:int64 = 0
+	if d.isExported { flags = flags | 1 }
+	if d.isExternC { flags = flags | 2 }
+	if d.isStatic { flags = flags | 4 }
+	if d.isExtern { flags = flags | 8 }
+	if d.isConstexpr { flags = flags | 16 }
+	if d.isInline { flags = flags | 32 }
+	if d.isNoReturn { flags = flags | 64 }
+	if d.isClass { flags = flags | 128 }
+	if d.isUnion { flags = flags | 256 }
+	if d.isConstMethod { flags = flags | 512 }
+	if d.isCtor { flags = flags | 1024 }
+	if d.isDtor { flags = flags | 2048 }
+	if d.isDefaulted { flags = flags | 4096 }
+	if d.isDeleted { flags = flags | 8192 }
+	if d.hasDirectInit { flags = flags | 16384 }
+	w.u32(flags)
+	w.u8(d.access)
+	w.u8(d.opKind)
+	writeBlobType(w, d.type)
+	writeBlobExpr(w, d.initExpr)
+	w.u32(len(d.initArgs))
+	for a = d.initArgs { writeBlobExpr(w, a) }
+	w.u32(len(d.params))
+	for p = d.params { writeBlobParam(w, p) }
+	w.u32(len(d.memInits))
+	for mi = d.memInits { writeBlobMemInit(w, mi) }
+	writeBlobStmt(w, d.body)
+	w.u32(len(d.templateParams))
+	for tp = d.templateParams { writeBlobTemplateParam(w, tp) }
+	writeBlobTemplateArgList(w, d.specArgs)
+	writeBlobExpr(w, d.requiresClause)
+	writeBlobExpr(w, d.alignExpr)
+	writeBlobType(w, d.alignType)
+	writeBlobExpr(w, d.assertCond)
+	writeInlineStr(w, d.assertMsg)
+	w.u32(len(d.fields))
+	for fd = d.fields { writeBlobDecl(w, fd) }
+	w.u32(len(d.methods))
+	for md = d.methods { writeBlobDecl(w, md) }
+	w.u32(len(d.decls))
+	for sd = d.decls { writeBlobDecl(w, sd) }
+}
+
+fn readBlobDecl(r:reader) cppparse.Decl
+{
+	k = r.u8()
+	if k == 0 or r.hasErr() { ret nil }
+	name = readInlineStr(r)
+	d = new cppparse.Decl(k, name, new diag.Span("<bmi>", 0, 0))
+	d.qualifiers = readInlineStrList(r)
+	flags = r.u32()
+	d.isExported = (flags & 1) != 0
+	d.isExternC = (flags & 2) != 0
+	d.isStatic = (flags & 4) != 0
+	d.isExtern = (flags & 8) != 0
+	d.isConstexpr = (flags & 16) != 0
+	d.isInline = (flags & 32) != 0
+	d.isNoReturn = (flags & 64) != 0
+	d.isClass = (flags & 128) != 0
+	d.isUnion = (flags & 256) != 0
+	d.isConstMethod = (flags & 512) != 0
+	d.isCtor = (flags & 1024) != 0
+	d.isDtor = (flags & 2048) != 0
+	d.isDefaulted = (flags & 4096) != 0
+	d.isDeleted = (flags & 8192) != 0
+	d.hasDirectInit = (flags & 16384) != 0
+	d.access = r.u8()
+	d.opKind = r.u8()
+	d.type = readBlobType(r)
+	d.initExpr = readBlobExpr(r)
+	nInit = r.u32()
+	for i = 0; i < nInit; i += 1
+	{
+		if r.hasErr() { break }
+		append(d.initArgs, readBlobExpr(r))
+	}
+	nParams = r.u32()
+	for i = 0; i < nParams; i += 1
+	{
+		if r.hasErr() { break }
+		append(d.params, readBlobParam(r))
+	}
+	nMI = r.u32()
+	for i = 0; i < nMI; i += 1
+	{
+		if r.hasErr() { break }
+		append(d.memInits, readBlobMemInit(r))
+	}
+	d.body = readBlobStmt(r)
+	nTP = r.u32()
+	for i = 0; i < nTP; i += 1
+	{
+		if r.hasErr() { break }
+		append(d.templateParams, readBlobTemplateParam(r))
+	}
+	d.specArgs = readBlobTemplateArgList(r)
+	d.requiresClause = readBlobExpr(r)
+	d.alignExpr = readBlobExpr(r)
+	d.alignType = readBlobType(r)
+	d.assertCond = readBlobExpr(r)
+	d.assertMsg = readInlineStr(r)
+	nF = r.u32()
+	for i = 0; i < nF; i += 1
+	{
+		if r.hasErr() { break }
+		append(d.fields, readBlobDecl(r))
+	}
+	nM = r.u32()
+	for i = 0; i < nM; i += 1
+	{
+		if r.hasErr() { break }
+		append(d.methods, readBlobDecl(r))
+	}
+	nD = r.u32()
+	for i = 0; i < nD; i += 1
+	{
+		if r.hasErr() { break }
+		append(d.decls, readBlobDecl(r))
+	}
+	ret d
+}
+
+// EncodeDeclBlob serialises a template or concept Decl into a self-contained binary AST blob.
+fn EncodeDeclBlob(d:cppparse.Decl) []byte
+{
+	w = new writer()
+	writeBlobDecl(w, d)
+	ret w.buf
+}
+
+// DecodeDeclBlob deserialises a binary AST blob back into a cppparse.Decl on demand.
+fn DecodeDeclBlob(raw:[]byte) cppparse.Decl
+{
+	if len(raw) == 0 { ret nil }
+	r = new reader(raw)
+	ret readBlobDecl(r)
+}
+
+// DecodeTemplateBlob lazily decodes bodyBlobs[idx] as a Decl from a loaded ModuleInterface.
+fn DecodeTemplateBlob(bmi:ModuleInterface, idx:int64) cppparse.Decl
+{
+	if bmi == nil or idx < 0 or idx >= len(bmi.bodyBlobs)
+	{
+		ret nil
+	}
+	ret DecodeDeclBlob(bmi.bodyBlobs[idx])
 }

@@ -5,7 +5,7 @@ const BmiMagic0:int64 = 0x45 // 'E'
 const BmiMagic1:int64 = 0x43 // 'C'
 const BmiMagic2:int64 = 0x42 // 'B'
 const BmiMagic3:int64 = 0x4D // 'M'
-const BmiVersion:int64 = 2
+const BmiVersion:int64 = 3
 
 // TargetHash computes a deterministic 64-bit FNV-1a hash of a target triple string.
 fn TargetHash(triple:string) int64
@@ -56,6 +56,25 @@ class ExportedVar
 	}
 }
 
+// ExportedTemplate represents an exported class/function/alias/variable/concept template stored as a lazy AST blob.
+class ExportedTemplate
+{
+	name:string
+	nsPath:[]string
+	ownerModule:string
+	declKind:int64
+	isSpec:bool
+	declBlobIdx:int64
+
+	fn init(name:string, declKind:int64, declBlobIdx:int64)
+	{
+		self.name = name
+		self.nsPath = new([]string)
+		self.declKind = declKind
+		self.declBlobIdx = declBlobIdx
+	}
+}
+
 // ModuleInterface is the in-memory representation of a `.bmi` binary module interface.
 class ModuleInterface
 {
@@ -66,6 +85,7 @@ class ModuleInterface
 	aliases:[]ExportedAlias
 	funcs:[]cppparse.FuncSig
 	vars:[]ExportedVar
+	templates:[]ExportedTemplate
 	bodyBlobs:[][]byte
 
 	fn init(moduleName:string, targetHash:int64)
@@ -77,6 +97,7 @@ class ModuleInterface
 		self.aliases = new([]ExportedAlias)
 		self.funcs = new([]cppparse.FuncSig)
 		self.vars = new([]ExportedVar)
+		self.templates = new([]ExportedTemplate)
 		self.bodyBlobs = new([][]byte)
 	}
 
@@ -164,6 +185,20 @@ class writer
 		}
 	}
 
+	fn writeTemplateArgsRef(targs:[]cppparse.TemplateArg)
+	{
+		self.u32(len(targs))
+		for ta = targs
+		{
+			tf:int64 = 0
+			if ta.isType { tf = tf | 1 }
+			if ta.hasConstVal { tf = tf | 2 }
+			self.u8(tf)
+			self.writeTypeRef(ta.typeArg)
+			self.i64(ta.constVal)
+		}
+	}
+
 	fn writeTypeRef(t:cppparse.Type)
 	{
 		if t == nil
@@ -173,7 +208,8 @@ class writer
 		}
 		self.u8(t.kind)
 		cFlag:int64 = 0
-		if t.isConst { cFlag = 1 }
+		if t.isConst { cFlag = cFlag | 1 }
+		if t.isUnion { cFlag = cFlag | 2 }
 		self.u8(cFlag)
 		self.i64(t.size)
 		self.i64(t.align)
@@ -185,6 +221,7 @@ class writer
 		self.strRef(t.name)
 		self.strRef(t.ownerModule)
 		self.strList(t.nsPath)
+		self.writeTemplateArgsRef(t.templateArgs)
 		if t.elem != nil
 		{
 			self.u8(1)
@@ -232,10 +269,13 @@ class writer
 		if f.isInline { flags = flags | 128 }
 		if f.isDefaulted { flags = flags | 256 }
 		if f.isDeleted { flags = flags | 512 }
+		if f.isConstexpr { flags = flags | 1024 }
 		self.u32(flags)
 		self.u8(f.access)
 		self.u8(f.opKind)
 		self.i64(f.bodyBlobIdx)
+		self.writeTemplateArgsRef(f.templateArgs)
+		self.writeTemplateArgsRef(f.ownerClassTArgs)
 	}
 
 	fn writeExportedType(t:cppparse.Type)
@@ -250,7 +290,9 @@ class writer
 		if t.isClass { flags = flags | 1 }
 		if t.hasTrivialDtor { flags = flags | 2 }
 		if t.isComplete { flags = flags | 4 }
+		if t.isUnion { flags = flags | 8 }
 		self.u8(flags)
+		self.writeTemplateArgsRef(t.templateArgs)
 
 		if t.kind == cppparse.TypeStruct
 		{
@@ -339,6 +381,17 @@ fn Encode(bmi:ModuleInterface) []byte
 		body.u8(vflags)
 		body.i64(v.constIntVal)
 	}
+	for tp = bmi.templates
+	{
+		body.strRef(tp.name)
+		body.strList(tp.nsPath)
+		body.strRef(tp.ownerModule)
+		body.u8(tp.declKind)
+		sf:int64 = 0
+		if tp.isSpec { sf = 1 }
+		body.u8(sf)
+		body.i64(tp.declBlobIdx)
+	}
 
 	// Now assemble final buffer: Header + String Table + Body + Lazy AST-Blob Table.
 	out = new writer()
@@ -355,6 +408,7 @@ fn Encode(bmi:ModuleInterface) []byte
 	out.u32(len(bmi.aliases))
 	out.u32(len(bmi.funcs))
 	out.u32(len(bmi.vars))
+	out.u32(len(bmi.templates))
 	out.u32(len(bmi.bodyBlobs))
 
 	for s = body.strs
@@ -473,6 +527,23 @@ class reader
 		ret res
 	}
 
+	fn readTemplateArgsRef() []cppparse.TemplateArg
+	{
+		n = self.u32()
+		res = new([]cppparse.TemplateArg)
+		for i = 0; i < n; i += 1
+		{
+			if self.hasErr() { break }
+			tf = self.u8()
+			ta = new cppparse.TemplateArg((tf & 1) != 0)
+			ta.hasConstVal = (tf & 2) != 0
+			ta.typeArg = self.readTypeRef()
+			ta.constVal = self.i64()
+			append(res, ta)
+		}
+		ret res
+	}
+
 	fn readTypeRef() cppparse.Type
 	{
 		k = self.u8()
@@ -481,7 +552,9 @@ class reader
 			ret nil
 		}
 		t = new cppparse.Type(k)
-		t.isConst = self.u8() != 0
+		cFlag = self.u8()
+		t.isConst = (cFlag & 1) != 0
+		t.isUnion = (cFlag & 2) != 0
 		t.size = self.i64()
 		t.align = self.i64()
 		t.intKind = self.u8()
@@ -490,6 +563,7 @@ class reader
 		t.name = self.strRef()
 		t.ownerModule = self.strRef()
 		t.nsPath = self.strList()
+		t.templateArgs = self.readTemplateArgsRef()
 		hasElem = self.u8()
 		if hasElem != 0
 		{
@@ -533,9 +607,12 @@ class reader
 		f.isInline = (flags & 128) != 0
 		f.isDefaulted = (flags & 256) != 0
 		f.isDeleted = (flags & 512) != 0
+		f.isConstexpr = (flags & 1024) != 0
 		f.access = self.u8()
 		f.opKind = self.u8()
 		f.bodyBlobIdx = self.i64()
+		f.templateArgs = self.readTemplateArgsRef()
+		f.ownerClassTArgs = self.readTemplateArgsRef()
 		ret f
 	}
 
@@ -552,6 +629,8 @@ class reader
 		t.isClass = (flags & 1) != 0
 		t.hasTrivialDtor = (flags & 2) != 0
 		t.isComplete = (flags & 4) != 0
+		t.isUnion = (flags & 8) != 0
+		t.templateArgs = self.readTemplateArgsRef()
 
 		if k == cppparse.TypeStruct
 		{
@@ -633,6 +712,7 @@ fn Decode(data:[]byte, expectedTargetHash:int64) ModuleInterface, string
 	nAliases = r.u32()
 	nFuncs = r.u32()
 	nVars = r.u32()
+	nTemplates = r.u32()
 	nBlobs = r.u32()
 	if r.hasErr()
 	{
@@ -697,6 +777,21 @@ fn Decode(data:[]byte, expectedTargetHash:int64) ModuleInterface, string
 		v.isExternC = (vflags & 4) != 0
 		v.constIntVal = r.i64()
 		append(bmi.vars, v)
+	}
+	for i = 0; i < nTemplates; i += 1
+	{
+		if r.hasErr() { ret nil, r.err }
+		tname = r.strRef()
+		tns = r.strList()
+		tmod = r.strRef()
+		tkind = r.u8()
+		tisSpec = r.u8() != 0
+		tidx = r.i64()
+		tp = new ExportedTemplate(tname, tkind, tidx)
+		tp.nsPath = tns
+		tp.ownerModule = tmod
+		tp.isSpec = tisSpec
+		append(bmi.templates, tp)
 	}
 
 	// Read lazy AST-blob directory and slice raw payload bytes without decoding ASTs.
