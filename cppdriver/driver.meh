@@ -1,0 +1,300 @@
+@mod cppdriver
+@inc cpplex
+@inc cppparse
+@inc cppbmi
+@inc cppsema
+@inc cpplower
+@inc driver
+@inc backend
+@inc target
+@inc diag
+@inc os
+@inc strings
+
+fn isObjectOrLib(path:string) bool
+{
+	ret strings.HasSuffix(path, ".o") or strings.HasSuffix(path, ".obj") or
+		strings.HasSuffix(path, ".a") or strings.HasSuffix(path, ".lib") or
+		strings.HasSuffix(path, ".so") or strings.HasSuffix(path, ".dylib")
+}
+
+fn replaceExt(path:string, newExt:string) string
+{
+	dot:int64 = -1
+	for i = len(path) - 1; i >= 0; i -= 1
+	{
+		c = int64(path[i])
+		if c == '/' or c == '\\' { break }
+		if c == '.'
+		{
+			dot = i
+			break
+		}
+	}
+	if dot >= 0
+	{
+		ret strings.Substring(path, 0, dot) + newExt
+	}
+	ret path + newExt
+}
+
+fn findAndLoadBMI(modName:string, searchDirs:[]string, expectedHash:int64, cache:map[string]cppbmi.ModuleInterface) cppbmi.ModuleInterface, string
+{
+	cached, hit = cache[modName]
+	if hit
+	{
+		ret cached, ""
+	}
+	fileName = modName + ".bmi"
+	for dir = searchDirs
+	{
+		cand = fileName
+		if dir != "" and dir != "."
+		{
+			cand = os.PathJoin(dir, fileName)
+		}
+		data, err = os.ReadfileBytes(cand)
+		if err == nil
+		{
+			bmi, derr = cppbmi.Decode(data, expectedHash)
+			if derr != ""
+			{
+				ret nil, "ecp: " + cand + ": " + derr
+			}
+			cache[modName] = bmi
+			ret bmi, ""
+		}
+	}
+	ret nil, "ecp: could not find module interface '" + fileName + "' (pass -fprebuilt-module-path=<dir> or --bmi-dir=<dir>)"
+}
+
+fn resolveBMIOutputPath(modName:string, opts:driver.Options) string
+{
+	if opts.bmiOutput != ""
+	{
+		ret opts.bmiOutput
+	}
+	if opts.mode == driver.ModeCompileOnly and opts.outputPath != ""
+	{
+		dir, _ = os.SplitPath(opts.outputPath)
+		if dir != "" and dir != "."
+		{
+			ret os.PathJoin(dir, modName + ".bmi")
+		}
+	}
+	ret modName + ".bmi"
+}
+
+fn buildSearchDirs(opts:driver.Options) []string
+{
+	dirs = new([]string)
+	for d = opts.bmiDirs { append(dirs, d) }
+	for d = opts.includeDirs { append(dirs, d) }
+	if opts.outputPath != ""
+	{
+		od, _ = os.SplitPath(opts.outputPath)
+		if od != "" and od != "." { append(dirs, od) }
+	}
+	append(dirs, ".")
+	ret dirs
+}
+
+fn cleanupTemps(paths:[]string)
+{
+	for p = paths
+	{
+		os.Remove(p)
+	}
+}
+
+// Run executes the ecp C++ compiler driver.
+fn Run(args:[]string) error
+{
+	opts, err = driver.ParseOptions(args)
+	if err != nil
+	{
+		ret err
+	}
+	if opts.showHelp
+	{
+		println("Usage: ecp [options] <inputs...>")
+		println("  -c                           Compile to object file (.o) and emit .bmi for module interfaces")
+		println("  -S                           Emit assembly (.s)")
+		println("  -o <file>                    Output file path")
+		println("  -O0|-O1|-O2|-O3|-Os|-Oz      Optimisation level")
+		println("  --target=<triple>            Target triple (e.g. aarch64-apple-darwin, x86_64-linux-musl)")
+		println("  -fprebuilt-module-path=<dir> Search directory for .bmi module interfaces (also --bmi-dir=<dir>)")
+		println("  --emit-bmi=<path>            Explicit output path for emitted .bmi")
+		ret nil
+	}
+	if opts.showVersion
+	{
+		println("ecp (ec C++20/26 module compiler)")
+		ret nil
+	}
+	if len(opts.inputs) == 0
+	{
+		ret error("ecp: no input files")
+	}
+
+	tgt, terr = driver.ResolveTarget(opts)
+	if terr != nil
+	{
+		ret terr
+	}
+	effSysroot, missingTC = driver.ResolveEffectiveSysroot(opts, tgt)
+	if len(opts.sysroot) == 0 and len(effSysroot) > 0
+	{
+		opts.sysroot = effSysroot
+	}
+	longSize:int64 = 8
+	if tgt.os == target.OSWindows { longSize = 4 }
+	thash = cppbmi.TargetHash(tgt.triple)
+	searchDirs = buildSearchDirs(opts)
+	bmiCache = new(map[string]cppbmi.ModuleInterface)
+
+	objPaths = new([]string)
+	tempObjs = new([]string)
+
+	for i = 0; i < len(opts.inputs); i += 1
+	{
+		inPath = opts.inputs[i]
+		if isObjectOrLib(inPath)
+		{
+			append(objPaths, inPath)
+			continue
+		}
+
+		srcText, rerr = os.Readfile(inPath)
+		if rerr != nil
+		{
+			cleanupTemps(tempObjs)
+			ret error("ecp: cannot read '" + inPath + "': " + rerr.str())
+		}
+		diags = new diag.List
+		toks = cpplex.Tokenise(inPath, srcText, diags)
+		unit = cppparse.Parse(inPath, toks, diags, longSize)
+		if diags.hasErrors()
+		{
+			diags.printAll()
+			cleanupTemps(tempObjs)
+			ret error("ecp: compilation failed for '" + inPath + "'")
+		}
+
+		checkOpts = new cppsema.CheckOptions(longSize, thash)
+		for imp = unit.imports
+		{
+			bmi, berr = findAndLoadBMI(imp, searchDirs, thash, bmiCache)
+			if berr != ""
+			{
+				cleanupTemps(tempObjs)
+				ret error(berr)
+			}
+			append(checkOpts.importedBMIs, bmi)
+		}
+
+		res = cppsema.Check(unit, checkOpts, diags)
+		if diags.hasErrors()
+		{
+			diags.printAll()
+			cleanupTemps(tempObjs)
+			ret error("ecp: compilation failed for '" + inPath + "'")
+		}
+
+		// Emit .bmi for `export module M;`
+		if res.bmi != nil
+		{
+			bmiCache[res.bmi.moduleName] = res.bmi
+			bmiPath = resolveBMIOutputPath(res.bmi.moduleName, opts)
+			bmiBytes = cppbmi.Encode(res.bmi)
+			werr = backend.WriteBytes(bmiPath, bmiBytes, 0644)
+			if werr != nil
+			{
+				cleanupTemps(tempObjs)
+				ret error("ecp: failed to write '" + bmiPath + "': " + werr.str())
+			}
+		}
+
+		irMod = cpplower.Lower(unit)
+		driver.OptimizeIR(irMod, opts)
+
+		if opts.mode == driver.ModeAssemblyOnly
+		{
+			asmText, aerr = driver.EmitAssemblyFromIR(irMod, tgt, opts)
+			if aerr != nil
+			{
+				cleanupTemps(tempObjs)
+				ret aerr
+			}
+			outPath = opts.outputPath
+			if outPath == "" or len(opts.inputs) > 1
+			{
+				_, base = os.SplitPath(inPath)
+				outPath = replaceExt(base, ".s")
+			}
+			werr = os.Writefile(outPath, asmText)
+			if werr != nil
+			{
+				cleanupTemps(tempObjs)
+				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
+			}
+			continue
+		}
+
+		objBytes, oerr = driver.EmitObjectFromIR(irMod, inPath, tgt, opts)
+		if oerr != nil
+		{
+			cleanupTemps(tempObjs)
+			ret oerr
+		}
+
+		if opts.mode == driver.ModeCompileOnly
+		{
+			outPath = opts.outputPath
+			if outPath == "" or len(opts.inputs) > 1
+			{
+				_, base = os.SplitPath(inPath)
+				if tgt.objectFormat == target.FormatCOFF
+				{
+					outPath = replaceExt(base, ".obj")
+				}
+				else
+				{
+					outPath = replaceExt(base, ".o")
+				}
+			}
+			werr = backend.WriteBytes(outPath, objBytes, 0644)
+			if werr != nil
+			{
+				cleanupTemps(tempObjs)
+				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
+			}
+			continue
+		}
+
+		tmpFile, tmpPath, terr2 = os.CreateTemp(os.Tempdir(), "ecp-link-*.o", 0600)
+		if terr2 != nil
+		{
+			cleanupTemps(tempObjs)
+			ret error("ecp: create temp object: " + terr2.str())
+		}
+		tmpFile.close()
+		append(tempObjs, tmpPath)
+		werr = backend.WriteBytes(tmpPath, objBytes, 0644)
+		if werr != nil
+		{
+			cleanupTemps(tempObjs)
+			ret error("ecp: failed to write temporary object '" + tmpPath + "': " + werr.str())
+		}
+		append(objPaths, tmpPath)
+	}
+
+	if opts.mode == driver.ModeCompileOnly or opts.mode == driver.ModeAssemblyOnly
+	{
+		ret nil
+	}
+
+	linkErr = driver.LinkObjects(objPaths, tgt, opts, missingTC)
+	cleanupTemps(tempObjs)
+	ret linkErr
+}
