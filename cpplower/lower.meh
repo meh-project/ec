@@ -59,6 +59,7 @@ class lowerer
 	ctrlStack:[]ctrlTarget
 	externSet:map[string]bool
 	definedSet:map[string]bool
+	emittedFuncs:map[string]bool
 
 	fn init(file:string)
 	{
@@ -69,6 +70,7 @@ class lowerer
 		self.ctrlStack = new([]ctrlTarget)
 		self.externSet = new(map[string]bool)
 		self.definedSet = new(map[string]bool)
+		self.emittedFuncs = new(map[string]bool)
 	}
 
 	fn pushScope()
@@ -432,6 +434,7 @@ fn collectDefinedSymbols(l:lowerer, decls:[]cppparse.Decl)
 			collectDefinedSymbols(l, d.decls)
 			continue
 		}
+		if len(d.templateParams) > 0 or len(d.specArgs) > 0 or d.kind == cppparse.DeclConcept { continue }
 		if d.kind == cppparse.DeclClass
 		{
 			for m = d.methods
@@ -459,6 +462,7 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			lowerDecls(l, d.decls)
 			continue
 		}
+		if len(d.templateParams) > 0 or len(d.specArgs) > 0 or d.kind == cppparse.DeclConcept { continue }
 		if d.kind == cppparse.DeclVar
 		{
 			if d.isExtern { continue }
@@ -511,6 +515,9 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 {
 	sig = d.resolvedSig
 	if sig == nil { ret }
+	_, alreadyEmitted = l.emittedFuncs[sig.mangledName]
+	if alreadyEmitted { ret }
+	l.emittedFuncs[sig.mangledName] = true
 	retT = sig.retType
 	retSz:int64 = 0
 	retIsF = false
@@ -532,7 +539,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 
 	isStatic = d.isStatic
 	if ownerCls != nil { isStatic = false }
-	isWeak = d.isInline or sig.isInline or d.isDefaulted
+	isWeak = d.isInline or sig.isInline or d.isDefaulted or d.isTemplateInst or d.isConstexpr or len(sig.templateArgs) > 0 or len(sig.ownerClassTArgs) > 0
 	if isWeak { isStatic = false }
 	fnIR = new ir.Function(sig.mangledName, isStatic, retSz, retIsF)
 	fnIR.isWeak = isWeak
@@ -608,8 +615,8 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		}
 	}
 
-	// Destructor: tear down non-trivial non-static fields in reverse declaration order
-	if d.isDtor and ownerCls != nil
+	// Destructor: tear down non-trivial non-static fields in reverse declaration order (skip for unions)
+	if d.isDtor and ownerCls != nil and !ownerCls.isUnion
 	{
 		thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
 		for fi = len(ownerCls.fields) - 1; fi >= 0; fi -= 1

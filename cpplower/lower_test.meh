@@ -139,3 +139,52 @@ fn testLowerM2AggregateReturnAndWeakInline(t:test.Tester)
 	t.expect(foundCallDst2, "16B struct call emits dst + dst2")
 	t.expect(foundCallSret, "24B struct call emits sretVreg")
 }
+
+fn testLowerM3WeakTemplatesAndExplicitDtor(t:test.Tester)
+{
+	src = "template<typename T>\n" +
+		"struct Holder {\n" +
+		"  T val;\n" +
+		"  Holder(T v) : val(v) {}\n" +
+		"  ~Holder() { val = 0; }\n" +
+		"  T get() const {\n" +
+		"    if constexpr (sizeof(T) == 4) { return val + 1; }\n" +
+		"    else { return val + 2; }\n" +
+		"  }\n" +
+		"};\n" +
+		"int main() {\n" +
+		"  char raw[8];\n" +
+		"  Holder<int>* p = new (raw) Holder<int>(40);\n" +
+		"  int r = p->get();\n" +
+		"  p->~Holder<int>();\n" +
+		"  return r;\n" +
+		"}\n"
+	diags = new diag.List
+	u = cppparse.Parse("m3.cpp", cpplex.Tokenise("m3.cpp", src, diags), diags, 8)
+	cppsema.Check(u, new cppsema.CheckOptions(8, 0), diags)
+	if diags.hasErrors() { diags.printAll() }
+	t.expect(!diags.hasErrors(), "M3 lowering test checks cleanly")
+
+	mod = Lower(u)
+	foundWeakGet = false
+	foundDtorCall = false
+	for fnIR = mod.functions
+	{
+		if fnIR.isWeak and fnIR.name != "main"
+		{
+			foundWeakGet = true
+		}
+		if fnIR.name == "main"
+		{
+			for inst = fnIR.insts
+			{
+				if inst.op == ir.OpCall and inst.callee != "" and len(inst.args) == 1
+				{
+					foundDtorCall = true
+				}
+			}
+		}
+	}
+	t.expect(foundWeakGet, "template instantiation lowered with isWeak=true")
+	t.expect(foundDtorCall, "explicit destructor call lowered to OpCall")
+}
