@@ -18,24 +18,22 @@ fn isObjectOrLib(path:string) bool
 		strings.HasSuffix(path, ".so") or strings.HasSuffix(path, ".dylib")
 }
 
-fn replaceExt(path:string, newExt:string) string
+fn bmiFileName(modName:string) string
 {
-	dot:int64 = -1
-	for i = len(path) - 1; i >= 0; i -= 1
+	out = new([]byte)
+	for i = 0; i < len(modName); i += 1
 	{
-		c = int64(path[i])
-		if c == '/' or c == '\\' { break }
-		if c == '.'
-		{
-			dot = i
-			break
-		}
+		b = modName[i]
+		if b == byte(':') { b = byte('-') }
+		append(out, b)
 	}
-	if dot >= 0
-	{
-		ret strings.Substring(path, 0, dot) + newExt
-	}
-	ret path + newExt
+	ret str(out) + ".bmi"
+}
+
+fn objExtForTarget(tgt:target.Target) string
+{
+	if tgt.objectFormat == target.FormatCOFF { ret ".obj" }
+	ret ".o"
 }
 
 fn findAndLoadBMI(modName:string, searchDirs:[]string, expectedHash:int64, cache:map[string]cppbmi.ModuleInterface) cppbmi.ModuleInterface, string
@@ -45,7 +43,7 @@ fn findAndLoadBMI(modName:string, searchDirs:[]string, expectedHash:int64, cache
 	{
 		ret cached, ""
 	}
-	fileName = modName + ".bmi"
+	fileName = bmiFileName(modName)
 	for dir = searchDirs
 	{
 		cand = fileName
@@ -74,15 +72,179 @@ fn resolveBMIOutputPath(modName:string, opts:driver.Options) string
 	{
 		ret opts.bmiOutput
 	}
+	fileName = bmiFileName(modName)
 	if opts.mode == driver.ModeCompileOnly and opts.outputPath != ""
 	{
 		dir, _ = os.SplitPath(opts.outputPath)
 		if dir != "" and dir != "."
 		{
-			ret os.PathJoin(dir, modName + ".bmi")
+			ret os.PathJoin(dir, fileName)
 		}
 	}
-	ret modName + ".bmi"
+	ret fileName
+}
+
+fn resolveStdCacheDir(opts:driver.Options, tgt:target.Target) string
+{
+	base = opts.modulesCacheDir
+	if base == ""
+	{
+		xdg, okXdg = os.Getenv("XDG_CACHE_HOME")
+		if okXdg and xdg != ""
+		{
+			base = os.PathJoin(xdg, "ecp")
+		}
+		else
+		{
+			home, okHome = os.Getenv("HOME")
+			if okHome and home != ""
+			{
+				base = os.PathJoin(os.PathJoin(home, ".cache"), "ecp")
+			}
+			else
+			{
+				base = os.PathJoin(os.Tempdir(), "ecp-cache")
+			}
+		}
+	}
+	ret os.PathJoin(base, tgt.triple)
+}
+
+fn compileSingleModuleToCache(srcPath:string, cacheDir:string, objPath:string, opts:driver.Options, tgt:target.Target, longSize:int64, thash:int64, searchDirs:[]string, bmiCache:map[string]cppbmi.ModuleInterface) error
+{
+	srcText, rerr = os.Readfile(srcPath)
+	if rerr != nil
+	{
+		ret error("ecp: cannot read bundled module '" + srcPath + "': " + rerr.str())
+	}
+	diags = new diag.List
+	toks = cpplex.Tokenise(srcPath, srcText, diags)
+	unit = cppparse.Parse(srcPath, toks, diags, longSize)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret error("ecp: failed to parse bundled module '" + srcPath + "'")
+	}
+	checkOpts = new cppsema.CheckOptions(longSize, thash)
+	for imp = unit.imports
+	{
+		bmi, berr = findAndLoadBMI(imp, searchDirs, thash, bmiCache)
+		if berr != ""
+		{
+			ret error(berr)
+		}
+		append(checkOpts.importedBMIs, bmi)
+	}
+	res = cppsema.Check(unit, checkOpts, diags)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret error("ecp: failed to check bundled module '" + srcPath + "'")
+	}
+	if res.bmi != nil
+	{
+		bmiCache[res.bmi.moduleName] = res.bmi
+		bmiPath = os.PathJoin(cacheDir, bmiFileName(res.bmi.moduleName))
+		werr = backend.WriteBytes(bmiPath, cppbmi.Encode(res.bmi), 0644)
+		if werr != nil
+		{
+			ret error("ecp: failed to write cached BMI '" + bmiPath + "': " + werr.str())
+		}
+	}
+	irMod = cpplower.Lower(unit)
+	driver.OptimizeIR(irMod, opts)
+	objBytes, oerr = driver.EmitObjectFromIR(irMod, srcPath, tgt, opts)
+	if oerr != nil
+	{
+		ret oerr
+	}
+	werr = backend.WriteBytes(objPath, objBytes, 0644)
+	if werr != nil
+	{
+		ret error("ecp: failed to write cached object '" + objPath + "': " + werr.str())
+	}
+	ret nil
+}
+
+fn ensureBundledStdBuilt(opts:driver.Options, tgt:target.Target, longSize:int64, thash:int64, bmiCache:map[string]cppbmi.ModuleInterface) string, []string, error
+{
+	modRoot = driver.FindBundledResourceDir(opts.exePath, "ECP_MODULES", "modules")
+	if modRoot == ""
+	{
+		ret "", nil, error("ecp: could not locate bundled 'modules/std' directory (set ECP_MODULES=<dir>)")
+	}
+	stdDir = os.PathJoin(modRoot, "std")
+	if !os.Isdir(stdDir)
+	{
+		ret "", nil, error("ecp: bundled std module directory not found at '" + stdDir + "'")
+	}
+
+	cacheDir = resolveStdCacheDir(opts, tgt)
+	ext = objExtForTarget(tgt)
+	units = new([]string)
+	append(units, "std-cstdint")
+	append(units, "std-memory")
+	append(units, "std-string_view")
+	append(units, "std-string")
+	append(units, "std-io")
+	append(units, "std")
+
+	stdObjs = new([]string)
+	for u = units
+	{
+		append(stdObjs, os.PathJoin(cacheDir, u + ext))
+	}
+
+	// Fast cache hit check: std.bmi decodes with matching ABI version & target hash, and all objects exist
+	stdBmiPath = os.PathJoin(cacheDir, "std.bmi")
+	cachedBytes, rerr = os.ReadfileBytes(stdBmiPath)
+	if rerr == nil
+	{
+		dec, derr = cppbmi.Decode(cachedBytes, thash)
+		if derr == "" and dec != nil
+		{
+			allPresent = true
+			for op = stdObjs
+			{
+				if !os.Exists(op)
+				{
+					allPresent = false
+					break
+				}
+			}
+			if allPresent
+			{
+				bmiCache["std"] = dec
+				ret cacheDir, stdObjs, nil
+			}
+		}
+	}
+
+	// Cache miss: build all 6 std partitions + primary interface into cacheDir
+	mkErr = os.Mkdirall(cacheDir, 0755)
+	if mkErr != nil
+	{
+		ret "", nil, error("ecp: failed to create module cache dir '" + cacheDir + "': " + mkErr.str())
+	}
+	cacheSearch = new([]string)
+	append(cacheSearch, cacheDir)
+
+	stdOpts = new driver.Options()
+	stdOpts.optLevel = 2
+	stdOpts.sysroot = opts.sysroot
+	stdOpts.targetTriple = opts.targetTriple
+	stdOpts.exePath = opts.exePath
+
+	for i = 0; i < len(units); i += 1
+	{
+		srcPath = os.PathJoin(stdDir, units[i] + ".cppm")
+		cerr = compileSingleModuleToCache(srcPath, cacheDir, stdObjs[i], stdOpts, tgt, longSize, thash, cacheSearch, bmiCache)
+		if cerr != nil
+		{
+			ret "", nil, cerr
+		}
+	}
+	ret cacheDir, stdObjs, nil
 }
 
 fn buildSearchDirs(opts:driver.Options) []string
@@ -97,14 +259,6 @@ fn buildSearchDirs(opts:driver.Options) []string
 	}
 	append(dirs, ".")
 	ret dirs
-}
-
-fn cleanupTemps(paths:[]string)
-{
-	for p = paths
-	{
-		os.Remove(p)
-	}
 }
 
 // Run executes the ecp C++ compiler driver.
@@ -124,13 +278,19 @@ fn Run(args:[]string) error
 		println("  -O0|-O1|-O2|-O3|-Os|-Oz      Optimisation level")
 		println("  --target=<triple>            Target triple (e.g. aarch64-apple-darwin, x86_64-linux-musl)")
 		println("  -fprebuilt-module-path=<dir> Search directory for .bmi module interfaces (also --bmi-dir=<dir>)")
+		println("  -fmodules-cache-path=<dir>   Cache directory for auto-compiled bundled std module")
 		println("  --emit-bmi=<path>            Explicit output path for emitted .bmi")
+		println("  -fno-runtime (default)       Disable C++ exceptions and RTTI (-fno-exceptions -fno-rtti)")
 		ret nil
 	}
 	if opts.showVersion
 	{
 		println("ecp (ec C++20/26 module compiler)")
 		ret nil
+	}
+	if opts.cppExceptions or opts.cppRtti
+	{
+		ret error("ecp: -fexceptions / -frtti / -fruntime is planned for M6 (default is -fno-runtime)")
 	}
 	if len(opts.inputs) == 0
 	{
@@ -155,6 +315,8 @@ fn Run(args:[]string) error
 
 	objPaths = new([]string)
 	tempObjs = new([]string)
+	usedBundledStd = false
+	bundledStdObjs = new([]string)
 
 	for i = 0; i < len(opts.inputs); i += 1
 	{
@@ -168,7 +330,7 @@ fn Run(args:[]string) error
 		srcText, rerr = os.Readfile(inPath)
 		if rerr != nil
 		{
-			cleanupTemps(tempObjs)
+			driver.CleanupTemps(tempObjs)
 			ret error("ecp: cannot read '" + inPath + "': " + rerr.str())
 		}
 		diags = new diag.List
@@ -177,7 +339,7 @@ fn Run(args:[]string) error
 		if diags.hasErrors()
 		{
 			diags.printAll()
-			cleanupTemps(tempObjs)
+			driver.CleanupTemps(tempObjs)
 			ret error("ecp: compilation failed for '" + inPath + "'")
 		}
 
@@ -185,9 +347,22 @@ fn Run(args:[]string) error
 		for imp = unit.imports
 		{
 			bmi, berr = findAndLoadBMI(imp, searchDirs, thash, bmiCache)
+			if berr != "" and (imp == "std" or strings.HasPrefix(imp, "std:"))
+			{
+				cDir, sObjs, sErr = ensureBundledStdBuilt(opts, tgt, longSize, thash, bmiCache)
+				if sErr != nil
+				{
+					driver.CleanupTemps(tempObjs)
+					ret sErr
+				}
+				append(searchDirs, cDir)
+				usedBundledStd = true
+				bundledStdObjs = sObjs
+				bmi, berr = findAndLoadBMI(imp, searchDirs, thash, bmiCache)
+			}
 			if berr != ""
 			{
-				cleanupTemps(tempObjs)
+				driver.CleanupTemps(tempObjs)
 				ret error(berr)
 			}
 			append(checkOpts.importedBMIs, bmi)
@@ -197,7 +372,7 @@ fn Run(args:[]string) error
 		if diags.hasErrors()
 		{
 			diags.printAll()
-			cleanupTemps(tempObjs)
+			driver.CleanupTemps(tempObjs)
 			ret error("ecp: compilation failed for '" + inPath + "'")
 		}
 
@@ -210,7 +385,7 @@ fn Run(args:[]string) error
 			werr = backend.WriteBytes(bmiPath, bmiBytes, 0644)
 			if werr != nil
 			{
-				cleanupTemps(tempObjs)
+				driver.CleanupTemps(tempObjs)
 				ret error("ecp: failed to write '" + bmiPath + "': " + werr.str())
 			}
 		}
@@ -223,19 +398,19 @@ fn Run(args:[]string) error
 			asmText, aerr = driver.EmitAssemblyFromIR(irMod, tgt, opts)
 			if aerr != nil
 			{
-				cleanupTemps(tempObjs)
+				driver.CleanupTemps(tempObjs)
 				ret aerr
 			}
 			outPath = opts.outputPath
 			if outPath == "" or len(opts.inputs) > 1
 			{
 				_, base = os.SplitPath(inPath)
-				outPath = replaceExt(base, ".s")
+				outPath = driver.ReplaceExt(base, ".s")
 			}
 			werr = os.Writefile(outPath, asmText)
 			if werr != nil
 			{
-				cleanupTemps(tempObjs)
+				driver.CleanupTemps(tempObjs)
 				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
 			}
 			continue
@@ -244,7 +419,7 @@ fn Run(args:[]string) error
 		objBytes, oerr = driver.EmitObjectFromIR(irMod, inPath, tgt, opts)
 		if oerr != nil
 		{
-			cleanupTemps(tempObjs)
+			driver.CleanupTemps(tempObjs)
 			ret oerr
 		}
 
@@ -254,19 +429,12 @@ fn Run(args:[]string) error
 			if outPath == "" or len(opts.inputs) > 1
 			{
 				_, base = os.SplitPath(inPath)
-				if tgt.objectFormat == target.FormatCOFF
-				{
-					outPath = replaceExt(base, ".obj")
-				}
-				else
-				{
-					outPath = replaceExt(base, ".o")
-				}
+				outPath = driver.ReplaceExt(base, objExtForTarget(tgt))
 			}
 			werr = backend.WriteBytes(outPath, objBytes, 0644)
 			if werr != nil
 			{
-				cleanupTemps(tempObjs)
+				driver.CleanupTemps(tempObjs)
 				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
 			}
 			continue
@@ -275,7 +443,7 @@ fn Run(args:[]string) error
 		tmpFile, tmpPath, terr2 = os.CreateTemp(os.Tempdir(), "ecp-link-*.o", 0600)
 		if terr2 != nil
 		{
-			cleanupTemps(tempObjs)
+			driver.CleanupTemps(tempObjs)
 			ret error("ecp: create temp object: " + terr2.str())
 		}
 		tmpFile.close()
@@ -283,7 +451,7 @@ fn Run(args:[]string) error
 		werr = backend.WriteBytes(tmpPath, objBytes, 0644)
 		if werr != nil
 		{
-			cleanupTemps(tempObjs)
+			driver.CleanupTemps(tempObjs)
 			ret error("ecp: failed to write temporary object '" + tmpPath + "': " + werr.str())
 		}
 		append(objPaths, tmpPath)
@@ -294,7 +462,15 @@ fn Run(args:[]string) error
 		ret nil
 	}
 
+	if usedBundledStd
+	{
+		for so = bundledStdObjs
+		{
+			append(objPaths, so)
+		}
+	}
+
 	linkErr = driver.LinkObjects(objPaths, tgt, opts, missingTC)
-	cleanupTemps(tempObjs)
+	driver.CleanupTemps(tempObjs)
 	ret linkErr
 }

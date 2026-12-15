@@ -1,0 +1,58 @@
+export module std:memory;
+import :cstdint;
+
+extern "C" {
+	void* malloc(unsigned long n);
+	void free(void* p);
+	void* memcpy(void* dst, const void* src, unsigned long n);
+	void* memmove(void* dst, const void* src, unsigned long n);
+	void* memset(void* dst, int c, unsigned long n);
+	int memcmp(const void* a, const void* b, unsigned long n);
+	long write(int fd, const void* buf, unsigned long n);
+	[[noreturn]] void _exit(int status);
+}
+
+export namespace std {
+	void* allocate_bytes(size_t n) {
+		return malloc(n);
+	}
+
+	void deallocate_bytes(void* p) {
+		free(p);
+	}
+
+	void* copy_bytes(void* dst, const void* src, size_t n) {
+		return memcpy(dst, src, n);
+	}
+
+	void* move_bytes(void* dst, const void* src, size_t n) {
+		return memmove(dst, src, n);
+	}
+
+	void* fill_bytes(void* dst, int c, size_t n) {
+		return memset(dst, c, n);
+	}
+
+	int compare_bytes(const void* a, const void* b, size_t n) {
+		return memcmp(a, b, n);
+	}
+
+	size_t cstr_len(const char* s) {
+		if (s == nullptr) {
+			return 0;
+		}
+		size_t n = 0;
+		while (s[n] != 0) {
+			n += 1;
+		}
+		return n;
+	}
+
+	void write_stdout(const void* buf, size_t n) {
+		write(1, buf, n);
+	}
+
+	[[noreturn]] void exit(int code) {
+		_exit(code);
+	}
+}

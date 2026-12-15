@@ -11,7 +11,7 @@
 ## Milestones
 
 - **M1 (Done)** — Preprocessor-free C++20/26 modules (`export module`, `import`, `export { ... }`), flat `"ECBM"` `.bmi`, Itanium module mangling (`W<len><name>`, `C1`/`C2`/`D1`/`D2`), classes with `public`/`private`, ctors/dtors/member init lists, deterministic RAII cleanup stack, overloading, default args, `enum class`, `using`, `constexpr`, `static_assert`, 3-module smoke test.
-- **M2 (In Progress)** — Core value semantics, operators, and bundled auto-cached `std` module:
+- **M2 (Done)** — Core value semantics, operators, and bundled auto-cached `std` module:
   - **Language**: operator overloading, `T&&` rvalue references, compiler-intrinsic `std::move`, copy/move constructors & assignment, `= default` / `= delete`, `auto` deduction, `new`/`delete` & placement `new`, range-`for`, `static` class members, `inline` functions, module partitions (`export module M:part;`, `export import :part;`).
   - **ABI & Infrastructure**: 16-byte register-pair (`dst`/`dst2`) & >16-byte hidden `sret` struct returns, weak/`linkonce_odr` linkage across ELF/Mach-O/COFF, basic Argument-Dependent Lookup (ADL), lazy indexed AST-blob table in `.bmi` v2, `-fno-runtime` default flag, auto-discovered & per-target cached `modules/std/`.
   - **Library (`modules/std/`)**: `std:cstdint`, `std:memory`, `std:string_view`, `std:string`, `std:io` (fixed `std::println` overloads).
