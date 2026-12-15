@@ -1,0 +1,387 @@
+@mod cpplower
+@inc cppparse
+@inc ir
+
+fn lowerStmt(l:lowerer, s:cppparse.Stmt)
+{
+	if s == nil { ret }
+	if s.span != nil and s.span.line > 0
+	{
+		l.fnCur.curLine = s.span.line
+	}
+
+	if s.kind == cppparse.StmtStaticAssert
+	{
+		ret
+	}
+
+	if s.kind == cppparse.StmtBlock
+	{
+		l.pushScope()
+		for st = s.stmts
+		{
+			lowerStmt(l, st)
+		}
+		l.popScopeWithCleanup()
+		ret
+	}
+
+	if s.kind == cppparse.StmtExpr
+	{
+		if s.expr != nil
+		{
+			lowerExpr(l, s.expr)
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtVarDecl
+	{
+		vt = s.varType
+		isRef = vt.kind == cppparse.TypeRef
+		slot = l.defineLocal(s.varName, vt, isRef)
+
+		if isRef
+		{
+			// Reference binds to lvalue address or materialised temporary
+			addr = lowerRefBinding(l, s.varInit, vt)
+			l.emitStoreLocal(slot, addr, 8, false)
+			ret
+		}
+
+		if vt.kind == cppparse.TypeStruct
+		{
+			slotAddr = l.emitAddrLocal(slot)
+			if s.hasDirectInit and s.resolvedCtor != nil
+			{
+				emitCtorCallOnAddr(l, s.resolvedCtor, slotAddr, s.varInitArgs)
+			}
+			else if s.varInit != nil
+			{
+				if s.varInit.kind == cppparse.ExprConstruct and s.varInit.resolvedFunc != nil
+				{
+					// Construct directly in place (guaranteed copy elision)
+					emitCtorCallOnAddr(l, s.varInit.resolvedFunc, slotAddr, s.varInit.args)
+				}
+				else
+				{
+					srcAddr = lowerAddr(l, s.varInit)
+					l.emitCopyMem(slotAddr, srcAddr, vt.size)
+				}
+			}
+			// Register RAII cleanup after construction succeeds
+			l.registerRAII(slot, vt)
+			ret
+		}
+
+		if s.varInit != nil
+		{
+			v = lowerExpr(l, s.varInit)
+			v = emitConvert(l, v, s.varInit.type, vt)
+			l.emitStoreLocal(slot, v, vt.size, vt.isFloat())
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtReturn
+	{
+		retV:int64 = -1
+		retSz:int64 = 0
+		retIsF = false
+		if l.curSig != nil and l.curSig.retType != nil and l.curSig.retType.kind != cppparse.TypeVoid
+		{
+			rt = l.curSig.retType
+			if rt.kind == cppparse.TypeRef
+			{
+				retSz = 8
+				if s.expr != nil
+				{
+					retV = lowerRefBinding(l, s.expr, rt)
+				}
+			}
+			else if rt.kind == cppparse.TypeStruct
+			{
+				retSz = rt.size
+				if s.expr != nil
+				{
+					// Evaluate struct return value before running local dtors
+					if s.expr.kind == cppparse.ExprConstruct and s.expr.resolvedFunc != nil
+					{
+						tmpSlot = l.defineLocal("", rt, false)
+						tmpAddr = l.emitAddrLocal(tmpSlot)
+						emitCtorCallOnAddr(l, s.expr.resolvedFunc, tmpAddr, s.expr.args)
+						retV = l.emitLoadLocal(tmpSlot, rt.size, false, false)
+					}
+					else
+					{
+						srcAddr = lowerAddr(l, s.expr)
+						retV = l.emitLoadMem(srcAddr, rt.size, false, false)
+					}
+				}
+			}
+			else
+			{
+				retSz = rt.size
+				retIsF = rt.isFloat()
+				if s.expr != nil
+				{
+					retV = lowerExpr(l, s.expr)
+					retV = emitConvert(l, retV, s.expr.type, rt)
+				}
+			}
+		}
+		else if s.expr != nil
+		{
+			lowerExpr(l, s.expr)
+		}
+
+		// Deterministic RAII: unwind ALL enclosing scopes before returning
+		emitCleanupsDownTo(l, 0)
+
+		ri = new ir.Inst(ir.OpRet)
+		if retV >= 0
+		{
+			ri.src1 = retV
+			ri.size = retSz
+			ri.isFloat = retIsF
+		}
+		l.fnCur.emit(ri)
+		ret
+	}
+
+	if s.kind == cppparse.StmtIf
+	{
+		thenLbl = l.fnCur.newLabel()
+		elseLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+		cv = lowerCond(l, s.cond)
+		if s.elseBranch != nil
+		{
+			l.emitCondBr(cv, thenLbl, elseLbl)
+			l.emitLabel(thenLbl)
+			lowerStmt(l, s.thenBranch)
+			l.emitBr(endLbl)
+			l.emitLabel(elseLbl)
+			lowerStmt(l, s.elseBranch)
+			l.emitBr(endLbl)
+			l.emitLabel(endLbl)
+		}
+		else
+		{
+			l.emitCondBr(cv, thenLbl, endLbl)
+			l.emitLabel(thenLbl)
+			lowerStmt(l, s.thenBranch)
+			l.emitBr(endLbl)
+			l.emitLabel(endLbl)
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtWhile
+	{
+		condLbl = l.fnCur.newLabel()
+		bodyLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+
+		depth = len(l.cleanupScopes)
+		append(l.ctrlStack, new ctrlTarget(endLbl, condLbl, depth, true))
+
+		l.emitBr(condLbl)
+		l.emitLabel(condLbl)
+		cv = lowerCond(l, s.cond)
+		l.emitCondBr(cv, bodyLbl, endLbl)
+		l.emitLabel(bodyLbl)
+		lowerStmt(l, s.thenBranch)
+		l.emitBr(condLbl)
+		l.emitLabel(endLbl)
+
+		l.ctrlStack = l.ctrlStack[:len(l.ctrlStack) - 1]
+		ret
+	}
+
+	if s.kind == cppparse.StmtFor
+	{
+		l.pushScope()
+		if s.initStmt != nil
+		{
+			lowerStmt(l, s.initStmt)
+		}
+		condLbl = l.fnCur.newLabel()
+		bodyLbl = l.fnCur.newLabel()
+		postLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+
+		// Note: break/continue inside for body unwind scopes created INSIDE the body,
+		// NOT the for-init scope (which exits after endLbl).
+		bodyDepth = len(l.cleanupScopes)
+		append(l.ctrlStack, new ctrlTarget(endLbl, postLbl, bodyDepth, true))
+
+		l.emitBr(condLbl)
+		l.emitLabel(condLbl)
+		if s.cond != nil
+		{
+			cv = lowerCond(l, s.cond)
+			l.emitCondBr(cv, bodyLbl, endLbl)
+		}
+		else
+		{
+			l.emitBr(bodyLbl)
+		}
+		l.emitLabel(bodyLbl)
+		lowerStmt(l, s.thenBranch)
+		l.emitBr(postLbl)
+		l.emitLabel(postLbl)
+		if s.postExpr != nil
+		{
+			lowerExpr(l, s.postExpr)
+		}
+		l.emitBr(condLbl)
+		l.emitLabel(endLbl)
+
+		l.ctrlStack = l.ctrlStack[:len(l.ctrlStack) - 1]
+		l.popScopeWithCleanup()
+		ret
+	}
+
+	if s.kind == cppparse.StmtSwitch
+	{
+		lowerSwitch(l, s)
+		ret
+	}
+
+	if s.kind == cppparse.StmtBreak
+	{
+		if len(l.ctrlStack) > 0
+		{
+			tgt = l.ctrlStack[len(l.ctrlStack) - 1]
+			emitCleanupsDownTo(l, tgt.scopeDepth)
+			l.emitBr(tgt.breakLabel)
+		}
+		ret
+	}
+
+	if s.kind == cppparse.StmtContinue
+	{
+		for i = len(l.ctrlStack) - 1; i >= 0; i -= 1
+		{
+			if l.ctrlStack[i].isLoop
+			{
+				tgt = l.ctrlStack[i]
+				emitCleanupsDownTo(l, tgt.scopeDepth)
+				l.emitBr(tgt.continueLabel)
+				break
+			}
+		}
+		ret
+	}
+}
+
+fn lowerSwitch(l:lowerer, s:cppparse.Stmt)
+{
+	condV = lowerExpr(l, s.cond)
+	condSz:int64 = 4
+	if s.cond != nil and s.cond.type != nil and s.cond.type.size > 0
+	{
+		condSz = s.cond.type.size
+	}
+	endLbl = l.fnCur.newLabel()
+	defaultLbl = endLbl
+
+	// Collect case labels from switch body block
+	caseVals = new([]int64)
+	caseLbls = new([]int64)
+	bodyStmts = new([]cppparse.Stmt)
+	if s.thenBranch != nil and s.thenBranch.kind == cppparse.StmtBlock
+	{
+		bodyStmts = s.thenBranch.stmts
+	}
+	stmtCaseLbls = new([]int64)
+	for st = bodyStmts
+	{
+		if st.kind == cppparse.StmtCase
+		{
+			cl = l.fnCur.newLabel()
+			append(caseVals, st.caseVal)
+			append(caseLbls, cl)
+			append(stmtCaseLbls, cl)
+		}
+		else if st.kind == cppparse.StmtDefault
+		{
+			dl = l.fnCur.newLabel()
+			defaultLbl = dl
+			append(stmtCaseLbls, dl)
+		}
+		else
+		{
+			append(stmtCaseLbls, -1)
+		}
+	}
+
+	// Emit dispatch comparisons
+	for i = 0; i < len(caseVals); i += 1
+	{
+		cv = l.emitConst(caseVals[i], condSz)
+		cmpV = l.fnCur.newVreg()
+		ci = new ir.Inst(ir.OpCmpEq)
+		ci.dst = cmpV
+		ci.src1 = condV
+		ci.src2 = cv
+		ci.size = condSz
+		l.fnCur.emit(ci)
+		nextLbl = l.fnCur.newLabel()
+		l.emitCondBr(cmpV, caseLbls[i], nextLbl)
+		l.emitLabel(nextLbl)
+	}
+	l.emitBr(defaultLbl)
+
+	// Emit body with break target
+	l.pushScope()
+	depth = len(l.cleanupScopes) - 1
+	append(l.ctrlStack, new ctrlTarget(endLbl, -1, depth, false))
+
+	for i = 0; i < len(bodyStmts); i += 1
+	{
+		st = bodyStmts[i]
+		if stmtCaseLbls[i] >= 0
+		{
+			l.emitLabel(stmtCaseLbls[i])
+		}
+		if st.kind == cppparse.StmtCase or st.kind == cppparse.StmtDefault
+		{
+			if st.thenBranch != nil { lowerStmt(l, st.thenBranch) }
+		}
+		else
+		{
+			lowerStmt(l, st)
+		}
+	}
+
+	l.ctrlStack = l.ctrlStack[:len(l.ctrlStack) - 1]
+	l.popScopeWithCleanup()
+	l.emitLabel(endLbl)
+}
+
+fn lowerCond(l:lowerer, e:cppparse.Expr) int64
+{
+	v = lowerExpr(l, e)
+	if e != nil and e.type != nil and e.type.isFloat()
+	{
+		zv = l.fnCur.newVreg()
+		fc = new ir.Inst(ir.OpFConst)
+		fc.dst = zv
+		fc.imm = 0
+		fc.size = e.type.size
+		fc.isFloat = true
+		l.fnCur.emit(fc)
+		dst = l.fnCur.newVreg()
+		cmp = new ir.Inst(ir.OpFCmpNe)
+		cmp.dst = dst
+		cmp.src1 = v
+		cmp.src2 = zv
+		cmp.size = e.type.size
+		cmp.isFloat = true
+		l.fnCur.emit(cmp)
+		ret dst
+	}
+	ret v
+}

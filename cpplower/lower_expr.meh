@@ -1,0 +1,837 @@
+@mod cpplower
+@inc cppparse
+@inc ir
+
+fn f64ToBits(v:float64) uint64
+{
+	if v == 0.0
+	{
+		ret uint64(0)
+	}
+	sign:uint64 = 0
+	x = v
+	if x < 0.0
+	{
+		sign = uint64(1) << uint64(63)
+		x = -x
+	}
+	exp:int64 = 1023
+	for x >= 2.0
+	{
+		x = x * 0.5
+		exp += 1
+		if exp >= 2047
+		{
+			ret sign | (uint64(0x7FF) << uint64(52))
+		}
+	}
+	for x < 1.0
+	{
+		x = x * 2.0
+		exp -= 1
+		if exp <= 0
+		{
+			ret sign
+		}
+	}
+	frac = x - 1.0
+	mant:uint64 = 0
+	for i = 0; i < 52; i += 1
+	{
+		frac = frac * 2.0
+		mant = mant << uint64(1)
+		if frac >= 1.0
+		{
+			mant = mant | uint64(1)
+			frac = frac - 1.0
+		}
+	}
+	ret sign | (uint64(exp) << uint64(52)) | mant
+}
+
+fn lowerRefBinding(l:lowerer, e:cppparse.Expr, refType:cppparse.Type) int64
+{
+	target = refType.elem
+	if e != nil and e.isLValue and cppparse.TypesEqualIgnoringTopConst(e.type.stripRef(), target)
+	{
+		ret lowerAddr(l, e)
+	}
+	// Materialise a temporary local slot for const T& binding to rvalue or converted value
+	tmpSlot = l.defineLocal("", target, false)
+	if e != nil
+	{
+		v = lowerExpr(l, e)
+		v = emitConvert(l, v, e.type, target)
+		l.emitStoreLocal(tmpSlot, v, target.size, target.isFloat())
+	}
+	ret l.emitAddrLocal(tmpSlot)
+}
+
+fn emitCtorCallOnAddr(l:lowerer, ctorSig:cppparse.FuncSig, objAddr:int64, args:[]cppparse.Expr)
+{
+	if ctorSig == nil { ret }
+	l.noteCallee(ctorSig.mangledName)
+	call = new ir.Inst(ir.OpCall)
+	call.callee = ctorSig.mangledName
+	call.size = 0
+	// Arg 0: hidden `this` pointer
+	append(call.args, objAddr)
+	append(call.argIsFloat, false)
+	append(call.argSizes, 8)
+
+	appendCallArgs(l, call, ctorSig, args)
+	l.fnCur.emit(call)
+}
+
+fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse.Expr)
+{
+	nParams = len(sig.paramTypes)
+	for i = 0; i < nParams; i += 1
+	{
+		pt = sig.paramTypes[i]
+		if i < len(args)
+		{
+			a = args[i]
+			if pt.kind == cppparse.TypeRef
+			{
+				av = lowerRefBinding(l, a, pt)
+				append(call.args, av)
+				append(call.argIsFloat, false)
+				append(call.argSizes, 8)
+			}
+			else if pt.kind == cppparse.TypeStruct
+			{
+				// Pass struct by value (<=8 bytes loaded; >8 bytes by pointer/copy)
+				addr = lowerAddr(l, a)
+				if pt.size <= 8
+				{
+					sv = l.emitLoadMem(addr, pt.size, false, false)
+					append(call.args, sv)
+					append(call.argIsFloat, false)
+					append(call.argSizes, pt.size)
+				}
+				else
+				{
+					append(call.args, addr)
+					append(call.argIsFloat, false)
+					append(call.argSizes, pt.size)
+				}
+			}
+			else
+			{
+				av = lowerExpr(l, a)
+				av = emitConvert(l, av, a.type, pt)
+				append(call.args, av)
+				append(call.argIsFloat, pt.isFloat())
+				psz = pt.size
+				if psz <= 0 { psz = 8 }
+				append(call.argSizes, psz)
+			}
+		}
+		else
+		{
+			// Fill missing trailing default argument
+			dv:int64 = -1
+			if i < len(sig.defaultArgExprs) and sig.defaultArgExprs[i] != nil
+			{
+				dv = lowerExpr(l, sig.defaultArgExprs[i])
+				dv = emitConvert(l, dv, sig.defaultArgExprs[i].type, pt)
+			}
+			else if i < len(sig.hasConstDefaults) and sig.hasConstDefaults[i]
+			{
+				dv = l.emitConst(sig.constDefaultVals[i], pt.size)
+			}
+			else
+			{
+				dv = l.emitConst(0, pt.size)
+			}
+			append(call.args, dv)
+			append(call.argIsFloat, pt.isFloat())
+			psz = pt.size
+			if psz <= 0 { psz = 8 }
+			append(call.argSizes, psz)
+		}
+	}
+}
+
+fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
+{
+	if e == nil { ret l.emitConst(0, 8) }
+
+	if e.kind == cppparse.ExprIdent
+	{
+		if e.resolvedFieldIsThis and e.resolvedField != nil and l.thisSlot >= 0
+		{
+			thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+			ret l.emitPtrAddConst(thisV, e.resolvedField.offset)
+		}
+		if e.resolvedIsGlobal
+		{
+			l.noteCallee(e.resolvedGlobalMangled)
+			v = l.fnCur.newVreg()
+			inst = new ir.Inst(ir.OpAddrGlobal)
+			inst.dst = v
+			inst.globalName = e.resolvedGlobalMangled
+			inst.size = 8
+			l.fnCur.emit(inst)
+			ret v
+		}
+		lv, ok = l.lookupLocal(e.name)
+		if ok
+		{
+			if lv.isRef
+			{
+				ret l.emitLoadLocal(lv.slotIndex, 8, true, false)
+			}
+			ret l.emitAddrLocal(lv.slotIndex)
+		}
+		ret l.emitConst(0, 8)
+	}
+
+	if e.kind == cppparse.ExprUnary and e.op == cppparse.UnaryDeref
+	{
+		ret lowerExpr(l, e.left)
+	}
+
+	if e.kind == cppparse.ExprMember and e.resolvedField != nil
+	{
+		baseAddr:int64 = -1
+		if e.isArrow
+		{
+			baseAddr = lowerExpr(l, e.left)
+		}
+		else
+		{
+			baseAddr = lowerAddr(l, e.left)
+		}
+		ret l.emitPtrAddConst(baseAddr, e.resolvedField.offset)
+	}
+
+	if e.kind == cppparse.ExprIndex
+	{
+		basePtr:int64 = -1
+		elemSz:int64 = 1
+		if e.left.type != nil and e.left.type.elem != nil
+		{
+			elemSz = e.left.type.elem.size
+		}
+		if e.left.type != nil and e.left.type.kind == cppparse.TypeArray
+		{
+			basePtr = lowerAddr(l, e.left)
+		}
+		else
+		{
+			basePtr = lowerExpr(l, e.left)
+		}
+		idxV = lowerExpr(l, e.right)
+		idxV = emitConvert(l, idxV, e.right.type, cppparse.MakeIntType(cppparse.IntLong, 8, false))
+		if elemSz > 1
+		{
+			scV = l.emitConst(elemSz, 8)
+			mulV = l.fnCur.newVreg()
+			mi = new ir.Inst(ir.OpMul)
+			mi.dst = mulV
+			mi.src1 = idxV
+			mi.src2 = scV
+			mi.size = 8
+			l.fnCur.emit(mi)
+			idxV = mulV
+		}
+		res = l.fnCur.newVreg()
+		ai = new ir.Inst(ir.OpAdd)
+		ai.dst = res
+		ai.src1 = basePtr
+		ai.src2 = idxV
+		ai.size = 8
+		l.fnCur.emit(ai)
+		ret res
+	}
+
+	// Fallback: materialise into a temp slot and return its address
+	t = e.type
+	if t == nil { t = cppparse.MakeIntType(cppparse.IntLong, 8, false) }
+	tmp = l.defineLocal("", t, false)
+	v = lowerExpr(l, e)
+	l.emitStoreLocal(tmp, v, t.size, t.isFloat())
+	ret l.emitAddrLocal(tmp)
+}
+
+fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
+{
+	if e == nil { ret l.emitConst(0, 8) }
+
+	if e.kind == cppparse.ExprIntLit
+	{
+		sz:int64 = 4
+		if e.type != nil and e.type.size > 0 { sz = e.type.size }
+		ret l.emitConst(int64(e.intVal), sz)
+	}
+
+	if e.kind == cppparse.ExprBoolLit
+	{
+		v:int64 = 0
+		if e.boolVal { v = 1 }
+		ret l.emitConst(v, 1)
+	}
+
+	if e.kind == cppparse.ExprNullptr
+	{
+		ret l.emitConst(0, 8)
+	}
+
+	if e.kind == cppparse.ExprFloatLit
+	{
+		v = l.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpFConst)
+		inst.dst = v
+		inst.imm = f64ToBits(e.floatVal)
+		inst.size = 8
+		if e.type != nil and e.type.size > 0 { inst.size = e.type.size }
+		inst.isFloat = true
+		l.fnCur.emit(inst)
+		ret v
+	}
+
+	if e.kind == cppparse.ExprStringLit
+	{
+		raw = bytes(len(e.strVal))
+		for i = 0; i < len(e.strVal); i += 1
+		{
+			raw[i] = e.strVal[i]
+		}
+		idx = l.mod.addString(raw)
+		v = l.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpAddrString)
+		inst.dst = v
+		inst.strIndex = idx
+		inst.size = 8
+		l.fnCur.emit(inst)
+		ret v
+	}
+
+	if e.kind == cppparse.ExprThis
+	{
+		ret l.emitLoadLocal(l.thisSlot, 8, true, false)
+	}
+
+	if e.kind == cppparse.ExprSizeofType or e.kind == cppparse.ExprSizeofExpr or e.kind == cppparse.ExprAlignofType
+	{
+		ret l.emitConst(e.constIntVal, 8)
+	}
+
+	if e.kind == cppparse.ExprIdent
+	{
+		// Compile-time enumerator or constexpr constant
+		if !e.isLValue and e.hasConstVal
+		{
+			sz:int64 = 4
+			if e.type != nil and e.type.size > 0 { sz = e.type.size }
+			ret l.emitConst(e.constIntVal, sz)
+		}
+		// Array decays to address
+		if e.type != nil and e.type.kind == cppparse.TypeArray
+		{
+			ret lowerAddr(l, e)
+		}
+		// Local non-ref scalar fast path
+		if !e.resolvedFieldIsThis and !e.resolvedIsGlobal
+		{
+			lv, ok = l.lookupLocal(e.name)
+			if ok and !lv.isRef
+			{
+				if lv.type.kind == cppparse.TypeStruct
+				{
+					ret l.emitAddrLocal(lv.slotIndex)
+				}
+				ret l.emitLoadLocal(lv.slotIndex, lv.type.size, lv.type.isUnsigned, lv.type.isFloat())
+			}
+		}
+		// General lvalue load (ref, this->field, global)
+		if e.hasConstVal and e.resolvedIsGlobal and e.type != nil and e.type.isConst
+		{
+			ret l.emitConst(e.constIntVal, e.type.size)
+		}
+		addr = lowerAddr(l, e)
+		if e.type != nil and e.type.kind == cppparse.TypeStruct
+		{
+			ret addr
+		}
+		sz:int64 = 4
+		isU = false
+		isF = false
+		if e.type != nil
+		{
+			sz = e.type.size
+			isU = e.type.isUnsigned
+			isF = e.type.isFloat()
+		}
+		ret l.emitLoadMem(addr, sz, isU, isF)
+	}
+
+	if e.kind == cppparse.ExprCast
+	{
+		v = lowerExpr(l, e.left)
+		ret emitConvert(l, v, e.left.type, e.targetType)
+	}
+
+	if e.kind == cppparse.ExprUnary
+	{
+		if e.op == cppparse.UnaryAddr
+		{
+			ret lowerAddr(l, e.left)
+		}
+		if e.op == cppparse.UnaryDeref
+		{
+			ptr = lowerExpr(l, e.left)
+			if e.type != nil and e.type.kind == cppparse.TypeStruct
+			{
+				ret ptr
+			}
+			ret l.emitLoadMem(ptr, e.type.size, e.type.isUnsigned, e.type.isFloat())
+		}
+		if e.op == cppparse.UnaryPlus
+		{
+			ret lowerExpr(l, e.left)
+		}
+		if e.op == cppparse.UnaryNeg
+		{
+			v = lowerExpr(l, e.left)
+			dst = l.fnCur.newVreg()
+			op = ir.OpNeg
+			if e.type.isFloat() { op = ir.OpFNeg }
+			inst = new ir.Inst(op)
+			inst.dst = dst
+			inst.src1 = v
+			inst.size = e.type.size
+			inst.isFloat = e.type.isFloat()
+			l.fnCur.emit(inst)
+			ret dst
+		}
+		if e.op == cppparse.UnaryBitNot
+		{
+			v = lowerExpr(l, e.left)
+			dst = l.fnCur.newVreg()
+			inst = new ir.Inst(ir.OpBitNot)
+			inst.dst = dst
+			inst.src1 = v
+			inst.size = e.type.size
+			l.fnCur.emit(inst)
+			ret dst
+		}
+		if e.op == cppparse.UnaryNot
+		{
+			v = lowerCond(l, e.left)
+			dst = l.fnCur.newVreg()
+			inst = new ir.Inst(ir.OpLogNot)
+			inst.dst = dst
+			inst.src1 = v
+			inst.size = 1
+			l.fnCur.emit(inst)
+			ret dst
+		}
+		if e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPreDec or
+			e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec
+		{
+			addr = lowerAddr(l, e.left)
+			t = e.left.type
+			oldV = l.emitLoadMem(addr, t.size, t.isUnsigned, t.isFloat())
+			step:int64 = 1
+			if t.kind == cppparse.TypePtr and t.elem != nil and t.elem.size > 0
+			{
+				step = t.elem.size
+			}
+			stepV = l.emitConst(step, t.size)
+			newV = l.fnCur.newVreg()
+			op = ir.OpAdd
+			if e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostDec
+			{
+				op = ir.OpSub
+			}
+			ai = new ir.Inst(op)
+			ai.dst = newV
+			ai.src1 = oldV
+			ai.src2 = stepV
+			ai.size = t.size
+			l.fnCur.emit(ai)
+			l.emitStoreMem(addr, newV, t.size, t.isFloat())
+			if e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec
+			{
+				ret oldV
+			}
+			ret newV
+		}
+	}
+
+	if e.kind == cppparse.ExprMember
+	{
+		addr = lowerAddr(l, e)
+		if e.type != nil and (e.type.kind == cppparse.TypeStruct or e.type.kind == cppparse.TypeArray)
+		{
+			ret addr
+		}
+		ret l.emitLoadMem(addr, e.type.size, e.type.isUnsigned, e.type.isFloat())
+	}
+
+	if e.kind == cppparse.ExprIndex
+	{
+		addr = lowerAddr(l, e)
+		if e.type != nil and e.type.kind == cppparse.TypeStruct
+		{
+			ret addr
+		}
+		ret l.emitLoadMem(addr, e.type.size, e.type.isUnsigned, e.type.isFloat())
+	}
+
+	if e.kind == cppparse.ExprAssign
+	{
+		addr = lowerAddr(l, e.left)
+		lt = e.left.type
+		if e.op == cppparse.AssignEq
+		{
+			if lt.kind == cppparse.TypeStruct
+			{
+				srcAddr = lowerAddr(l, e.right)
+				l.emitCopyMem(addr, srcAddr, lt.size)
+				ret addr
+			}
+			rv = lowerExpr(l, e.right)
+			rv = emitConvert(l, rv, e.right.type, lt)
+			l.emitStoreMem(addr, rv, lt.size, lt.isFloat())
+			ret rv
+		}
+		// Compound assignment
+		curV = l.emitLoadMem(addr, lt.size, lt.isUnsigned, lt.isFloat())
+		rv = lowerExpr(l, e.right)
+		rv = emitConvert(l, rv, e.right.type, lt)
+		binOp = mapCompoundToIROp(e.op, lt.isUnsigned, lt.isFloat())
+		res = l.fnCur.newVreg()
+		bi = new ir.Inst(binOp)
+		bi.dst = res
+		bi.src1 = curV
+		bi.src2 = rv
+		bi.size = lt.size
+		bi.isUnsigned = lt.isUnsigned
+		bi.isFloat = lt.isFloat()
+		l.fnCur.emit(bi)
+		l.emitStoreMem(addr, res, lt.size, lt.isFloat())
+		ret res
+	}
+
+	if e.kind == cppparse.ExprBinary
+	{
+		ret lowerBinaryExpr(l, e)
+	}
+
+	if e.kind == cppparse.ExprTernary
+	{
+		tLbl = l.fnCur.newLabel()
+		fLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+		resSlot = l.defineLocal("", e.type, false)
+		cv = lowerCond(l, e.cond)
+		l.emitCondBr(cv, tLbl, fLbl)
+		l.emitLabel(tLbl)
+		tv = lowerExpr(l, e.left)
+		tv = emitConvert(l, tv, e.left.type, e.type)
+		l.emitStoreLocal(resSlot, tv, e.type.size, e.type.isFloat())
+		l.emitBr(endLbl)
+		l.emitLabel(fLbl)
+		fv = lowerExpr(l, e.right)
+		fv = emitConvert(l, fv, e.right.type, e.type)
+		l.emitStoreLocal(resSlot, fv, e.type.size, e.type.isFloat())
+		l.emitBr(endLbl)
+		l.emitLabel(endLbl)
+		ret l.emitLoadLocal(resSlot, e.type.size, e.type.isUnsigned, e.type.isFloat())
+	}
+
+	if e.kind == cppparse.ExprConstruct
+	{
+		tmpSlot = l.defineLocal("", e.targetType, false)
+		tmpAddr = l.emitAddrLocal(tmpSlot)
+		if e.resolvedFunc != nil
+		{
+			emitCtorCallOnAddr(l, e.resolvedFunc, tmpAddr, e.args)
+		}
+		l.registerRAII(tmpSlot, e.targetType)
+		ret tmpAddr
+	}
+
+	if e.kind == cppparse.ExprCall
+	{
+		ret lowerCallExpr(l, e)
+	}
+
+	ret l.emitConst(0, 8)
+}
+
+fn lowerCallExpr(l:lowerer, e:cppparse.Expr) int64
+{
+	sig = e.resolvedFunc
+	if sig == nil { ret l.emitConst(0, 8) }
+	l.noteCallee(sig.mangledName)
+
+	call = new ir.Inst(ir.OpCall)
+	call.callee = sig.mangledName
+
+	// Method call: pass `this` pointer as arg 0
+	if e.left != nil and e.left.kind == cppparse.ExprMember
+	{
+		objAddr:int64 = -1
+		if e.left.isArrow
+		{
+			objAddr = lowerExpr(l, e.left.left)
+		}
+		else
+		{
+			objAddr = lowerAddr(l, e.left.left)
+		}
+		append(call.args, objAddr)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+	}
+	else if e.resolvedFieldIsThis and l.thisSlot >= 0
+	{
+		thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+		append(call.args, thisV)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+	}
+
+	appendCallArgs(l, call, sig, e.args)
+
+	retT = sig.retType
+	if retT == nil or retT.kind == cppparse.TypeVoid
+	{
+		call.size = 0
+		l.fnCur.emit(call)
+		ret -1
+	}
+
+	dst = l.fnCur.newVreg()
+	call.dst = dst
+	if retT.kind == cppparse.TypeRef
+	{
+		call.size = 8
+		l.fnCur.emit(call)
+		// Dereference returned reference if used as value
+		ret l.emitLoadMem(dst, retT.elem.size, retT.elem.isUnsigned, retT.elem.isFloat())
+	}
+	call.size = retT.size
+	call.isFloat = retT.isFloat()
+	call.isUnsigned = retT.isUnsigned
+	l.fnCur.emit(call)
+	ret dst
+}
+
+fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
+{
+	if e.op == cppparse.BinComma
+	{
+		lowerExpr(l, e.left)
+		ret lowerExpr(l, e.right)
+	}
+
+	// Short-circuit && and ||
+	if e.op == cppparse.BinLogAnd or e.op == cppparse.BinLogOr
+	{
+		rhsLbl = l.fnCur.newLabel()
+		shortLbl = l.fnCur.newLabel()
+		endLbl = l.fnCur.newLabel()
+		resSlot = l.defineLocal("", cppparse.MakeBoolType(), false)
+
+		lv = lowerCond(l, e.left)
+		if e.op == cppparse.BinLogAnd
+		{
+			l.emitCondBr(lv, rhsLbl, shortLbl)
+			l.emitLabel(shortLbl)
+			l.emitStoreLocal(resSlot, l.emitConst(0, 1), 1, false)
+			l.emitBr(endLbl)
+		}
+		else
+		{
+			l.emitCondBr(lv, shortLbl, rhsLbl)
+			l.emitLabel(shortLbl)
+			l.emitStoreLocal(resSlot, l.emitConst(1, 1), 1, false)
+			l.emitBr(endLbl)
+		}
+		l.emitLabel(rhsLbl)
+		rv = lowerCond(l, e.right)
+		rvBool = emitConvert(l, rv, e.right.type, cppparse.MakeBoolType())
+		l.emitStoreLocal(resSlot, rvBool, 1, false)
+		l.emitBr(endLbl)
+		l.emitLabel(endLbl)
+		ret l.emitLoadLocal(resSlot, 1, true, false)
+	}
+
+	// Pointer arithmetic: ptr +/- int
+	if (e.op == cppparse.BinAdd or e.op == cppparse.BinSub) and e.left.type != nil and
+		(e.left.type.kind == cppparse.TypePtr or e.left.type.kind == cppparse.TypeArray) and
+		e.right.type != nil and e.right.type.isIntegral()
+	{
+		ptrV = lowerExpr(l, e.left)
+		idxV = lowerExpr(l, e.right)
+		idxV = emitConvert(l, idxV, e.right.type, cppparse.MakeIntType(cppparse.IntLong, 8, false))
+		elemSz:int64 = 1
+		if e.left.type.elem != nil and e.left.type.elem.size > 0
+		{
+			elemSz = e.left.type.elem.size
+		}
+		if elemSz > 1
+		{
+			scV = l.emitConst(elemSz, 8)
+			mv = l.fnCur.newVreg()
+			mi = new ir.Inst(ir.OpMul)
+			mi.dst = mv
+			mi.src1 = idxV
+			mi.src2 = scV
+			mi.size = 8
+			l.fnCur.emit(mi)
+			idxV = mv
+		}
+		dst = l.fnCur.newVreg()
+		op = ir.OpAdd
+		if e.op == cppparse.BinSub { op = ir.OpSub }
+		ai = new ir.Inst(op)
+		ai.dst = dst
+		ai.src1 = ptrV
+		ai.src2 = idxV
+		ai.size = 8
+		l.fnCur.emit(ai)
+		ret dst
+	}
+
+	// Comparisons
+	if e.op == cppparse.BinEq or e.op == cppparse.BinNe or
+		e.op == cppparse.BinLt or e.op == cppparse.BinLe or
+		e.op == cppparse.BinGt or e.op == cppparse.BinGe
+	{
+		lt = e.left.type
+		rt = e.right.type
+		commonT = lt
+		if lt != nil and rt != nil
+		{
+			if lt.isFloat() or rt.isFloat()
+			{
+				if lt.size == 8 or rt.size == 8 { commonT = cppparse.MakeFloatType(8) }
+				else { commonT = cppparse.MakeFloatType(4) }
+			}
+			else if lt.isPtr() or rt.isPtr() or lt.isNullptr() or rt.isNullptr()
+			{
+				commonT = cppparse.MakeIntType(cppparse.IntULong, 8, true)
+			}
+			else if rt.size > lt.size
+			{
+				commonT = rt
+			}
+		}
+		lv = emitConvert(l, lowerExpr(l, e.left), lt, commonT)
+		rv = emitConvert(l, lowerExpr(l, e.right), rt, commonT)
+		dst = l.fnCur.newVreg()
+		op = mapCmpToIROp(e.op, commonT.isUnsigned, commonT.isFloat())
+		ci = new ir.Inst(op)
+		ci.dst = dst
+		ci.src1 = lv
+		ci.src2 = rv
+		ci.size = commonT.size
+		ci.isUnsigned = commonT.isUnsigned
+		ci.isFloat = commonT.isFloat()
+		l.fnCur.emit(ci)
+		ret dst
+	}
+
+	// Standard arithmetic / bitwise / shift
+	resT = e.type
+	lv = emitConvert(l, lowerExpr(l, e.left), e.left.type, resT)
+	rv = emitConvert(l, lowerExpr(l, e.right), e.right.type, resT)
+	dst = l.fnCur.newVreg()
+	op = mapBinToIROp(e.op, resT.isUnsigned, resT.isFloat())
+	bi = new ir.Inst(op)
+	bi.dst = dst
+	bi.src1 = lv
+	bi.src2 = rv
+	bi.size = resT.size
+	bi.isUnsigned = resT.isUnsigned
+	bi.isFloat = resT.isFloat()
+	l.fnCur.emit(bi)
+	ret dst
+}
+
+fn mapBinToIROp(op:int64, isUnsigned:bool, isFloat:bool) int64
+{
+	if isFloat
+	{
+		if op == cppparse.BinAdd { ret ir.OpFAdd }
+		if op == cppparse.BinSub { ret ir.OpFSub }
+		if op == cppparse.BinMul { ret ir.OpFMul }
+		if op == cppparse.BinDiv { ret ir.OpFDiv }
+	}
+	if op == cppparse.BinAdd { ret ir.OpAdd }
+	if op == cppparse.BinSub { ret ir.OpSub }
+	if op == cppparse.BinMul { ret ir.OpMul }
+	if op == cppparse.BinDiv
+	{
+		if isUnsigned { ret ir.OpUDiv }
+		ret ir.OpSDiv
+	}
+	if op == cppparse.BinMod
+	{
+		if isUnsigned { ret ir.OpURem }
+		ret ir.OpSRem
+	}
+	if op == cppparse.BinBitAnd { ret ir.OpAnd }
+	if op == cppparse.BinBitOr { ret ir.OpOr }
+	if op == cppparse.BinBitXor { ret ir.OpXor }
+	if op == cppparse.BinShl { ret ir.OpShl }
+	if op == cppparse.BinShr
+	{
+		if isUnsigned { ret ir.OpLShr }
+		ret ir.OpAShr
+	}
+	ret ir.OpAdd
+}
+
+fn mapCompoundToIROp(aop:int64, isUnsigned:bool, isFloat:bool) int64
+{
+	if aop == cppparse.AssignAdd { ret mapBinToIROp(cppparse.BinAdd, isUnsigned, isFloat) }
+	if aop == cppparse.AssignSub { ret mapBinToIROp(cppparse.BinSub, isUnsigned, isFloat) }
+	if aop == cppparse.AssignMul { ret mapBinToIROp(cppparse.BinMul, isUnsigned, isFloat) }
+	if aop == cppparse.AssignDiv { ret mapBinToIROp(cppparse.BinDiv, isUnsigned, isFloat) }
+	if aop == cppparse.AssignMod { ret mapBinToIROp(cppparse.BinMod, isUnsigned, isFloat) }
+	if aop == cppparse.AssignAnd { ret ir.OpAnd }
+	if aop == cppparse.AssignOr { ret ir.OpOr }
+	if aop == cppparse.AssignXor { ret ir.OpXor }
+	if aop == cppparse.AssignShl { ret ir.OpShl }
+	if aop == cppparse.AssignShr
+	{
+		if isUnsigned { ret ir.OpLShr }
+		ret ir.OpAShr
+	}
+	ret ir.OpAdd
+}
+
+fn mapCmpToIROp(op:int64, isUnsigned:bool, isFloat:bool) int64
+{
+	if isFloat
+	{
+		if op == cppparse.BinEq { ret ir.OpFCmpEq }
+		if op == cppparse.BinNe { ret ir.OpFCmpNe }
+		if op == cppparse.BinLt { ret ir.OpFCmpLt }
+		if op == cppparse.BinLe { ret ir.OpFCmpLe }
+		if op == cppparse.BinGt { ret ir.OpFCmpGt }
+		if op == cppparse.BinGe { ret ir.OpFCmpGe }
+	}
+	if op == cppparse.BinEq { ret ir.OpCmpEq }
+	if op == cppparse.BinNe { ret ir.OpCmpNe }
+	if isUnsigned
+	{
+		if op == cppparse.BinLt { ret ir.OpCmpULt }
+		if op == cppparse.BinLe { ret ir.OpCmpULe }
+		if op == cppparse.BinGt { ret ir.OpCmpUGt }
+		if op == cppparse.BinGe { ret ir.OpCmpUGe }
+	}
+	if op == cppparse.BinLt { ret ir.OpCmpSLt }
+	if op == cppparse.BinLe { ret ir.OpCmpSLe }
+	if op == cppparse.BinGt { ret ir.OpCmpSGt }
+	if op == cppparse.BinGe { ret ir.OpCmpSGe }
+	ret ir.OpCmpEq
+}

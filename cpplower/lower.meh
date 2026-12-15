@@ -1,0 +1,677 @@
+@mod cpplower
+@inc cppparse
+@inc cppmangle
+@inc ir
+
+class localVar
+{
+	name:string
+	slotIndex:int64
+	type:cppparse.Type
+	isRef:bool
+
+	fn init(name:string, slotIndex:int64, t:cppparse.Type, isRef:bool)
+	{
+		self.name = name
+		self.slotIndex = slotIndex
+		self.type = t
+		self.isRef = isRef
+	}
+}
+
+class raiiEntry
+{
+	slotIndex:int64
+	structType:cppparse.Type
+
+	fn init(slotIndex:int64, st:cppparse.Type)
+	{
+		self.slotIndex = slotIndex
+		self.structType = st
+	}
+}
+
+class ctrlTarget
+{
+	breakLabel:int64
+	continueLabel:int64
+	scopeDepth:int64
+	isLoop:bool
+
+	fn init(breakLbl:int64, contLbl:int64, depth:int64, isLoop:bool)
+	{
+		self.breakLabel = breakLbl
+		self.continueLabel = contLbl
+		self.scopeDepth = depth
+		self.isLoop = isLoop
+	}
+}
+
+class lowerer
+{
+	mod:ir.Module
+	fnCur:ir.Function
+	curClass:cppparse.Type
+	curSig:cppparse.FuncSig
+	thisSlot:int64
+	scopes:[]map[string]localVar
+	cleanupScopes:[][]raiiEntry
+	ctrlStack:[]ctrlTarget
+	externSet:map[string]bool
+	definedSet:map[string]bool
+
+	fn init(file:string)
+	{
+		self.mod = new ir.Module(file)
+		self.thisSlot = -1
+		self.scopes = new([]map[string]localVar)
+		self.cleanupScopes = new([][]raiiEntry)
+		self.ctrlStack = new([]ctrlTarget)
+		self.externSet = new(map[string]bool)
+		self.definedSet = new(map[string]bool)
+	}
+
+	fn pushScope()
+	{
+		append(self.scopes, new(map[string]localVar))
+		append(self.cleanupScopes, new([]raiiEntry))
+	}
+
+	fn popScopeWithCleanup()
+	{
+		depth = len(self.cleanupScopes) - 1
+		if depth >= 0
+		{
+			emitCleanupScope(self, depth)
+			self.cleanupScopes = self.cleanupScopes[:depth]
+		}
+		if len(self.scopes) > 0
+		{
+			self.scopes = self.scopes[:len(self.scopes) - 1]
+		}
+	}
+
+	fn popScopeNoCleanup()
+	{
+		if len(self.cleanupScopes) > 0
+		{
+			self.cleanupScopes = self.cleanupScopes[:len(self.cleanupScopes) - 1]
+		}
+		if len(self.scopes) > 0
+		{
+			self.scopes = self.scopes[:len(self.scopes) - 1]
+		}
+	}
+
+	fn registerRAII(slotIndex:int64, t:cppparse.Type)
+	{
+		if t == nil or t.kind != cppparse.TypeStruct or t.hasTrivialDtor or t.dtor == nil
+		{
+			ret
+		}
+		if len(self.cleanupScopes) == 0 { ret }
+		top = len(self.cleanupScopes) - 1
+		append(self.cleanupScopes[top], new raiiEntry(slotIndex, t))
+	}
+
+	fn defineLocal(name:string, t:cppparse.Type, isRef:bool) int64
+	{
+		idx = len(self.fnCur.locals)
+		sz = t.size
+		isU = t.isUnsigned
+		isF = t.isFloat()
+		if isRef
+		{
+			sz = 8
+			isU = true
+			isF = false
+		}
+		if sz <= 0 { sz = 8 }
+		slot = new ir.LocalSlot(idx, name, sz, isU, isF)
+		append(self.fnCur.locals, slot)
+		if name != "" and len(self.scopes) > 0
+		{
+			self.scopes[len(self.scopes) - 1][name] = new localVar(name, idx, t, isRef)
+		}
+		ret idx
+	}
+
+	fn lookupLocal(name:string) localVar, bool
+	{
+		for i = len(self.scopes) - 1; i >= 0; i -= 1
+		{
+			v, ok = self.scopes[i][name]
+			if ok { ret v, true }
+		}
+		ret nil, false
+	}
+
+	fn noteCallee(sym:string)
+	{
+		if sym == "" { ret }
+		_, isDef = self.definedSet[sym]
+		if isDef { ret }
+		_, already = self.externSet[sym]
+		if !already
+		{
+			self.externSet[sym] = true
+			append(self.mod.externs, sym)
+		}
+	}
+
+	fn emitLabel(lbl:int64)
+	{
+		inst = new ir.Inst(ir.OpLabel)
+		inst.labelId = lbl
+		self.fnCur.emit(inst)
+	}
+
+	fn emitBr(lbl:int64)
+	{
+		inst = new ir.Inst(ir.OpBr)
+		inst.labelId = lbl
+		self.fnCur.emit(inst)
+	}
+
+	fn emitCondBr(condV:int64, trueLbl:int64, falseLbl:int64)
+	{
+		inst = new ir.Inst(ir.OpCondBr)
+		inst.src1 = condV
+		inst.labelId = trueLbl
+		inst.falseLabel = falseLbl
+		self.fnCur.emit(inst)
+	}
+
+	fn emitConst(val:int64, size:int64) int64
+	{
+		v = self.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpConst)
+		inst.dst = v
+		inst.imm = uint64(val)
+		inst.size = size
+		self.fnCur.emit(inst)
+		ret v
+	}
+
+	fn emitAddrLocal(slotIdx:int64) int64
+	{
+		v = self.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpAddrLocal)
+		inst.dst = v
+		inst.localIndex = slotIdx
+		inst.size = 8
+		self.fnCur.emit(inst)
+		ret v
+	}
+
+	fn emitLoadLocal(slotIdx:int64, size:int64, isUnsigned:bool, isFloat:bool) int64
+	{
+		v = self.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpLoadLocal)
+		inst.dst = v
+		inst.localIndex = slotIdx
+		inst.size = size
+		inst.isUnsigned = isUnsigned
+		inst.isFloat = isFloat
+		self.fnCur.emit(inst)
+		ret v
+	}
+
+	fn emitStoreLocal(slotIdx:int64, srcV:int64, size:int64, isFloat:bool)
+	{
+		inst = new ir.Inst(ir.OpStoreLocal)
+		inst.localIndex = slotIdx
+		inst.src1 = srcV
+		inst.size = size
+		inst.isFloat = isFloat
+		self.fnCur.emit(inst)
+	}
+
+	fn emitLoadMem(addrV:int64, size:int64, isUnsigned:bool, isFloat:bool) int64
+	{
+		v = self.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpLoadMem)
+		inst.dst = v
+		inst.src1 = addrV
+		inst.size = size
+		inst.isUnsigned = isUnsigned
+		inst.isFloat = isFloat
+		self.fnCur.emit(inst)
+		ret v
+	}
+
+	fn emitStoreMem(addrV:int64, valV:int64, size:int64, isFloat:bool)
+	{
+		inst = new ir.Inst(ir.OpStoreMem)
+		inst.src1 = addrV
+		inst.src2 = valV
+		inst.size = size
+		inst.isFloat = isFloat
+		self.fnCur.emit(inst)
+	}
+
+	fn emitCopyMem(dstAddr:int64, srcAddr:int64, size:int64)
+	{
+		if size <= 0 { ret }
+		inst = new ir.Inst(ir.OpCopyMem)
+		inst.src1 = dstAddr
+		inst.src2 = srcAddr
+		inst.size = size
+		self.fnCur.emit(inst)
+	}
+
+	fn emitPtrAddConst(baseAddr:int64, offset:int64) int64
+	{
+		if offset == 0 { ret baseAddr }
+		offV = self.emitConst(offset, 8)
+		v = self.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpAdd)
+		inst.dst = v
+		inst.src1 = baseAddr
+		inst.src2 = offV
+		inst.size = 8
+		self.fnCur.emit(inst)
+		ret v
+	}
+
+	fn emitCallDtor(dtorSym:string, objAddr:int64)
+	{
+		self.noteCallee(dtorSym)
+		call = new ir.Inst(ir.OpCall)
+		call.callee = dtorSym
+		call.size = 0
+		append(call.args, objAddr)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+		self.fnCur.emit(call)
+	}
+}
+
+fn emitCleanupScope(l:lowerer, depth:int64)
+{
+	if depth < 0 or depth >= len(l.cleanupScopes) { ret }
+	entries = l.cleanupScopes[depth]
+	for i = len(entries) - 1; i >= 0; i -= 1
+	{
+		ent = entries[i]
+		if ent.structType != nil and ent.structType.dtor != nil
+		{
+			addr = l.emitAddrLocal(ent.slotIndex)
+			l.emitCallDtor(ent.structType.dtor.mangledName, addr)
+		}
+	}
+}
+
+fn emitCleanupsDownTo(l:lowerer, targetDepth:int64)
+{
+	for d = len(l.cleanupScopes) - 1; d >= targetDepth; d -= 1
+	{
+		emitCleanupScope(l, d)
+	}
+}
+
+fn emitConvert(l:lowerer, v:int64, from:cppparse.Type, to:cppparse.Type) int64
+{
+	if from == nil or to == nil { ret v }
+	f = from.stripRef()
+	t = to.stripRef()
+
+	// Convert to bool: `v != 0`
+	if t.kind == cppparse.TypeBool and f.kind != cppparse.TypeBool
+	{
+		if f.isFloat()
+		{
+			zv = l.fnCur.newVreg()
+			fc = new ir.Inst(ir.OpFConst)
+			fc.dst = zv
+			fc.imm = 0
+			fc.size = f.size
+			fc.isFloat = true
+			l.fnCur.emit(fc)
+			dst = l.fnCur.newVreg()
+			cmp = new ir.Inst(ir.OpFCmpNe)
+			cmp.dst = dst
+			cmp.src1 = v
+			cmp.src2 = zv
+			cmp.size = f.size
+			cmp.isFloat = true
+			l.fnCur.emit(cmp)
+			ret dst
+		}
+		zv = l.emitConst(0, f.size)
+		dst = l.fnCur.newVreg()
+		cmp = new ir.Inst(ir.OpCmpNe)
+		cmp.dst = dst
+		cmp.src1 = v
+		cmp.src2 = zv
+		cmp.size = f.size
+		l.fnCur.emit(cmp)
+		ret dst
+	}
+
+	// Int -> Float
+	if !f.isFloat() and t.isFloat()
+	{
+		dst = l.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpIntToFloat)
+		inst.dst = dst
+		inst.src1 = v
+		inst.fromSize = f.size
+		inst.size = t.size
+		inst.isUnsigned = f.isUnsigned
+		inst.isFloat = true
+		l.fnCur.emit(inst)
+		ret dst
+	}
+
+	// Float -> Int
+	if f.isFloat() and !t.isFloat()
+	{
+		dst = l.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpFloatToInt)
+		inst.dst = dst
+		inst.src1 = v
+		inst.fromSize = f.size
+		inst.size = t.size
+		inst.isUnsigned = t.isUnsigned
+		l.fnCur.emit(inst)
+		ret dst
+	}
+
+	// Float -> Float (size change)
+	if f.isFloat() and t.isFloat() and f.size != t.size
+	{
+		dst = l.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpFloatToFloat)
+		inst.dst = dst
+		inst.src1 = v
+		inst.fromSize = f.size
+		inst.size = t.size
+		inst.isFloat = true
+		l.fnCur.emit(inst)
+		ret dst
+	}
+
+	// Int widening
+	if (f.isIntegral() or f.isEnum()) and (t.isIntegral() or t.isEnum() or t.isPtr())
+	{
+		if t.size > f.size
+		{
+			dst = l.fnCur.newVreg()
+			op = ir.OpSignExt
+			if f.isUnsigned or f.kind == cppparse.TypeBool { op = ir.OpZeroExt }
+			inst = new ir.Inst(op)
+			inst.dst = dst
+			inst.src1 = v
+			inst.fromSize = f.size
+			inst.size = t.size
+			l.fnCur.emit(inst)
+			ret dst
+		}
+	}
+	ret v
+}
+
+fn collectDefinedSymbols(l:lowerer, decls:[]cppparse.Decl)
+{
+	for d = decls
+	{
+		if d.kind == cppparse.DeclExportBlock or d.kind == cppparse.DeclNamespace or d.kind == cppparse.DeclExternC
+		{
+			collectDefinedSymbols(l, d.decls)
+			continue
+		}
+		if d.kind == cppparse.DeclClass
+		{
+			for m = d.methods
+			{
+				if m.body != nil and m.mangledName != ""
+				{
+					l.definedSet[m.mangledName] = true
+				}
+			}
+			continue
+		}
+		if d.kind == cppparse.DeclFunc and d.body != nil and d.mangledName != ""
+		{
+			l.definedSet[d.mangledName] = true
+		}
+	}
+}
+
+fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
+{
+	for d = decls
+	{
+		if d.kind == cppparse.DeclExportBlock or d.kind == cppparse.DeclNamespace or d.kind == cppparse.DeclExternC
+		{
+			lowerDecls(l, d.decls)
+			continue
+		}
+		if d.kind == cppparse.DeclVar
+		{
+			if d.isExtern { continue }
+			rt = d.resolvedType
+			if rt == nil { continue }
+			sz = rt.size
+			if sz <= 0 { sz = 8 }
+			al = rt.align
+			if al <= 0 { al = 1 }
+			gv = new ir.GlobalVar(d.mangledName, sz, al, d.isStatic)
+			gv.isConst = rt.isConst
+			if d.hasConstVal
+			{
+				gv.hasInit = true
+				buf = bytes(sz)
+				u = uint64(d.constIntVal)
+				for b = 0; b < sz and b < 8; b += 1
+				{
+					buf[b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
+				}
+				gv.initData = buf
+			}
+			append(l.mod.globals, gv)
+			continue
+		}
+		if d.kind == cppparse.DeclClass
+		{
+			for m = d.methods
+			{
+				if m.body != nil
+				{
+					lowerFuncDecl(l, m, d.resolvedType)
+				}
+			}
+			continue
+		}
+		if d.kind == cppparse.DeclFunc
+		{
+			if d.body != nil
+			{
+				lowerFuncDecl(l, d, d.ownerClass)
+			}
+		}
+	}
+}
+
+fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
+{
+	sig = d.resolvedSig
+	if sig == nil { ret }
+	retT = sig.retType
+	retSz:int64 = 0
+	retIsF = false
+	retIsU = false
+	if retT != nil and retT.kind != cppparse.TypeVoid
+	{
+		if retT.kind == cppparse.TypeRef
+		{
+			retSz = 8
+			retIsU = true
+		}
+		else
+		{
+			retSz = retT.size
+			retIsF = retT.isFloat()
+			retIsU = retT.isUnsigned
+		}
+	}
+
+	isStatic = d.isStatic
+	fnIR = new ir.Function(sig.mangledName, isStatic, retSz, retIsF)
+	fnIR.retIsUnsigned = retIsU
+	fnIR.declLine = d.span.line
+
+	l.fnCur = fnIR
+	l.curClass = ownerCls
+	l.curSig = sig
+	l.thisSlot = -1
+	l.scopes = new([]map[string]localVar)
+	l.cleanupScopes = new([][]raiiEntry)
+	l.ctrlStack = new([]ctrlTarget)
+
+	l.pushScope()
+
+	// Hidden `this` pointer as parameter 0 for member functions/ctors/dtors
+	if ownerCls != nil
+	{
+		thisPtrT = cppparse.MakePtrType(ownerCls)
+		l.thisSlot = l.defineLocal("this", thisPtrT, false)
+		fnIR.paramCount += 1
+		append(fnIR.paramIsFloat, false)
+		append(fnIR.paramSizes, 8)
+	}
+
+	// Explicit parameters
+	for p = d.params
+	{
+		isRef = p.type.kind == cppparse.TypeRef
+		l.defineLocal(p.name, p.type, isRef)
+		fnIR.paramCount += 1
+		if isRef
+		{
+			append(fnIR.paramIsFloat, false)
+			append(fnIR.paramSizes, 8)
+		}
+		else
+		{
+			append(fnIR.paramIsFloat, p.type.isFloat())
+			psz = p.type.size
+			if psz <= 0 { psz = 8 }
+			append(fnIR.paramSizes, psz)
+		}
+	}
+
+	// Constructor member initialiser list
+	if d.isCtor and ownerCls != nil
+	{
+		emitCtorMemberInits(l, d, ownerCls)
+	}
+
+	// Lower body
+	lowerStmt(l, d.body)
+
+	// Destructor: tear down non-trivial fields in reverse declaration order
+	if d.isDtor and ownerCls != nil
+	{
+		thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+		for fi = len(ownerCls.fields) - 1; fi >= 0; fi -= 1
+		{
+			fld = ownerCls.fields[fi]
+			if fld.type != nil and fld.type.kind == cppparse.TypeStruct and !fld.type.hasTrivialDtor and fld.type.dtor != nil
+			{
+				fAddr = l.emitPtrAddConst(thisV, fld.offset)
+				l.emitCallDtor(fld.type.dtor.mangledName, fAddr)
+			}
+		}
+	}
+
+	// Pop function scope with any remaining cleanups
+	l.popScopeWithCleanup()
+
+	// Ensure function ends with an OpRet
+	needRet = true
+	if len(fnIR.insts) > 0
+	{
+		lastOp = fnIR.insts[len(fnIR.insts) - 1].op
+		if lastOp == ir.OpRet { needRet = false }
+	}
+	if needRet
+	{
+		ri = new ir.Inst(ir.OpRet)
+		if retSz > 0 and !retIsF
+		{
+			// Default return 0 (e.g. C++ `main()` implicit return 0)
+			ri.src1 = l.emitConst(0, retSz)
+			ri.size = retSz
+		}
+		fnIR.emit(ri)
+	}
+
+	append(l.mod.functions, fnIR)
+
+	// Emit Itanium C2 -> C1 and D2 -> D1 symbol aliases
+	if d.isCtor
+	{
+		c2 = cppmangle.MangleCtor(sig, "C2")
+		if c2 != sig.mangledName
+		{
+			append(l.mod.aliases, new ir.SymbolAlias(c2, sig.mangledName, false, isStatic))
+		}
+	}
+	else if d.isDtor
+	{
+		d2 = cppmangle.MangleDtor(sig, "D2")
+		if d2 != sig.mangledName
+		{
+			append(l.mod.aliases, new ir.SymbolAlias(d2, sig.mangledName, false, isStatic))
+		}
+	}
+}
+
+fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
+{
+	thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+	for fld = ownerCls.fields
+	{
+		// Check if explicitly initialised in memInits
+		varMi:cppparse.MemInit = nil
+		for mi = d.memInits
+		{
+			if mi.fieldName == fld.name
+			{
+				varMi = mi
+				break
+			}
+		}
+		fAddr = l.emitPtrAddConst(thisV, fld.offset)
+		if varMi != nil
+		{
+			if fld.type.kind == cppparse.TypeStruct and varMi.resolvedCtor != nil
+			{
+				emitCtorCallOnAddr(l, varMi.resolvedCtor, fAddr, varMi.args)
+			}
+			else if len(varMi.args) == 1
+			{
+				v = lowerExpr(l, varMi.args[0])
+				v = emitConvert(l, v, varMi.args[0].type, fld.type)
+				l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+			}
+		}
+		else if fld.defaultInit != nil
+		{
+			v = lowerExpr(l, fld.defaultInit)
+			v = emitConvert(l, v, fld.defaultInit.type, fld.type)
+			l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+		}
+	}
+}
+
+// Lower lowers a checked C++ translation unit into an `ec` IR Module.
+fn Lower(unit:cppparse.Unit) ir.Module
+{
+	l = new lowerer(unit.file)
+	collectDefinedSymbols(l, unit.decls)
+	lowerDecls(l, unit.decls)
+	ret l.mod
+}

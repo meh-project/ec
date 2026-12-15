@@ -1,0 +1,78 @@
+@mod cpplower
+@inc cpplex
+@inc cppparse
+@inc cppsema
+@inc cppbmi
+@inc diag
+@inc ir
+@inc test
+
+fn countCalls(fnIR:ir.Function, callee:string) int64
+{
+	n:int64 = 0
+	for inst = fnIR.insts
+	{
+		if inst.op == ir.OpCall and inst.callee == callee
+		{
+			n += 1
+		}
+	}
+	ret n
+}
+
+fn testLowerCtorDtorAliasesAndRAII(t:test.Tester)
+{
+	src = "export module counter;\n" +
+		"extern \"C\" void log_event(int x);\n" +
+		"export struct Guard {\n" +
+		"  int id;\n" +
+		"  Guard(int v) : id(v) { log_event(id); }\n" +
+		"  ~Guard() { log_event(-id); }\n" +
+		"};\n" +
+		"export int run(int n) {\n" +
+		"  Guard outer(1);\n" +
+		"  for (int i = 0; i < n; i++) {\n" +
+		"    Guard inner(2);\n" +
+		"    if (i == 1) { break; }\n" +
+		"    if (i == 0) { continue; }\n" +
+		"  }\n" +
+		"  if (n > 5) {\n" +
+		"    Guard early(3);\n" +
+		"    return 99;\n" +
+		"  }\n" +
+		"  return 0;\n" +
+		"}\n"
+
+	diags = new diag.List
+	toks = cpplex.Tokenise("counter.cppm", src, diags)
+	unit = cppparse.Parse("counter.cppm", toks, diags, 8)
+	opts = new cppsema.CheckOptions(8, cppbmi.TargetHash("aarch64-apple-darwin"))
+	cppsema.Check(unit, opts, diags)
+	t.expect(!diags.hasErrors(), "sema succeeds cleanly")
+
+	mod = Lower(unit)
+	// Functions: Guard::Guard(int), Guard::~Guard(), run(int)
+	t.equal(len(mod.functions), 3, "3 lowered functions")
+	// Aliases: C2 -> C1 and D2 -> D1
+	t.equal(len(mod.aliases), 2, "C2 and D2 aliases emitted")
+
+	runFn:ir.Function = nil
+	for f = mod.functions
+	{
+		if f.name == "_ZW7counter3runi"
+		{
+			runFn = f
+		}
+	}
+	t.expect(runFn != nil, "mangled run(int) present")
+	// Guard::~Guard() must be called on:
+	//   1. break (inner)
+	//   2. continue (inner)
+	//   3. loop body end (inner)
+	//   4. early return (early + outer = 2)
+	//   5. if-block normal exit (early)
+	//   6. final return (outer)
+	//   7. function body normal exit (outer)
+	dtorCalls = countCalls(runFn, "_ZNW7counter5GuardD1Ev")
+	t.expect(dtorCalls >= 7, "deterministic RAII emits dtor on all exit paths")
+}
