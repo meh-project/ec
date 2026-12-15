@@ -65,6 +65,8 @@ class lowerer
 	externSet:map[string]bool
 	definedSet:map[string]bool
 	emittedFuncs:map[string]bool
+	enableRTTI:bool
+	enableExceptions:bool
 
 	fn init(file:string)
 	{
@@ -984,6 +986,8 @@ fn Lower(unit:cppparse.Unit) ir.Module
 {
 	l = new lowerer(unit.file)
 	l.mod.keepLinkOnce = unit.isModuleInterface
+	l.enableRTTI = unit.enableRTTI
+	l.enableExceptions = unit.enableExceptions
 	collectDefinedSymbols(l, unit.decls)
 	lowerDecls(l, unit.decls)
 	// Strip any symbol that ended up defined in this module (e.g. implicit ctors/dtors, vtables, thunks, aliases)
@@ -1101,6 +1105,7 @@ fn emitStoreVptrs(l:lowerer, ownerCls:cppparse.Type, thisV:int64)
 	ai.globalName = ownerCls.vtableMangled
 	ai.size = 8
 	l.fnCur.emit(ai)
+	if l.enableRTTI { vp = l.emitPtrAddConst(vp, 16) }
 	l.emitStoreMem(thisV, vp, 8, false)
 
 	secBases = new([]cppparse.Type)
@@ -1118,6 +1123,7 @@ fn emitStoreVptrs(l:lowerer, ownerCls:cppparse.Type, thisV:int64)
 		sai.globalName = secName
 		sai.size = 8
 		l.fnCur.emit(sai)
+		if l.enableRTTI { svp = l.emitPtrAddConst(svp, 16) }
 		bAddr = l.emitPtrAddConst(thisV, secOff)
 		l.emitStoreMem(bAddr, svp, 8, false)
 	}
@@ -1298,12 +1304,25 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 
 	nSlots = len(st.vtableSlots)
 	if nSlots == 0 { ret }
-	gv = new ir.GlobalVar(st.vtableMangled, nSlots * 8, 8, false)
+	hdrBytes:int64 = 0
+	tiSym = ""
+	if l.enableRTTI
+	{
+		hdrBytes = 16
+		tiSym = emitTypeInfo(l, st)
+	}
+	gv = new ir.GlobalVar(st.vtableMangled, hdrBytes + nSlots * 8, 8, false)
 	gv.isWeak = true
 	gv.isLinkOnce = true
 	gv.isConst = true
 	gv.hasInit = true
-	gv.initData = bytes(nSlots * 8)
+	gv.initData = bytes(hdrBytes + nSlots * 8)
+	if l.enableRTTI
+	{
+		writeLE64(gv.initData, 0, 0)
+		l.noteCallee(tiSym)
+		append(gv.relocs, new ir.GlobalReloc(8, false, 0, tiSym))
+	}
 	for i = 0; i < nSlots; i += 1
 	{
 		sl = st.vtableSlots[i]
@@ -1317,7 +1336,7 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 				slotSym = delSym
 			}
 			l.noteCallee(slotSym)
-			append(gv.relocs, new ir.GlobalReloc(i * 8, false, 0, slotSym))
+			append(gv.relocs, new ir.GlobalReloc(hdrBytes + i * 8, false, 0, slotSym))
 		}
 	}
 	append(l.mod.globals, gv)
@@ -1335,12 +1354,18 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 		l.definedSet[secName] = true
 		bn = len(baseT.vtableSlots)
 		if bn == 0 { continue }
-		sgv = new ir.GlobalVar(secName, bn * 8, 8, false)
+		sgv = new ir.GlobalVar(secName, hdrBytes + bn * 8, 8, false)
 		sgv.isWeak = true
 		sgv.isLinkOnce = true
 		sgv.isConst = true
 		sgv.hasInit = true
-		sgv.initData = bytes(bn * 8)
+		sgv.initData = bytes(hdrBytes + bn * 8)
+		if l.enableRTTI
+		{
+			writeLE64(sgv.initData, 0, -secOff)
+			l.noteCallee(tiSym)
+			append(sgv.relocs, new ir.GlobalReloc(8, false, 0, tiSym))
+		}
 		for si = 0; si < bn; si += 1
 		{
 			bsl = baseT.vtableSlots[si]
@@ -1369,7 +1394,7 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 			if targetSym != ""
 			{
 				l.noteCallee(targetSym)
-				append(sgv.relocs, new ir.GlobalReloc(si * 8, false, 0, targetSym))
+				append(sgv.relocs, new ir.GlobalReloc(hdrBytes + si * 8, false, 0, targetSym))
 			}
 		}
 		append(l.mod.globals, sgv)

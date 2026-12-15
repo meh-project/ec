@@ -693,6 +693,97 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		ret e.type
 	}
 
+	if e.kind == cppparse.ExprDynamicCast
+	{
+		if !c.opts.enableRTTI
+		{
+			c.diags.addError(e.span, "'dynamic_cast' requires -frtti or -fruntime")
+		}
+		lt = checkExpr(c, e.left)
+		rt = resolveType(c, e.targetType, e.span)
+		e.targetType = rt
+		e.type = rt.stripRef()
+		if lt.kind == cppparse.TypePtr and rt.kind == cppparse.TypePtr and lt.elem != nil and rt.elem != nil
+		{
+			off, okU = findBaseOffset(lt.elem, rt.elem)
+			if okU
+			{
+				e.baseOffset = off
+				e.hasConstVal = true // sentinel: static upcast
+			}
+		}
+		else if rt.isAnyRef() and lt.stripRef().kind == cppparse.TypeStruct and rt.stripRef().kind == cppparse.TypeStruct
+		{
+			off, okU = findBaseOffset(lt.stripRef(), rt.stripRef())
+			if okU
+			{
+				e.baseOffset = off
+				e.hasConstVal = true // sentinel: static upcast
+			}
+		}
+		if rt.kind == cppparse.TypeRef
+		{
+			e.isLValue = true
+			e.valueCat = cppparse.ValLValue
+		}
+		else if rt.kind == cppparse.TypeRValueRef
+		{
+			e.isLValue = false
+			e.valueCat = cppparse.ValXValue
+		}
+		else
+		{
+			e.isLValue = false
+			e.valueCat = cppparse.ValPRValue
+		}
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprTypeid
+	{
+		if !c.opts.enableRTTI
+		{
+			c.diags.addError(e.span, "'typeid' requires -frtti or -fruntime")
+		}
+		// Disambiguate `typeid(X)` when X was parsed speculatively as a type + fallback ExprIdent
+		if e.targetType != nil and e.left != nil
+		{
+			_, isType = lookupType(c, e.targetType.qualifiers, e.targetType.name)
+			if isType
+			{
+				e.left = nil
+				e.targetType = resolveType(c, e.targetType, e.span).stripRef()
+			}
+			else
+			{
+				lt = checkExpr(c, e.left)
+				e.targetType = lt.stripRef()
+			}
+		}
+		else if e.targetType != nil
+		{
+			e.targetType = resolveType(c, e.targetType, e.span).stripRef()
+		}
+		else if e.left != nil
+		{
+			lt = checkExpr(c, e.left)
+			e.targetType = lt.stripRef()
+		}
+		tiType, okTI = c.types["std::type_info"]
+		if !okTI
+		{
+			tiType = new cppparse.Type(cppparse.TypeStruct)
+			tiType.name = "type_info"
+			append(tiType.nsPath, "std")
+			tiType.size = 16
+			tiType.align = 8
+		}
+		e.type = tiType.withConst(true)
+		e.isLValue = true
+		e.valueCat = cppparse.ValLValue
+		ret e.type
+	}
+
 	if e.kind == cppparse.ExprCast
 	{
 		lt = checkExpr(c, e.left)

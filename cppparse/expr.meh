@@ -664,8 +664,9 @@ fn parsePrimaryExpr(p:parser) Expr
 		p.advance()
 		ret new Expr(ExprThis, sp)
 	}
-	if k == cpplex.TokStaticCast or k == cpplex.TokReinterpretCast or k == cpplex.TokConstCast
+	if k == cpplex.TokStaticCast or k == cpplex.TokReinterpretCast or k == cpplex.TokConstCast or k == cpplex.TokDynamicCast
 	{
+		isDyn = k == cpplex.TokDynamicCast
 		p.advance()
 		p.expect(cpplex.TokLT, "'<'")
 		t = p.parseType()
@@ -673,8 +674,62 @@ fn parsePrimaryExpr(p:parser) Expr
 		p.expect(cpplex.TokLParen, "'('")
 		sub = parseExpr(p)
 		p.expect(cpplex.TokRParen, "')'")
-		e = new Expr(ExprCast, sp)
+		ek = ExprCast
+		if isDyn { ek = ExprDynamicCast }
+		e = new Expr(ek, sp)
 		e.targetType = t
+		e.left = sub
+		ret e
+	}
+	if k == cpplex.TokTypeid
+	{
+		p.advance()
+		p.expect(cpplex.TokLParen, "'('")
+		pk = p.peek().kind
+		if pk == cpplex.TokConst or p.isBuiltinTypeToken(pk) or pk == cpplex.TokStruct or pk == cpplex.TokClass or pk == cpplex.TokUnion or pk == cpplex.TokTypename or pk == cpplex.TokDecltype
+		{
+			t = p.parseType()
+			p.expect(cpplex.TokRParen, "')'")
+			e = new Expr(ExprTypeid, sp)
+			e.targetType = t
+			ret e
+		}
+		// Speculatively try parsing a type (e.g. `typeid(Derived)` or `typeid(ns::Foo*)`)
+		savePos = p.pos
+		saveGT = p.pendingGT
+		saveErrs = len(p.diags.items)
+		saveErrCnt = p.diags.errorCount
+		if pk == cpplex.TokIdent or pk == cpplex.TokColonColon
+		{
+			t = p.parseType()
+			if len(p.diags.items) == saveErrs and p.peek().kind == cpplex.TokRParen
+			{
+				// Check if it looks like a type with pointers/refs/templates/const (definite type)
+				// or a plain identifier (which sema can disambiguate between type vs variable!)
+				p.advance()
+				e = new Expr(ExprTypeid, sp)
+				e.targetType = t
+				if t.kind == TypeNamed and len(t.templateArgs) == 0 and !t.isConst
+				{
+					// Also store fallback ExprIdent in `e.left` so sema can resolve as variable if not a type
+					fb = new Expr(ExprIdent, sp)
+					fb.qualifiers = t.qualifiers
+					fb.name = t.name
+					e.left = fb
+				}
+				ret e
+			}
+			p.pos = savePos
+			p.pendingGT = saveGT
+			if len(p.diags.items) > saveErrs
+			{
+				p.diags.items = p.diags.items[:saveErrs]
+				p.diags.errorCount = saveErrCnt
+			}
+		}
+		sub = parseExpr(p)
+		p.expect(cpplex.TokRParen, "')'")
+		e = new Expr(ExprTypeid, sp)
 		e.left = sub
 		ret e
 	}
