@@ -1,3 +1,3 @@
-# EC (Ennui C) Roadmap
+# EC / ECP Roadmap
 
-No deferred items currently tracked.
+- **`ecp` C++20/26 compiler (M2–M6)**: Tracked in [docs/ecp-roadmap.md](docs/ecp-roadmap.md).
