@@ -236,23 +236,30 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 			ret nt
 		}
 	}
-	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 1
+	if t.kind == cppparse.TypeNamed and len(t.qualifiers) >= 1 and t.elem == nil
 	{
-		// Dependent nested type: `T::value_type` -> `<ConcreteT>::value_type`
+		// Dependent nested type: `T::value_type` or `T::A::B` -> `<ConcreteT>::A::B`
 		bound, ok = env.typeParams[t.qualifiers[0]]
-		if ok and (bound.kind == cppparse.TypeStruct or bound.kind == cppparse.TypeNamed)
+		if ok and bound != nil and (bound.kind == cppparse.TypeStruct or bound.kind == cppparse.TypeNamed)
 		{
 			nt = t.clone()
 			nt.templateArgs = substTemplateArgs(t.templateArgs, env)
-			if bound.kind == cppparse.TypeStruct or len(bound.templateArgs) > 0
+			if len(t.qualifiers) == 1 and bound.kind == cppparse.TypeNamed and len(bound.templateArgs) == 0 and bound.elem == nil
 			{
 				nt.qualifiers = new([]string)
-				nt.elem = bound
+				for ns = bound.nsPath { append(nt.qualifiers, ns) }
+				append(nt.qualifiers, bound.name)
 				ret nt
 			}
+			curT = bound
+			for qi = 1; qi < len(t.qualifiers); qi += 1
+			{
+				mid = cppparse.MakeNamedType(new([]string), t.qualifiers[qi])
+				mid.elem = curT
+				curT = mid
+			}
 			nt.qualifiers = new([]string)
-			for ns = bound.nsPath { append(nt.qualifiers, ns) }
-			append(nt.qualifiers, bound.name)
+			nt.elem = curT
 			ret nt
 		}
 	}
@@ -529,14 +536,21 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 	}
 
 	// Qualified static member or method on a template type parameter: `T::member` / `T::method(...)`
-	if e.kind == cppparse.ExprIdent and len(e.qualifiers) == 1 and e.targetType == nil
+	if e.kind == cppparse.ExprIdent and len(e.qualifiers) >= 1 and e.targetType == nil
 	{
 		bound, okT = env.typeParams[e.qualifiers[0]]
 		if okT and bound != nil
 		{
+			curT = bound
+			for qi = 1; qi < len(e.qualifiers); qi += 1
+			{
+				mid = cppparse.MakeNamedType(new([]string), e.qualifiers[qi])
+				mid.elem = curT
+				curT = mid
+			}
 			ne = new cppparse.Expr(cppparse.ExprIdent, e.span)
 			ne.name = e.name
-			ne.targetType = bound
+			ne.targetType = curT
 			ne.templateArgs = substTemplateArgs(e.templateArgs, env)
 			ret ne
 		}

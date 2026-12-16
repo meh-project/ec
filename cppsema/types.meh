@@ -422,6 +422,42 @@ fn resolveTypeTransformIntrinsic(c:checker, name:string, rawArg:cppparse.Type, s
 	ret nil, false
 }
 
+fn lookupNestedTypeInStruct(c:checker, ownerT:cppparse.Type, name:string, sp:diag.Span) cppparse.Type, bool
+{
+	if ownerT == nil or ownerT.kind != cppparse.TypeStruct { ret nil, false }
+	bStack = new([]cppparse.Type)
+	append(bStack, ownerT)
+	for len(bStack) > 0
+	{
+		curP = bStack[len(bStack) - 1]
+		bStack = bStack[:len(bStack) - 1]
+		pKey = qualKey(curP.nsPath, curP.name)
+		if curP.enclosingClass != nil
+		{
+			encK = qualKey(curP.enclosingClass.nsPath, curP.enclosingClass.name)
+			if len(curP.enclosingClass.templateArgs) > 0 { encK = templateArgsKey(encK, curP.enclosingClass.templateArgs) }
+			pKey = encK + "::" + curP.name
+		}
+		if len(curP.templateArgs) > 0 { pKey = templateArgsKey(pKey, curP.templateArgs) }
+		al, okAl = c.aliases[pKey + "::" + name]
+		if okAl
+		{
+			if al.kind == cppparse.TypeNamed { al = resolveType(c, al, sp) }
+			ret al, true
+		}
+		tpN, okTpN = c.types[pKey + "::" + name]
+		if okTpN
+		{
+			ret tpN, true
+		}
+		for bs = curP.bases
+		{
+			if bs.baseType != nil { append(bStack, bs.baseType) }
+		}
+	}
+	ret nil, false
+}
+
 fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 {
 	if t == nil
@@ -643,6 +679,45 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 		if ok and found != nil and found.kind == cppparse.TypeNamed
 		{
 			found = resolveType(c, found, sp)
+		}
+		if !ok and len(t.qualifiers) > 0
+		{
+			// Qualified nested type through a class/alias (e.g. `traits_type::int_type`, `__base::value_type`, `A::B::C`)
+			qOwnerT, okQO = lookupType(c, t.qualifiers[:len(t.qualifiers) - 1], t.qualifiers[len(t.qualifiers) - 1])
+			if !okQO and len(t.qualifiers) > 1
+			{
+				curQT, okC0 = lookupType(c, new([]string), t.qualifiers[0])
+				if okC0 and curQT != nil
+				{
+					if curQT.kind == cppparse.TypeNamed { curQT = resolveType(c, curQT, sp) }
+					qi = 1
+					for qi < len(t.qualifiers) and curQT != nil and curQT.kind == cppparse.TypeStruct
+					{
+						nxtT, okNxt = lookupNestedTypeInStruct(c, curQT, t.qualifiers[qi], sp)
+						if !okNxt { curQT = nil; break }
+						curQT = nxtT
+						qi += 1
+					}
+					if qi == len(t.qualifiers) and curQT != nil
+					{
+						qOwnerT = curQT
+						okQO = true
+					}
+				}
+			}
+			if okQO and qOwnerT != nil
+			{
+				if qOwnerT.kind == cppparse.TypeNamed { qOwnerT = resolveType(c, qOwnerT, sp) }
+				if qOwnerT != nil and qOwnerT.kind == cppparse.TypeStruct
+				{
+					ntFound, okNT = lookupNestedTypeInStruct(c, qOwnerT, t.name, sp)
+					if okNT and ntFound != nil
+					{
+						found = ntFound
+						ok = true
+					}
+				}
+			}
 		}
 		if !ok and len(t.templateArgs) == 0 and !t.isElaborated
 		{
