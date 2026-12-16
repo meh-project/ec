@@ -426,6 +426,26 @@ fn buildSearchDirs(opts:driver.Options) []string
 	ret dirs
 }
 
+fn findSystemLibcxxIncludeDir(opts:driver.Options, tgt:target.Target) string
+{
+	envDir, hasEnv = os.Getenv("ECP_LIBCXX_INCLUDE")
+	if hasEnv and len(envDir) > 0 and os.Isdir(envDir) { ret envDir }
+	if len(opts.sysroot) > 0
+	{
+		cand = os.PathJoin(opts.sysroot, "usr/include/c++/v1")
+		if os.Isdir(cand) { ret cand }
+	}
+	if tgt.os == target.OSDarwin
+	{
+		sdkCand = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1"
+		if os.Isdir(sdkCand) { ret sdkCand }
+		brewCand = "/opt/homebrew/opt/llvm/include/c++/v1"
+		if os.Isdir(brewCand) { ret brewCand }
+	}
+	if os.Isdir("/usr/include/c++/v1") { ret "/usr/include/c++/v1" }
+	ret ""
+}
+
 fn preprocessCppFile(inPath:string, opts:driver.Options, tgt:target.Target, diags:diag.List) string, error
 {
 	srcText, rerr = os.Readfile(inPath)
@@ -437,14 +457,25 @@ fn preprocessCppFile(inPath:string, opts:driver.Options, tgt:target.Target, diag
 	po.isCpp = true
 	po.cppExceptions = opts.cppExceptions
 	po.cppRtti = opts.cppRtti
-	// Prepend bundled C++11-17 compatibility headers (`include/ecxx`) ahead of OS libc headers
-	ecxxDir = driver.FindBundledResourceDir(opts.exePath, "ECP_INCLUDE", "include/ecxx")
-	if len(ecxxDir) > 0 and !opts.noStdInc
+	if !opts.noStdInc
 	{
-		newSys = new([]string)
-		append(newSys, ecxxDir)
-		for sd = po.systemDirs { append(newSys, sd) }
-		po.systemDirs = newSys
+		cxxIncDir = ""
+		if opts.cppStdlib == "libc++"
+		{
+			cxxIncDir = findSystemLibcxxIncludeDir(opts, tgt)
+		}
+		else
+		{
+			// Prepend bundled C++11-17 compatibility headers (`include/ecxx`) ahead of OS libc headers
+			cxxIncDir = driver.FindBundledResourceDir(opts.exePath, "ECP_INCLUDE", "include/ecxx")
+		}
+		if len(cxxIncDir) > 0
+		{
+			newSys = new([]string)
+			append(newSys, cxxIncDir)
+			for sd = po.systemDirs { append(newSys, sd) }
+			po.systemDirs = newSys
+		}
 	}
 	outText = preproc.Run(inPath, srcText, po, diags)
 	if diags.hasErrors()
@@ -478,6 +509,7 @@ fn Run(args:[]string) error
 		println("  -fmodules-cache-path=<dir>   Cache directory for auto-compiled bundled std module")
 		println("  --emit-bmi=<path>            Explicit output path for emitted .bmi")
 		println("  -fno-runtime (default)       Disable C++ exceptions and RTTI (-fno-exceptions -fno-rtti)")
+		println("  -stdlib=libecxx|libc++       Select C++ standard library (default: libecxx)")
 		ret nil
 	}
 	if opts.showVersion
@@ -699,15 +731,22 @@ fn Run(args:[]string) error
 
 	if !opts.noStdLib and !opts.noStdLibXX
 	{
-		libecxxPath, lerr = ensureLibecxxBuilt(opts, tgt, longSize, thash)
-		if lerr != nil
+		if opts.cppStdlib == "libc++"
 		{
-			driver.CleanupTemps(tempObjs)
-			ret lerr
+			append(opts.libs, "c++")
 		}
-		if libecxxPath != ""
+		else
 		{
-			append(objPaths, libecxxPath)
+			libecxxPath, lerr = ensureLibecxxBuilt(opts, tgt, longSize, thash)
+			if lerr != nil
+			{
+				driver.CleanupTemps(tempObjs)
+				ret lerr
+			}
+			if libecxxPath != ""
+			{
+				append(objPaths, libecxxPath)
+			}
 		}
 	}
 
