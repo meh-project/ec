@@ -98,6 +98,26 @@ class lowerer
 
 	fn emitCall(inst:ir.Inst)
 	{
+		if inst.op == ir.OpCall and inst.callee == ""
+		{
+			if inst.dst >= 0
+			{
+				ci = new ir.Inst(ir.OpConst)
+				ci.dst = inst.dst
+				ci.imm = 0
+				ci.size = 8
+				self.fnCur.emit(ci)
+			}
+			if inst.dst2 >= 0
+			{
+				ci2 = new ir.Inst(ir.OpConst)
+				ci2.dst = inst.dst2
+				ci2.imm = 0
+				ci2.size = 8
+				self.fnCur.emit(ci2)
+			}
+			ret
+		}
 		if self.enableExceptions
 		{
 			attachLandingPad(self, inst)
@@ -267,6 +287,7 @@ class lowerer
 
 	fn emitStoreLocal(slotIdx:int64, srcV:int64, size:int64, isFloat:bool)
 	{
+		if srcV < 0 { srcV = self.emitConst(0, size) }
 		inst = new ir.Inst(ir.OpStoreLocal)
 		inst.localIndex = slotIdx
 		inst.src1 = srcV
@@ -290,6 +311,7 @@ class lowerer
 
 	fn emitStoreMem(addrV:int64, valV:int64, size:int64, isFloat:bool)
 	{
+		if valV < 0 { valV = self.emitConst(0, size) }
 		inst = new ir.Inst(ir.OpStoreMem)
 		inst.src1 = addrV
 		inst.src2 = valV
@@ -478,6 +500,12 @@ fn emitCleanupsDownTo(l:lowerer, targetDepth:int64)
 
 fn emitConvert(l:lowerer, v:int64, from:cppparse.Type, to:cppparse.Type) int64
 {
+	if v < 0
+	{
+		sz:int64 = 8
+		if to != nil and to.size > 0 { sz = to.size }
+		ret l.emitConst(0, sz)
+	}
 	if from == nil or to == nil { ret v }
 	f = from.stripRef()
 	t = to.stripRef()
@@ -662,10 +690,31 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			if al <= 0 { al = 1 }
 			gvStatic = d.isStatic
 			if d.ownerClass != nil { gvStatic = false }
+			if d.ownerClass == nil and !d.isInline and (d.isConstexpr or rt.isConst) { gvStatic = true }
 			gv = new ir.GlobalVar(d.mangledName, sz, al, gvStatic)
+			if d.isInline or (d.ownerClass != nil and d.isStatic and d.isConstexpr) { gv.isWeak = true }
 			l.definedSet[d.mangledName] = true
 			gv.isConst = rt.isConst
-			if d.hasConstVal
+			if d.initExpr != nil and d.initExpr.kind == cppparse.ExprStringLit
+			{
+				gv.hasInit = true
+				sv = d.initExpr.strVal
+				if rt.kind == cppparse.TypeArray
+				{
+					buf = bytes(sz)
+					for bi = 0; bi < len(sv) and bi < sz; bi += 1 { buf[bi] = sv[bi] }
+					gv.initData = buf
+				}
+				else
+				{
+					gv.initData = bytes(sz)
+					rawS = bytes(len(sv))
+					for bi = 0; bi < len(sv); bi += 1 { rawS[bi] = sv[bi] }
+					strIdx = l.mod.addString(rawS)
+					append(gv.relocs, new ir.GlobalReloc(0, true, strIdx, ""))
+				}
+			}
+			else if d.hasConstVal
 			{
 				gv.hasInit = true
 				buf = bytes(sz)
@@ -734,7 +783,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 
 	isStatic = d.isStatic
 	if ownerCls != nil { isStatic = false }
-	isWeak = d.isInline or sig.isInline or d.isDefaulted or d.isTemplateInst or d.isConstexpr or len(sig.templateArgs) > 0 or len(sig.ownerClassTArgs) > 0
+	isWeak = d.isInline or sig.isInline or d.isTemplateInst or d.isConstexpr or (d.isDefaulted and len(d.qualifiers) == 0) or len(sig.templateArgs) > 0 or len(sig.ownerClassTArgs) > 0
 	if isWeak { isStatic = false }
 	fnIR = new ir.Function(sig.mangledName, isStatic, retSz, retIsF)
 	fnIR.isWeak = isWeak
