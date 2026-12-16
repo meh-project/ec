@@ -527,7 +527,10 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 
 	if e.kind == cppparse.ExprNoexcept
 	{
+		prevUnevalN = c.inUnevaluated
+		c.inUnevaluated = true
 		isNE = exprIsNoexcept(c, e.left)
+		c.inUnevaluated = prevUnevalN
 		e.type = cppparse.MakeBoolType()
 		e.isLValue = false
 		e.hasConstVal = true
@@ -968,7 +971,10 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if !resolvedAsType
 		{
+			prevUnevalS = c.inUnevaluated
+			c.inUnevaluated = true
 			lt = checkExpr(c, e.left)
+			c.inUnevaluated = prevUnevalS
 			sz = lt.stripRef().size
 		}
 		e.type = cppparse.MakeIntType(cppparse.IntULong, 8, true)
@@ -2038,6 +2044,16 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.isLValue = false
 			ret e.type
 		}
+		if len(id.qualifiers) == 0 and id.name == "__builtin_constant_p"
+		{
+			e.kind = cppparse.ExprIntLit
+			e.intVal = uint64(0)
+			e.left = nil
+			e.args = new([]cppparse.Expr)
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			e.isLValue = false
+			ret e.type
+		}
 		if len(id.qualifiers) == 0 and id.name == "__builtin_addressof" and len(e.args) == 1
 		{
 			at = argTypes[0].stripRef()
@@ -2064,6 +2080,122 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.type = cppparse.MakeVoidType()
 			e.isLValue = false
 			ret e.type
+		}
+		if (len(id.qualifiers) == 0 or (len(id.qualifiers) == 1 and id.qualifiers[0] == "")) and strings.HasPrefix(id.name, "__builtin_")
+		{
+			cName = ""
+			retT:cppparse.Type = nil
+			pTypes = new([]cppparse.Type)
+			voidPtr = cppparse.MakePtrType(cppparse.MakeVoidType())
+			cVoidPtr = cppparse.MakePtrType(cppparse.MakeVoidType().withConst(true))
+			cCharPtr = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false).withConst(true))
+			charPtr = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false))
+			sizeT = cppparse.MakeIntType(cppparse.IntULong, 8, true)
+			intT = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			if id.name == "__builtin_memcpy" or id.name == "__builtin_memmove"
+			{
+				cName = strings.Substring(id.name, 10, len(id.name) - 10)
+				retT = voidPtr
+				append(pTypes, voidPtr); append(pTypes, cVoidPtr); append(pTypes, sizeT)
+			}
+			else if id.name == "__builtin_memset"
+			{
+				cName = "memset"
+				retT = voidPtr
+				append(pTypes, voidPtr); append(pTypes, intT); append(pTypes, sizeT)
+			}
+			else if id.name == "__builtin_memcmp"
+			{
+				cName = "memcmp"
+				retT = intT
+				append(pTypes, cVoidPtr); append(pTypes, cVoidPtr); append(pTypes, sizeT)
+			}
+			else if id.name == "__builtin_memchr"
+			{
+				cName = "memchr"
+				retT = voidPtr
+				append(pTypes, cVoidPtr); append(pTypes, intT); append(pTypes, sizeT)
+			}
+			else if id.name == "__builtin_strlen"
+			{
+				cName = "strlen"
+				retT = sizeT
+				append(pTypes, cCharPtr)
+			}
+			else if id.name == "__builtin_strcmp"
+			{
+				cName = "strcmp"
+				retT = intT
+				append(pTypes, cCharPtr); append(pTypes, cCharPtr)
+			}
+			else if id.name == "__builtin_strncmp"
+			{
+				cName = "strncmp"
+				retT = intT
+				append(pTypes, cCharPtr); append(pTypes, cCharPtr); append(pTypes, sizeT)
+			}
+			else if id.name == "__builtin_strcpy"
+			{
+				cName = "strcpy"
+				retT = charPtr
+				append(pTypes, charPtr); append(pTypes, cCharPtr)
+			}
+			else if id.name == "__builtin_strncpy"
+			{
+				cName = "strncpy"
+				retT = charPtr
+				append(pTypes, charPtr); append(pTypes, cCharPtr); append(pTypes, sizeT)
+			}
+			else if id.name == "__builtin_operator_new"
+			{
+				retT = voidPtr
+				if len(argTypes) >= 2 and argTypes[1] != nil and argTypes[1].stripRef().kind == cppparse.TypeEnum
+				{
+					cName = "_ZnwmSt11align_val_t"
+					append(pTypes, sizeT); append(pTypes, sizeT)
+				}
+				else
+				{
+					cName = "_Znwm"
+					append(pTypes, sizeT)
+				}
+			}
+			else if id.name == "__builtin_operator_delete"
+			{
+				retT = cppparse.MakeVoidType()
+				if len(argTypes) == 3
+				{
+					cName = "_ZdlPvmSt11align_val_t"
+					append(pTypes, voidPtr); append(pTypes, sizeT); append(pTypes, sizeT)
+				}
+				else if len(argTypes) == 2 and argTypes[1] != nil and argTypes[1].stripRef().kind == cppparse.TypeEnum
+				{
+					cName = "_ZdlPvSt11align_val_t"
+					append(pTypes, voidPtr); append(pTypes, sizeT)
+				}
+				else if len(argTypes) == 2
+				{
+					cName = "_ZdlPvm"
+					append(pTypes, voidPtr); append(pTypes, sizeT)
+				}
+				else
+				{
+					cName = "_ZdlPv"
+					append(pTypes, voidPtr)
+				}
+			}
+			if cName != "" and retT != nil
+			{
+				bsig = new cppparse.FuncSig(cName)
+				bsig.retType = retT
+				bsig.mangledName = cName
+				bsig.isExternC = true
+				bsig.paramTypes = pTypes
+				e.resolvedFunc = bsig
+				e.type = retT
+				e.isLValue = false
+				ret retT
+			}
 		}
 		isStdMove = (len(id.qualifiers) == 1 and id.qualifiers[0] == "std" and id.name == "move") or
 			(len(id.qualifiers) == 0 and id.name == "move" and len(c.nsPath) == 1 and c.nsPath[0] == "std")
@@ -2843,7 +2975,10 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 				}
 			}
 		}
+		prevUnevalSE = c.inUnevaluated
+		c.inUnevaluated = true
 		lt = checkExpr(c, e.left)
+		c.inUnevaluated = prevUnevalSE
 		ret lt.stripRef().size, true
 	}
 	if e.kind == cppparse.ExprAlignofType
@@ -3026,7 +3161,11 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 	}
 	if e.kind == cppparse.ExprNoexcept
 	{
-		if exprIsNoexcept(c, e.left) { ret 1, true }
+		prevUnevalNE = c.inUnevaluated
+		c.inUnevaluated = true
+		neRes = exprIsNoexcept(c, e.left)
+		c.inUnevaluated = prevUnevalNE
+		if neRes { ret 1, true }
 		ret 0, true
 	}
 	if e.kind == cppparse.ExprCall
@@ -3049,6 +3188,35 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 					if e.left.name == "min" and mv < bestV { bestV = mv }
 				}
 				if allOkM { ret bestV, true }
+			}
+		}
+		// Functional cast `type(expr)` or `type()` in constant expressions (e.g. `type(~0)` in <limits>)
+		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.templateArgs) == 0 and len(e.args) <= 1
+		{
+			castT, isCT = lookupType(c, e.left.qualifiers, e.left.name)
+			if isCT and castT != nil
+			{
+				if len(e.args) == 0 { ret 0, true }
+				v, okV = evalConstInt(c, e.args[0])
+				if !okV { ret 0, false }
+				ct = castT.stripRef()
+				if ct.kind == cppparse.TypeBool
+				{
+					if v != 0 { ret 1, true }
+					ret 0, true
+				}
+				if ct.kind == cppparse.TypeInt and ct.size > 0 and ct.size < 8
+				{
+					bits = ct.size * 8
+					mask = (uint64(1) << uint64(bits)) - uint64(1)
+					uv = uint64(v) & mask
+					if !ct.isUnsigned and (uv & (uint64(1) << uint64(bits - 1))) != uint64(0)
+					{
+						uv = uv | (~mask)
+					}
+					ret int64(uv), true
+				}
+				ret v, true
 			}
 		}
 		ret evalConstexprCall(c, e)

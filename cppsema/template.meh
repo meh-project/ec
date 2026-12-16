@@ -867,6 +867,81 @@ fn unifyTemplateArg(c:checker, pat:cppparse.TemplateArg, concrete:cppparse.Templ
 	ret pv == concrete.constVal
 }
 
+fn typePatternScore(t:cppparse.Type, tpSet:map[string]bool) int64
+{
+	if t == nil { ret 0 }
+	s:int64 = 0
+	if t.isConst { s += 5 }
+	if t.kind == cppparse.TypePtr or t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef or t.kind == cppparse.TypeArray
+	{
+		ret s + 10 + typePatternScore(t.elem, tpSet)
+	}
+	if t.kind == cppparse.TypeNamed
+	{
+		if len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and t.elem == nil
+		{
+			_, isTP = tpSet[t.name]
+			if isTP { ret s }
+		}
+		if len(t.templateArgs) > 0
+		{
+			s += 20
+			for a = t.templateArgs
+			{
+				if a.isType { s += typePatternScore(a.typeArg, tpSet) }
+				else { s += 10 }
+			}
+			ret s
+		}
+		ret s + 30
+	}
+	ret s + 30
+}
+
+fn specPatternRank(sd:cppparse.Decl) int64
+{
+	if len(sd.templateParams) == 0 { ret 100000 }
+	tpSet = new(map[string]bool)
+	for tp = sd.templateParams
+	{
+		if tp.name != "" { tpSet[tp.name] = true }
+	}
+	score:int64 = 0
+	for sa = sd.specArgs
+	{
+		if sa.isType
+		{
+			if sa.typeArg != nil and !sa.typeArg.isPack { score += 5 }
+			score += typePatternScore(sa.typeArg, tpSet)
+		}
+		else if sa.hasConstVal
+		{
+			score += 35
+		}
+		else if sa.exprArg != nil
+		{
+			if sa.exprArg.kind != cppparse.ExprPackExpand { score += 5 }
+			if sa.exprArg.kind == cppparse.ExprIdent and len(sa.exprArg.qualifiers) == 0
+			{
+				_, isTP = tpSet[sa.exprArg.name]
+				if !isTP { score += 30 }
+			}
+			else
+			{
+				score += 20
+			}
+		}
+	}
+	packPenalty:int64 = 0
+	for tp = sd.templateParams
+	{
+		if tp.isPack { packPenalty += 50 }
+	}
+	rank:int64 = 100 + score * 10 - len(sd.templateParams) - packPenalty
+	if rank < 1 { rank = 1 }
+	ret rank
+}
+
 fn matchSpecialisation(c:checker, specDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
 {
 	prevDiags = c.diags
@@ -1066,11 +1141,12 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		if !e.isSpec { continue }
 		sd = e.getDecl()
 		if sd == nil { continue }
+		prevNsSpec = c.nsPath
+		c.nsPath = e.nsPath
 		env, matched = matchSpecialisation(c, sd, concreteArgs, sp)
+		c.nsPath = prevNsSpec
 		if !matched { continue }
-		rank:int64 = 100 - len(sd.templateParams)
-		if rank < 1 { rank = 1 }
-		if len(sd.templateParams) == 0 { rank = 1000 }
+		rank = specPatternRank(sd)
 		if rank > bestRank or (rank == bestRank and chosenDecl.isForwardDecl and !sd.isForwardDecl)
 		{
 			bestRank = rank
@@ -1231,11 +1307,12 @@ fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse
 		if !e.isSpec { continue }
 		sd = e.getDecl()
 		if sd == nil { continue }
+		prevNsSpec = c.nsPath
+		c.nsPath = e.nsPath
 		env, matched = matchSpecialisation(c, sd, concreteArgs, sp)
+		c.nsPath = prevNsSpec
 		if !matched { continue }
-		rank:int64 = 100 - len(sd.templateParams)
-		if rank < 1 { rank = 1 }
-		if len(sd.templateParams) == 0 { rank = 1000 }
+		rank = specPatternRank(sd)
 		if rank > bestRank or (rank == bestRank and chosenDecl.isForwardDecl and !sd.isForwardDecl)
 		{
 			bestRank = rank
@@ -1290,8 +1367,8 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 	if pat == nil or argT == nil { ret true }
 	aBase = argT.stripRef()
 
-	// Forwarding reference `T&&`
-	if pat.kind == cppparse.TypeRValueRef and pat.elem != nil and pat.elem.kind == cppparse.TypeNamed and len(pat.elem.qualifiers) == 0 and isTemplateTypeParam(tparams, pat.elem.name)
+	// Forwarding reference `T&&` (only non-cv-qualified `T&&`; `const T&&` is an rvalue ref, not a forwarding ref)
+	if pat.kind == cppparse.TypeRValueRef and pat.elem != nil and !pat.elem.isConst and pat.elem.kind == cppparse.TypeNamed and len(pat.elem.qualifiers) == 0 and isTemplateTypeParam(tparams, pat.elem.name)
 	{
 		_, isExp = explicitNames[pat.elem.name]
 		if isExp { ret true }
@@ -1318,7 +1395,8 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 		{
 			_, isExp = explicitNames[pat.elem.name]
 			if isExp { ret true }
-			cand = aBase.withConst(false)
+			cand = aBase
+			if pat.elem.isConst { cand = aBase.withConst(false) }
 			existing, bound = env.typeParams[pat.elem.name]
 			if bound { ret cppparse.TypesEqualIgnoringTopConst(existing, cand) }
 			env.typeParams[pat.elem.name] = cand
@@ -1878,6 +1956,13 @@ fn instantiateFuncFromEntry(c:checker, entry:TemplateEntry, ownerCls:cppparse.Ty
 	if instDecl.isConstexpr and instDecl.body != nil
 	{
 		c.constexprBodies[sig.mangledName] = instDecl
+	}
+	if c.inUnevaluated and (sig.retType == nil or !containsAuto(sig.retType))
+	{
+		c.lambdaOuterClass = prevOuter
+		c.curClass = prevCls
+		c.nsPath = prevNs
+		ret sig
 	}
 
 	c.instantiatedFuncs[sig.mangledName] = sig
