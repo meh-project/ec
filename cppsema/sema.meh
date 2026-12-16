@@ -560,6 +560,25 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			continue
 		}
 		if isTemplateOrConceptDecl(d) { c.moduleName = prevMod; continue }
+		if d.kind == cppparse.DeclUsingDecl
+		{
+			ns = c.cloneNsPath()
+			curKey = qualKey(ns, d.name)
+			tKey = d.name
+			if !(len(d.qualifiers) == 1 and d.qualifiers[0] == "")
+			{
+				tKey = qualKey(d.qualifiers, d.name)
+			}
+			al, okAl = c.aliases[tKey]
+			if okAl { c.aliases[curKey] = al }
+			else
+			{
+				st, okSt = c.types[tKey]
+				if okSt { c.aliases[curKey] = st }
+			}
+			c.moduleName = prevMod
+			continue
+		}
 		if d.kind == cppparse.DeclUsing
 		{
 			ns = c.cloneNsPath()
@@ -677,6 +696,24 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			continue
 		}
 		if isTemplateOrConceptDecl(d) { c.moduleName = prevMod; continue }
+		if d.kind == cppparse.DeclUsingDecl
+		{
+			ns = c.cloneNsPath()
+			curKey = qualKey(ns, d.name)
+			tKey = d.name
+			if !(len(d.qualifiers) == 1 and d.qualifiers[0] == "")
+			{
+				tKey = qualKey(d.qualifiers, d.name)
+			}
+			g, okG = c.globals[tKey]
+			if okG { c.globals[curKey] = g }
+			fnList, okFn = c.funcs[tKey]
+			if okFn { c.funcs[curKey] = fnList }
+			ftList, okFt = c.funcTemplates[tKey]
+			if okFt { c.funcTemplates[curKey] = ftList }
+			c.moduleName = prevMod
+			continue
+		}
 		if d.kind == cppparse.DeclFunc
 		{
 			d.isExported = exp
@@ -844,11 +881,6 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	sig.isFinal = d.isFinal
 	sig.isNoexcept = d.isNoexcept
 	sig.isVariadic = d.isVariadic
-	if d.isNoexcept and d.noexceptExpr != nil
-	{
-		nev, okNE = evalConstInt(c, d.noexceptExpr)
-		if okNE { sig.isNoexcept = nev != 0 }
-	}
 	sig.opKind = d.opKind
 	sig.access = d.access
 
@@ -889,6 +921,25 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 		}
 	}
 	sig.minArgs = minA
+	if d.isNoexcept and d.noexceptExpr != nil
+	{
+		prevSc = c.scope
+		prevDg = c.diags
+		tmpSc = new Scope(prevSc)
+		for idx:int64 = 0; idx < len(sig.paramNames); idx += 1
+		{
+			if sig.paramNames[idx] != ""
+			{
+				tmpSc.define(new VarSym(sig.paramNames[idx], sig.paramTypes[idx]))
+			}
+		}
+		c.scope = tmpSc
+		c.diags = new diag.List
+		nev, okNE = evalConstInt(c, d.noexceptExpr)
+		if okNE { sig.isNoexcept = nev != 0 }
+		c.scope = prevSc
+		c.diags = prevDg
+	}
 	sig.mangledName = cppmangle.MangleFunc(sig)
 	if d.isConstexpr and d.body != nil
 	{

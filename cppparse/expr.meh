@@ -253,7 +253,79 @@ fn looksLikeTypeInParens(p:parser) bool
 {
 	// Called when peek() == '('; checks whether tokens inside `(...)` form a builtin/const type
 	k = p.peekAt(1).kind
-	if k == cpplex.TokConst or p.isBuiltinTypeToken(k)
+	if k == cpplex.TokConst or p.isBuiltinTypeToken(k) or
+		k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokUnion or k == cpplex.TokEnum or k == cpplex.TokTypename
+	{
+		ret true
+	}
+	if k == cpplex.TokIdent and (p.peekAt(1).text == "volatile" or p.peekAt(1).text == "__volatile__")
+	{
+		ret true
+	}
+	ret false
+}
+
+fn looksLikeCStyleCast(p:parser) bool
+{
+	if looksLikeTypeInParens(p) { ret true }
+	if p.peek().kind != cpplex.TokLParen { ret false }
+	idx:int64 = 1
+	hasQualOrPtr = false
+	lastIdent = ""
+	if p.peekAt(idx).kind == cpplex.TokColonColon { idx += 1; hasQualOrPtr = true }
+	if p.peekAt(idx).kind != cpplex.TokIdent { ret false }
+	lastIdent = p.peekAt(idx).text
+	idx += 1
+	for p.peekAt(idx).kind == cpplex.TokColonColon
+	{
+		idx += 1
+		hasQualOrPtr = true
+		if p.peekAt(idx).kind != cpplex.TokIdent { ret false }
+		lastIdent = p.peekAt(idx).text
+		idx += 1
+	}
+	// Optional `<...>` template arguments
+	if p.peekAt(idx).kind == cpplex.TokLT
+	{
+		depth:int64 = 0
+		for
+		{
+			tk = p.peekAt(idx).kind
+			if tk == cpplex.TokEOF or tk == cpplex.TokSemi { ret false }
+			if tk == cpplex.TokLT { depth += 1 }
+			else if tk == cpplex.TokGT { depth -= 1; if depth == 0 { idx += 1; hasQualOrPtr = true; break } }
+			else if tk == cpplex.TokRShift { depth -= 2; if depth <= 0 { idx += 1; hasQualOrPtr = true; break } }
+			idx += 1
+		}
+	}
+	for
+	{
+		tk = p.peekAt(idx).kind
+		if tk == cpplex.TokConst or tk == cpplex.TokStar or tk == cpplex.TokAmp or tk == cpplex.TokAndAnd or
+			(tk == cpplex.TokIdent and (p.peekAt(idx).text == "volatile" or p.peekAt(idx).text == "__volatile__"))
+		{
+			hasQualOrPtr = true
+			idx += 1
+			continue
+		}
+		break
+	}
+	if p.peekAt(idx).kind != cpplex.TokRParen { ret false }
+	after = p.peekAt(idx + 1).kind
+	// Unambiguous unary operand tokens that cannot follow a parenthesised expression
+	if after == cpplex.TokIntLit or after == cpplex.TokFloatLit or after == cpplex.TokStringLit or
+		after == cpplex.TokCharLit or after == cpplex.TokTrue or after == cpplex.TokFalse or
+		after == cpplex.TokNullptr or after == cpplex.TokIdent or after == cpplex.TokLParen or
+		after == cpplex.TokBang or after == cpplex.TokTilde or after == cpplex.TokSizeof or
+		after == cpplex.TokAlignof or after == cpplex.TokPlusPlus or after == cpplex.TokMinusMinus or
+		after == cpplex.TokThis or after == cpplex.TokNew or after == cpplex.TokDelete or
+		after == cpplex.TokColonColon
+	{
+		ret true
+	}
+	// Ambiguous tokens (`&`, `*`, `+`, `-`) only count as a cast if we know it's a type or has ptr/qual
+	if (hasQualOrPtr or p.typeNames[lastIdent]) and
+		(after == cpplex.TokAmp or after == cpplex.TokStar or after == cpplex.TokPlus or after == cpplex.TokMinus)
 	{
 		ret true
 	}
@@ -397,7 +469,7 @@ fn parseUnaryExpr(p:parser) Expr
 				{
 					idx += 1
 				}
-				if p.peekAt(idx).kind == cpplex.TokRParen and (idx > 1 or hasTempl)
+				if p.peekAt(idx).kind == cpplex.TokRParen and (idx > 1 or hasTempl or p.typeNames[p.peek().text])
 				{
 					isTyp = true
 				}
@@ -483,8 +555,8 @@ fn parseUnaryExpr(p:parser) Expr
 		e.left = parseUnaryExpr(p)
 		ret e
 	}
-	// C-style cast `(builtin_type)expr`
-	if k == cpplex.TokLParen and looksLikeTypeInParens(p)
+	// C-style cast `(type)expr`
+	if k == cpplex.TokLParen and looksLikeCStyleCast(p)
 	{
 		p.advance()
 		t = p.parseType()

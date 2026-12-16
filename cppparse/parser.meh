@@ -11,6 +11,7 @@ class parser
 	longSize:int64
 	pendingGT:bool
 	inTemplateArgs:bool
+	typeNames:map[string]bool
 
 	fn init(file:string, tokens:[]cpplex.Token, diags:diag.List, longSize:int64)
 	{
@@ -21,6 +22,7 @@ class parser
 		self.longSize = longSize
 		self.pendingGT = false
 		self.inTemplateArgs = false
+		self.typeNames = new(map[string]bool)
 	}
 
 	fn peek() cpplex.Token
@@ -137,27 +139,78 @@ class parser
 		ret t.kind == cpplex.TokIdent and t.text == kw
 	}
 
+	fn skipBalancedParens()
+	{
+		if !self.eat(cpplex.TokLParen) { ret }
+		depth:int64 = 1
+		for !self.atEOF() and depth > 0
+		{
+			k = self.peek().kind
+			if k == cpplex.TokLParen { depth += 1 }
+			else if k == cpplex.TokRParen { depth -= 1 }
+			self.advance()
+		}
+	}
+
 	fn parseAttributes() bool
 	{
 		isNoReturn = false
-		for self.peek().kind == cpplex.TokLBracket and self.peekAt(1).kind == cpplex.TokLBracket
+		for !self.atEOF()
 		{
-			self.advance()
-			self.advance()
-			for !self.atEOF()
+			if self.peek().kind == cpplex.TokLBracket and self.peekAt(1).kind == cpplex.TokLBracket
 			{
-				if self.peek().kind == cpplex.TokRBracket and self.peekAt(1).kind == cpplex.TokRBracket
-				{
-					self.advance()
-					self.advance()
-					break
-				}
-				if self.peek().kind == cpplex.TokIdent and self.peek().text == "noreturn"
-				{
-					isNoReturn = true
-				}
 				self.advance()
+				self.advance()
+				for !self.atEOF()
+				{
+					if self.peek().kind == cpplex.TokRBracket and self.peekAt(1).kind == cpplex.TokRBracket
+					{
+						self.advance()
+						self.advance()
+						break
+					}
+					if self.peek().kind == cpplex.TokIdent and self.peek().text == "noreturn"
+					{
+						isNoReturn = true
+					}
+					self.advance()
+				}
+				continue
 			}
+			if self.peek().kind == cpplex.TokIdent
+			{
+				txt = self.peek().text
+				if txt == "__attribute__" or txt == "__attribute"
+				{
+					self.advance()
+					if self.peek().kind == cpplex.TokLParen
+					{
+						// Peek inside for noreturn/__noreturn__
+						p0 = self.pos
+						self.skipBalancedParens()
+						for k = p0; k < self.pos; k += 1
+						{
+							if self.tokens[k].kind == cpplex.TokIdent and (self.tokens[k].text == "noreturn" or self.tokens[k].text == "__noreturn__")
+							{
+								isNoReturn = true
+							}
+						}
+					}
+					continue
+				}
+				if txt == "__asm" or txt == "__asm__" or txt == "asm"
+				{
+					self.advance()
+					self.skipBalancedParens()
+					continue
+				}
+				if txt == "__extension__" or txt == "__restrict" or txt == "__restrict__" or txt == "restrict"
+				{
+					self.advance()
+					continue
+				}
+			}
+			break
 		}
 		ret isNoReturn
 	}
@@ -412,9 +465,9 @@ class parser
 			if self.eat(cpplex.TokStar)
 			{
 				t = MakePtrType(t)
-				for self.peek().kind == cpplex.TokConst
+				for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile" or self.peek().text == "__volatile__" or self.peek().text == "__restrict" or self.peek().text == "__restrict__" or self.peek().text == "restrict"))
 				{
-					t.isConst = true
+					if self.peek().kind == cpplex.TokConst { t.isConst = true }
 					self.advance()
 				}
 				continue
