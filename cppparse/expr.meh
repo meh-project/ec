@@ -648,12 +648,21 @@ fn parsePostfixExpr(p:parser) Expr
 				nk = p.peek().kind
 				if nk == cpplex.TokColonColon and e.kind == ExprIdent
 				{
-					p.advance() // ::
-					memTok = p.expect(cpplex.TokIdent, "member name")
 					tt = new Type(TypeNamed)
 					tt.qualifiers = e.qualifiers
 					tt.name = e.name
 					tt.templateArgs = targs
+					p.advance() // ::
+					_ = p.eat(cpplex.TokTemplate)
+					memTok = p.expect(cpplex.TokIdent, "member name")
+					for p.eat(cpplex.TokColonColon)
+					{
+						_ = p.eat(cpplex.TokTemplate)
+						outerT = MakeNamedType(new([]string), memTok.text)
+						outerT.elem = tt
+						tt = outerT
+						memTok = p.expect(cpplex.TokIdent, "member name")
+					}
 					se = new Expr(ExprIdent, sp)
 					se.targetType = tt
 					se.name = memTok.text
@@ -674,6 +683,34 @@ fn parsePostfixExpr(p:parser) Expr
 				p.diags.items = p.diags.items[:saveErrs]
 				p.diags.errorCount = saveErrCnt
 			}
+		}
+		// Braced functional construction: `std::size_t{ N::value }`, `mp_identity<T>{}`
+		if k == cpplex.TokLBrace and e.kind == ExprIdent and (len(e.qualifiers) > 0 or len(e.templateArgs) > 0 or p.typeNames[e.name])
+		{
+			p.advance() // {
+			ce = new Expr(ExprConstruct, sp)
+			ct = MakeNamedType(e.qualifiers, e.name)
+			ct.templateArgs = e.templateArgs
+			ce.targetType = ct
+			if p.peek().kind != cpplex.TokRBrace
+			{
+				for !p.atEOF()
+				{
+					argE = parseAssignExpr(p)
+					if p.eat(cpplex.TokEllipsis)
+					{
+						pe = new Expr(ExprPackExpand, argE.span)
+						pe.left = argE
+						argE = pe
+					}
+					append(ce.args, argE)
+					if !p.eat(cpplex.TokComma) { break }
+					if p.peek().kind == cpplex.TokRBrace { break }
+				}
+			}
+			p.expect(cpplex.TokRBrace, "'}'")
+			e = ce
+			continue
 		}
 		if k == cpplex.TokPlusPlus
 		{
@@ -900,6 +937,55 @@ fn parsePrimaryExpr(p:parser) Expr
 		p.inTemplateArgs = prevInTA
 		p.expect(cpplex.TokRParen, "')'")
 		ret sub
+	}
+	if k == cpplex.TokDecltype
+	{
+		p.advance()
+		p.expect(cpplex.TokLParen, "'('")
+		prevInTA = p.inTemplateArgs
+		p.inTemplateArgs = false
+		de = parseExpr(p)
+		p.inTemplateArgs = prevInTA
+		p.expect(cpplex.TokRParen, "')'")
+		dt = new Type(TypeDecltype)
+		dt.decltypeExpr = de
+		if p.eat(cpplex.TokColonColon)
+		{
+			_ = p.eat(cpplex.TokTemplate)
+			memTok = p.expect(cpplex.TokIdent, "member name")
+			se = new Expr(ExprIdent, sp)
+			se.targetType = dt
+			se.name = memTok.text
+			ret se
+		}
+		ce = new Expr(ExprConstruct, sp)
+		ce.targetType = dt
+		if p.eat(cpplex.TokLBrace)
+		{
+			if p.peek().kind != cpplex.TokRBrace
+			{
+				for !p.atEOF()
+				{
+					append(ce.args, parseAssignExpr(p))
+					if !p.eat(cpplex.TokComma) { break }
+					if p.peek().kind == cpplex.TokRBrace { break }
+				}
+			}
+			p.expect(cpplex.TokRBrace, "'}'")
+		}
+		else if p.eat(cpplex.TokLParen)
+		{
+			if p.peek().kind != cpplex.TokRParen
+			{
+				for !p.atEOF()
+				{
+					append(ce.args, parseAssignExpr(p))
+					if !p.eat(cpplex.TokComma) { break }
+				}
+			}
+			p.expect(cpplex.TokRParen, "')'")
+		}
+		ret ce
 	}
 	if k == cpplex.TokIdent or k == cpplex.TokColonColon or k == cpplex.TokTypename
 	{

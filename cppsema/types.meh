@@ -42,7 +42,21 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		ret nil, false
 	}
 
-	// 2. Unqualified: walk up enclosing namespaces to global scope
+	// 2. Unqualified: injected class name + enclosing class aliases, then walk up enclosing namespaces
+	if c.curClass != nil
+	{
+		if c.curClass.name == name
+		{
+			ret c.curClass, true
+		}
+		curKey = qualKey(c.curClass.nsPath, c.curClass.name)
+		if len(c.curClass.templateArgs) > 0
+		{
+			curKey = templateArgsKey(curKey, c.curClass.templateArgs)
+		}
+		alCur, okCur = c.aliases[curKey + "::" + name]
+		if okCur { ret alCur, true }
+	}
 	for depth = len(c.nsPath); depth >= 0; depth -= 1
 	{
 		k = qualKey(c.nsPath[:depth], name)
@@ -80,6 +94,20 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	}
 	if t.kind == cppparse.TypeNamed
 	{
+		// Compiler intrinsic `__type_pack_element<I, T...>`
+		if len(t.qualifiers) == 0 and t.name == "__type_pack_element" and len(t.templateArgs) >= 2
+		{
+			idxVal:int64 = 0
+			okIdx = false
+			if t.templateArgs[0].hasConstVal { idxVal = t.templateArgs[0].constVal; okIdx = true }
+			else if t.templateArgs[0].exprArg != nil { idxVal, okIdx = evalConstInt(c, t.templateArgs[0].exprArg) }
+			if okIdx and idxVal >= 0 and idxVal + 1 < len(t.templateArgs) and t.templateArgs[idxVal + 1].isType
+			{
+				elemT = resolveType(c, t.templateArgs[idxVal + 1].typeArg, sp)
+				if t.isConst and !elemT.isConst and !elemT.isAnyRef() { ret elemT.withConst(true) }
+				ret elemT
+			}
+		}
 		// Template instantiation: `Box<int, 4>` or alias template `remove_reference_t<T>`
 		if len(t.templateArgs) > 0
 		{
@@ -258,6 +286,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	{
 		if sd.kind == cppparse.DeclUsing
 		{
+			if len(sd.templateParams) > 0 { continue }
 			rt = resolveType(c, sd.type, sd.span)
 			c.aliases[clsBaseKey + "::" + sd.name] = rt
 		}

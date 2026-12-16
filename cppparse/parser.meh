@@ -235,6 +235,7 @@ class parser
 		cur = first.text
 		for self.eat(cpplex.TokColonColon)
 		{
+			_ = self.eat(cpplex.TokTemplate)
 			append(quals, cur)
 			nxt = self.expect(cpplex.TokIdent, "identifier after '::'")
 			cur = nxt.text
@@ -367,20 +368,29 @@ class parser
 		{
 			t.templateArgs = self.parseTemplateArgList()
 		}
-		// Nested member type after template instantiation: `foo<T>::type`
+		// Nested member type after template instantiation: `foo<T>::type` or `foo<T>::template fn<U>`
 		for self.eat(cpplex.TokColonColon)
 		{
+			_ = self.eat(cpplex.TokTemplate)
 			nxt = self.expect(cpplex.TokIdent, "nested type name")
-			if len(t.templateArgs) > 0
+			if len(t.templateArgs) > 0 or t.elem != nil
 			{
 				outer = MakeNamedType(new([]string), nxt.text)
 				outer.elem = t
+				if self.peek().kind == cpplex.TokLT
+				{
+					outer.templateArgs = self.parseTemplateArgList()
+				}
 				t = outer
 			}
 			else
 			{
 				append(t.qualifiers, t.name)
 				t.name = nxt.text
+				if self.peek().kind == cpplex.TokLT
+				{
+					t.templateArgs = self.parseTemplateArgList()
+				}
 			}
 		}
 		for self.peek().kind == cpplex.TokConst
@@ -411,6 +421,12 @@ class parser
 			{
 				ta = new TemplateArg(false)
 				ta.exprArg = parseTernaryExpr(self)
+				if self.eat(cpplex.TokEllipsis)
+				{
+					pe = new Expr(ExprPackExpand, ta.exprArg.span)
+					pe.left = ta.exprArg
+					ta.exprArg = pe
+				}
 				append(args, ta)
 			}
 			else if self.isBuiltinTypeToken(k) or k == cpplex.TokConst or k == cpplex.TokStruct or
@@ -418,7 +434,10 @@ class parser
 				k == cpplex.TokTypename or k == cpplex.TokAuto or k == cpplex.TokDecltype
 			{
 				ta = new TemplateArg(true)
-				ta.typeArg = self.parseType()
+				tt = self.parseType()
+				tt = self.parseArraySuffixes(tt)
+				if self.eat(cpplex.TokEllipsis) { tt = tt.clone(); tt.isPack = true }
+				ta.typeArg = tt
 				append(args, ta)
 			}
 			else
@@ -429,6 +448,8 @@ class parser
 				saveErrs = len(self.diags.items)
 				saveErrCnt = self.diags.errorCount
 				candT = self.parseType()
+				candT = self.parseArraySuffixes(candT)
+				if self.eat(cpplex.TokEllipsis) { candT = candT.clone(); candT.isPack = true }
 				if len(self.diags.items) == saveErrs and (self.peek().kind == cpplex.TokComma or self.atTemplateClose())
 				{
 					ta = new TemplateArg(true)
@@ -443,6 +464,12 @@ class parser
 					self.diags.errorCount = saveErrCnt
 					ta = new TemplateArg(false)
 					ta.exprArg = parseTernaryExpr(self)
+					if self.eat(cpplex.TokEllipsis)
+					{
+						pe = new Expr(ExprPackExpand, ta.exprArg.span)
+						pe.left = ta.exprArg
+						ta.exprArg = pe
+					}
 					append(args, ta)
 				}
 			}
