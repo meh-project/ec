@@ -4,31 +4,46 @@
 
 // Itanium C++ ABI name mangling with C++20/26 module attachment (W<len><name>).
 
+mut srcLenCache:[]string = nil
+
+fn initSrcLenCache() []string
+{
+	if srcLenCache == nil
+	{
+		t = new([]string)
+		for i:int64 = 0; i < 64; i += 1
+		{
+			append(t, i.str())
+		}
+		srcLenCache = t
+	}
+	ret srcLenCache
+}
+
 class mangler
 {
 	subs:[]string
+	subMap:map[string]int64
 
 	fn init()
 	{
 		self.subs = new([]string)
+		self.subMap = new(map[string]int64)
 	}
 
 	fn findSub(key:string) int64
 	{
-		for i = 0; i < len(self.subs); i += 1
-		{
-			if self.subs[i] == key
-			{
-				ret i
-			}
-		}
+		idx, ok = self.subMap[key]
+		if ok { ret idx }
 		ret -1
 	}
 
 	fn addSub(key:string)
 	{
-		if self.findSub(key) < 0
+		_, ok = self.subMap[key]
+		if !ok
 		{
+			self.subMap[key] = len(self.subs)
 			append(self.subs, key)
 		}
 	}
@@ -59,6 +74,11 @@ class mangler
 	fn encodeSourceName(name:string) string
 	{
 		n:int64 = len(name)
+		if n < 64
+		{
+			tbl = initSrcLenCache()
+			ret tbl[n] + name
+		}
 		ret n.str() + name
 	}
 
@@ -155,8 +175,15 @@ class mangler
 		if t == nil { ret "v" }
 		if t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
 		{
-			ret "K" + self.canonTypeKey(t.withConst(false))
+			ret "K" + self.canonTypeKeyUnqual(t)
 		}
+		ret self.canonTypeKeyUnqual(t)
+	}
+
+	fn canonTypeKeyUnqual(t:cppparse.Type) string
+	{
+		if t == nil { ret "v" }
+		if t.cachedCanonKey != "" { ret t.cachedCanonKey }
 		if t.kind == cppparse.TypeVoid { ret "v" }
 		if t.kind == cppparse.TypeBool { ret "b" }
 		if t.kind == cppparse.TypeNullptr { ret "Dn" }
@@ -222,12 +249,21 @@ class mangler
 					ec = chain[ci]
 					out = out + self.encodeSourceName(ec.name) + self.canonTemplateArgsKey(ec.templateArgs)
 				}
-				ret out + modPfx + self.encodeSourceName(t.name) + taKey + "E"
+				res = out + modPfx + self.encodeSourceName(t.name) + taKey + "E"
+				if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+				ret res
 			}
-			if len(t.nsPath) == 0 { ret modPfx + self.encodeSourceName(t.name) + taKey }
+			if len(t.nsPath) == 0
+			{
+				res = modPfx + self.encodeSourceName(t.name) + taKey
+				if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+				ret res
+			}
 			out = "N"
 			for ns = t.nsPath { out = out + self.encodeSourceName(ns) }
-			ret out + modPfx + self.encodeSourceName(t.name) + taKey + "E"
+			res = out + modPfx + self.encodeSourceName(t.name) + taKey + "E"
+			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+			ret res
 		}
 		ret "v"
 	}
@@ -257,10 +293,33 @@ class mangler
 		// Top-level const on non-ref types
 		if t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
 		{
-			inner = self.encodeType(t.withConst(false))
+			inner = self.encodeTypeUnqual(t)
 			self.addSub(ck)
 			ret "K" + inner
 		}
+		ret self.encodeTypeBody(t, ck)
+	}
+
+	fn encodeTypeUnqual(t:cppparse.Type) string
+	{
+		isSubstitutable = t.kind == cppparse.TypePtr or t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef or
+			t.kind == cppparse.TypeArray or t.kind == cppparse.TypeStruct or
+			t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
+		ck = ""
+		if isSubstitutable
+		{
+			ck = self.canonTypeKeyUnqual(t)
+			idx = self.findSub(ck)
+			if idx >= 0
+			{
+				ret self.encodeSubIndex(idx)
+			}
+		}
+		ret self.encodeTypeBody(t, ck)
+	}
+
+	fn encodeTypeBody(t:cppparse.Type, ck:string) string
+	{
 
 		if t.kind == cppparse.TypeVoid { ret "v" }
 		if t.kind == cppparse.TypeBool { ret "b" }
