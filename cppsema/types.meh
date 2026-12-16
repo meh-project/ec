@@ -18,6 +18,80 @@ fn qualKey(nsPath:[]string, name:string) string
 	ret out + "::" + name
 }
 
+fn nsKey(nsPath:[]string) string
+{
+	out = ""
+	for i = 0; i < len(nsPath); i += 1
+	{
+		if i > 0 { out = out + "::" }
+		out = out + nsPath[i]
+	}
+	ret out
+}
+
+fn expandInlinePrefixes(c:checker, prefixes:[]string) []string
+{
+	queue = new([]string)
+	for p = prefixes { append(queue, p) }
+	for len(queue) > 0
+	{
+		cur = queue[0]
+		queue = queue[1:]
+		kids, ok = c.inlineNsChildren[cur]
+		if !ok { continue }
+		for k = kids
+		{
+			append(prefixes, k)
+			append(queue, k)
+		}
+	}
+	ret prefixes
+}
+
+fn inlineNsQualKeys(c:checker, nsPath:[]string, name:string) []string
+{
+	if len(c.inlineNsChildren) == 0 { ret nil }
+	hasAny = false
+	_, ok0 = c.inlineNsChildren[""]
+	if ok0 { hasAny = true }
+	if !hasAny
+	{
+		cur = ""
+		for i = 0; i < len(nsPath); i += 1
+		{
+			if i > 0 { cur = cur + "::" }
+			cur = cur + nsPath[i]
+			_, okI = c.inlineNsChildren[cur]
+			if okI { hasAny = true; break }
+		}
+	}
+	if !hasAny { ret nil }
+
+	prefixes = new([]string)
+	append(prefixes, "")
+	prefixes = expandInlinePrefixes(c, prefixes)
+	for i = 0; i < len(nsPath); i += 1
+	{
+		seg = nsPath[i]
+		next = new([]string)
+		for p = prefixes
+		{
+			if p == "" { append(next, seg) }
+			else { append(next, p + "::" + seg) }
+		}
+		prefixes = expandInlinePrefixes(c, next)
+	}
+	orig = nsKey(nsPath)
+	out = new([]string)
+	for p = prefixes
+	{
+		if p == orig { continue }
+		if p == "" { append(out, name) }
+		else { append(out, p + "::" + name) }
+	}
+	ret out
+}
+
 fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 {
 	// 1. Explicit qualifiers
@@ -28,6 +102,13 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		if ok { ret t, true }
 		al, ok2 = c.aliases[k]
 		if ok2 { ret al, true }
+		for ik = inlineNsQualKeys(c, quals, name)
+		{
+			ti, oki = c.types[ik]
+			if oki { ret ti, true }
+			ali, oki2 = c.aliases[ik]
+			if oki2 { ret ali, true }
+		}
 		// Also try when `quals` names a class (or `c.curClass` injected class name / member alias), walking its base hierarchy
 		qCls:cppparse.Type = nil
 		if c.curClass != nil and len(quals) == 1
@@ -90,6 +171,13 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 			if ok3 { ret t2, true }
 			al2, ok4 = c.aliases[k2]
 			if ok4 { ret al2, true }
+			for ik = inlineNsQualKeys(c, fullNs, name)
+			{
+				ti, oki = c.types[ik]
+				if oki { ret ti, true }
+				ali, oki2 = c.aliases[ik]
+				if oki2 { ret ali, true }
+			}
 		}
 		ret nil, false
 	}
@@ -158,6 +246,13 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		if ok { ret t, true }
 		al, ok2 = c.aliases[k]
 		if ok2 { ret al, true }
+		for ik = inlineNsQualKeys(c, c.nsPath[:depth], name)
+		{
+			ti, oki = c.types[ik]
+			if oki { ret ti, true }
+			ali, oki2 = c.aliases[ik]
+			if oki2 { ret ali, true }
+		}
 	}
 	for uns = c.usingNamespaces
 	{
@@ -166,6 +261,13 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		if ok { ret t, true }
 		al, ok2 = c.aliases[k]
 		if ok2 { ret al, true }
+		for ik = inlineNsQualKeys(c, uns, name)
+		{
+			ti, oki = c.types[ik]
+			if oki { ret ti, true }
+			ali, oki2 = c.aliases[ik]
+			if oki2 { ret ali, true }
+		}
 	}
 	ret nil, false
 }

@@ -5,7 +5,7 @@ const BmiMagic0:int64 = 0x45 // 'E'
 const BmiMagic1:int64 = 0x43 // 'C'
 const BmiMagic2:int64 = 0x42 // 'B'
 const BmiMagic3:int64 = 0x4D // 'M'
-const BmiVersion:int64 = 4
+const BmiVersion:int64 = 5
 
 // TargetHash computes a deterministic 64-bit FNV-1a hash of a target triple string.
 fn TargetHash(triple:string) int64
@@ -87,6 +87,8 @@ class ModuleInterface
 	vars:[]ExportedVar
 	templates:[]ExportedTemplate
 	bodyBlobs:[][]byte
+	inlineNsParents:[]string
+	inlineNsChildren:[]string
 
 	fn init(moduleName:string, targetHash:int64)
 	{
@@ -99,6 +101,8 @@ class ModuleInterface
 		self.vars = new([]ExportedVar)
 		self.templates = new([]ExportedTemplate)
 		self.bodyBlobs = new([][]byte)
+		self.inlineNsParents = new([]string)
+		self.inlineNsChildren = new([]string)
 	}
 
 	fn addBodyBlob(blob:[]byte) int64
@@ -449,6 +453,11 @@ fn Encode(bmi:ModuleInterface) []byte
 		body.u8(sf)
 		body.i64(tp.declBlobIdx)
 	}
+	for i = 0; i < len(bmi.inlineNsParents) and i < len(bmi.inlineNsChildren); i += 1
+	{
+		body.strRef(bmi.inlineNsParents[i])
+		body.strRef(bmi.inlineNsChildren[i])
+	}
 
 	// Now assemble final buffer: Header + String Table + Body + Lazy AST-Blob Table.
 	out = new writer()
@@ -467,6 +476,7 @@ fn Encode(bmi:ModuleInterface) []byte
 	out.u32(len(bmi.vars))
 	out.u32(len(bmi.templates))
 	out.u32(len(bmi.bodyBlobs))
+	out.u32(len(bmi.inlineNsParents))
 
 	for s = body.strs
 	{
@@ -832,6 +842,7 @@ fn Decode(data:[]byte, expectedTargetHash:int64) ModuleInterface, string
 	nVars = r.u32()
 	nTemplates = r.u32()
 	nBlobs = r.u32()
+	nInlineNs = r.u32()
 	if r.hasErr()
 	{
 		ret nil, r.err
@@ -910,6 +921,12 @@ fn Decode(data:[]byte, expectedTargetHash:int64) ModuleInterface, string
 		tp.ownerModule = tmod
 		tp.isSpec = tisSpec
 		append(bmi.templates, tp)
+	}
+	for i = 0; i < nInlineNs; i += 1
+	{
+		if r.hasErr() { ret nil, r.err }
+		append(bmi.inlineNsParents, r.strRef())
+		append(bmi.inlineNsChildren, r.strRef())
 	}
 
 	// Read lazy AST-blob directory and slice raw payload bytes without decoding ASTs.

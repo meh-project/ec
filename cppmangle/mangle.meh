@@ -196,8 +196,20 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
 			ret res
 		}
+		if len(t.nsPath) == 1 and t.nsPath[0] == "std" and t.ownerModule == ""
+		{
+			res = "St" + encodeSourceNameStr(t.name) + taKey
+			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+			ret res
+		}
 		out = "N"
-		for ns = t.nsPath { out = out + encodeSourceNameStr(ns) }
+		startIdx:int64 = 0
+		if len(t.nsPath) >= 2 and t.nsPath[0] == "std" and t.ownerModule == ""
+		{
+			out = "NSt"
+			startIdx = 1
+		}
+		for i = startIdx; i < len(t.nsPath); i += 1 { out = out + encodeSourceNameStr(t.nsPath[i]) }
 		res = out + modPfx + encodeSourceNameStr(t.name) + taKey + "E"
 		if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
 		ret res
@@ -432,7 +444,13 @@ class mangler
 				rootNs = chain[len(chain) - 1].nsPath
 				if len(rootNs) == 0 { rootNs = t.nsPath }
 				out = "N"
-				for ns = rootNs { out = out + self.encodeSourceName(ns) }
+				rootStart:int64 = 0
+				if len(rootNs) > 0 and rootNs[0] == "std" and t.ownerModule == ""
+				{
+					out = "NSt"
+					rootStart = 1
+				}
+				for ri = rootStart; ri < len(rootNs); ri += 1 { out = out + self.encodeSourceName(rootNs[ri]) }
 				for ci = len(chain) - 1; ci >= 0; ci -= 1
 				{
 					ec = chain[ci]
@@ -448,10 +466,28 @@ class mangler
 				self.addSub(ck)
 				ret full
 			}
+			if len(t.nsPath) == 1 and t.nsPath[0] == "std" and t.ownerModule == ""
+			{
+				nameSeg = self.encodeSourceName(t.name)
+				if len(t.templateArgs) > 0
+				{
+					self.addSub("St" + nameSeg)
+				}
+				full = "St" + nameSeg + self.encodeTemplateArgs(t.templateArgs)
+				self.addSub(ck)
+				ret full
+			}
 			// Nested type: N <ns...> <mod><name>[I<targs>E] E
 			key = "N"
 			out = "N"
-			for i = 0; i < len(t.nsPath); i += 1
+			startIdx:int64 = 0
+			if t.nsPath[0] == "std" and t.ownerModule == ""
+			{
+				key = "NSt"
+				out = "NSt"
+				startIdx = 1
+			}
+			for i = startIdx; i < len(t.nsPath); i += 1
 			{
 				seg = self.encodeSourceName(t.nsPath[i])
 				key = key + seg
@@ -466,7 +502,22 @@ class mangler
 					self.addSub(key)
 				}
 			}
-			leaf = modPfx + self.encodeSourceName(t.name) + self.encodeTemplateArgs(t.templateArgs)
+			nameSeg = modPfx + self.encodeSourceName(t.name)
+			if len(t.templateArgs) > 0 and t.ownerModule == ""
+			{
+				tplKey = key + nameSeg
+				tplIdx = self.findSub(tplKey)
+				if tplIdx >= 0
+				{
+					out = "N" + self.encodeSubIndex(tplIdx)
+					nameSeg = ""
+				}
+				else
+				{
+					self.addSub(tplKey)
+				}
+			}
+			leaf = nameSeg + self.encodeTemplateArgs(t.templateArgs)
 			self.addSub(ck)
 			ret out + leaf + "E"
 		}
@@ -486,13 +537,29 @@ class mangler
 			ret modPfx + self.encodeSourceName(leafName) + self.encodeTemplateArgs(fnTArgs)
 		}
 
+		if len(nsPath) == 1 and nsPath[0] == "std" and ownerClass == "" and ownerModule == "" and !isConstMethod
+		{
+			if specialTag != ""
+			{
+				ret "St" + specialTag + self.encodeTemplateArgs(fnTArgs)
+			}
+			ret "St" + self.encodeSourceName(leafName) + self.encodeTemplateArgs(fnTArgs)
+		}
+
 		out = "N"
 		if isConstMethod
 		{
 			out = out + "K"
 		}
 		key = "N"
-		for i = 0; i < len(nsPath); i += 1
+		startIdx:int64 = 0
+		if len(nsPath) > 0 and nsPath[0] == "std" and ownerModule == ""
+		{
+			out = out + "St"
+			key = "NSt"
+			startIdx = 1
+		}
+		for i = startIdx; i < len(nsPath); i += 1
 		{
 			seg = self.encodeSourceName(nsPath[i])
 			key = key + seg
@@ -513,6 +580,10 @@ class mangler
 		if ownerClass != ""
 		{
 			clsTaKey = self.canonTemplateArgsKey(clsTArgs)
+			if len(clsTArgs) > 0 and ownerModule == ""
+			{
+				self.addSub(key + modPfx + self.encodeSourceName(ownerClass))
+			}
 			clsSeg = modPfx + self.encodeSourceName(ownerClass) + self.encodeTemplateArgs(clsTArgs)
 			clsKey = modPfx + self.encodeSourceName(ownerClass) + clsTaKey
 			if len(nsPath) > 0
