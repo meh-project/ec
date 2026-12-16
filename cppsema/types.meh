@@ -272,6 +272,141 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 	ret nil, false
 }
 
+fn resolveTypeTransformIntrinsic(c:checker, name:string, rawArg:cppparse.Type, sp:diag.Span) cppparse.Type, bool
+{
+	if name == "__remove_reference_t" or name == "__remove_reference"
+	{
+		ret resolveType(c, rawArg, sp).stripRef(), true
+	}
+	if name == "__remove_const"
+	{
+		a = resolveType(c, rawArg, sp)
+		if a.isAnyRef() { ret a, true }
+		ret a.withConst(false), true
+	}
+	if name == "__remove_volatile"
+	{
+		a = resolveType(c, rawArg, sp)
+		if !a.isVolatile or a.isAnyRef() { ret a, true }
+		cl = a.clone()
+		cl.isVolatile = false
+		ret cl, true
+	}
+	if name == "__remove_cv"
+	{
+		a = resolveType(c, rawArg, sp)
+		if a.isAnyRef() { ret a, true }
+		a = a.withConst(false)
+		if a.isVolatile
+		{
+			cl = a.clone()
+			cl.isVolatile = false
+			ret cl, true
+		}
+		ret a, true
+	}
+	if name == "__remove_cvref"
+	{
+		a = resolveType(c, rawArg, sp).stripRef().withConst(false)
+		if a.isVolatile
+		{
+			cl = a.clone()
+			cl.isVolatile = false
+			ret cl, true
+		}
+		ret a, true
+	}
+	if name == "__remove_pointer"
+	{
+		a = resolveType(c, rawArg, sp)
+		if a.kind == cppparse.TypePtr and a.elem != nil { ret a.elem, true }
+		ret a, true
+	}
+	if name == "__remove_extent"
+	{
+		a = resolveType(c, rawArg, sp)
+		if a.kind == cppparse.TypeArray and a.elem != nil { ret a.elem, true }
+		ret a, true
+	}
+	if name == "__remove_all_extents"
+	{
+		a = resolveType(c, rawArg, sp)
+		for a.kind == cppparse.TypeArray and a.elem != nil { a = a.elem }
+		ret a, true
+	}
+	if name == "__add_lvalue_reference"
+	{
+		a = resolveType(c, rawArg, sp)
+		if a.kind == cppparse.TypeVoid or a.kind == cppparse.TypeRef { ret a, true }
+		if a.kind == cppparse.TypeRValueRef { ret cppparse.MakeRefType(a.elem), true }
+		ret cppparse.MakeRefType(a), true
+	}
+	if name == "__add_rvalue_reference"
+	{
+		a = resolveType(c, rawArg, sp)
+		if a.kind == cppparse.TypeVoid or a.isAnyRef() { ret a, true }
+		ret cppparse.MakeRValueRefType(a), true
+	}
+	if name == "__add_pointer"
+	{
+		a = resolveType(c, rawArg, sp)
+		ret cppparse.MakePtrType(a.stripRef()), true
+	}
+	if name == "__decay"
+	{
+		a = resolveType(c, rawArg, sp).stripRef()
+		if a.kind == cppparse.TypeArray and a.elem != nil { ret cppparse.MakePtrType(a.elem), true }
+		if a.kind == cppparse.TypeFunc { ret cppparse.MakePtrType(a), true }
+		a = a.withConst(false)
+		if a.isVolatile
+		{
+			cl = a.clone()
+			cl.isVolatile = false
+			ret cl, true
+		}
+		ret a, true
+	}
+	if name == "__underlying_type"
+	{
+		a = resolveType(c, rawArg, sp)
+		if a.kind == cppparse.TypeEnum and a.underlying != nil { ret a.underlying, true }
+		ret cppparse.MakeIntType(cppparse.IntInt, 4, false), true
+	}
+	if name == "__make_signed" or name == "__make_unsigned"
+	{
+		wantUnsigned = name == "__make_unsigned"
+		a = resolveType(c, rawArg, sp)
+		sz = a.size
+		if sz <= 0 { sz = 4 }
+		ik = cppparse.IntInt
+		if sz == 1
+		{
+			if wantUnsigned { ik = cppparse.IntUChar } else { ik = cppparse.IntSChar }
+		}
+		else if sz == 2
+		{
+			if wantUnsigned { ik = cppparse.IntUShort } else { ik = cppparse.IntShort }
+		}
+		else if sz == 4
+		{
+			if wantUnsigned { ik = cppparse.IntUInt } else { ik = cppparse.IntInt }
+		}
+		else
+		{
+			if wantUnsigned { ik = cppparse.IntULong } else { ik = cppparse.IntLong }
+		}
+		res = cppparse.MakeIntType(ik, sz, wantUnsigned)
+		if a.isConst { res = res.withConst(true) }
+		if a.isVolatile
+		{
+			res = res.clone()
+			res.isVolatile = true
+		}
+		ret res, true
+	}
+	ret nil, false
+}
+
 fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 {
 	if t == nil
@@ -290,6 +425,21 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	}
 	if t.kind == cppparse.TypeNamed
 	{
+		// Compiler type-transforming intrinsics: `__remove_reference_t(T)`, `__decay(T)`, etc.
+		if len(t.qualifiers) == 0 and len(t.templateArgs) == 1 and t.templateArgs[0].isType and len(t.name) >= 7 and t.name[0] == byte('_') and t.name[1] == byte('_')
+		{
+			resTT, okTT = resolveTypeTransformIntrinsic(c, t.name, t.templateArgs[0].typeArg, sp)
+			if okTT
+			{
+				if t.isConst and !resTT.isConst and !resTT.isAnyRef() { resTT = resTT.withConst(true) }
+				if t.isVolatile and !resTT.isVolatile and !resTT.isAnyRef()
+				{
+					resTT = resTT.clone()
+					resTT.isVolatile = true
+				}
+				ret resTT
+			}
+		}
 		// Compiler intrinsic `__type_pack_element<I, T...>`
 		if len(t.qualifiers) == 0 and t.name == "__type_pack_element" and len(t.templateArgs) >= 2
 		{
