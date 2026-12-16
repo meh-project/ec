@@ -20,6 +20,191 @@ fn initSrcLenCache() []string
 	ret srcLenCache
 }
 
+fn encodeSourceNameStr(name:string) string
+{
+	n:int64 = len(name)
+	if n < 64
+	{
+		tbl = initSrcLenCache()
+		ret tbl[n] + name
+	}
+	ret n.str() + name
+}
+
+fn encodeModulePrefixStr(modName:string) string
+{
+	if modName == ""
+	{
+		ret ""
+	}
+	parts = strings.Split(modName, ".")
+	out = ""
+	for p = parts
+	{
+		if p != ""
+		{
+			out = out + "W" + encodeSourceNameStr(p)
+		}
+	}
+	ret out
+}
+
+fn canonTemplateArgsKeyStr(targs:[]cppparse.TemplateArg) string
+{
+	if len(targs) == 0 { ret "" }
+	out = "I"
+	for ta = targs
+	{
+		if ta.isType
+		{
+			out = out + CanonTypeKey(ta.typeArg)
+		}
+		else
+		{
+			tc = "m"
+			isUns = true
+			if ta.typeArg != nil
+			{
+				tc = CanonTypeKeyUnqual(ta.typeArg)
+				isUns = ta.typeArg.isUnsigned
+			}
+			v = ta.constVal
+			if !isUns and v < 0
+			{
+				nv = uint64(0) - uint64(v)
+				out = out + "L" + tc + "n" + nv.str() + "E"
+			}
+			else
+			{
+				out = out + "L" + tc + uint64(v).str() + "E"
+			}
+		}
+	}
+	ret out + "E"
+}
+
+fn isCanonCacheableElem(e:cppparse.Type) bool
+{
+	if e == nil { ret true }
+	if e.cachedCanonKey != "" { ret true }
+	ret e.kind == cppparse.TypeVoid or e.kind == cppparse.TypeBool or e.kind == cppparse.TypeInt or e.kind == cppparse.TypeFloat or e.kind == cppparse.TypeNullptr
+}
+
+// CanonTypeKey returns the canonical Itanium mangling key for a type, including top-level const.
+fn CanonTypeKey(t:cppparse.Type) string
+{
+	if t == nil { ret "v" }
+	if t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
+	{
+		ret "K" + CanonTypeKeyUnqual(t)
+	}
+	ret CanonTypeKeyUnqual(t)
+}
+
+// CanonTypeKeyUnqual returns the canonical Itanium mangling key for a type ignoring top-level const.
+fn CanonTypeKeyUnqual(t:cppparse.Type) string
+{
+	if t == nil { ret "v" }
+	if t.cachedCanonKey != "" { ret t.cachedCanonKey }
+	if t.kind == cppparse.TypeVoid { ret "v" }
+	if t.kind == cppparse.TypeBool { ret "b" }
+	if t.kind == cppparse.TypeNullptr { ret "Dn" }
+	if t.kind == cppparse.TypeFloat
+	{
+		if t.size == 4 { ret "f" }
+		ret "d"
+	}
+	if t.kind == cppparse.TypeInt
+	{
+		if t.intKind == cppparse.IntChar { ret "c" }
+		if t.intKind == cppparse.IntSChar { ret "a" }
+		if t.intKind == cppparse.IntUChar { ret "h" }
+		if t.intKind == cppparse.IntShort { ret "s" }
+		if t.intKind == cppparse.IntUShort { ret "t" }
+		if t.intKind == cppparse.IntInt { ret "i" }
+		if t.intKind == cppparse.IntUInt { ret "j" }
+		if t.intKind == cppparse.IntLong { ret "l" }
+		if t.intKind == cppparse.IntULong { ret "m" }
+		if t.intKind == cppparse.IntLongLong { ret "x" }
+		if t.intKind == cppparse.IntULongLong { ret "y" }
+		if t.size == 1 { if t.isUnsigned { ret "h" }; ret "c" }
+		if t.size == 2 { if t.isUnsigned { ret "t" }; ret "s" }
+		if t.size == 4 { if t.isUnsigned { ret "j" }; ret "i" }
+		if t.isUnsigned { ret "m" }
+		ret "l"
+	}
+	if t.kind == cppparse.TypePtr
+	{
+		res = "P" + CanonTypeKey(t.elem)
+		if isCanonCacheableElem(t.elem) { t.cachedCanonKey = res }
+		ret res
+	}
+	if t.kind == cppparse.TypeRef
+	{
+		res = "R" + CanonTypeKey(t.elem)
+		if isCanonCacheableElem(t.elem) { t.cachedCanonKey = res }
+		ret res
+	}
+	if t.kind == cppparse.TypeRValueRef
+	{
+		res = "O" + CanonTypeKey(t.elem)
+		if isCanonCacheableElem(t.elem) { t.cachedCanonKey = res }
+		ret res
+	}
+	if t.kind == cppparse.TypeArray { ret "A" + t.arrayLen.str() + "_" + CanonTypeKey(t.elem) }
+	if t.kind == cppparse.TypeFunc
+	{
+		out = "F" + CanonTypeKey(t.elem)
+		if len(t.paramTypes) == 0 { out = out + "v" }
+		else
+		{
+			for pt = t.paramTypes { out = out + CanonTypeKey(pt) }
+		}
+		ret out + "E"
+	}
+	if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
+	{
+		modPfx = encodeModulePrefixStr(t.ownerModule)
+		taKey = canonTemplateArgsKeyStr(t.templateArgs)
+		if t.enclosingClass != nil
+		{
+			chain = new([]cppparse.Type)
+			cur = t.enclosingClass
+			depth:int64 = 0
+			for cur != nil and depth < 16
+			{
+				append(chain, cur)
+				cur = cur.enclosingClass
+				depth += 1
+			}
+			out = "N"
+			rootNs = chain[len(chain) - 1].nsPath
+			if len(rootNs) == 0 { rootNs = t.nsPath }
+			for ns = rootNs { out = out + encodeSourceNameStr(ns) }
+			for ci = len(chain) - 1; ci >= 0; ci -= 1
+			{
+				ec = chain[ci]
+				out = out + encodeSourceNameStr(ec.name) + canonTemplateArgsKeyStr(ec.templateArgs)
+			}
+			res = out + modPfx + encodeSourceNameStr(t.name) + taKey + "E"
+			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+			ret res
+		}
+		if len(t.nsPath) == 0
+		{
+			res = modPfx + encodeSourceNameStr(t.name) + taKey
+			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+			ret res
+		}
+		out = "N"
+		for ns = t.nsPath { out = out + encodeSourceNameStr(ns) }
+		res = out + modPfx + encodeSourceNameStr(t.name) + taKey + "E"
+		if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+		ret res
+	}
+	ret "v"
+}
+
 class mangler
 {
 	subs:[]string
@@ -73,66 +258,17 @@ class mangler
 
 	fn encodeSourceName(name:string) string
 	{
-		n:int64 = len(name)
-		if n < 64
-		{
-			tbl = initSrcLenCache()
-			ret tbl[n] + name
-		}
-		ret n.str() + name
+		ret encodeSourceNameStr(name)
 	}
 
 	fn encodeModulePrefix(modName:string) string
 	{
-		if modName == ""
-		{
-			ret ""
-		}
-		parts = strings.Split(modName, ".")
-		out = ""
-		for p = parts
-		{
-			if p != ""
-			{
-				out = out + "W" + self.encodeSourceName(p)
-			}
-		}
-		ret out
+		ret encodeModulePrefixStr(modName)
 	}
 
 	fn canonTemplateArgsKey(targs:[]cppparse.TemplateArg) string
 	{
-		if len(targs) == 0 { ret "" }
-		out = "I"
-		for ta = targs
-		{
-			if ta.isType
-			{
-				out = out + self.canonTypeKey(ta.typeArg)
-			}
-			else
-			{
-				tc = "m"
-				isUns = true
-				if ta.typeArg != nil
-				{
-					baseT = ta.typeArg.withConst(false)
-					tc = self.canonTypeKey(baseT)
-					isUns = baseT.isUnsigned
-				}
-				v = ta.constVal
-				if !isUns and v < 0
-				{
-					nv = uint64(0) - uint64(v)
-					out = out + "L" + tc + "n" + nv.str() + "E"
-				}
-				else
-				{
-					out = out + "L" + tc + uint64(v).str() + "E"
-				}
-			}
-		}
-		ret out + "E"
+		ret canonTemplateArgsKeyStr(targs)
 	}
 
 	fn encodeTemplateArgs(targs:[]cppparse.TemplateArg) string
@@ -151,9 +287,8 @@ class mangler
 				isUns = true
 				if ta.typeArg != nil
 				{
-					baseT = ta.typeArg.withConst(false)
-					tc = self.encodeType(baseT)
-					isUns = baseT.isUnsigned
+					tc = self.encodeTypeUnqual(ta.typeArg)
+					isUns = ta.typeArg.isUnsigned
 				}
 				v = ta.constVal
 				if !isUns and v < 0
@@ -172,100 +307,12 @@ class mangler
 
 	fn canonTypeKey(t:cppparse.Type) string
 	{
-		if t == nil { ret "v" }
-		if t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
-		{
-			ret "K" + self.canonTypeKeyUnqual(t)
-		}
-		ret self.canonTypeKeyUnqual(t)
+		ret CanonTypeKey(t)
 	}
 
 	fn canonTypeKeyUnqual(t:cppparse.Type) string
 	{
-		if t == nil { ret "v" }
-		if t.cachedCanonKey != "" { ret t.cachedCanonKey }
-		if t.kind == cppparse.TypeVoid { ret "v" }
-		if t.kind == cppparse.TypeBool { ret "b" }
-		if t.kind == cppparse.TypeNullptr { ret "Dn" }
-		if t.kind == cppparse.TypeFloat
-		{
-			if t.size == 4 { ret "f" }
-			ret "d"
-		}
-		if t.kind == cppparse.TypeInt
-		{
-			if t.intKind == cppparse.IntChar { ret "c" }
-			if t.intKind == cppparse.IntSChar { ret "a" }
-			if t.intKind == cppparse.IntUChar { ret "h" }
-			if t.intKind == cppparse.IntShort { ret "s" }
-			if t.intKind == cppparse.IntUShort { ret "t" }
-			if t.intKind == cppparse.IntInt { ret "i" }
-			if t.intKind == cppparse.IntUInt { ret "j" }
-			if t.intKind == cppparse.IntLong { ret "l" }
-			if t.intKind == cppparse.IntULong { ret "m" }
-			if t.intKind == cppparse.IntLongLong { ret "x" }
-			if t.intKind == cppparse.IntULongLong { ret "y" }
-			if t.size == 1 { if t.isUnsigned { ret "h" }; ret "c" }
-			if t.size == 2 { if t.isUnsigned { ret "t" }; ret "s" }
-			if t.size == 4 { if t.isUnsigned { ret "j" }; ret "i" }
-			if t.isUnsigned { ret "m" }
-			ret "l"
-		}
-		if t.kind == cppparse.TypePtr { ret "P" + self.canonTypeKey(t.elem) }
-		if t.kind == cppparse.TypeRef { ret "R" + self.canonTypeKey(t.elem) }
-		if t.kind == cppparse.TypeRValueRef { ret "O" + self.canonTypeKey(t.elem) }
-		if t.kind == cppparse.TypeArray { ret "A" + t.arrayLen.str() + "_" + self.canonTypeKey(t.elem) }
-		if t.kind == cppparse.TypeFunc
-		{
-			out = "F" + self.canonTypeKey(t.elem)
-			if len(t.paramTypes) == 0 { out = out + "v" }
-			else
-			{
-				for pt = t.paramTypes { out = out + self.canonTypeKey(pt) }
-			}
-			ret out + "E"
-		}
-		if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
-		{
-			modPfx = self.encodeModulePrefix(t.ownerModule)
-			taKey = self.canonTemplateArgsKey(t.templateArgs)
-			if t.enclosingClass != nil
-			{
-				chain = new([]cppparse.Type)
-				cur = t.enclosingClass
-				depth:int64 = 0
-				for cur != nil and depth < 16
-				{
-					append(chain, cur)
-					cur = cur.enclosingClass
-					depth += 1
-				}
-				out = "N"
-				rootNs = chain[len(chain) - 1].nsPath
-				if len(rootNs) == 0 { rootNs = t.nsPath }
-				for ns = rootNs { out = out + self.encodeSourceName(ns) }
-				for ci = len(chain) - 1; ci >= 0; ci -= 1
-				{
-					ec = chain[ci]
-					out = out + self.encodeSourceName(ec.name) + self.canonTemplateArgsKey(ec.templateArgs)
-				}
-				res = out + modPfx + self.encodeSourceName(t.name) + taKey + "E"
-				if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
-				ret res
-			}
-			if len(t.nsPath) == 0
-			{
-				res = modPfx + self.encodeSourceName(t.name) + taKey
-				if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
-				ret res
-			}
-			out = "N"
-			for ns = t.nsPath { out = out + self.encodeSourceName(ns) }
-			res = out + modPfx + self.encodeSourceName(t.name) + taKey + "E"
-			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
-			ret res
-		}
-		ret "v"
+		ret CanonTypeKeyUnqual(t)
 	}
 
 	fn encodeType(t:cppparse.Type) string
