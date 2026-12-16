@@ -732,7 +732,7 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 {
 	if d == nil { ret nil }
 	nd = new cppparse.Decl(d.kind, d.name, d.span)
-	for q = d.qualifiers { append(nd.qualifiers, q) }
+	nd.qualifiers = d.qualifiers
 	nd.isExported = d.isExported
 	nd.isGlobalModuleFrag = d.isGlobalModuleFrag
 	nd.isExternC = d.isExternC
@@ -758,31 +758,36 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 	nd.isMutable = d.isMutable
 	nd.isNoexcept = d.isNoexcept
 	nd.noexceptExpr = substExpr(d.noexceptExpr, env)
-	for bi = 0; bi < len(d.baseTypes); bi += 1
+	if len(d.baseTypes) > 0
 	{
-		bt = d.baseTypes[bi]
-		ba:int64 = cppparse.AccessPublic
-		if bi < len(d.baseAccesses) { ba = d.baseAccesses[bi] }
-		if bt != nil and bt.isPack
+		nd.baseTypes = new([]cppparse.Type)
+		nd.baseAccesses = new([]int64)
+		for bi = 0; bi < len(d.baseTypes); bi += 1
 		{
-			pName = findPackInType(bt, env)
-			if pName != ""
+			bt = d.baseTypes[bi]
+			ba:int64 = cppparse.AccessPublic
+			if bi < len(d.baseAccesses) { ba = d.baseAccesses[bi] }
+			if bt != nil and bt.isPack
 			{
-				packTypes = env.typePacks[pName]
-				baseT = bt.clone()
-				baseT.isPack = false
-				for pi = 0; pi < len(packTypes); pi += 1
+				pName = findPackInType(bt, env)
+				if pName != ""
 				{
-					subEnv = env.clone()
-					subEnv.typeParams[pName] = packTypes[pi]
-					append(nd.baseTypes, substType(baseT, subEnv))
-					append(nd.baseAccesses, ba)
+					packTypes = env.typePacks[pName]
+					baseT = bt.clone()
+					baseT.isPack = false
+					for pi = 0; pi < len(packTypes); pi += 1
+					{
+						subEnv = env.clone()
+						subEnv.typeParams[pName] = packTypes[pi]
+						append(nd.baseTypes, substType(baseT, subEnv))
+						append(nd.baseAccesses, ba)
+					}
+					continue
 				}
-				continue
 			}
+			append(nd.baseTypes, substType(bt, env))
+			append(nd.baseAccesses, ba)
 		}
-		append(nd.baseTypes, substType(bt, env))
-		append(nd.baseAccesses, ba)
 	}
 	nd.friendDecl = substDeclEx(c, d.friendDecl, env, skipBody)
 	nd.friendType = substType(d.friendType, env)
@@ -817,6 +822,7 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 	// Keep nested member template params intact if this is a member template inside a class template
 	if len(d.templateParams) > 0 and (d.kind == cppparse.DeclFunc or d.kind == cppparse.DeclUsing or d.kind == cppparse.DeclClass)
 	{
+		nd.templateParams = new([]cppparse.TemplateParam)
 		tpEnv = env.clone()
 		for tp = d.templateParams
 		{
@@ -840,17 +846,21 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 	nd.params = newParams
 	if !skipBody
 	{
-		for mi = d.memInits
+		if len(d.memInits) > 0
 		{
-			fnName = mi.fieldName
-			bt, isTP = env.typeParams[fnName]
-			if isTP and bt != nil and bt.name != ""
+			nd.memInits = new([]cppparse.MemInit)
+			for mi = d.memInits
 			{
-				fnName = bt.name
+				fnName = mi.fieldName
+				bt, isTP = env.typeParams[fnName]
+				if isTP and bt != nil and bt.name != ""
+				{
+					fnName = bt.name
+				}
+				nmi = new cppparse.MemInit(fnName, mi.span)
+				nmi.args = substExprList(mi.args, bodyEnv)
+				append(nd.memInits, nmi)
 			}
-			nmi = new cppparse.MemInit(fnName, mi.span)
-			nmi.args = substExprList(mi.args, bodyEnv)
-			append(nd.memInits, nmi)
 		}
 		if d.hasDeferredBody and d.body == nil and c != nil
 		{
