@@ -194,14 +194,8 @@ class FuncSig
 	fn init(name:string)
 	{
 		self.name = name
-		self.nsPath = new([]string)
 		self.paramTypes = new([]Type)
 		self.paramNames = new([]string)
-		self.defaultArgExprs = new([]Expr)
-		self.hasConstDefaults = new([]bool)
-		self.constDefaultVals = new([]int64)
-		self.templateArgs = new([]TemplateArg)
-		self.ownerClassTArgs = new([]TemplateArg)
 		self.bodyBlobIdx = -1
 		self.vtableSlot = -1
 		self.access = AccessPublic
@@ -243,6 +237,11 @@ class Type
 	vtableSlots:[]VtableSlot
 	vtableMangled:string
 	cachedCanonKey:string
+	cachedPtr:Type
+	cachedRef:Type
+	cachedRRef:Type
+	cachedConst:Type
+	cachedUnconst:Type
 	friendClasses:[]string
 	friendFuncs:[]string
 	fields:[]Field
@@ -341,6 +340,25 @@ class Type
 	fn withConst(v:bool) Type
 	{
 		if self.isConst == v { ret self }
+		canCache = self.kind != TypeNamed and (self.kind != TypeStruct or self.isComplete)
+		if canCache
+		{
+			if v
+			{
+				if self.cachedConst != nil { ret self.cachedConst }
+				c = self.clone()
+				c.isConst = true
+				c.cachedUnconst = self
+				self.cachedConst = c
+				ret c
+			}
+			if self.cachedUnconst != nil { ret self.cachedUnconst }
+			c = self.clone()
+			c.isConst = false
+			c.cachedConst = self
+			self.cachedUnconst = c
+			ret c
+		}
 		c = self.clone()
 		c.isConst = v
 		ret c
@@ -413,25 +431,60 @@ class Type
 	}
 }
 
+mut internVoidType:Type = nil
+mut internBoolType:Type = nil
+mut internNullptrType:Type = nil
+mut internFloat32Type:Type = nil
+mut internFloat64Type:Type = nil
+mut internIntTypes:[]Type = nil
+
 fn MakeVoidType() Type
 {
-	t = new Type(TypeVoid)
-	t.size = 0
-	t.align = 1
-	ret t
+	if internVoidType == nil
+	{
+		t = new Type(TypeVoid)
+		t.size = 0
+		t.align = 1
+		internVoidType = t
+	}
+	ret internVoidType
 }
 
 fn MakeBoolType() Type
 {
-	t = new Type(TypeBool)
-	t.size = 1
-	t.align = 1
-	t.isUnsigned = true
-	ret t
+	if internBoolType == nil
+	{
+		t = new Type(TypeBool)
+		t.size = 1
+		t.align = 1
+		t.isUnsigned = true
+		internBoolType = t
+	}
+	ret internBoolType
 }
 
 fn MakeIntType(intKind:int64, size:int64, isUnsigned:bool) Type
 {
+	if intKind >= 1 and intKind <= 11
+	{
+		if internIntTypes == nil
+		{
+			internIntTypes = new([]Type)
+			for i = 0; i <= 11; i += 1 { append(internIntTypes, nil) }
+		}
+		cached = internIntTypes[intKind]
+		if cached != nil and cached.size == size and cached.isUnsigned == isUnsigned
+		{
+			ret cached
+		}
+		t = new Type(TypeInt)
+		t.intKind = intKind
+		t.size = size
+		t.align = size
+		t.isUnsigned = isUnsigned
+		if cached == nil { internIntTypes[intKind] = t }
+		ret t
+	}
 	t = new Type(TypeInt)
 	t.intKind = intKind
 	t.size = size
@@ -442,6 +495,28 @@ fn MakeIntType(intKind:int64, size:int64, isUnsigned:bool) Type
 
 fn MakeFloatType(size:int64) Type
 {
+	if size == 4
+	{
+		if internFloat32Type == nil
+		{
+			t = new Type(TypeFloat)
+			t.size = 4
+			t.align = 4
+			internFloat32Type = t
+		}
+		ret internFloat32Type
+	}
+	if size == 8
+	{
+		if internFloat64Type == nil
+		{
+			t = new Type(TypeFloat)
+			t.size = 8
+			t.align = 8
+			internFloat64Type = t
+		}
+		ret internFloat64Type
+	}
 	t = new Type(TypeFloat)
 	t.size = size
 	t.align = size
@@ -450,6 +525,17 @@ fn MakeFloatType(size:int64) Type
 
 fn MakePtrType(elem:Type) Type
 {
+	if elem != nil and elem.kind != TypeNamed
+	{
+		if elem.cachedPtr != nil { ret elem.cachedPtr }
+		t = new Type(TypePtr)
+		t.size = 8
+		t.align = 8
+		t.elem = elem
+		t.isUnsigned = true
+		elem.cachedPtr = t
+		ret t
+	}
 	t = new Type(TypePtr)
 	t.size = 8
 	t.align = 8
@@ -460,6 +546,16 @@ fn MakePtrType(elem:Type) Type
 
 fn MakeRefType(elem:Type) Type
 {
+	if elem != nil and elem.kind != TypeNamed
+	{
+		if elem.cachedRef != nil { ret elem.cachedRef }
+		t = new Type(TypeRef)
+		t.size = 8
+		t.align = 8
+		t.elem = elem
+		elem.cachedRef = t
+		ret t
+	}
 	t = new Type(TypeRef)
 	t.size = 8
 	t.align = 8
@@ -469,6 +565,16 @@ fn MakeRefType(elem:Type) Type
 
 fn MakeRValueRefType(elem:Type) Type
 {
+	if elem != nil and elem.kind != TypeNamed
+	{
+		if elem.cachedRRef != nil { ret elem.cachedRRef }
+		t = new Type(TypeRValueRef)
+		t.size = 8
+		t.align = 8
+		t.elem = elem
+		elem.cachedRRef = t
+		ret t
+	}
 	t = new Type(TypeRValueRef)
 	t.size = 8
 	t.align = 8
@@ -496,11 +602,15 @@ fn MakeArrayType(elem:Type, length:int64) Type
 
 fn MakeNullptrType() Type
 {
-	t = new Type(TypeNullptr)
-	t.size = 8
-	t.align = 8
-	t.isUnsigned = true
-	ret t
+	if internNullptrType == nil
+	{
+		t = new Type(TypeNullptr)
+		t.size = 8
+		t.align = 8
+		t.isUnsigned = true
+		internNullptrType = t
+	}
+	ret internNullptrType
 }
 
 fn MakeNamedType(qualifiers:[]string, name:string) Type
@@ -524,7 +634,8 @@ fn MakeFuncType(retT:Type, params:[]Type) Type
 // TypesEqualIgnoringTopConst compares two resolved types ignoring top-level const.
 fn TypesEqualIgnoringTopConst(a:Type, b:Type) bool
 {
-	if a == nil or b == nil { ret a == b }
+	if a == b { ret true }
+	if a == nil or b == nil { ret false }
 	if a.kind != b.kind { ret false }
 	if a.kind == TypeVoid or a.kind == TypeBool or a.kind == TypeNullptr { ret true }
 	if a.kind == TypeInt { ret a.intKind == b.intKind and a.size == b.size and a.isUnsigned == b.isUnsigned }
