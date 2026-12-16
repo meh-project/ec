@@ -150,6 +150,8 @@ class checker
 	pendingLazyMethods:[]lazyMethodEntry
 	usedMethods:map[string]bool
 	layoutInProgress:map[string]bool
+	deferredEnvs:map[int64]substEnv
+	nextDeferredEnvId:int64
 	curClass:cppparse.Type
 	enclosingClasses:[]cppparse.Type
 	lambdaOuterClass:cppparse.Type
@@ -201,6 +203,8 @@ class checker
 		self.pendingLazyMethods = new([]lazyMethodEntry)
 		self.usedMethods = new(map[string]bool)
 		self.layoutInProgress = new(map[string]bool)
+		self.deferredEnvs = new(map[int64]substEnv)
+		self.nextDeferredEnvId = 1
 		self.enclosingClasses = new([]cppparse.Type)
 	}
 
@@ -1471,7 +1475,7 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	ent.checked = true
 	if ent.decl.hasDeferredBody and ent.decl.body == nil
 	{
-		cppparse.ParseDeferredBody(c.unit, ent.decl, c.diags)
+		materializeDeferredBody(c, ent.decl)
 		ent.body = ent.decl.body
 	}
 	else
@@ -1539,7 +1543,7 @@ fn checkInstClassMethod(c:checker, md:cppparse.Decl)
 	// Per C++ [temp.inst], member functions (including virtuals) of a class template
 	// are only instantiated when ODR-used (or when a ctor ODR-uses the vtable).
 	// Defer body checking (and hide md.body from lowering) until ensureMethodInstantiated is called.
-	if md.body != nil and md.mangledName != "" and !c.usedMethods[md.mangledName] and isTemplateClassContext(c.curClass)
+	if (md.body != nil or md.hasDeferredBody) and md.mangledName != "" and !c.usedMethods[md.mangledName] and isTemplateClassContext(c.curClass)
 	{
 		ent = new lazyMethodEntry(md, md.body, c.cloneNsPath(), c.curClass)
 		c.lazyMethods[md.mangledName] = ent
@@ -1580,11 +1584,26 @@ fn checkPendingInstClasses(c:checker)
 	}
 }
 
+fn materializeDeferredBody(c:checker, d:cppparse.Decl)
+{
+	if d == nil or !d.hasDeferredBody or d.body != nil { ret }
+	cppparse.ParseDeferredBody(c.unit, d, c.diags)
+	if d.deferredEnvId > 0
+	{
+		dEnv, okE = c.deferredEnvs[d.deferredEnvId]
+		if okE and d.body != nil
+		{
+			d.body = substStmt(d.body, dEnv)
+		}
+		d.deferredEnvId = 0
+	}
+}
+
 fn checkFuncBody(c:checker, d:cppparse.Decl)
 {
 	if d.hasDeferredBody and d.body == nil
 	{
-		cppparse.ParseDeferredBody(c.unit, d, c.diags)
+		materializeDeferredBody(c, d)
 	}
 	prevScope = c.scope
 	prevLoop = c.loopDepth
@@ -1856,6 +1875,7 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	}
 	unit.rawSrc = ""
 	unit.parserTypeNames = new(map[string]bool)
+	c.deferredEnvs = new(map[int64]substEnv)
 
 	res = new Result(unit)
 	if unit.isModuleInterface

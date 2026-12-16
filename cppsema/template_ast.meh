@@ -701,7 +701,34 @@ fn substParams(params:[]cppparse.Param, env:substEnv) []cppparse.Param, substEnv
 	ret out, nextEnv
 }
 
+fn mergeDeferredEnv(c:checker, prevId:int64, bodyEnv:substEnv) int64
+{
+	eff = bodyEnv
+	if prevId > 0
+	{
+		outer, okO = c.deferredEnvs[prevId]
+		if okO
+		{
+			merged = outer.clone()
+			for k, v = bodyEnv.typeParams { merged.typeParams[k] = v }
+			for k, v = bodyEnv.valParams { merged.valParams[k] = v }
+			for k, v = bodyEnv.typePacks { merged.typePacks[k] = v }
+			for k, v = bodyEnv.valPacks { merged.valPacks[k] = v }
+			eff = merged
+		}
+	}
+	id = c.nextDeferredEnvId
+	c.nextDeferredEnvId += 1
+	c.deferredEnvs[id] = eff
+	ret id
+}
+
 fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
+{
+	ret substDeclEx(nil, d, env, false)
+}
+
+fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse.Decl
 {
 	if d == nil { ret nil }
 	nd = new cppparse.Decl(d.kind, d.name, d.span)
@@ -757,7 +784,7 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 		append(nd.baseTypes, substType(bt, env))
 		append(nd.baseAccesses, ba)
 	}
-	nd.friendDecl = substDecl(d.friendDecl, env)
+	nd.friendDecl = substDeclEx(c, d.friendDecl, env, skipBody)
 	nd.friendType = substType(d.friendType, env)
 	nd.isTemplateInst = true
 	nd.opKind = d.opKind
@@ -811,23 +838,38 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 
 	newParams, bodyEnv = substParams(d.params, env)
 	nd.params = newParams
-	for mi = d.memInits
+	if !skipBody
 	{
-		fnName = mi.fieldName
-		bt, isTP = env.typeParams[fnName]
-		if isTP and bt != nil and bt.name != ""
+		for mi = d.memInits
 		{
-			fnName = bt.name
+			fnName = mi.fieldName
+			bt, isTP = env.typeParams[fnName]
+			if isTP and bt != nil and bt.name != ""
+			{
+				fnName = bt.name
+			}
+			nmi = new cppparse.MemInit(fnName, mi.span)
+			nmi.args = substExprList(mi.args, bodyEnv)
+			append(nd.memInits, nmi)
 		}
-		nmi = new cppparse.MemInit(fnName, mi.span)
-		nmi.args = substExprList(mi.args, bodyEnv)
-		append(nd.memInits, nmi)
+		if d.hasDeferredBody and d.body == nil and c != nil
+		{
+			nd.hasDeferredBody = true
+			nd.bodyStartByte = d.bodyStartByte
+			nd.bodyEndByte = d.bodyEndByte
+			nd.bodyFile = d.bodyFile
+			nd.bodyLine = d.bodyLine
+			nd.deferredEnvId = mergeDeferredEnv(c, d.deferredEnvId, bodyEnv)
+		}
+		else
+		{
+			nd.body = substStmt(d.body, bodyEnv)
+		}
 	}
-	nd.body = substStmt(d.body, bodyEnv)
 
 	for fd = d.fields
 	{
-		append(nd.fields, substDecl(fd, env))
+		append(nd.fields, substDeclEx(c, fd, env, skipBody))
 	}
 	for md = d.methods
 	{
@@ -841,16 +883,16 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 				delete(mEnv.valParams, tp.name)
 				delete(mEnv.typePacks, tp.name)
 			}
-			append(nd.methods, substDecl(md, mEnv))
+			append(nd.methods, substDeclEx(c, md, mEnv, skipBody))
 		}
 		else
 		{
-			append(nd.methods, substDecl(md, env))
+			append(nd.methods, substDeclEx(c, md, env, skipBody))
 		}
 	}
 	for sd = d.decls
 	{
-		append(nd.decls, substDecl(sd, env))
+		append(nd.decls, substDeclEx(c, sd, env, skipBody))
 	}
 	for ei = d.enumItems
 	{

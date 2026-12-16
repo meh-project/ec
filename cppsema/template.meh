@@ -4,27 +4,6 @@
 @inc cppbmi
 @inc diag
 
-fn ensureDeclDeferredBodies(c:checker, d:cppparse.Decl)
-{
-	if d == nil { ret }
-	if d.hasDeferredBody and d.body == nil
-	{
-		cppparse.ParseDeferredBody(c.unit, d, c.diags)
-	}
-	for m = d.methods
-	{
-		if m.hasDeferredBody and m.body == nil { cppparse.ParseDeferredBody(c.unit, m, c.diags) }
-	}
-	for sd = d.decls
-	{
-		if sd.kind == cppparse.DeclClass { ensureDeclDeferredBodies(c, sd) }
-		else if sd.kind == cppparse.DeclFriend and sd.friendDecl != nil and sd.friendDecl.hasDeferredBody and sd.friendDecl.body == nil
-		{
-			cppparse.ParseDeferredBody(c.unit, sd.friendDecl, c.diags)
-		}
-	}
-}
-
 // TemplateEntry stores a template declaration either parsed locally or lazily in an imported .bmi.
 class TemplateEntry
 {
@@ -1008,9 +987,8 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		chosenEnv = env
 	}
 
-	// Substitute and instantiate class declaration
-	ensureDeclDeferredBodies(c, chosenDecl)
-	instDecl = substDecl(chosenDecl, chosenEnv)
+	// Substitute and instantiate class declaration (deferring uncalled method bodies)
+	instDecl = substDeclEx(c, chosenDecl, chosenEnv, false)
 	instDecl.templateParams = new([]cppparse.TemplateParam)
 	instDecl.specArgs = new([]cppparse.TemplateArg)
 	instDecl.nsPath = chosenEntry.nsPath
@@ -1724,8 +1702,8 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 fn instantiateFuncFromEntry(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type, env:substEnv, concreteArgs:[]cppparse.TemplateArg) cppparse.FuncSig
 {
 	fnDecl = entry.getDecl()
-	if fnDecl.hasDeferredBody and fnDecl.body == nil { cppparse.ParseDeferredBody(c.unit, fnDecl, c.diags) }
-	instDecl = substDecl(fnDecl, env)
+	materializeDeferredBody(c, fnDecl)
+	instDecl = substDeclEx(c, fnDecl, env, false)
 	instDecl.templateParams = new([]cppparse.TemplateParam)
 	instDecl.nsPath = entry.nsPath
 	instDecl.ownerModule = entry.ownerModule
@@ -1789,7 +1767,7 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 	if ok and !probe.hasErrors()
 	{
 		// SFINAE signature probe: verify substituted return type and parameter types resolve cleanly
-		instDecl = substDecl(fnDecl, env)
+		instDecl = substDeclEx(nil, fnDecl, env, true)
 		instDecl.templateParams = new([]cppparse.TemplateParam)
 		instDecl.nsPath = entry.nsPath
 		instDecl.ownerModule = entry.ownerModule
