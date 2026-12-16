@@ -123,7 +123,7 @@ class checker
 	funcTemplates:map[string][]TemplateEntry
 	memberFuncTemplates:map[string][]TemplateEntry
 	aliasTemplates:map[string]TemplateEntry
-	varTemplates:map[string]TemplateEntry
+	varTemplates:map[string][]TemplateEntry
 	concepts:map[string]TemplateEntry
 	instantiatedClasses:map[string]cppparse.Type
 	instantiatedFuncs:map[string]cppparse.FuncSig
@@ -184,7 +184,7 @@ class checker
 		self.funcTemplates = new(map[string][]TemplateEntry)
 		self.memberFuncTemplates = new(map[string][]TemplateEntry)
 		self.aliasTemplates = new(map[string]TemplateEntry)
-		self.varTemplates = new(map[string]TemplateEntry)
+		self.varTemplates = new(map[string][]TemplateEntry)
 		self.concepts = new(map[string]TemplateEntry)
 		self.instantiatedClasses = new(map[string]cppparse.Type)
 		self.instantiatedFuncs = new(map[string]cppparse.FuncSig)
@@ -451,7 +451,10 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 		}
 		else if tp.declKind == cppparse.DeclVar
 		{
-			c.varTemplates[key] = entry
+			vlist, okV = c.varTemplates[key]
+			if !okV { vlist = new([]TemplateEntry) }
+			append(vlist, entry)
+			c.varTemplates[key] = vlist
 		}
 		else if tp.declKind == cppparse.DeclConcept
 		{
@@ -562,7 +565,10 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 	}
 	else if d.kind == cppparse.DeclVar
 	{
-		c.varTemplates[key] = entry
+		vlist, okV = c.varTemplates[key]
+		if !okV { vlist = new([]TemplateEntry) }
+		append(vlist, entry)
+		c.varTemplates[key] = vlist
 	}
 	else if d.kind == cppparse.DeclConcept
 	{
@@ -1028,10 +1034,19 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			d.nsPath = c.cloneNsPath()
 			d.ownerModule = c.moduleName
 
-			// Check for out-of-line class method definition: `Ret ClassName::method(...)`
+			// Check for out-of-line class method definition: `Ret ClassName::method(...)` or `Ret Cls<T>::method(...)`
 			if len(d.qualifiers) > 0
 			{
-				clsType, foundCls = lookupType(c, d.qualifiers[:len(d.qualifiers) - 1], d.qualifiers[len(d.qualifiers) - 1])
+				clsType:cppparse.Type = nil
+				foundCls = false
+				if len(d.ownerTemplateArgs) > 0
+				{
+					clsType, foundCls = instantiateClassTemplate(c, d.qualifiers[:len(d.qualifiers) - 1], d.qualifiers[len(d.qualifiers) - 1], d.ownerTemplateArgs, d.span)
+				}
+				else
+				{
+					clsType, foundCls = lookupType(c, d.qualifiers[:len(d.qualifiers) - 1], d.qualifiers[len(d.qualifiers) - 1])
+				}
 				if foundCls and clsType.kind == cppparse.TypeStruct
 				{
 					d.ownerClass = clsType
@@ -1068,7 +1083,16 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			isStaticMemDef = false
 			if len(d.qualifiers) > 0
 			{
-				clsType, foundCls = lookupType(c, d.qualifiers[:len(d.qualifiers) - 1], d.qualifiers[len(d.qualifiers) - 1])
+				clsType:cppparse.Type = nil
+				foundCls = false
+				if len(d.ownerTemplateArgs) > 0
+				{
+					clsType, foundCls = instantiateClassTemplate(c, d.qualifiers[:len(d.qualifiers) - 1], d.qualifiers[len(d.qualifiers) - 1], d.ownerTemplateArgs, d.span)
+				}
+				else
+				{
+					clsType, foundCls = lookupType(c, d.qualifiers[:len(d.qualifiers) - 1], d.qualifiers[len(d.qualifiers) - 1])
+				}
 				if foundCls and clsType.kind == cppparse.TypeStruct
 				{
 					d.ownerClass = clsType

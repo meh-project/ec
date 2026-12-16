@@ -413,7 +413,7 @@ fn lookupAliasTemplate(c:checker, quals:[]string, name:string) TemplateEntry, bo
 	ret nil, false
 }
 
-fn lookupVarTemplate(c:checker, quals:[]string, name:string) TemplateEntry, bool
+fn lookupVarTemplate(c:checker, quals:[]string, name:string) []TemplateEntry, bool
 {
 	if len(quals) > 0
 	{
@@ -1204,28 +1204,62 @@ fn instantiateAliasTemplate(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.T
 	ret rt, true
 }
 
-fn instantiateVarTemplate(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.TemplateArg, sp:diag.Span) VarSym, bool
+fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse.TemplateArg, sp:diag.Span) VarSym, bool
 {
-	d = entry.getDecl()
-	if d == nil { ret nil, false }
-	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, entry.nsPath, sp)
+	if len(entries) == 0 { ret nil, false }
+	primary:TemplateEntry = nil
+	for e = entries
+	{
+		if !e.isSpec { primary = e; break }
+	}
+	if primary == nil { primary = entries[0] }
+	primDecl = primary.getDecl()
+	if primDecl == nil { ret nil, false }
+	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, primDecl.templateParams, primary.nsPath, sp)
 	if !okEval { ret nil, false }
-	baseKey = qualKey(entry.nsPath, entry.name)
+	baseKey = qualKey(primary.nsPath, primary.name)
 	cacheKey = templateArgsKey(baseKey, concreteArgs)
 	cached, hit = c.instantiatedVars[cacheKey]
 	if hit { ret cached, true }
-	env, okB = bindPrimaryEnv(d.templateParams, concreteArgs)
-	if !okB { ret nil, false }
+
+	chosenEntry = primary
+	chosenDecl = primDecl
+	chosenEnv:substEnv = nil
+	bestRank:int64 = 0
+	for e = entries
+	{
+		if !e.isSpec { continue }
+		sd = e.getDecl()
+		if sd == nil { continue }
+		env, matched = matchSpecialisation(c, sd, concreteArgs, sp)
+		if !matched { continue }
+		rank:int64 = 100 - len(sd.templateParams)
+		if rank < 1 { rank = 1 }
+		if len(sd.templateParams) == 0 { rank = 1000 }
+		if rank > bestRank
+		{
+			bestRank = rank
+			chosenEntry = e
+			chosenDecl = sd
+			chosenEnv = env
+		}
+	}
+	if chosenEnv == nil
+	{
+		env, okB = bindPrimaryEnv(chosenDecl.templateParams, concreteArgs)
+		if !okB { ret nil, false }
+		chosenEnv = env
+	}
 	prevNs = c.nsPath
-	c.nsPath = entry.nsPath
-	vt = resolveType(c, substType(d.type, env), sp)
-	initE = substExpr(d.initExpr, env)
+	c.nsPath = chosenEntry.nsPath
+	vt = resolveType(c, substType(chosenDecl.type, chosenEnv), sp)
+	initE = substExpr(chosenDecl.initExpr, chosenEnv)
 	cv, okC = evalConstInt(c, initE)
 	c.nsPath = prevNs
-	sym = new VarSym(entry.name, vt)
+	sym = new VarSym(chosenEntry.name, vt)
 	sym.isGlobal = true
 	sym.isConst = true
-	sym.isConstExpr = d.isConstexpr
+	sym.isConstExpr = chosenDecl.isConstexpr
 	sym.hasConstVal = okC
 	sym.constIntVal = cv
 	c.instantiatedVars[cacheKey] = sym
