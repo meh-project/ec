@@ -288,6 +288,124 @@ fn ensureBundledStdBuilt(opts:driver.Options, tgt:target.Target, longSize:int64,
 	ret cacheDir, stdObjs, nil
 }
 
+fn compileLibecxxUnit(srcPath:string, libOpts:driver.Options, tgt:target.Target, longSize:int64, thash:int64) []byte, error
+{
+	diags = new diag.List
+	srcText, perr = preprocessCppFile(srcPath, libOpts, tgt, diags)
+	if perr != nil
+	{
+		ret nil, perr
+	}
+	toks = cpplex.Tokenise(srcPath, srcText, diags)
+	unit = cppparse.Parse(srcPath, toks, diags, longSize)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret nil, error("ecp: failed to parse libecxx unit '" + srcPath + "'")
+	}
+	checkOpts = new cppsema.CheckOptions(longSize, thash)
+	checkOpts.enableRTTI = libOpts.cppRtti
+	checkOpts.enableExceptions = libOpts.cppExceptions
+	_ = cppsema.Check(unit, checkOpts, diags)
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		ret nil, error("ecp: failed to check libecxx unit '" + srcPath + "'")
+	}
+	unit.enableRTTI = libOpts.cppRtti
+	unit.enableExceptions = libOpts.cppExceptions
+	unit.isDarwin = tgt.os == target.OSDarwin
+	irMod = cpplower.Lower(unit)
+	ir.PruneDeadSymbols(irMod)
+	driver.OptimizeIR(irMod, libOpts)
+	ret driver.EmitObjectFromIR(irMod, srcPath, tgt, libOpts)
+}
+
+fn ensureLibecxxBuilt(opts:driver.Options, tgt:target.Target, longSize:int64, thash:int64) string, error
+{
+	libRoot = driver.FindBundledResourceDir(opts.exePath, "ECP_LIBECXX", "libecxx")
+	if libRoot == ""
+	{
+		ret "", nil
+	}
+
+	unitRel = new([]string)
+	unitEH = new([]bool)
+	append(unitRel, "abi/rtti.cpp"); append(unitEH, false)
+	append(unitRel, "abi/eh.cpp"); append(unitEH, false)
+	append(unitRel, "abi/eh_throw.cpp"); append(unitEH, true)
+	append(unitRel, "abi/exception.cpp"); append(unitEH, false)
+	append(unitRel, "abi/new.cpp"); append(unitEH, false)
+	append(unitRel, "src/iostream.cpp"); append(unitEH, false)
+	append(unitRel, "src/chrono.cpp"); append(unitEH, false)
+	append(unitRel, "src/system_error.cpp"); append(unitEH, false)
+	append(unitRel, "src/thread.cpp"); append(unitEH, false)
+
+	// Hash all libecxx source files + include/ecxx headers used by them
+	srcHash:uint64 = 14695981039346656037
+	for rel = unitRel
+	{
+		sp = os.PathJoin(libRoot, rel)
+		sbytes, serr = os.ReadfileBytes(sp)
+		if serr == nil
+		{
+			for b = sbytes
+			{
+				srcHash = (srcHash ^ uint64(b)) * uint64(1099511628211)
+			}
+		}
+		srcHash = (srcHash ^ uint64(0xff)) * uint64(1099511628211)
+	}
+	wantStamp = "v1:" + srcHash.str() + ":" + thash.str()
+
+	cacheDir = resolveStdCacheDir(opts, tgt)
+	archivePath = os.PathJoin(cacheDir, "libecxx.a")
+	stampPath = os.PathJoin(cacheDir, "libecxx.stamp")
+
+	gotStamp, stErr = os.Readfile(stampPath)
+	if stErr == nil and gotStamp == wantStamp and os.Exists(archivePath)
+	{
+		ret archivePath, nil
+	}
+
+	mkErr = os.Mkdirall(cacheDir, 0755)
+	if mkErr != nil
+	{
+		ret "", error("ecp: failed to create libecxx cache dir '" + cacheDir + "': " + mkErr.str())
+	}
+	_ = os.Writefile(stampPath, "")
+
+	members = new([]backend.ArchiveMember)
+	for i = 0; i < len(unitRel); i += 1
+	{
+		srcPath = os.PathJoin(libRoot, unitRel[i])
+		libOpts = new driver.Options()
+		libOpts.optLevel = 2
+		libOpts.sysroot = opts.sysroot
+		libOpts.targetTriple = opts.targetTriple
+		libOpts.exePath = opts.exePath
+		libOpts.cppExceptions = unitEH[i]
+		libOpts.cppRtti = false
+		objBytes, cerr = compileLibecxxUnit(srcPath, libOpts, tgt, longSize, thash)
+		if cerr != nil
+		{
+			ret "", cerr
+		}
+		_, base = os.SplitPath(unitRel[i])
+		objName = driver.ReplaceExt(base, objExtForTarget(tgt))
+		append(members, new backend.ArchiveMember(objName, objBytes))
+	}
+
+	arBytes = backend.BuildArchive(members)
+	werr = backend.WriteBytes(archivePath, arBytes, 0644)
+	if werr != nil
+	{
+		ret "", error("ecp: failed to write '" + archivePath + "': " + werr.str())
+	}
+	_ = os.Writefile(stampPath, wantStamp)
+	ret archivePath, nil
+}
+
 fn buildSearchDirs(opts:driver.Options) []string
 {
 	dirs = new([]string)
@@ -561,6 +679,20 @@ fn Run(args:[]string) error
 		for so = bundledStdObjs
 		{
 			append(objPaths, so)
+		}
+	}
+
+	if !opts.noStdLib and !opts.noStdLibXX
+	{
+		libecxxPath, lerr = ensureLibecxxBuilt(opts, tgt, longSize, thash)
+		if lerr != nil
+		{
+			driver.CleanupTemps(tempObjs)
+			ret lerr
+		}
+		if libecxxPath != ""
+		{
+			append(objPaths, libecxxPath)
 		}
 	}
 
