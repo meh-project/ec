@@ -11,6 +11,9 @@ class parser
 	longSize:int64
 	pendingGT:bool
 	inTemplateArgs:bool
+	isModuleInterface:bool
+	hasDeferredBodies:bool
+	inClassDepth:int64
 	typeNames:map[string]bool
 
 	fn init(file:string, tokens:[]cpplex.Token, diags:diag.List, longSize:int64)
@@ -823,6 +826,7 @@ class parser
 			u.moduleName = mname
 			u.partitionName = part
 			u.isModuleInterface = true
+			self.isModuleInterface = true
 			self.expect(cpplex.TokSemi, "';'")
 		}
 		else if !inGlobalFrag and self.isContextual("module") and self.peekAt(1).kind == cpplex.TokIdent
@@ -845,6 +849,7 @@ class parser
 				u.moduleName = mname
 				u.partitionName = part
 				u.isModuleInterface = true
+				self.isModuleInterface = true
 				inGlobalFrag = false
 				self.expect(cpplex.TokSemi, "';'")
 				continue
@@ -892,8 +897,46 @@ class parser
 				self.advance()
 			}
 		}
+		if self.hasDeferredBodies
+		{
+			u.hasDeferredBodies = true
+			u.parserTypeNames = self.typeNames
+			u.longSize = self.longSize
+		}
 		ret u
 	}
+}
+
+fn skipBalancedBraces(p:parser) int64
+{
+	if p.peek().kind != cpplex.TokLBrace { ret -1 }
+	p.advance()
+	depth:int64 = 1
+	endByte:int64 = -1
+	for !p.atEOF() and depth > 0
+	{
+		t = p.peek()
+		if t.kind == cpplex.TokLBrace { depth += 1 }
+		else if t.kind == cpplex.TokRBrace
+		{
+			depth -= 1
+			if depth == 0 { endByte = t.byteOff + 1 }
+		}
+		p.advance()
+	}
+	ret endByte
+}
+
+// ParseDeferredBody re-lexes and parses a previously skipped `{ ... }` function body on demand.
+fn ParseDeferredBody(unit:Unit, d:Decl, diags:diag.List)
+{
+	if d == nil or !d.hasDeferredBody or d.body != nil { ret }
+	if unit == nil or len(unit.rawSrc) == 0 or d.bodyStartByte < 0 or d.bodyEndByte <= d.bodyStartByte { ret }
+	toks = cpplex.TokeniseRange(d.bodyFile, unit.rawSrc, d.bodyStartByte, d.bodyEndByte, d.bodyLine, diags)
+	p = new parser(unit.file, toks, diags, unit.longSize)
+	if len(unit.parserTypeNames) > 0 { p.typeNames = unit.parserTypeNames }
+	d.body = parseBlock(p)
+	d.hasDeferredBody = false
 }
 
 // Parse parses a C++ token stream into a translation Unit.

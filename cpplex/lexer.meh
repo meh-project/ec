@@ -41,6 +41,8 @@ class scanner
 	file:string
 	src:string
 	pos:int64
+	endPos:int64
+	lastTokStart:int64
 	line:int64
 	col:int64
 	diags:diag.List
@@ -51,6 +53,8 @@ class scanner
 		self.file = file
 		self.src = src
 		self.pos = 0
+		self.endPos = len(src)
+		self.lastTokStart = 0
 		self.line = 1
 		self.col = 1
 		self.diags = diags
@@ -70,19 +74,19 @@ class scanner
 
 	fn atEnd() bool
 	{
-		ret self.pos >= len(self.src)
+		ret self.pos >= self.endPos
 	}
 
 	fn peek() int64
 	{
-		if self.pos >= len(self.src) { ret -1 }
+		if self.pos >= self.endPos { ret -1 }
 		ret int64(self.src[self.pos])
 	}
 
 	fn peekAt(off:int64) int64
 	{
 		idx = self.pos + off
-		if idx < 0 or idx >= len(self.src) { ret -1 }
+		if idx < 0 or idx >= self.endPos { ret -1 }
 		ret int64(self.src[idx])
 	}
 
@@ -572,6 +576,7 @@ class scanner
 	fn nextToken() Token
 	{
 		self.skipWhitespaceAndComments()
+		self.lastTokStart = self.pos
 		sp = self.curSpan()
 		if self.atEnd()
 		{
@@ -753,15 +758,13 @@ fn parseFloatSimple(s:string) float64
 	ret res
 }
 
-// Tokenise scans a C++ source string into a token stream ending with TokEOF.
-// Adjacent string literals are concatenated.
-fn Tokenise(file:string, src:string, diags:diag.List) []Token
+fn tokeniseScanner(sc:scanner) []Token
 {
-	sc = new scanner(file, src, diags)
 	out = new([]Token)
 	for
 	{
 		tok = sc.nextToken()
+		tok.byteOff = sc.lastTokStart
 		if tok.kind == TokStringLit and len(out) > 0 and out[len(out) - 1].kind == TokStringLit
 		{
 			out[len(out) - 1].text = out[len(out) - 1].text + tok.text
@@ -774,4 +777,22 @@ fn Tokenise(file:string, src:string, diags:diag.List) []Token
 		}
 	}
 	ret out
+}
+
+// Tokenise scans a C++ source string into a token stream ending with TokEOF.
+// Adjacent string literals are concatenated.
+fn Tokenise(file:string, src:string, diags:diag.List) []Token
+{
+	sc = new scanner(file, src, diags)
+	ret tokeniseScanner(sc)
+}
+
+// TokeniseRange scans a byte sub-range [startByte, endByte) of src into a token stream ending with TokEOF.
+fn TokeniseRange(file:string, src:string, startByte:int64, endByte:int64, startLine:int64, diags:diag.List) []Token
+{
+	sc = new scanner(file, src, diags)
+	if startByte > 0 { sc.pos = startByte }
+	if endByte >= 0 and endByte < sc.endPos { sc.endPos = endByte }
+	if startLine > 0 { sc.line = startLine }
+	ret tokeniseScanner(sc)
 }

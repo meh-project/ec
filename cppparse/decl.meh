@@ -255,7 +255,20 @@ fn parseFuncTail(p:parser, d:Decl)
 	}
 	if p.peek().kind == cpplex.TokLBrace
 	{
-		d.body = parseBlock(p)
+		if !p.isModuleInterface and d.span.file != "" and d.span.file != p.file and !d.isConstexpr and !d.isDtor and !d.isVirtual and !d.isOverride and (d.isInline or p.inClassDepth > 0 or len(d.templateParams) > 0)
+		{
+			openTok = p.peek()
+			d.bodyStartByte = openTok.byteOff
+			d.bodyFile = openTok.span.file
+			d.bodyLine = openTok.span.line
+			d.bodyEndByte = skipBalancedBraces(p)
+			d.hasDeferredBody = true
+			p.hasDeferredBodies = true
+		}
+		else
+		{
+			d.body = parseBlock(p)
+		}
 	}
 	else
 	{
@@ -518,6 +531,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 	curAccess = AccessPublic
 	if isClass { curAccess = AccessPrivate }
 
+	p.inClassDepth += 1
 	for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
 	{
 		prevPos = p.pos
@@ -960,7 +974,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 			md.type = MakeVoidType()
 			parseDeclParams(p, md)
 			parseFuncTail(p, md)
-			if md.body != nil { md.isInline = true }
+			if md.body != nil or md.hasDeferredBody { md.isInline = true }
 			append(d.methods, md)
 			continue
 		}
@@ -986,7 +1000,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 			}
 			md.memInits = parseMemInitList(p)
 			parseFuncTail(p, md)
-			if md.body != nil { md.isInline = true }
+			if md.body != nil or md.hasDeferredBody { md.isInline = true }
 			append(d.methods, md)
 			continue
 		}
@@ -1017,7 +1031,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 				md.requiresClause = parseRequiresClause(p)
 			}
 			parseFuncTail(p, md)
-			if md.body != nil { md.isInline = true }
+			if md.body != nil or md.hasDeferredBody { md.isInline = true }
 			append(d.methods, md)
 			continue
 		}
@@ -1090,7 +1104,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 				md.requiresClause = parseRequiresClause(p)
 			}
 			parseFuncTail(p, md)
-			if md.body != nil { md.isInline = true }
+			if md.body != nil or md.hasDeferredBody { md.isInline = true }
 			append(d.methods, md)
 			continue
 		}
@@ -1175,6 +1189,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		p.expect(cpplex.TokSemi, "';'")
 		if p.pos == prevPos and !p.atEOF() { p.advance() }
 	}
+	p.inClassDepth -= 1
 	p.expect(cpplex.TokRBrace, "'}'")
 	_ = p.parseAttributes()
 	if p.peek().kind == cpplex.TokIdent and d.name == "" and p.peekAt(1).kind != cpplex.TokComma

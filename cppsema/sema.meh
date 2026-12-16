@@ -444,7 +444,7 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 	else if d.kind == cppparse.DeclFunc
 	{
 		// Out-of-line member definition of a class template: `template<...> Ret Cls<T...>::method(...) { ... }`
-		if len(d.qualifiers) > 0 and d.body != nil
+		if len(d.qualifiers) > 0 and (d.body != nil or d.hasDeferredBody)
 		{
 			clsName = d.qualifiers[len(d.qualifiers) - 1]
 			clsNs = new([]string)
@@ -465,12 +465,17 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 					if cd == nil { continue }
 					for md = cd.methods
 					{
-						if md.body != nil { continue }
+						if md.body != nil or md.hasDeferredBody { continue }
 						nameMatch = md.name == d.name or (md.isCtor and d.name == clsName) or (md.isDtor and d.isDtor)
 						if !nameMatch { continue }
 						if len(md.params) != len(d.params) { continue }
 						if md.isConstMethod != d.isConstMethod { continue }
 						md.body = d.body
+						md.hasDeferredBody = d.hasDeferredBody
+						md.bodyStartByte = d.bodyStartByte
+						md.bodyEndByte = d.bodyEndByte
+						md.bodyFile = d.bodyFile
+						md.bodyLine = d.bodyLine
 						md.memInits = d.memInits
 						for pi = 0; pi < len(md.params); pi += 1
 						{
@@ -488,13 +493,13 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 		if !ok { list = new([]TemplateEntry) }
 		// If a forward declaration of the same function template was already registered,
 		// replace it with this definition so instantiation picks up the body.
-		if d.body != nil
+		if d.body != nil or d.hasDeferredBody
 		{
 			replaced = false
 			for li = 0; li < len(list); li += 1
 			{
 				ed = list[li].getDecl()
-				if ed != nil and ed.body == nil and len(ed.params) == len(d.params) and len(ed.templateParams) == len(d.templateParams)
+				if ed != nil and ed.body == nil and !ed.hasDeferredBody and len(ed.params) == len(d.params) and len(ed.templateParams) == len(d.templateParams)
 				{
 					list[li] = entry
 					replaced = true
@@ -1352,7 +1357,7 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 			c.curClass = prevCls
 			for sd = d.decls
 			{
-				if sd.kind == cppparse.DeclFriend and sd.friendDecl != nil and sd.friendDecl.body != nil and len(sd.friendDecl.templateParams) == 0
+				if sd.kind == cppparse.DeclFriend and sd.friendDecl != nil and (sd.friendDecl.body != nil or sd.friendDecl.hasDeferredBody) and len(sd.friendDecl.templateParams) == 0
 				{
 					prevFCls = c.curClass
 					c.curClass = nil
@@ -1408,7 +1413,7 @@ fn checkClassFieldInits(c:checker, cls:cppparse.Type)
 fn canDeferHeaderInline(c:checker, d:cppparse.Decl) bool
 {
 	if c.isModuleInterface { ret false }
-	if d == nil or d.body == nil or d.mangledName == "" { ret false }
+	if d == nil or (d.body == nil and !d.hasDeferredBody) or d.mangledName == "" { ret false }
 	if d.isVirtual or (d.resolvedSig != nil and d.resolvedSig.isVirtual) or d.isDtor or d.isConstexpr { ret false }
 	if !d.isInline { ret false }
 	if c.usedMethods[d.mangledName] { ret false }
@@ -1464,7 +1469,15 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	ent, ok = c.lazyMethods[sig.mangledName]
 	if !ok or ent.checked { ret }
 	ent.checked = true
-	ent.decl.body = ent.body
+	if ent.decl.hasDeferredBody and ent.decl.body == nil
+	{
+		cppparse.ParseDeferredBody(c.unit, ent.decl, c.diags)
+		ent.body = ent.decl.body
+	}
+	else
+	{
+		ent.decl.body = ent.body
+	}
 	if ent.decl.isCtor and ent.ownerClass != nil
 	{
 		ensureMemberDefaultCtors(c, ent.ownerClass)
@@ -1569,6 +1582,10 @@ fn checkPendingInstClasses(c:checker)
 
 fn checkFuncBody(c:checker, d:cppparse.Decl)
 {
+	if d.hasDeferredBody and d.body == nil
+	{
+		cppparse.ParseDeferredBody(c.unit, d, c.diags)
+	}
 	prevScope = c.scope
 	prevLoop = c.loopDepth
 	prevSwitch = c.switchDepth
@@ -1837,6 +1854,8 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	{
 		append(unit.decls, instD)
 	}
+	unit.rawSrc = ""
+	unit.parserTypeNames = new(map[string]bool)
 
 	res = new Result(unit)
 	if unit.isModuleInterface
