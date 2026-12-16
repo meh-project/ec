@@ -33,6 +33,8 @@ class VarSym
 	isExternC:bool
 	hasConstVal:bool
 	constIntVal:int64
+	hasConstArray:bool
+	constArrayVals:[]int64
 	nsPath:[]string
 	ownerModule:string
 
@@ -249,6 +251,9 @@ fn registerBuiltins(c:checker)
 	c.aliases["ptrdiff_t"] = cppparse.MakeIntType(i64Kind, 8, false)
 	c.aliases["intptr_t"] = cppparse.MakeIntType(i64Kind, 8, false)
 	c.aliases["uintptr_t"] = cppparse.MakeIntType(u64Kind, 8, true)
+	c.aliases["__int128"] = cppparse.MakeIntType(i64Kind, 8, false)
+	c.aliases["__int128_t"] = cppparse.MakeIntType(i64Kind, 8, false)
+	c.aliases["__uint128_t"] = cppparse.MakeIntType(u64Kind, 8, true)
 	vaPtrT = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false))
 	c.aliases["va_list"] = vaPtrT
 	c.aliases["__builtin_va_list"] = vaPtrT
@@ -386,7 +391,7 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 
 fn isTemplateOrConceptDecl(d:cppparse.Decl) bool
 {
-	ret len(d.templateParams) > 0 or len(d.specArgs) > 0 or d.kind == cppparse.DeclConcept
+	ret len(d.templateParams) > 0 or len(d.specArgs) > 0 or d.isExplicitSpec or d.kind == cppparse.DeclConcept
 }
 
 fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
@@ -397,7 +402,7 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 	d.isExported = exp
 	key = qualKey(ns, d.name)
 	entry = new TemplateEntry(d.name, ns, c.moduleName, d.kind)
-	entry.isSpec = len(d.specArgs) > 0
+	entry.isSpec = len(d.specArgs) > 0 or d.isExplicitSpec
 	entry.decl = d
 	if d.kind == cppparse.DeclClass
 	{
@@ -408,8 +413,70 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 	}
 	else if d.kind == cppparse.DeclFunc
 	{
+		// Out-of-line member definition of a class template: `template<...> Ret Cls<T...>::method(...) { ... }`
+		if len(d.qualifiers) > 0 and d.body != nil
+		{
+			clsName = d.qualifiers[len(d.qualifiers) - 1]
+			clsNs = new([]string)
+			for s = ns { append(clsNs, s) }
+			for qi = 0; qi < len(d.qualifiers) - 1; qi += 1 { append(clsNs, d.qualifiers[qi]) }
+			ctList, okCT = c.classTemplates[qualKey(clsNs, clsName)]
+			if !okCT
+			{
+				ctList, okCT = c.classTemplates[qualKey(d.qualifiers[:len(d.qualifiers) - 1], clsName)]
+			}
+			if okCT and len(ctList) > 0
+			{
+				attached = false
+				for ce = ctList
+				{
+					if ce.isSpec { continue }
+					cd = ce.getDecl()
+					if cd == nil { continue }
+					for md = cd.methods
+					{
+						if md.body != nil { continue }
+						nameMatch = md.name == d.name or (md.isCtor and d.name == clsName) or (md.isDtor and d.isDtor)
+						if !nameMatch { continue }
+						if len(md.params) != len(d.params) { continue }
+						if md.isConstMethod != d.isConstMethod { continue }
+						md.body = d.body
+						md.memInits = d.memInits
+						for pi = 0; pi < len(md.params); pi += 1
+						{
+							if d.params[pi].name != "" { md.params[pi].name = d.params[pi].name }
+						}
+						attached = true
+						break
+					}
+					if attached { break }
+				}
+				if attached { ret }
+			}
+		}
 		list, ok = c.funcTemplates[key]
 		if !ok { list = new([]TemplateEntry) }
+		// If a forward declaration of the same function template was already registered,
+		// replace it with this definition so instantiation picks up the body.
+		if d.body != nil
+		{
+			replaced = false
+			for li = 0; li < len(list); li += 1
+			{
+				ed = list[li].getDecl()
+				if ed != nil and ed.body == nil and len(ed.params) == len(d.params) and len(ed.templateParams) == len(d.templateParams)
+				{
+					list[li] = entry
+					replaced = true
+					break
+				}
+			}
+			if replaced
+			{
+				c.funcTemplates[key] = list
+				ret
+			}
+		}
 		append(list, entry)
 		c.funcTemplates[key] = list
 	}
@@ -628,6 +695,18 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				if item.valueExpr != nil
 				{
 					v, ok = evalConstInt(c, item.valueExpr)
+					if !ok and item.valueExpr.kind == cppparse.ExprIdent and len(item.valueExpr.qualifiers) == 0
+					{
+						for prevE = t.enumerators
+						{
+							if prevE.name == item.valueExpr.name
+							{
+								v = prevE.value
+								ok = true
+								break
+							}
+						}
+					}
 					if ok
 					{
 						nextVal = v
@@ -1069,7 +1148,26 @@ fn checkClassFieldInits(c:checker, cls:cppparse.Type)
 
 fn checkFuncBody(c:checker, d:cppparse.Decl)
 {
-	if d.body == nil { ret }
+	prevScope = c.scope
+	prevLoop = c.loopDepth
+	prevSwitch = c.switchDepth
+	c.scope = nil
+	c.loopDepth = 0
+	c.switchDepth = 0
+	for i = 0; i < len(d.params); i += 1
+	{
+		if d.params[i].defaultVal != nil and d.params[i].defaultVal.type == nil
+		{
+			_ = checkExpr(c, d.params[i].defaultVal)
+		}
+	}
+	if d.body == nil
+	{
+		c.scope = prevScope
+		c.loopDepth = prevLoop
+		c.switchDepth = prevSwitch
+		ret
+	}
 	prevFunc = c.curFunc
 	c.curFunc = d.resolvedSig
 	c.pushScope()
@@ -1111,11 +1209,18 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 				}
 				continue
 			}
-			// Check direct base class initialiser: `: Base(args...)`
+			// Check direct base class initialiser: `: Base(args...)` (including member `using` base aliases)
 			matchedBase = false
+			miAliasT, hasMiAlias = lookupType(c, new([]string), mi.fieldName)
+			if !hasMiAlias
+			{
+				curKey = qualKey(c.curClass.nsPath, c.curClass.name)
+				if len(c.curClass.templateArgs) > 0 { curKey = templateArgsKey(curKey, c.curClass.templateArgs) }
+				miAliasT, hasMiAlias = c.aliases[curKey + "::" + mi.fieldName]
+			}
 			for bs = c.curClass.bases
 			{
-				if bs.baseType != nil and bs.baseType.name == mi.fieldName
+				if bs.baseType != nil and (bs.baseType.name == mi.fieldName or (hasMiAlias and miAliasT != nil and cppparse.TypesEqual(bs.baseType, miAliasT)))
 				{
 					mi.isBaseInit = true
 					mi.baseOffset = bs.offset
@@ -1134,8 +1239,20 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 						}
 						else
 						{
-							mi.resolvedCtor = resolveOverloadCat(c, bs.baseType.ctors, argTypes, argValCats, mi.span, bs.baseType.name)
+							cand, _ = tryResolveOverloadCat(c, bs.baseType.ctors, argTypes, argValCats, mi.span)
+							if cand != nil { mi.resolvedCtor = cand }
+							else
+							{
+								mSigB, okMB = tryInstantiateMemberFuncTemplate(c, bs.baseType, bs.baseType.name, new([]cppparse.TemplateArg), argTypes, argValCats, mi.span)
+								if okMB and mSigB != nil { mi.resolvedCtor = mSigB }
+								else { mi.resolvedCtor = resolveOverloadCat(c, bs.baseType.ctors, argTypes, argValCats, mi.span, bs.baseType.name) }
+							}
 						}
+					}
+					else
+					{
+						mSigB, okMB = tryInstantiateMemberFuncTemplate(c, bs.baseType, bs.baseType.name, new([]cppparse.TemplateArg), argTypes, argValCats, mi.span)
+						if okMB and mSigB != nil { mi.resolvedCtor = mSigB }
 					}
 					matchedBase = true
 					break
@@ -1150,21 +1267,36 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 				continue
 			}
 			mi.resolvedField = fld
-			if fld.type.kind == cppparse.TypeStruct and len(fld.type.ctors) > 0
+			if fld.type.kind == cppparse.TypeStruct
 			{
-				isSameTypeCopy = len(argTypes) == 1 and argTypes[0] != nil and cppparse.TypesEqual(argTypes[0].stripRef().withConst(false), fld.type.withConst(false))
-				if isSameTypeCopy
+				if len(fld.type.ctors) > 0
 				{
-					prevDiags = c.diags
-					c.diags = new diag.List()
-					cand = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name)
-					hadErr = c.diags.hasErrors()
-					c.diags = prevDiags
-					if !hadErr { mi.resolvedCtor = cand }
+					isSameTypeCopy = len(argTypes) == 1 and argTypes[0] != nil and cppparse.TypesEqual(argTypes[0].stripRef().withConst(false), fld.type.withConst(false))
+					if isSameTypeCopy
+					{
+						prevDiags = c.diags
+						c.diags = new diag.List()
+						cand = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name)
+						hadErr = c.diags.hasErrors()
+						c.diags = prevDiags
+						if !hadErr { mi.resolvedCtor = cand }
+					}
+					else
+					{
+						cand, _ = tryResolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span)
+						if cand != nil { mi.resolvedCtor = cand }
+						else
+						{
+							mSigF, okMF = tryInstantiateMemberFuncTemplate(c, fld.type, fld.type.name, new([]cppparse.TemplateArg), argTypes, argValCats, mi.span)
+							if okMF and mSigF != nil { mi.resolvedCtor = mSigF }
+							else { mi.resolvedCtor = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name) }
+						}
+					}
 				}
-				else
+				else if len(argTypes) > 0
 				{
-					mi.resolvedCtor = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name)
+					mSigF, okMF = tryInstantiateMemberFuncTemplate(c, fld.type, fld.type.name, new([]cppparse.TemplateArg), argTypes, argValCats, mi.span)
+					if okMF and mSigF != nil { mi.resolvedCtor = mSigF }
 				}
 			}
 		}
@@ -1178,6 +1310,9 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 	}
 	c.popScope()
 	c.curFunc = prevFunc
+	c.scope = prevScope
+	c.loopDepth = prevLoop
+	c.switchDepth = prevSwitch
 }
 
 // Check runs full semantic analysis on a parsed C++ translation unit.
@@ -1217,6 +1352,7 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 		checkClassFieldInits(c, instD.resolvedType)
 		for md = instD.methods
 		{
+			if len(md.templateParams) > 0 { continue }
 			checkFuncBody(c, md)
 		}
 		c.nsPath = prevNs

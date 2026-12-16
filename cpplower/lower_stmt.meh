@@ -45,6 +45,87 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 	{
 		vt = s.varType
 		isRef = vt.isAnyRef()
+		if s.isStatic
+		{
+			l.nextStaticId += 1
+			gName = l.fnCur.name + ".static." + s.varName + "." + l.nextStaticId.str()
+			guardName = gName + "$guard"
+			gsz = vt.size
+			gal = vt.align
+			if isRef { gsz = 8; gal = 8 }
+			if gsz <= 0 { gsz = 8 }
+			if gal <= 0 { gal = 8 }
+			gv = new ir.GlobalVar(gName, gsz, gal, true)
+			append(l.mod.globals, gv)
+			gg = new ir.GlobalVar(guardName, 1, 1, true)
+			append(l.mod.globals, gg)
+			if s.varName != "" and len(l.scopes) > 0
+			{
+				lvS = new localVar(s.varName, -1, vt, isRef)
+				lvS.staticGlobalName = gName
+				l.scopes[len(l.scopes) - 1][s.varName] = lvS
+			}
+			// Guarded one-time initialisation
+			gAddr = l.fnCur.newVreg()
+			gaI = new ir.Inst(ir.OpAddrGlobal)
+			gaI.dst = gAddr
+			gaI.globalName = guardName
+			gaI.size = 8
+			l.fnCur.emit(gaI)
+			gVal = l.emitLoadMem(gAddr, 1, true, false)
+			doneLbl = l.fnCur.newLabel()
+			initLbl = l.fnCur.newLabel()
+			l.emitCondBr(gVal, doneLbl, initLbl)
+			l.emitLabel(initLbl)
+
+			valAddr = l.fnCur.newVreg()
+			vaI = new ir.Inst(ir.OpAddrGlobal)
+			vaI.dst = valAddr
+			vaI.globalName = gName
+			vaI.size = 8
+			l.fnCur.emit(vaI)
+
+			if isRef
+			{
+				if s.varInit != nil
+				{
+					rAddr = lowerRefBinding(l, s.varInit, vt)
+					l.emitStoreMem(valAddr, rAddr, 8, false)
+				}
+			}
+			else if vt.kind == cppparse.TypeStruct
+			{
+				if s.hasDirectInit and s.resolvedCtor != nil
+				{
+					emitCtorCallOnAddr(l, s.resolvedCtor, valAddr, s.varInitArgs)
+				}
+				else if s.varInit != nil
+				{
+					if s.varInit.kind == cppparse.ExprConstruct and s.varInit.resolvedFunc != nil
+					{
+						emitCtorCallOnAddr(l, s.varInit.resolvedFunc, valAddr, s.varInit.args)
+					}
+					else
+					{
+						srcAddr = lowerAddr(l, s.varInit)
+						l.emitCopyMem(valAddr, srcAddr, vt.size)
+					}
+				}
+			}
+			else if s.varInit != nil
+			{
+				vInit = lowerExpr(l, s.varInit)
+				vInit = emitConvert(l, vInit, s.varInit.type, vt)
+				l.emitStoreMem(valAddr, vInit, vt.size, vt.isFloat())
+			}
+
+			oneV = l.emitConst(1, 1)
+			l.emitStoreMem(gAddr, oneV, 1, false)
+			l.emitBr(doneLbl)
+			l.emitLabel(doneLbl)
+			for extra = s.stmts { lowerStmt(l, extra) }
+			ret
+		}
 		slot = l.defineLocal(s.varName, vt, isRef)
 
 		if isRef
@@ -128,6 +209,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			}
 			// Register RAII cleanup after construction succeeds
 			l.registerRAII(slot, vt)
+			for extra = s.stmts { lowerStmt(l, extra) }
 			ret
 		}
 
@@ -147,6 +229,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			v = emitConvert(l, v, s.varInit.type, vt)
 			l.emitStoreLocal(slot, v, vt.size, vt.isFloat())
 		}
+		for extra = s.stmts { lowerStmt(l, extra) }
 		ret
 	}
 
@@ -188,7 +271,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 						if s.expr.kind == cppparse.ExprIdent and len(s.expr.qualifiers) == 0 and !s.expr.resolvedIsGlobal and !s.expr.resolvedFieldIsThis
 						{
 							lv, ok = l.lookupLocal(s.expr.name)
-							if ok and !lv.isRef
+							if ok and !lv.isRef and lv.staticGlobalName == ""
 							{
 								skipCleanupSlot = lv.slotIndex
 							}

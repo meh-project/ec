@@ -60,6 +60,79 @@ fn templateArgsKey(baseKey:string, args:[]cppparse.TemplateArg) string
 	ret out + ">"
 }
 
+fn evalSpeculativeTypeAsConstInt(c:checker, ty:cppparse.Type, sp:diag.Span) int64, bool
+{
+	if ty == nil { ret 0, false }
+	if ty.kind == cppparse.TypeNamed
+	{
+		idE = new cppparse.Expr(cppparse.ExprIdent, sp)
+		idE.qualifiers = ty.qualifiers
+		idE.name = ty.name
+		idE.templateArgs = ty.templateArgs
+		idE.targetType = ty.elem
+		ret evalConstInt(c, idE)
+	}
+	if ty.kind == cppparse.TypeFunc and ty.elem != nil and ty.elem.kind == cppparse.TypeNamed and len(ty.paramTypes) == 0
+	{
+		// Zero-arg constexpr call `fn<Args...>()` speculatively parsed as function type `R()`
+		idE = new cppparse.Expr(cppparse.ExprIdent, sp)
+		idE.qualifiers = ty.elem.qualifiers
+		idE.name = ty.elem.name
+		idE.templateArgs = ty.elem.templateArgs
+		idE.targetType = ty.elem.elem
+		callE = new cppparse.Expr(cppparse.ExprCall, sp)
+		callE.left = idE
+		ret evalConstInt(c, callE)
+	}
+	ret 0, false
+}
+
+fn resolveTemplateTemplateArg(c:checker, ty:cppparse.Type, defNsPath:[]string) cppparse.Type
+{
+	if ty == nil { ret nil }
+	if ty.kind != cppparse.TypeNamed { ret ty }
+	if ty.elem != nil
+	{
+		parentT = resolveType(c, ty.elem, new diag.Span("", 0, 0))
+		if parentT != nil and parentT.kind == cppparse.TypeStruct
+		{
+			res = cppparse.MakeNamedType(new([]string), ty.name)
+			res.elem = parentT
+			ret res
+		}
+	}
+	atE, okAT = lookupAliasTemplate(c, ty.qualifiers, ty.name)
+	if okAT and atE != nil
+	{
+		res = cppparse.MakeNamedType(atE.nsPath, atE.name)
+		ret res
+	}
+	ctList, okCT = lookupClassTemplates(c, ty.qualifiers, ty.name)
+	if okCT and len(ctList) > 0
+	{
+		res = cppparse.MakeNamedType(ctList[0].nsPath, ctList[0].name)
+		ret res
+	}
+	if len(defNsPath) > 0
+	{
+		prevNs = c.nsPath
+		c.nsPath = defNsPath
+		atE2, okAT2 = lookupAliasTemplate(c, ty.qualifiers, ty.name)
+		if okAT2 and atE2 != nil
+		{
+			c.nsPath = prevNs
+			ret cppparse.MakeNamedType(atE2.nsPath, atE2.name)
+		}
+		ctList2, okCT2 = lookupClassTemplates(c, ty.qualifiers, ty.name)
+		c.nsPath = prevNs
+		if okCT2 and len(ctList2) > 0
+		{
+			ret cppparse.MakeNamedType(ctList2[0].nsPath, ctList2[0].name)
+		}
+	}
+	ret ty
+}
+
 fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cppparse.TemplateParam, defNsPath:[]string, sp:diag.Span) []cppparse.TemplateArg, bool
 {
 	out = new([]cppparse.TemplateArg)
@@ -69,14 +142,29 @@ fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppars
 		ra = rawArgs[i]
 		// Determine whether expected param is type or non-type (if known)
 		expectType = ra.isType
+		isTT = false
 		if i < len(tparams) and !tparams[i].isPack
 		{
 			expectType = tparams[i].isType
+			isTT = tparams[i].isTemplateTemplate
+		}
+		else if len(tparams) > 0 and tparams[len(tparams) - 1].isPack
+		{
+			expectType = tparams[len(tparams) - 1].isType
+			isTT = tparams[len(tparams) - 1].isTemplateTemplate
 		}
 		if expectType
 		{
 			if !ra.isType { ret nil, false }
-			rt = resolveType(c, ra.typeArg, sp)
+			rt:cppparse.Type = nil
+			if isTT
+			{
+				rt = resolveTemplateTemplateArg(c, ra.typeArg, defNsPath)
+			}
+			else
+			{
+				rt = resolveType(c, ra.typeArg, sp)
+			}
 			ta = new cppparse.TemplateArg(true)
 			ta.typeArg = rt
 			append(out, ta)
@@ -98,14 +186,9 @@ fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppars
 			{
 				cv, ok = evalConstInt(c, ra.exprArg)
 			}
-			else if ra.isType and ra.typeArg != nil and ra.typeArg.kind == cppparse.TypeNamed
+			else if ra.isType and ra.typeArg != nil
 			{
-				// Identifier parsed speculatively as a type, e.g. a constexpr/enum non-type arg
-				idE = new cppparse.Expr(cppparse.ExprIdent, sp)
-				idE.qualifiers = ra.typeArg.qualifiers
-				idE.name = ra.typeArg.name
-				idE.targetType = ra.typeArg.elem
-				cv, ok = evalConstInt(c, idE)
+				cv, ok = evalSpeculativeTypeAsConstInt(c, ra.typeArg, sp)
 			}
 			if !ok { ret nil, false }
 			ta = new cppparse.TemplateArg(false)
@@ -422,7 +505,12 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 		if pat.isConst
 		{
 			if !concrete.isConst { ret false }
-			cand = concrete.withConst(false)
+			cand = cand.withConst(false)
+		}
+		if pat.isVolatile
+		{
+			if !concrete.isVolatile { ret false }
+			cand = cand.withVolatile(false)
 		}
 		existing, bound = env.typeParams[pat.name]
 		if bound
@@ -437,6 +525,7 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 	{
 		if concrete.kind != cppparse.TypePtr { ret false }
 		if pat.isConst and !concrete.isConst { ret false }
+		if pat.isVolatile and !concrete.isVolatile { ret false }
 		ret unifyTypePattern(c, pat.elem, concrete.elem, tparams, env, sp)
 	}
 	if pat.kind == cppparse.TypeRef
@@ -585,6 +674,14 @@ fn unifyTemplateArg(c:checker, pat:cppparse.TemplateArg, concrete:cppparse.Templ
 	ok = false
 	if pat.hasConstVal { pv = pat.constVal; ok = true }
 	else if pat.exprArg != nil { pv, ok = evalConstInt(c, pat.exprArg) }
+	else if pat.isType and pat.typeArg != nil and pat.typeArg.kind == cppparse.TypeNamed
+	{
+		idE = new cppparse.Expr(cppparse.ExprIdent, sp)
+		idE.qualifiers = pat.typeArg.qualifiers
+		idE.name = pat.typeArg.name
+		idE.targetType = pat.typeArg.elem
+		pv, ok = evalConstInt(c, idE)
+	}
 	if !ok { ret false }
 	ret pv == concrete.constVal
 }
@@ -646,14 +743,25 @@ fn bindPrimaryEnv(tparams:[]cppparse.TemplateParam, concreteArgs:[]cppparse.Temp
 		tp = tparams[i]
 		if tp.isPack
 		{
-			ptypes = new([]cppparse.Type)
-			for argIdx < len(concreteArgs)
+			if tp.isType
 			{
-				if !concreteArgs[argIdx].isType { ret nil, false }
-				append(ptypes, concreteArgs[argIdx].typeArg)
-				argIdx += 1
+				ptypes = new([]cppparse.Type)
+				for argIdx < len(concreteArgs)
+				{
+					if !concreteArgs[argIdx].isType { ret nil, false }
+					append(ptypes, concreteArgs[argIdx].typeArg)
+					argIdx += 1
+				}
+				env.typePacks[tp.name] = ptypes
 			}
-			env.typePacks[tp.name] = ptypes
+			else
+			{
+				for argIdx < len(concreteArgs)
+				{
+					if concreteArgs[argIdx].isType { ret nil, false }
+					argIdx += 1
+				}
+			}
 			continue
 		}
 		if argIdx >= len(concreteArgs) { ret nil, false }
@@ -697,6 +805,24 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	if primary == nil { primary = entries[0] }
 	primDecl = primary.getDecl()
 	if primDecl == nil { ret nil, false }
+	// Merge default template arguments from any earlier forward declaration of the same primary template
+	for e = entries
+	{
+		if e.isSpec or e == primary { continue }
+		ed = e.getDecl()
+		if ed == nil { continue }
+		for pi = 0; pi < len(primDecl.templateParams) and pi < len(ed.templateParams); pi += 1
+		{
+			if primDecl.templateParams[pi].defaultType == nil and ed.templateParams[pi].defaultType != nil
+			{
+				primDecl.templateParams[pi].defaultType = ed.templateParams[pi].defaultType
+			}
+			if primDecl.templateParams[pi].defaultExpr == nil and ed.templateParams[pi].defaultExpr != nil
+			{
+				primDecl.templateParams[pi].defaultExpr = ed.templateParams[pi].defaultExpr
+			}
+		}
+	}
 
 	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, primDecl.templateParams, primary.nsPath, sp)
 	if !okEval { ret nil, false }
@@ -768,23 +894,8 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	prevCls = c.curClass
 	c.curClass = st
 
-	// Resolve member `using` type aliases (`Box<int>::value_type`)
-	for sd = instDecl.decls
-	{
-		if sd.kind == cppparse.DeclUsing and len(sd.templateParams) == 0
-		{
-			// Avoid eager self-referential class template recursion (e.g. `mpl::int_<N>::next`)
-			if sd.type != nil and sd.type.kind == cppparse.TypeNamed and sd.type.name == st.name and len(sd.type.templateArgs) > 0
-			{
-				c.aliases[cacheKey + "::" + sd.name] = sd.type
-				continue
-			}
-			rt = resolveType(c, sd.type, sp)
-			c.aliases[cacheKey + "::" + sd.name] = rt
-		}
-	}
-
-	// Separate member function templates from concrete methods before layoutStruct
+	// Separate member function templates from concrete methods FIRST so member `using` aliases
+	// (e.g. `using type = decltype(check<F>(0));`) can resolve them.
 	concreteMethods = new([]cppparse.Decl)
 	for md = instDecl.methods
 	{
@@ -804,6 +915,44 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		}
 	}
 	instDecl.methods = concreteMethods
+
+	// Pre-register static const/constexpr member values so member `using` aliases can reference them
+	for fd = instDecl.fields
+	{
+		if fd.isStatic and fd.initExpr != nil
+		{
+			prevD = c.diags
+			c.diags = new diag.List()
+			cv, okC = evalConstInt(c, fd.initExpr)
+			c.diags = prevD
+			if okC
+			{
+				sym = new VarSym(fd.name, cppparse.MakeIntType(cppparse.IntLong, 8, false))
+				sym.isGlobal = true
+				sym.isConst = true
+				sym.isConstExpr = fd.isConstexpr
+				sym.hasConstVal = true
+				sym.constIntVal = cv
+				c.globals[cacheKey + "::" + fd.name] = sym
+			}
+		}
+	}
+
+	// Resolve member `using` type aliases (`Box<int>::value_type`)
+	for sd = instDecl.decls
+	{
+		if sd.kind == cppparse.DeclUsing and len(sd.templateParams) == 0
+		{
+			// Avoid eager self-referential class template recursion (e.g. `mpl::int_<N>::next`)
+			if sd.type != nil and sd.type.kind == cppparse.TypeNamed and sd.type.name == st.name and len(sd.type.templateArgs) > 0
+			{
+				c.aliases[cacheKey + "::" + sd.name] = sd.type
+				continue
+			}
+			rt = resolveType(c, sd.type, sp)
+			c.aliases[cacheKey + "::" + sd.name] = rt
+		}
+	}
 
 	layoutStruct(c, st, instDecl)
 	append(c.instantiatedDecls, instDecl)
@@ -913,6 +1062,11 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 		env.typeParams[pat.elem.name] = cand
 		ret true
 	}
+	if pat.kind == cppparse.TypeRValueRef and pat.elem != nil
+	{
+		if argCat == cppparse.ValLValue { ret false }
+		ret deduceParamType(c, pat.elem, aBase, argCat, tparams, env, explicitNames, sp)
+	}
 
 	// `T&` or `const T&`
 	if pat.kind == cppparse.TypeRef and pat.elem != nil
@@ -946,6 +1100,23 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 		ret true
 	}
 
+	// Concrete non-template named type (e.g. `mp11::mp_false` vs `mp11::mp_true`)
+	if pat.kind == cppparse.TypeNamed and len(pat.templateArgs) == 0 and !isTemplateTypeParam(tparams, pat.name)
+	{
+		savedDiags = c.diags
+		c.diags = new diag.List()
+		rPat = resolveType(c, pat, sp)
+		c.diags = savedDiags
+		if rPat != nil and rPat.kind == cppparse.TypeStruct and aBase.kind == cppparse.TypeStruct
+		{
+			if !cppparse.TypesEqualIgnoringTopConst(rPat, aBase) and !isDerivedFrom(aBase, rPat)
+			{
+				ret false
+			}
+		}
+		ret true
+	}
+
 	// `T*` or `const T*`
 	if pat.kind == cppparse.TypePtr
 	{
@@ -958,10 +1129,84 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 		ret deduceParamType(c, pat.elem, eff.elem, cppparse.ValPRValue, tparams, env, explicitNames, sp)
 	}
 
-	// Template class argument `std::span<T>`, `std::array<T, N>`, or `std::tuple<Args...>`
+	// Template class argument `std::span<T>`, `std::array<T, N>`, or alias template `mp_size_t<I>`
 	if (pat.kind == cppparse.TypeNamed or pat.kind == cppparse.TypeStruct) and len(pat.templateArgs) > 0
 	{
-		if aBase.kind != cppparse.TypeStruct or aBase.name != pat.name { ret false }
+		if aBase.kind != cppparse.TypeStruct
+		{
+			// Non-deduced alias template (e.g. `remove_reference_t<T>` in `std::forward<T>(t)`)
+			_, isAT0 = lookupAliasTemplate(c, pat.qualifiers, pat.name)
+			if isAT0 { ret true }
+			ret false
+		}
+		if aBase.name != pat.name and pat.kind == cppparse.TypeNamed
+		{
+			// Expand alias template pattern (e.g. `mp11::mp_size_t<I>` -> `std::integral_constant<size_t, I>`)
+			atEntry, isAT = lookupAliasTemplate(c, pat.qualifiers, pat.name)
+			if isAT and atEntry != nil
+			{
+				atDecl = atEntry.getDecl()
+				if atDecl != nil and atDecl.type != nil and len(pat.templateArgs) <= len(atDecl.templateParams)
+				{
+					expEnv = new substEnv()
+					canExp = true
+					for ai = 0; ai < len(pat.templateArgs); ai += 1
+					{
+						atp = atDecl.templateParams[ai]
+						pta = pat.templateArgs[ai]
+						if atp.isPack { canExp = false; break }
+						if atp.isType and pta.isType
+						{
+							expEnv.typeParams[atp.name] = pta.typeArg
+						}
+						else if !atp.isType
+						{
+							// Preserve symbolic non-type template parameter name (e.g. `I` in `mp_size_t<I>`)
+							if pta.hasConstVal
+							{
+								expEnv.valParams[atp.name] = pta.constVal
+							}
+							else if pta.isType and pta.typeArg != nil and pta.typeArg.kind == cppparse.TypeNamed and len(pta.typeArg.qualifiers) == 0
+							{
+								single = new([]string)
+								append(single, pta.typeArg.name)
+								expEnv.valPacks[atp.name] = single
+								expEnv.typeParams[atp.name] = cppparse.MakeNamedType(new([]string), pta.typeArg.name)
+							}
+							else if pta.exprArg != nil
+							{
+								cvE, okE = evalConstInt(c, pta.exprArg)
+								if okE
+								{
+									expEnv.valParams[atp.name] = cvE
+								}
+								else if pta.exprArg.kind == cppparse.ExprIdent and len(pta.exprArg.qualifiers) == 0
+								{
+									single = new([]string)
+									append(single, pta.exprArg.name)
+									expEnv.valPacks[atp.name] = single
+									expEnv.typeParams[atp.name] = cppparse.MakeNamedType(new([]string), pta.exprArg.name)
+								}
+								else { canExp = false; break }
+							}
+							else { canExp = false; break }
+						}
+						else { canExp = false; break }
+					}
+					if canExp
+					{
+						prevNsA = c.nsPath
+						c.nsPath = atEntry.nsPath
+						expPat = substType(atDecl.type, expEnv)
+						okExp = deduceParamType(c, expPat, aBase, argCat, tparams, env, explicitNames, sp)
+						c.nsPath = prevNsA
+						ret okExp
+					}
+				}
+			}
+			ret false
+		}
+		if aBase.name != pat.name { ret false }
 		hasTrailingPack = pat.templateArgs[len(pat.templateArgs) - 1].isType and
 			pat.templateArgs[len(pat.templateArgs) - 1].typeArg != nil and
 			pat.templateArgs[len(pat.templateArgs) - 1].typeArg.isPack
@@ -1025,15 +1270,27 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 			if tp.isType
 			{
 				if !ra.isType { ret nil, nil, false }
-				env.typeParams[tp.name] = resolveType(c, ra.typeArg, sp)
+				rt:cppparse.Type = nil
+				if tp.isTemplateTemplate
+				{
+					rt = resolveTemplateTemplateArg(c, ra.typeArg, fnDecl.nsPath)
+				}
+				else
+				{
+					rt = resolveType(c, ra.typeArg, sp)
+				}
+				if tp.name != "" { env.typeParams[tp.name] = rt }
 			}
 			else
 			{
-				if ra.isType { ret nil, nil, false }
 				cv:int64 = 0
 				okC = false
 				if ra.hasConstVal { cv = ra.constVal; okC = true }
 				else if ra.exprArg != nil { cv, okC = evalConstInt(c, ra.exprArg) }
+				else if ra.isType and ra.typeArg != nil
+				{
+					cv, okC = evalSpeculativeTypeAsConstInt(c, ra.typeArg, sp)
+				}
 				if !okC { ret nil, nil, false }
 				env.valParams[tp.name] = cv
 			}
@@ -1041,6 +1298,13 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 	}
 
 	// 2. Deduce remaining params (including trailing pack `Args... args`) from call arguments
+	// Switch to callee's namespace/class context so alias-template expansion in deduceParamType
+	// (e.g. `mp11::mp_size_t<I>`) and default template arguments resolve in the callee's scope.
+	prevDefNs = c.nsPath
+	prevDefCls = c.curClass
+	if len(fnDecl.nsPath) > 0 { c.nsPath = fnDecl.nsPath }
+	if fnDecl.ownerClass != nil { c.curClass = fnDecl.ownerClass }
+
 	nParams = len(fnDecl.params)
 	hasPackParam = nParams > 0 and (fnDecl.params[nParams - 1].isPack or (fnDecl.params[nParams - 1].type != nil and fnDecl.params[nParams - 1].type.isPack))
 	fixedParams = nParams
@@ -1048,24 +1312,26 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 
 	if hasPackParam
 	{
-		if len(argTypes) < fixedParams { ret nil, nil, false }
+		if len(argTypes) < fixedParams { c.nsPath = prevDefNs; c.curClass = prevDefCls; ret nil, nil, false }
 	}
 	else
 	{
-		if len(argTypes) > nParams { ret nil, nil, false }
+		if !fnDecl.isVariadic and len(argTypes) > nParams { c.nsPath = prevDefNs; c.curClass = prevDefCls; ret nil, nil, false }
 		// Count required params
 		req:int64 = 0
 		for p = fnDecl.params
 		{
 			if p.defaultVal == nil { req += 1 }
 		}
-		if len(argTypes) < req { ret nil, nil, false }
+		if len(argTypes) < req { c.nsPath = prevDefNs; c.curClass = prevDefCls; ret nil, nil, false }
 	}
 
 	for i = 0; i < fixedParams and i < len(argTypes); i += 1
 	{
 		if !deduceParamType(c, fnDecl.params[i].type, argTypes[i], argCats[i], tparams, env, explicitNames, sp)
 		{
+			c.nsPath = prevDefNs
+			c.curClass = prevDefCls
 			ret nil, nil, false
 		}
 	}
@@ -1108,10 +1374,11 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 		}
 	}
 
-	// 3. Verify all template parameters are bound (applying defaults if available) and build concreteArgs
+	// 3. Verify all template parameters are bound (in callee's namespace/class context) and build concreteArgs
 	concreteArgs = new([]cppparse.TemplateArg)
-	for tp = tparams
+	for idx = 0; idx < len(tparams); idx += 1
 	{
+		tp = tparams[idx]
 		if tp.isPack
 		{
 			ptypes, okP = env.typePacks[tp.name]
@@ -1130,16 +1397,46 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 		}
 		if tp.isType
 		{
-			bt, okT = env.typeParams[tp.name]
+			bt:cppparse.Type = nil
+			okT = false
+			if tp.name != ""
+			{
+				bt, okT = env.typeParams[tp.name]
+			}
+			else if idx < len(explicitRaw) and explicitRaw[idx].isType
+			{
+				if tp.isTemplateTemplate
+				{
+					bt = resolveTemplateTemplateArg(c, explicitRaw[idx].typeArg, fnDecl.nsPath)
+				}
+				else
+				{
+					bt = resolveType(c, explicitRaw[idx].typeArg, sp)
+				}
+				okT = true
+			}
 			if !okT
 			{
 				if tp.defaultType != nil
 				{
+					// SFINAE probe on default template type argument (e.g. `class = G<T...>`, `class = enable_if_t<...>`)
+					prevDiags = c.diags
+					probeDiags = new diag.List
+					c.diags = probeDiags
 					bt = resolveType(c, substType(tp.defaultType, env), sp)
-					env.typeParams[tp.name] = bt
+					c.diags = prevDiags
+					if probeDiags.hasErrors()
+					{
+						c.nsPath = prevDefNs
+						c.curClass = prevDefCls
+						ret nil, nil, false
+					}
+					if tp.name != "" { env.typeParams[tp.name] = bt }
 				}
 				else
 				{
+					c.nsPath = prevDefNs
+					c.curClass = prevDefCls
 					ret nil, nil, false
 				}
 			}
@@ -1155,12 +1452,19 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 				if tp.defaultExpr != nil
 				{
 					cv, okC = evalConstInt(c, substExpr(tp.defaultExpr, env))
-					if !okC { ret nil, nil, false }
+					if !okC
+					{
+						c.nsPath = prevDefNs
+						c.curClass = prevDefCls
+						ret nil, nil, false
+					}
 					bv = cv
 					env.valParams[tp.name] = bv
 				}
 				else
 				{
+					c.nsPath = prevDefNs
+					c.curClass = prevDefCls
 					ret nil, nil, false
 				}
 			}
@@ -1172,6 +1476,8 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 			append(concreteArgs, ta)
 		}
 	}
+	c.nsPath = prevDefNs
+	c.curClass = prevDefCls
 
 	// 4. Check `requires` clause constraint if present (in the template's defining namespace)
 	if fnDecl.requiresClause != nil
@@ -1182,6 +1488,23 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 		rv, okR = evalConstInt(c, reqE)
 		c.nsPath = prevNs
 		if !okR or rv == 0
+		{
+			ret nil, nil, false
+		}
+	}
+
+	// 5. Return-type SFINAE check (e.g. `typename std::enable_if<...>::type`)
+	if fnDecl.type != nil and (fnDecl.type.elem != nil or len(fnDecl.type.templateArgs) > 0)
+	{
+		prevNsS = c.nsPath
+		if len(fnDecl.nsPath) > 0 { c.nsPath = fnDecl.nsPath }
+		prevDiagsS = c.diags
+		c.diags = new diag.List()
+		_ = resolveType(c, substType(fnDecl.type, env), sp)
+		sfinaeFailed = c.diags.hasErrors()
+		c.diags = prevDiagsS
+		c.nsPath = prevNsS
+		if sfinaeFailed
 		{
 			ret nil, nil, false
 		}
@@ -1241,6 +1564,7 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 	probe = new diag.List
 	c.diags = probe
 	if len(entry.nsPath) > 0 and len(fnDecl.nsPath) == 0 { fnDecl.nsPath = entry.nsPath }
+	if ownerCls != nil { fnDecl.ownerClass = ownerCls }
 	env, concreteArgs, ok = deduceFuncArgs(c, fnDecl, explicitRaw, argTypes, argCats, sp)
 	if ok and !probe.hasErrors()
 	{
@@ -1287,23 +1611,47 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:string, explicitRaw:[]cppparse.TemplateArg, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
 {
 	if ownerCls == nil { ret nil, false }
-	clsKey = qualKey(ownerCls.nsPath, ownerCls.name)
-	if len(ownerCls.templateArgs) > 0
+	// Walk ownerCls and its base classes (for inherited / `using Base::fn;` / `using Base::Base;` member templates)
+	isCtorLookup = name == ownerCls.name
+	stack = new([]cppparse.Type)
+	append(stack, ownerCls)
+	entries = new([]TemplateEntry)
+	targetCls = ownerCls
+	for len(stack) > 0
 	{
-		clsKey = templateArgsKey(clsKey, ownerCls.templateArgs)
+		cur = stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		clsKey = qualKey(cur.nsPath, cur.name)
+		if len(cur.templateArgs) > 0
+		{
+			clsKey = templateArgsKey(clsKey, cur.templateArgs)
+		}
+		lookupName = name
+		if isCtorLookup { lookupName = cur.name }
+		foundList, okF = c.memberFuncTemplates[clsKey + "::" + lookupName]
+		if okF and len(foundList) > 0
+		{
+			for fe = foundList { append(entries, fe) }
+			targetCls = cur
+			if ownerCls.isConst { targetCls = targetCls.withConst(true) }
+			break
+		}
+		for bs = cur.bases
+		{
+			if bs.baseType != nil { append(stack, bs.baseType) }
+		}
 	}
-	entries, ok = c.memberFuncTemplates[clsKey + "::" + name]
-	if !ok or len(entries) == 0 { ret nil, false }
+	if len(entries) == 0 { ret nil, false }
 
 	cands = new([]cppparse.FuncSig)
 	for entry = entries
 	{
 		fnDecl = entry.getDecl()
 		if fnDecl == nil { continue }
-		if ownerCls.isConst and !fnDecl.isConstMethod and !fnDecl.isStatic { continue }
-		env, concreteArgs, okD = probeFuncTemplateSubst(c, entry, ownerCls, fnDecl, explicitRaw, argTypes, argCats, sp)
+		if targetCls.isConst and !fnDecl.isConstMethod and !fnDecl.isStatic { continue }
+		env, concreteArgs, okD = probeFuncTemplateSubst(c, entry, targetCls, fnDecl, explicitRaw, argTypes, argCats, sp)
 		if !okD { continue }
-		sig = instantiateFuncFromEntry(c, entry, ownerCls, env, concreteArgs)
+		sig = instantiateFuncFromEntry(c, entry, targetCls, env, concreteArgs)
 		if sig != nil { append(cands, sig) }
 	}
 	if len(cands) == 0 { ret nil, false }

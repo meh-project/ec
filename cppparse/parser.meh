@@ -254,9 +254,11 @@ class parser
 	fn parseBaseType() Type
 	{
 		isConst = false
+		isVolatile = false
 		for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile__"))
 		{
 			if self.peek().kind == cpplex.TokConst { isConst = true }
+			else { isVolatile = true }
 			self.advance()
 		}
 
@@ -339,7 +341,11 @@ class parser
 			ret t
 		}
 
-		// `decltype(expr)`
+		// `typename decltype(expr)::member` or `decltype(expr)`
+		if self.peek().kind == cpplex.TokTypename and self.peekAt(1).kind == cpplex.TokDecltype
+		{
+			self.advance()
+		}
 		if self.eat(cpplex.TokDecltype)
 		{
 			self.expect(cpplex.TokLParen, "'('")
@@ -350,6 +356,19 @@ class parser
 			self.expect(cpplex.TokRParen, "')'")
 			t = new Type(TypeDecltype)
 			t.decltypeExpr = de
+			for self.eat(cpplex.TokColonColon)
+			{
+				_ = self.eat(cpplex.TokTemplate)
+				memberName = self.expect(cpplex.TokIdent, "nested type name").text
+				nt = MakeNamedType(new([]string), memberName)
+				nt.elem = t
+				if self.peek().kind == cpplex.TokLT
+				{
+					nt.templateArgs = self.parseTemplateArgList()
+					nt.hasTemplateArgs = true
+				}
+				t = nt
+			}
 			t.isConst = isConst
 			ret t
 		}
@@ -373,19 +392,21 @@ class parser
 		if self.peek().kind == cpplex.TokLT
 		{
 			t.templateArgs = self.parseTemplateArgList()
+			t.hasTemplateArgs = true
 		}
 		// Nested member type after template instantiation: `foo<T>::type` or `foo<T>::template fn<U>`
 		for self.eat(cpplex.TokColonColon)
 		{
 			_ = self.eat(cpplex.TokTemplate)
 			nxt = self.expect(cpplex.TokIdent, "nested type name")
-			if len(t.templateArgs) > 0 or t.elem != nil
+			if len(t.templateArgs) > 0 or t.hasTemplateArgs or t.elem != nil
 			{
 				outer = MakeNamedType(new([]string), nxt.text)
 				outer.elem = t
 				if self.peek().kind == cpplex.TokLT
 				{
 					outer.templateArgs = self.parseTemplateArgList()
+					outer.hasTemplateArgs = true
 				}
 				t = outer
 			}
@@ -396,15 +417,18 @@ class parser
 				if self.peek().kind == cpplex.TokLT
 				{
 					t.templateArgs = self.parseTemplateArgList()
+					t.hasTemplateArgs = true
 				}
 			}
 		}
 		for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile__"))
 		{
 			if self.peek().kind == cpplex.TokConst { isConst = true }
+			else { isVolatile = true }
 			self.advance()
 		}
 		t.isConst = isConst
+		t.isVolatile = isVolatile
 		ret t
 	}
 
@@ -521,12 +545,32 @@ class parser
 		{
 			t.isPack = true
 		}
-		// Function pointer type `R(*)(Args...)` or function type `R(Args...)` inside template args / using aliases
+		// Pointer-to-data-member type: `T C::*`
+		if self.peek().kind == cpplex.TokIdent and self.peekAt(1).kind == cpplex.TokColonColon and self.peekAt(2).kind == cpplex.TokStar
+		{
+			self.advance() // C
+			self.advance() // ::
+			self.advance() // *
+			t = MakePtrType(t)
+			for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and self.peek().text == "volatile")
+			{
+				if self.peek().kind == cpplex.TokConst { t.isConst = true }
+				self.advance()
+			}
+		}
+		// Function pointer type `R(*)(Args...)`, pointer-to-member-function `R(C::*)(Args...)`, or function type `R(Args...)`
 		if self.peek().kind == cpplex.TokLParen
 		{
-			if self.peekAt(1).kind == cpplex.TokStar and self.peekAt(2).kind == cpplex.TokRParen and self.peekAt(3).kind == cpplex.TokLParen
+			isPtrToFunc = self.peekAt(1).kind == cpplex.TokStar and self.peekAt(2).kind == cpplex.TokRParen and self.peekAt(3).kind == cpplex.TokLParen
+			isPtrToMemFunc = self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(2).kind == cpplex.TokColonColon and self.peekAt(3).kind == cpplex.TokStar and self.peekAt(4).kind == cpplex.TokRParen and self.peekAt(5).kind == cpplex.TokLParen
+			if isPtrToFunc or isPtrToMemFunc
 			{
 				self.advance() // (
+				if isPtrToMemFunc
+				{
+					self.advance() // C
+					self.advance() // ::
+				}
 				self.advance() // *
 				self.advance() // )
 				self.advance() // (
@@ -537,12 +581,36 @@ class parser
 				{
 					for !self.atEOF()
 					{
+						if self.eat(cpplex.TokEllipsis) { break }
 						append(ptypes, self.parseType())
 						if !self.eat(cpplex.TokComma) { break }
 					}
 					self.expect(cpplex.TokRParen, "')'")
 				}
 				self.inTemplateArgs = prevInTA
+				// Trailing cv/ref/noexcept qualifiers on function/member-function type
+				for
+				{
+					if self.eat(cpplex.TokConst) { continue }
+					if self.peek().kind == cpplex.TokIdent and self.peek().text == "volatile" { self.advance(); continue }
+					if self.eat(cpplex.TokAmp) { continue }
+					if self.eat(cpplex.TokAndAnd) { continue }
+					if self.eat(cpplex.TokNoexcept)
+					{
+						if self.eat(cpplex.TokLParen)
+						{
+							depth:int64 = 1
+							for !self.atEOF() and depth > 0
+							{
+								if self.peek().kind == cpplex.TokLParen { depth += 1 }
+								else if self.peek().kind == cpplex.TokRParen { depth -= 1 }
+								self.advance()
+							}
+						}
+						continue
+					}
+					break
+				}
 				t = MakePtrType(MakeFuncType(t, ptypes))
 			}
 			else if self.inTemplateArgs
@@ -555,12 +623,35 @@ class parser
 				{
 					for !self.atEOF()
 					{
+						if self.eat(cpplex.TokEllipsis) { break }
 						append(ptypes, self.parseType())
 						if !self.eat(cpplex.TokComma) { break }
 					}
 					self.expect(cpplex.TokRParen, "')'")
 				}
 				self.inTemplateArgs = prevInTA
+				for
+				{
+					if self.eat(cpplex.TokConst) { continue }
+					if self.peek().kind == cpplex.TokIdent and self.peek().text == "volatile" { self.advance(); continue }
+					if self.eat(cpplex.TokAmp) { continue }
+					if self.eat(cpplex.TokAndAnd) { continue }
+					if self.eat(cpplex.TokNoexcept)
+					{
+						if self.eat(cpplex.TokLParen)
+						{
+							depth:int64 = 1
+							for !self.atEOF() and depth > 0
+							{
+								if self.peek().kind == cpplex.TokLParen { depth += 1 }
+								else if self.peek().kind == cpplex.TokRParen { depth -= 1 }
+								self.advance()
+							}
+						}
+						continue
+					}
+					break
+				}
 				t = MakeFuncType(t, ptypes)
 			}
 		}

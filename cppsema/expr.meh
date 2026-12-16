@@ -437,8 +437,7 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			ownerT = resolveType(c, e.targetType, e.span)
 			if ownerT != nil and ownerT.kind == cppparse.TypeStruct
 			{
-				clsKey = templateArgsKey(qualKey(ownerT.nsPath, ownerT.name), ownerT.templateArgs)
-				gv, okG = c.globals[clsKey + "::" + e.name]
+				gv, okG = lookupClassStaticGlobal(c, ownerT, e.name)
 				if okG
 				{
 					e.type = gv.type.stripRef()
@@ -505,14 +504,34 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 			if ok and enType.kind == cppparse.TypeStruct
 			{
-				fld, found = enType.findField(e.name)
+				fld, ownerCls, _, found = lookupFieldInHierarchy(enType, e.name)
 				if found and fld.isStatic
 				{
-					checkAccess(c, enType, fld.access, fld.name, e.span)
+					checkAccess(c, ownerCls, fld.access, fld.name, e.span)
 					e.type = resolveType(c, fld.type, e.span).stripRef()
 					e.isLValue = true
 					e.resolvedIsGlobal = true
 					e.resolvedGlobalMangled = fld.mangledName
+					gvF, okGF = lookupClassStaticGlobal(c, ownerCls, e.name)
+					if okGF and gvF.hasConstVal
+					{
+						e.hasConstVal = true
+						e.constIntVal = gvF.constIntVal
+					}
+					ret e.type
+				}
+				gvS, okGS = lookupClassStaticGlobal(c, enType, e.name)
+				if okGS
+				{
+					e.type = gvS.type.stripRef()
+					e.isLValue = !gvS.hasConstVal
+					e.resolvedIsGlobal = true
+					e.resolvedGlobalMangled = gvS.mangledName
+					if gvS.hasConstVal
+					{
+						e.hasConstVal = true
+						e.constIntVal = gvS.constIntVal
+					}
 					ret e.type
 				}
 			}
@@ -549,6 +568,12 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					e.isLValue = true
 					e.resolvedIsGlobal = true
 					e.resolvedGlobalMangled = fld.mangledName
+					gvF, okGF = lookupClassStaticGlobal(c, ownerCls, e.name)
+					if okGF and gvF.hasConstVal
+					{
+						e.hasConstVal = true
+						e.constIntVal = gvF.constIntVal
+					}
 					ret e.type
 				}
 				if !fld.type.isAnyRef() and c.curFunc != nil and c.curFunc.isConstMethod and !ft.isConst
@@ -578,6 +603,12 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					e.isLValue = true
 					e.resolvedIsGlobal = true
 					e.resolvedGlobalMangled = fld.mangledName
+					gvF, okGF = lookupClassStaticGlobal(c, ownerCls, e.name)
+					if okGF and gvF.hasConstVal
+					{
+						e.hasConstVal = true
+						e.constIntVal = gvF.constIntVal
+					}
 					ret e.type
 				}
 				tfld, tok = c.curClass.findField("__this")
@@ -1148,21 +1179,34 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					append(mcands, m)
 				}
 			}
+			aTypes = new([]cppparse.Type)
+			aCats = new([]int64)
+			append(aTypes, rt)
+			append(aCats, exprValCat(e.right))
+			msig:cppparse.FuncSig = nil
 			if len(mcands) > 0
 			{
-				aTypes = new([]cppparse.Type)
-				aCats = new([]int64)
-				append(aTypes, rt)
-				append(aCats, exprValCat(e.right))
-				msig = resolveOverloadCat(c, mcands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(opK))
-				if msig != nil
+				msig, _ = tryResolveOverloadCat(c, mcands, aTypes, aCats, e.span)
+			}
+			if msig == nil
+			{
+				mSigT, okMT = tryInstantiateMemberFuncTemplate(c, lt, opKindToName(opK), new([]cppparse.TemplateArg), aTypes, aCats, e.span)
+				if okMT and mSigT != nil
 				{
-					checkAccess(c, lt, msig.access, msig.name, e.span)
-					e.resolvedOp = msig
-					ret applyCallRetType(c, e, msig)
+					msig = mSigT
 				}
 			}
-			else if opK != cppparse.OpAssign
+			if msig == nil and len(mcands) > 0
+			{
+				msig = resolveOverloadCat(c, mcands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(opK))
+			}
+			if msig != nil
+			{
+				checkAccess(c, lt, msig.access, msig.name, e.span)
+				e.resolvedOp = msig
+				ret applyCallRetType(c, e, msig)
+			}
+			if opK != cppparse.OpAssign
 			{
 				// Try free compound assignment operator via ADL
 				opName = opKindToName(opK)
@@ -1317,6 +1361,43 @@ fn checkExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		ret checkCallExpr(c, e)
 	}
 
+	if e.kind == cppparse.ExprConstruct
+	{
+		argTypes = new([]cppparse.Type)
+		argValCats = new([]int64)
+		for a = e.args
+		{
+			at = checkExpr(c, a)
+			append(argTypes, at)
+			append(argValCats, exprValCat(a))
+		}
+		typ = resolveType(c, e.targetType, e.span)
+		e.targetType = typ
+		if typ.kind == cppparse.TypeStruct
+		{
+			if len(typ.ctors) > 0
+			{
+				ctorSig, ambig = tryResolveOverloadCat(c, typ.ctors, argTypes, argValCats, e.span)
+				if ctorSig != nil and !ambig
+				{
+					e.resolvedFunc = ctorSig
+				}
+			}
+			if e.resolvedFunc == nil and len(argTypes) > 0
+			{
+				tCtor, okTC = tryInstantiateMemberFuncTemplate(c, typ, typ.name, new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+				if okTC and tCtor != nil
+				{
+					e.resolvedFunc = tCtor
+				}
+			}
+		}
+		e.type = typ
+		e.isLValue = false
+		e.valueCat = cppparse.ValPRValue
+		ret typ
+	}
+
 	e.type = cppparse.MakeVoidType()
 	ret e.type
 }
@@ -1430,14 +1511,25 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				ret e.type
 			}
 		}
-		sig = resolveOverloadCat(c, cands, argTypes, argValCats, e.span, base.name + "::" + mem.name)
-		if sig != nil
+		bestM, ambigM = tryResolveOverloadCat(c, cands, argTypes, argValCats, e.span)
+		if bestM != nil and !ambigM
 		{
-			checkAccess(c, base, sig.access, sig.name, e.span)
-			e.resolvedFunc = sig
-			e.baseOffset = sig.baseOffset
-			ret applyCallRetType(c, e, sig)
+			checkAccess(c, base, bestM.access, bestM.name, e.span)
+			e.resolvedFunc = bestM
+			e.baseOffset = bestM.baseOffset
+			ret applyCallRetType(c, e, bestM)
 		}
+		if !ambigM
+		{
+			mSig2, okMT2 = tryInstantiateMemberFuncTemplate(c, base, mem.name, mem.templateArgs, argTypes, argValCats, e.span)
+			if okMT2 and mSig2 != nil
+			{
+				checkAccess(c, base, mSig2.access, mSig2.name, e.span)
+				e.resolvedFunc = mSig2
+				ret applyCallRetType(c, e, mSig2)
+			}
+		}
+		_ = resolveOverloadCat(c, cands, argTypes, argValCats, e.span, base.name + "::" + mem.name)
 		e.type = cppparse.MakeVoidType()
 		ret e.type
 	}
@@ -1481,9 +1573,9 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			if clsT != nil and clsT.kind == cppparse.TypeStruct
 			{
 				scands = new([]cppparse.FuncSig)
-				for m = clsT.methods
+				for m = collectMethodsInHierarchy(clsT, id.name, false)
 				{
-					if m.name == id.name and m.isStatic
+					if m.isStatic
 					{
 						append(scands, m)
 					}
@@ -1499,6 +1591,12 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					}
 					e.type = cppparse.MakeVoidType()
 					ret e.type
+				}
+				mSigS, okMS = tryInstantiateMemberFuncTemplate(c, clsT, id.name, id.templateArgs, argTypes, argValCats, e.span)
+				if okMS and mSigS != nil
+				{
+					e.resolvedFunc = mSigS
+					ret applyCallRetType(c, e, mSigS)
 				}
 			}
 		}
@@ -1510,9 +1608,9 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			if isCls and clsT.kind == cppparse.TypeStruct
 			{
 				scands = new([]cppparse.FuncSig)
-				for m = clsT.methods
+				for m = collectMethodsInHierarchy(clsT, id.name, false)
 				{
-					if m.name == id.name and m.isStatic
+					if m.isStatic
 					{
 						append(scands, m)
 					}
@@ -1529,12 +1627,19 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					e.type = cppparse.MakeVoidType()
 					ret e.type
 				}
+				mSigQ, okMQ = tryInstantiateMemberFuncTemplate(c, clsT, id.name, id.templateArgs, argTypes, argValCats, e.span)
+				if okMQ and mSigQ != nil
+				{
+					e.resolvedFunc = mSigQ
+					ret applyCallRetType(c, e, mSigQ)
+				}
 			}
 		}
 
-		// 2a. Check if identifier names a struct/class type (or class template) -> functional construction `Type(args...)`
-		typ, isTyp = lookupType(c, id.qualifiers, id.name)
-		if !isTyp and len(id.templateArgs) > 0
+		// 2a. Check if identifier names a struct/class type (or class/alias template) -> functional construction `Type(args...)`
+		typ:cppparse.Type = nil
+		isTyp = false
+		if len(id.templateArgs) > 0
 		{
 			ct, okCT = instantiateClassTemplate(c, id.qualifiers, id.name, id.templateArgs, e.span)
 			if okCT and ct != nil
@@ -1542,6 +1647,23 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				typ = ct
 				isTyp = true
 			}
+			else
+			{
+				atEntry, isAT = lookupAliasTemplate(c, id.qualifiers, id.name)
+				if isAT
+				{
+					at, okAT = instantiateAliasTemplate(c, atEntry, id.templateArgs, e.span)
+					if okAT and at != nil
+					{
+						typ = at
+						isTyp = true
+					}
+				}
+			}
+		}
+		else
+		{
+			typ, isTyp = lookupType(c, id.qualifiers, id.name)
 		}
 		if isTyp and typ.kind == cppparse.TypeStruct
 		{
@@ -1553,16 +1675,37 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.targetType = typ
 			if len(typ.ctors) > 0
 			{
-				sig = resolveOverloadCat(c, typ.ctors, argTypes, argValCats, e.span, typ.name)
-				if sig != nil
+				sig, ambig = tryResolveOverloadCat(c, typ.ctors, argTypes, argValCats, e.span)
+				if sig != nil and !ambig
 				{
 					checkAccess(c, typ, sig.access, sig.name, e.span)
 					e.resolvedFunc = sig
 				}
 			}
-			else if len(argTypes) > 0
+			if e.resolvedFunc == nil and len(argTypes) > 0
 			{
-				c.diags.addError(e.span, "struct '" + typ.name + "' has no matching constructor")
+				tCtor, okTC = tryInstantiateMemberFuncTemplate(c, typ, typ.name, new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+				if okTC and tCtor != nil
+				{
+					checkAccess(c, typ, tCtor.access, tCtor.name, e.span)
+					e.resolvedFunc = tCtor
+				}
+			}
+			if e.resolvedFunc == nil
+			{
+				if len(typ.ctors) > 0
+				{
+					sig = resolveOverloadCat(c, typ.ctors, argTypes, argValCats, e.span, typ.name)
+					if sig != nil
+					{
+						checkAccess(c, typ, sig.access, sig.name, e.span)
+						e.resolvedFunc = sig
+					}
+				}
+				else if len(argTypes) > 0
+				{
+					c.diags.addError(e.span, "struct '" + typ.name + "' has no matching constructor")
+				}
 			}
 			e.type = typ
 			e.isLValue = false
@@ -1682,6 +1825,13 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 						e.type = cppparse.MakeVoidType()
 						ret e.type
 					}
+					mSigF, okMF = tryInstantiateMemberFuncTemplate(c, ft, "operator()", new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+					if okMF and mSigF != nil
+					{
+						checkExpr(c, e.left)
+						e.resolvedOp = mSigF
+						ret applyCallRetType(c, e, mSigF)
+					}
 				}
 			}
 			// Check implicit `this->field` function pointer / functor
@@ -1778,15 +1928,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if lt.kind == cppparse.TypeStruct
 		{
-			ocands = new([]cppparse.FuncSig)
-			for m = lt.methods
-			{
-				if m.opKind == cppparse.OpCall
-				{
-					if lt.isConst and !m.isConstMethod { continue }
-					append(ocands, m)
-				}
-			}
+			ocands = collectMethodsInHierarchy(lt, "operator()", lt.isConst)
 			if len(ocands) > 0
 			{
 				sig = resolveOverloadCat(c, ocands, argTypes, argValCats, e.span, lt.name + "::operator()")
@@ -1799,12 +1941,49 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				e.type = cppparse.MakeVoidType()
 				ret e.type
 			}
+			mSigL, okML = tryInstantiateMemberFuncTemplate(c, lt, "operator()", new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+			if okML and mSigL != nil
+			{
+				e.resolvedOp = mSigL
+				ret applyCallRetType(c, e, mSigL)
+			}
 		}
 	}
 
 	c.diags.addError(e.span, "called expression is not callable")
 	e.type = cppparse.MakeVoidType()
 	ret e.type
+}
+
+fn lookupClassStaticGlobal(c:checker, st:cppparse.Type, name:string) VarSym, bool
+{
+	if st == nil or st.kind != cppparse.TypeStruct { ret nil, false }
+	stack = new([]cppparse.Type)
+	append(stack, st)
+	for len(stack) > 0
+	{
+		cur = stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		pKey = qualKey(cur.nsPath, cur.name)
+		if len(cur.templateArgs) > 0
+		{
+			pKey = templateArgsKey(pKey, cur.templateArgs)
+		}
+		gv, okG = c.globals[pKey + "::" + name]
+		if okG { ret gv, true }
+		for bs = cur.bases
+		{
+			if bs.baseType != nil { append(stack, bs.baseType) }
+		}
+	}
+	ret nil, false
+}
+
+fn lookupClassConstMember(c:checker, st:cppparse.Type, name:string) int64, bool
+{
+	gv, ok = lookupClassStaticGlobal(c, st, name)
+	if ok and gv.hasConstVal { ret gv.constIntVal, true }
+	ret 0, false
 }
 
 // evalConstInt evaluates an integer constant expression at compile time.
@@ -1864,15 +2043,14 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 			iv, isIntr = evalTypeTraitIntrinsic(c, e.name, e.templateArgs, e.span)
 			if isIntr { ret iv, true }
 		}
-		// Scoped static constexpr member on template class: `std::is_same<T, U>::value`
+		// Scoped static constexpr member on template class: `std::is_same<T, U>::value` (walking base classes too)
 		if e.targetType != nil
 		{
 			ownerT = resolveType(c, e.targetType, e.span)
 			if ownerT != nil and ownerT.kind == cppparse.TypeStruct
 			{
-				clsKey = templateArgsKey(qualKey(ownerT.nsPath, ownerT.name), ownerT.templateArgs)
-				gv, okG = c.globals[clsKey + "::" + e.name]
-				if okG and gv.hasConstVal { ret gv.constIntVal, true }
+				cv, okC = lookupClassConstMember(c, ownerT, e.name)
+				if okC { ret cv, true }
 			}
 		}
 		// Variable template or concept
@@ -1895,7 +2073,7 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 				}
 			}
 		}
-		// Enumerator
+		// Enumerator or scoped static constexpr member (`Enum::val`, `AliasType::value`)
 		if len(e.qualifiers) > 0
 		{
 			enType, ok = lookupType(c, e.qualifiers[:len(e.qualifiers) - 1], e.qualifiers[len(e.qualifiers) - 1])
@@ -1903,6 +2081,11 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 			{
 				val, found = enType.findEnumerator(e.name)
 				if found { ret val, true }
+			}
+			if ok and enType.kind == cppparse.TypeStruct
+			{
+				cv, okC = lookupClassConstMember(c, enType, e.name)
+				if okC { ret cv, true }
 			}
 		}
 		// Local constexpr/const
@@ -1913,6 +2096,12 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 			{
 				ret lv.constIntVal, true
 			}
+		}
+		// Implicit static constexpr member of enclosing class
+		if len(e.qualifiers) == 0 and c.curClass != nil
+		{
+			cvC, okCC = lookupClassConstMember(c, c.curClass, e.name)
+			if okCC { ret cvC, true }
 		}
 		// Global constexpr/const
 		gv, ok = lookupGlobalVar(c, e.qualifiers, e.name)
@@ -1927,6 +2116,12 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		v, ok = evalConstInt(c, e.left)
 		if !ok { ret 0, false }
 		ret v, true
+	}
+	if e.kind == cppparse.ExprConstruct
+	{
+		if len(e.args) == 0 { ret 0, true }
+		if len(e.args) == 1 { ret evalConstInt(c, e.args[0]) }
+		ret 0, false
 	}
 	if e.kind == cppparse.ExprUnary
 	{

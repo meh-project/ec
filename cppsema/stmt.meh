@@ -226,6 +226,12 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 					checkAccess(c, vt, ctor.access, ctor.name, s.span)
 					s.resolvedCtor = ctor
 				}
+				else if len(argTypes) == 1 and cppparse.TypesEqualIgnoringTopConst(argTypes[0].stripRef(), vt)
+				{
+					// Implicit trivial copy/move construction `T tmp(other);`
+					s.varInit = s.varInitArgs[0]
+					s.hasDirectInit = false
+				}
 				else if len(vt.ctors) > 0
 				{
 					resolveOverloadCat(c, vt.ctors, argTypes, argValCats, s.span, vt.name)
@@ -245,13 +251,16 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 				// Scalar direct init: `int x(5);`
 				s.varInit = s.varInitArgs[0]
 				s.hasDirectInit = false
-				cv, ok = evalConstInt(c, s.varInit)
-				if ok
+				if s.isConstexpr or vt.isConst
 				{
-					sym.hasConstVal = true
-					sym.constIntVal = cv
-					s.hasConstVal = true
-					s.constIntVal = cv
+					cv, ok = evalConstInt(c, s.varInit)
+					if ok
+					{
+						sym.hasConstVal = true
+						sym.constIntVal = cv
+						s.hasConstVal = true
+						s.constIntVal = cv
+					}
 				}
 			}
 		}
@@ -295,17 +304,20 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 					c.diags.addError(s.span, "no matching constructor for '" + vt.name + "'")
 				}
 			}
-			cv, ok = evalConstInt(c, s.varInit)
-			if ok
+			if s.isConstexpr or vt.isConst
 			{
-				sym.hasConstVal = true
-				sym.constIntVal = cv
-				s.hasConstVal = true
-				s.constIntVal = cv
-			}
-			else if s.isConstexpr
-			{
-				c.diags.addError(s.span, "constexpr variable '" + s.varName + "' must have a constant initialiser")
+				cv, ok = evalConstInt(c, s.varInit)
+				if ok
+				{
+					sym.hasConstVal = true
+					sym.constIntVal = cv
+					s.hasConstVal = true
+					s.constIntVal = cv
+				}
+				else if s.isConstexpr
+				{
+					c.diags.addError(s.span, "constexpr variable '" + s.varName + "' must have a constant initialiser")
+				}
 			}
 		}
 		else
@@ -330,6 +342,7 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		}
 
 		c.scope.define(sym)
+		for extra = s.stmts { checkStmt(c, extra) }
 		ret
 	}
 

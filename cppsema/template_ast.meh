@@ -196,7 +196,7 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 {
 	if t == nil { ret nil }
-	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) == 0
+	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and t.elem == nil
 	{
 		bound, ok = env.typeParams[t.name]
 		if ok
@@ -221,6 +221,7 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 				nt.qualifiers = bound.nsPath
 			}
 			nt.name = bound.name
+			nt.elem = bound.elem
 			nt.templateArgs = substTemplateArgs(t.templateArgs, env)
 			ret nt
 		}
@@ -232,10 +233,16 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 		if ok and (bound.kind == cppparse.TypeStruct or bound.kind == cppparse.TypeNamed)
 		{
 			nt = t.clone()
+			nt.templateArgs = substTemplateArgs(t.templateArgs, env)
+			if bound.kind == cppparse.TypeStruct or len(bound.templateArgs) > 0
+			{
+				nt.qualifiers = new([]string)
+				nt.elem = bound
+				ret nt
+			}
 			nt.qualifiers = new([]string)
 			for ns = bound.nsPath { append(nt.qualifiers, ns) }
 			append(nt.qualifiers, bound.name)
-			nt.templateArgs = substTemplateArgs(t.templateArgs, env)
 			ret nt
 		}
 	}
@@ -508,6 +515,7 @@ fn substStmt(s:cppparse.Stmt, env:substEnv) cppparse.Stmt
 	ns.varInitArgs = substExprList(s.varInitArgs, env)
 	ns.hasDirectInit = s.hasDirectInit
 	ns.isConstexpr = s.isConstexpr
+	ns.isStatic = s.isStatic
 	ns.isConstexprIf = s.isConstexprIf
 	ns.alignExpr = substExpr(s.alignExpr, env)
 	ns.alignType = substType(s.alignType, env)
@@ -620,9 +628,25 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 	nd.requiresClause = substExpr(d.requiresClause, env)
 
 	// Keep nested member template params intact if this is a member template inside a class template
-	if len(d.templateParams) > 0 and d.kind == cppparse.DeclFunc
+	if len(d.templateParams) > 0 and (d.kind == cppparse.DeclFunc or d.kind == cppparse.DeclUsing or d.kind == cppparse.DeclClass)
 	{
-		for tp = d.templateParams { append(nd.templateParams, tp) }
+		tpEnv = env.clone()
+		for tp = d.templateParams
+		{
+			if tp.name != ""
+			{
+				delete(tpEnv.typeParams, tp.name)
+				delete(tpEnv.valParams, tp.name)
+				delete(tpEnv.typePacks, tp.name)
+			}
+			ntp = new cppparse.TemplateParam(tp.name, tp.isType, tp.span)
+			ntp.isPack = tp.isPack
+			ntp.isTemplateTemplate = tp.isTemplateTemplate
+			ntp.valueType = substType(tp.valueType, tpEnv)
+			ntp.defaultType = substType(tp.defaultType, tpEnv)
+			ntp.defaultExpr = substExpr(tp.defaultExpr, tpEnv)
+			append(nd.templateParams, ntp)
+		}
 	}
 
 	newParams, bodyEnv = substParams(d.params, env)

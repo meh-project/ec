@@ -503,6 +503,14 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		}
 		if e.resolvedIsGlobal
 		{
+			if e.hasConstVal
+			{
+				sz:int64 = 4
+				if e.type != nil and e.type.size > 0 { sz = e.type.size }
+				tmpSlot = l.defineLocal("", e.type, false)
+				l.emitStoreLocal(tmpSlot, l.emitConst(e.constIntVal, sz), sz, false)
+				ret l.emitAddrLocal(tmpSlot)
+			}
 			l.noteCallee(e.resolvedGlobalMangled)
 			v = l.fnCur.newVreg()
 			inst = new ir.Inst(ir.OpAddrGlobal)
@@ -515,6 +523,20 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		lv, ok = l.lookupLocal(e.name)
 		if ok
 		{
+			if lv.staticGlobalName != ""
+			{
+				gvA = l.fnCur.newVreg()
+				gvI = new ir.Inst(ir.OpAddrGlobal)
+				gvI.dst = gvA
+				gvI.globalName = lv.staticGlobalName
+				gvI.size = 8
+				l.fnCur.emit(gvI)
+				if lv.isRef
+				{
+					ret l.emitLoadMem(gvA, 8, true, false)
+				}
+				ret gvA
+			}
 			if lv.isRef
 			{
 				ret l.emitLoadLocal(lv.slotIndex, 8, true, false)
@@ -825,8 +847,8 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprIdent
 	{
-		// Compile-time enumerator or constexpr constant
-		if !e.isLValue and e.hasConstVal
+		// Compile-time enumerator or static constexpr constant (lvalue-to-rvalue conversion does not ODR-use storage)
+		if e.hasConstVal
 		{
 			sz:int64 = 4
 			if e.type != nil and e.type.size > 0 { sz = e.type.size }
@@ -846,7 +868,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		if !e.resolvedFieldIsThis and !e.resolvedIsGlobal
 		{
 			lv, ok = l.lookupLocal(e.name)
-			if ok and !lv.isRef
+			if ok and !lv.isRef and lv.staticGlobalName == ""
 			{
 				if lv.type.kind == cppparse.TypeStruct
 				{
@@ -1330,11 +1352,49 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprConstruct
 	{
+		if e.targetType == nil or e.targetType.kind != cppparse.TypeStruct
+		{
+			sz:int64 = 8
+			if e.targetType != nil and e.targetType.size > 0 { sz = e.targetType.size }
+			if len(e.args) == 0 { ret l.emitConst(0, sz) }
+			av = lowerExpr(l, e.args[0])
+			if e.targetType != nil { av = emitConvert(l, av, e.args[0].type, e.targetType) }
+			ret av
+		}
 		tmpSlot = l.defineLocal("", e.targetType, false)
 		tmpAddr = l.emitAddrLocal(tmpSlot)
 		if e.resolvedFunc != nil
 		{
 			emitCtorCallOnAddr(l, e.resolvedFunc, tmpAddr, e.args)
+		}
+		else if len(e.args) > 0
+		{
+			// Aggregate brace-initialisation: store each argument into non-static fields in declaration order
+			fi:int64 = 0
+			for fld = e.targetType.fields
+			{
+				if fld.isStatic { continue }
+				if fi >= len(e.args) { break }
+				argE = e.args[fi]
+				fi += 1
+				fAddr = l.emitPtrAddConst(tmpAddr, fld.offset)
+				if fld.type.isAnyRef()
+				{
+					refPtr = lowerRefBinding(l, argE, fld.type)
+					l.emitStoreMem(fAddr, refPtr, 8, false)
+				}
+				else if fld.type.kind == cppparse.TypeStruct
+				{
+					srcA = lowerAddr(l, argE)
+					l.emitCopyMem(fAddr, srcA, fld.type.size)
+				}
+				else
+				{
+					fv = lowerExpr(l, argE)
+					fv = emitConvert(l, fv, argE.type, fld.type)
+					l.emitStoreMem(fAddr, fv, fld.type.size, fld.type.isFloat())
+				}
+			}
 		}
 		l.registerRAII(tmpSlot, e.targetType)
 		ret tmpAddr
@@ -1480,7 +1540,7 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 				objAddr = lowerAddr(l, e.left.left)
 			}
 		}
-		else if e.resolvedFieldIsThis and l.thisSlot >= 0
+		else if (e.resolvedFieldIsThis or sig.ownerClass != nil) and l.thisSlot >= 0
 		{
 			objAddr = l.emitLoadLocal(l.thisSlot, 8, true, false)
 		}

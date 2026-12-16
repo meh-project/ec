@@ -1,6 +1,7 @@
 @mod cppparse
 @inc cpplex
 @inc diag
+@inc strings
 
 fn looksLikeVarDecl(p:parser) bool
 {
@@ -104,6 +105,7 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 		ty = ty.withConst(true)
 	}
 	vname = ""
+	baseTy = ty
 	if p.peek().kind == cpplex.TokLParen and p.peekAt(1).kind == cpplex.TokStar
 	{
 		p.advance() // (
@@ -215,6 +217,22 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 		}
 		p.expect(cpplex.TokRBrace, "'}'")
 	}
+	for p.eat(cpplex.TokComma)
+	{
+		nty = baseTy
+		for p.eat(cpplex.TokStar) { nty = MakePtrType(nty) }
+		for p.eat(cpplex.TokAmp) { nty = MakeRefType(nty) }
+		nsp = p.peek().span
+		nvname = p.expect(cpplex.TokIdent, "variable name").text
+		nty = p.parseArraySuffixes(nty)
+		ns = new Stmt(StmtVarDecl, nsp)
+		ns.varName = nvname
+		ns.varType = nty
+		ns.isConstexpr = isConstexpr
+		ns.isStatic = isStatic
+		if p.eat(cpplex.TokAssign) { ns.varInit = parseAssignExpr(p) }
+		append(s.stmts, ns)
+	}
 	if eatSemi
 	{
 		p.expect(cpplex.TokSemi, "';'")
@@ -302,16 +320,34 @@ fn parseStmt(p:parser) Stmt
 			s.varName = nsName
 			ret s
 		}
-		alName = p.expect(cpplex.TokIdent, "type alias name").text
-		p.expect(cpplex.TokAssign, "'='")
-		alT = p.parseType()
-		alT = p.parseArraySuffixes(alT)
+		if p.peek().kind == cpplex.TokIdent and p.peekAt(1).kind == cpplex.TokAssign
+		{
+			alName = p.advance().text
+			p.advance() // =
+			prevInTA = p.inTemplateArgs
+			p.inTemplateArgs = true
+			alT = p.parseType()
+			p.inTemplateArgs = prevInTA
+			alT = p.parseArraySuffixes(alT)
+			p.expect(cpplex.TokSemi, "';'")
+			p.typeNames[alName] = true
+			s = new Stmt(StmtTypeAlias, sp)
+			s.varName = alName
+			s.varType = alT
+			ret s
+		}
+		// Function-local `using [typename] [::]ns::name;` (e.g. `using std::swap;`)
+		_ = p.eat(cpplex.TokTypename)
+		_ = p.eat(cpplex.TokColonColon)
+		uquals, _ = p.parseQualifiedIdent()
 		p.expect(cpplex.TokSemi, "';'")
-		p.typeNames[alName] = true
-		s = new Stmt(StmtTypeAlias, sp)
-		s.varName = alName
-		s.varType = alT
-		ret s
+		if len(uquals) > 0
+		{
+			s = new Stmt(StmtUsingNamespace, sp)
+			s.varName = strings.Join(uquals, "::")
+			ret s
+		}
+		ret new Stmt(StmtExpr, sp)
 	}
 	if k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokUnion
 	{
