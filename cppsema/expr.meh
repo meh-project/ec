@@ -989,6 +989,20 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		ret e.type
 	}
 
+	if e.kind == cppparse.ExprOffsetof
+	{
+		off, _ = evalOffsetof(c, e)
+		e.kind = cppparse.ExprIntLit
+		e.intVal = uint64(off)
+		e.isUnsigned = true
+		e.isLong = true
+		e.type = cppparse.MakeIntType(cppparse.IntULong, 8, true)
+		e.hasConstVal = true
+		e.constIntVal = off
+		e.isLValue = false
+		ret e.type
+	}
+
 	if e.kind == cppparse.ExprDynamicCast
 	{
 		if !c.opts.enableRTTI
@@ -2658,6 +2672,24 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					}
 				}
 			}
+			// Zero-argument class template default construction (e.g. `tuple<>()`)
+			if len(id.templateArgs) == 0 and len(argTypes) == 0
+			{
+				ctInst0, okInst0 = instantiateClassTemplate(c, id.qualifiers, id.name, new([]cppparse.TemplateArg), e.span)
+				if okInst0 and ctInst0 != nil and ctInst0.kind == cppparse.TypeStruct
+				{
+					e.kind = cppparse.ExprConstruct
+					e.targetType = ctInst0
+					ctor0, ambig0 = tryResolveOverloadCat(c, ctInst0.ctors, argTypes, argValCats, e.span)
+					if ctor0 != nil and !ambig0 and !ctor0.isDeleted
+					{
+						e.resolvedFunc = ctor0
+						ensureMethodInstantiated(c, ctor0)
+					}
+					e.type = ctInst0
+					ret ctInst0
+				}
+			}
 			c.diags.addError(e.span, "undeclared function '" + qualKey(id.qualifiers, id.name) + "'")
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 			ret e.type
@@ -2739,6 +2771,26 @@ fn lookupClassConstMember(c:checker, st:cppparse.Type, name:string) int64, bool
 }
 
 // evalConstInt evaluates an integer constant expression at compile time.
+fn evalOffsetof(c:checker, e:cppparse.Expr) int64, bool
+{
+	rt = resolveType(c, e.targetType, e.span).stripRef()
+	if rt == nil or rt.kind != cppparse.TypeStruct { ret 0, false }
+	totalOff:int64 = 0
+	curT = rt
+	for seg = e.qualifiers
+	{
+		fld, _, baseOff, found = lookupFieldInHierarchy(curT, seg)
+		if !found or fld == nil { ret 0, false }
+		totalOff += baseOff + fld.offset
+		curT = fld.type.stripRef()
+		if curT == nil or curT.kind != cppparse.TypeStruct { ret 0, false }
+	}
+	fld, _, baseOff, found = lookupFieldInHierarchy(curT, e.name)
+	if !found or fld == nil { ret 0, false }
+	totalOff += baseOff + fld.offset
+	ret totalOff, true
+}
+
 fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 {
 	if e == nil { ret 0, false }
@@ -2798,6 +2850,10 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 	{
 		rt = resolveType(c, e.targetType, e.span)
 		ret rt.align, true
+	}
+	if e.kind == cppparse.ExprOffsetof
+	{
+		ret evalOffsetof(c, e)
 	}
 	if e.kind == cppparse.ExprIdent
 	{
