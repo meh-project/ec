@@ -44,6 +44,7 @@ class scanner
 	line:int64
 	col:int64
 	diags:diag.List
+	scratch:[]byte
 
 	fn init(file:string, src:string, diags:diag.List)
 	{
@@ -53,6 +54,18 @@ class scanner
 		self.line = 1
 		self.col = 1
 		self.diags = diags
+		self.scratch = bytes(0)
+	}
+
+	fn sliceSrc(start:int64, end:int64) string
+	{
+		if end <= start { ret "" }
+		self.scratch = self.scratch[:0]
+		for i = start; i < end; i += 1
+		{
+			append(self.scratch, self.src[i])
+		}
+		ret str(self.scratch)
 	}
 
 	fn atEnd() bool
@@ -221,6 +234,55 @@ class scanner
 		ret ch
 	}
 
+	fn scanRawString(sp:diag.Span) Token
+	{
+		// Opening `R"` already verified; consume `R` and `"`
+		self.advance() // 'R'
+		self.advance() // '"'
+		delimBuf = bytes(0)
+		for !self.atEnd() and self.peek() != '('
+		{
+			append(delimBuf, byte(self.advance()))
+		}
+		delim = str(delimBuf)
+		if !self.atEnd() and self.peek() == '('
+		{
+			self.advance() // '('
+		}
+		buf = bytes(0)
+		closed = false
+		dlen = len(delim)
+		for !self.atEnd()
+		{
+			if self.peek() == ')'
+			{
+				matched = true
+				for di = 0; di < dlen; di += 1
+				{
+					if self.peekAt(1 + di) != int64(delim[di])
+					{
+						matched = false
+						break
+					}
+				}
+				if matched and self.peekAt(1 + dlen) == '"'
+				{
+					self.advance() // ')'
+					for di = 0; di < dlen; di += 1 { self.advance() }
+					self.advance() // '"'
+					closed = true
+					break
+				}
+			}
+			append(buf, byte(self.advance()))
+		}
+		if !closed
+		{
+			self.diags.addError(sp, "unterminated raw string literal")
+		}
+		ret new Token(TokStringLit, str(buf), sp)
+	}
+
 	fn scanString(sp:diag.Span) Token
 	{
 		self.advance() // opening '"'
@@ -325,6 +387,55 @@ class scanner
 				if hv < 0 { break }
 				val = (val << uint64(4)) | uint64(hv)
 				self.advance()
+			}
+			// C++17 hexadecimal floating-point literal: `0x1.5bf0a8b145769P+1`
+			if self.peek() == '.' or self.peek() == 'p' or self.peek() == 'P'
+			{
+				isFloat = true
+				frac:float64 = 0.0
+				scale:float64 = 1.0 / 16.0
+				if self.peek() == '.'
+				{
+					self.advance()
+					for !self.atEnd()
+					{
+						ch = self.peek()
+						if ch == '\'' { self.advance(); continue }
+						hv = hexVal(ch)
+						if hv < 0 { break }
+						frac = frac + float64(hv) * scale
+						scale = scale / 16.0
+						self.advance()
+					}
+				}
+				expVal:int64 = 0
+				expNeg = false
+				if self.peek() == 'p' or self.peek() == 'P'
+				{
+					self.advance()
+					if self.peek() == '-' { expNeg = true; self.advance() }
+					else if self.peek() == '+' { self.advance() }
+					for !self.atEnd() and isDigit(self.peek())
+					{
+						expVal = expVal * 10 + (self.advance() - '0')
+					}
+				}
+				fval:float64 = float64(val) + frac
+				if expNeg
+				{
+					for ei = 0; ei < expVal; ei += 1 { fval = fval / 2.0 }
+				}
+				else
+				{
+					for ei = 0; ei < expVal; ei += 1 { fval = fval * 2.0 }
+				}
+				isF32 = false
+				if self.peek() == 'f' or self.peek() == 'F' { isF32 = true; self.advance() }
+				else if self.peek() == 'l' or self.peek() == 'L' { self.advance() }
+				ftok = new Token(TokFloatLit, self.sliceSrc(start, self.pos), sp)
+				ftok.floatVal = fval
+				ftok.isFloat32 = isF32
+				ret ftok
 			}
 		}
 		else if base == 2
@@ -450,7 +561,7 @@ class scanner
 				break
 			}
 		}
-		tok = new Token(TokIntLit, strings.Substring(self.src, start, self.pos - start), sp)
+		tok = new Token(TokIntLit, self.sliceSrc(start, self.pos), sp)
 		tok.intVal = val
 		tok.isUnsigned = isU
 		tok.isLong = lCount == 1
@@ -467,6 +578,10 @@ class scanner
 			ret new Token(TokEOF, "", sp)
 		}
 		ch = self.peek()
+		if ch == 'R' and self.peekAt(1) == '"'
+		{
+			ret self.scanRawString(sp)
+		}
 		if isAlpha(ch)
 		{
 			start = self.pos
@@ -474,7 +589,11 @@ class scanner
 			{
 				self.advance()
 			}
-			text = strings.Substring(self.src, start, self.pos - start)
+			text = self.sliceSrc(start, self.pos)
+			if text == "__inline__" or text == "__inline"
+			{
+				ret new Token(TokInline, text, sp)
+			}
 			kw, ok = getCppKeywordMap()[text]
 			if ok
 			{

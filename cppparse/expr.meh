@@ -319,7 +319,8 @@ fn looksLikeCStyleCast(p:parser) bool
 		after == cpplex.TokBang or after == cpplex.TokTilde or after == cpplex.TokSizeof or
 		after == cpplex.TokAlignof or after == cpplex.TokPlusPlus or after == cpplex.TokMinusMinus or
 		after == cpplex.TokThis or after == cpplex.TokNew or after == cpplex.TokDelete or
-		after == cpplex.TokColonColon
+		after == cpplex.TokColonColon or after == cpplex.TokStaticCast or after == cpplex.TokConstCast or
+		after == cpplex.TokReinterpretCast or after == cpplex.TokDynamicCast
 	{
 		ret true
 	}
@@ -632,6 +633,26 @@ fn parsePostfixExpr(p:parser) Expr
 				e = de
 				continue
 			}
+			if p.eat(cpplex.TokStar)
+			{
+				rhs = parseUnaryExpr(p)
+				be = new Expr(ExprBinary, sp)
+				be.op = BinMul
+				be.left = e
+				be.right = rhs
+				e = be
+				continue
+			}
+			if p.peek().kind == cpplex.TokOperator
+			{
+				opName, _ = parseOperatorName(p)
+				me = new Expr(ExprMember, sp)
+				me.left = e
+				me.name = opName
+				me.isArrow = isArr
+				e = me
+				continue
+			}
 			mTok = p.expect(cpplex.TokIdent, "member name")
 			me = new Expr(ExprMember, sp)
 			me.left = e
@@ -642,16 +663,41 @@ fn parsePostfixExpr(p:parser) Expr
 		}
 		// Explicit template arguments on a call or scoped static member:
 		// `foo<int, 4>(x)`, `obj.get<int>()`, `std::is_same<T, U>::value`, `Integral<T>`
-		if k == cpplex.TokLT and (e.kind == ExprIdent or e.kind == ExprMember) and len(e.templateArgs) == 0
+		if k == cpplex.TokLT and (e.kind == ExprIdent or e.kind == ExprMember) and len(e.templateArgs) == 0 and
+			p.peekAt(1).kind != cpplex.TokStaticCast and p.peekAt(1).kind != cpplex.TokReinterpretCast and
+			p.peekAt(1).kind != cpplex.TokConstCast and p.peekAt(1).kind != cpplex.TokDynamicCast
 		{
 			savePos = p.pos
 			saveGT = p.pendingGT
 			saveErrs = len(p.diags.items)
 			saveErrCnt = p.diags.errorCount
 			targs = p.parseTemplateArgList()
-			if len(p.diags.items) == saveErrs and len(targs) > 0
+			if len(p.diags.items) == saveErrs and (len(targs) > 0 or p.peek().kind == cpplex.TokLParen or p.peek().kind == cpplex.TokLBrace or p.peek().kind == cpplex.TokColonColon)
 			{
 				nk = p.peek().kind
+				if nk == cpplex.TokLBrace and e.kind == ExprIdent
+				{
+					tt = new Type(TypeNamed)
+					tt.qualifiers = e.qualifiers
+					tt.name = e.name
+					tt.templateArgs = targs
+					tt.hasTemplateArgs = true
+					p.advance() // {
+					ce = new Expr(ExprConstruct, sp)
+					ce.targetType = tt
+					if p.peek().kind != cpplex.TokRBrace
+					{
+						for !p.atEOF()
+						{
+							append(ce.args, parseAssignExpr(p))
+							if !p.eat(cpplex.TokComma) { break }
+							if p.peek().kind == cpplex.TokRBrace { break }
+						}
+					}
+					p.expect(cpplex.TokRBrace, "'}'")
+					e = ce
+					continue
+				}
 				if nk == cpplex.TokColonColon and e.kind == ExprIdent
 				{
 					tt = new Type(TypeNamed)
@@ -660,22 +706,35 @@ fn parsePostfixExpr(p:parser) Expr
 					tt.templateArgs = targs
 					p.advance() // ::
 					_ = p.eat(cpplex.TokTemplate)
-					memTok = p.expect(cpplex.TokIdent, "member name")
-					for p.eat(cpplex.TokColonColon)
+					memName = ""
+					if p.peek().kind == cpplex.TokOperator
 					{
-						_ = p.eat(cpplex.TokTemplate)
-						outerT = MakeNamedType(new([]string), memTok.text)
-						outerT.elem = tt
-						tt = outerT
-						memTok = p.expect(cpplex.TokIdent, "member name")
+						memName, _ = parseOperatorName(p)
+					}
+					else
+					{
+						memName = p.expect(cpplex.TokIdent, "member name").text
+						for p.eat(cpplex.TokColonColon)
+						{
+							_ = p.eat(cpplex.TokTemplate)
+							outerT = MakeNamedType(new([]string), memName)
+							outerT.elem = tt
+							tt = outerT
+							if p.peek().kind == cpplex.TokOperator
+							{
+								memName, _ = parseOperatorName(p)
+								break
+							}
+							memName = p.expect(cpplex.TokIdent, "member name").text
+						}
 					}
 					se = new Expr(ExprIdent, sp)
 					se.targetType = tt
-					se.name = memTok.text
+					se.name = memName
 					e = se
 					continue
 				}
-				if nk != cpplex.TokIntLit and nk != cpplex.TokFloatLit and nk != cpplex.TokCharLit and nk != cpplex.TokStringLit and nk != cpplex.TokNullptr and nk != cpplex.TokTrue and nk != cpplex.TokFalse and nk != cpplex.TokIdent and nk != cpplex.TokThis and nk != cpplex.TokSizeof and nk != cpplex.TokAlignof
+				if nk != cpplex.TokIntLit and nk != cpplex.TokFloatLit and nk != cpplex.TokCharLit and nk != cpplex.TokStringLit and nk != cpplex.TokNullptr and nk != cpplex.TokTrue and nk != cpplex.TokFalse and nk != cpplex.TokIdent and nk != cpplex.TokThis and nk != cpplex.TokSizeof and nk != cpplex.TokAlignof and nk != cpplex.TokStaticCast and nk != cpplex.TokReinterpretCast and nk != cpplex.TokConstCast and nk != cpplex.TokDynamicCast
 				{
 					e.templateArgs = targs
 					continue
@@ -993,6 +1052,13 @@ fn parsePrimaryExpr(p:parser) Expr
 		}
 		ret ce
 	}
+	if k == cpplex.TokOperator
+	{
+		opName, _ = parseOperatorName(p)
+		e = new Expr(ExprIdent, sp)
+		e.name = opName
+		ret e
+	}
 	if k == cpplex.TokIdent or k == cpplex.TokColonColon or k == cpplex.TokTypename
 	{
 		if k == cpplex.TokTypename { p.advance() }
@@ -1000,6 +1066,72 @@ fn parsePrimaryExpr(p:parser) Expr
 		e = new Expr(ExprIdent, sp)
 		e.qualifiers = quals
 		e.name = name
+		ret e
+	}
+	if k == cpplex.TokEllipsis
+	{
+		p.advance()
+		ret new Expr(ExprPackExpand, sp)
+	}
+	if k == cpplex.TokLBrace
+	{
+		p.advance()
+		e = new Expr(ExprInitList, sp)
+		if p.peek().kind != cpplex.TokRBrace
+		{
+			for !p.atEOF()
+			{
+				if p.peek().kind == cpplex.TokRBrace { break }
+				arg = parseAssignExpr(p)
+				if p.eat(cpplex.TokEllipsis)
+				{
+					pe = new Expr(ExprPackExpand, arg.span)
+					pe.left = arg
+					arg = pe
+				}
+				append(e.args, arg)
+				if !p.eat(cpplex.TokComma) { break }
+			}
+		}
+		p.expect(cpplex.TokRBrace, "'}'")
+		ret e
+	}
+	if p.isBuiltinTypeToken(k)
+	{
+		t = p.parseBaseType()
+		if p.eat(cpplex.TokLParen)
+		{
+			e = new Expr(ExprCast, sp)
+			e.targetType = t
+			if p.peek().kind != cpplex.TokRParen
+			{
+				e.left = parseExpr(p)
+			}
+			else
+			{
+				e.left = new Expr(ExprIntLit, sp)
+			}
+			p.expect(cpplex.TokRParen, "')'")
+			ret e
+		}
+		if p.eat(cpplex.TokLBrace)
+		{
+			e = new Expr(ExprCast, sp)
+			e.targetType = t
+			if p.peek().kind != cpplex.TokRBrace
+			{
+				e.left = parseAssignExpr(p)
+			}
+			else
+			{
+				e.left = new Expr(ExprIntLit, sp)
+			}
+			p.expect(cpplex.TokRBrace, "'}'")
+			ret e
+		}
+		e = new Expr(ExprCast, sp)
+		e.targetType = t
+		e.left = new Expr(ExprIntLit, sp)
 		ret e
 	}
 	p.diags.addError(sp, "unexpected token '" + tok.text + "' in expression")

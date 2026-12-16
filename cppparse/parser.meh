@@ -231,12 +231,23 @@ class parser
 	{
 		quals = new([]string)
 		self.eat(cpplex.TokColonColon)
+		if self.peek().kind == cpplex.TokOperator
+		{
+			opName, _ = parseOperatorName(self)
+			ret quals, opName
+		}
 		first = self.expect(cpplex.TokIdent, "identifier")
 		cur = first.text
 		for self.eat(cpplex.TokColonColon)
 		{
 			_ = self.eat(cpplex.TokTemplate)
 			append(quals, cur)
+			if self.peek().kind == cpplex.TokOperator
+			{
+				opName, _ = parseOperatorName(self)
+				cur = opName
+				break
+			}
 			nxt = self.expect(cpplex.TokIdent, "identifier after '::'")
 			cur = nxt.text
 		}
@@ -332,7 +343,7 @@ class parser
 		if self.eat(cpplex.TokAuto)
 		{
 			t = MakeAutoType()
-			for self.peek().kind == cpplex.TokConst
+			for self.peek().kind == cpplex.TokConst or self.peek().kind == cpplex.TokConstexpr
 			{
 				isConst = true
 				self.advance()
@@ -349,6 +360,14 @@ class parser
 		if self.eat(cpplex.TokDecltype)
 		{
 			self.expect(cpplex.TokLParen, "'('")
+			if self.eat(cpplex.TokAuto)
+			{
+				self.expect(cpplex.TokRParen, "')'")
+				t = new Type(TypeAuto)
+				t.isElaborated = true
+				t.isConst = isConst
+				ret t
+			}
 			prevInTA = self.inTemplateArgs
 			self.inTemplateArgs = false
 			de = parseExpr(self)
@@ -561,17 +580,22 @@ class parser
 		// Function pointer type `R(*)(Args...)`, pointer-to-member-function `R(C::*)(Args...)`, or function type `R(Args...)`
 		if self.peek().kind == cpplex.TokLParen
 		{
-			isPtrToFunc = self.peekAt(1).kind == cpplex.TokStar and self.peekAt(2).kind == cpplex.TokRParen and self.peekAt(3).kind == cpplex.TokLParen
+			isPtrToFunc = (self.peekAt(1).kind == cpplex.TokStar or self.peekAt(1).kind == cpplex.TokAmp) and self.peekAt(2).kind == cpplex.TokRParen and self.peekAt(3).kind == cpplex.TokLParen
+			isPtrConstToFunc = self.peekAt(1).kind == cpplex.TokStar and self.peekAt(2).kind == cpplex.TokConst and self.peekAt(3).kind == cpplex.TokRParen and self.peekAt(4).kind == cpplex.TokLParen
 			isPtrToMemFunc = self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(2).kind == cpplex.TokColonColon and self.peekAt(3).kind == cpplex.TokStar and self.peekAt(4).kind == cpplex.TokRParen and self.peekAt(5).kind == cpplex.TokLParen
-			if isPtrToFunc or isPtrToMemFunc
+			if isPtrToFunc or isPtrConstToFunc or isPtrToMemFunc
 			{
 				self.advance() // (
+				isRefFunc = false
+				memClsName = ""
 				if isPtrToMemFunc
 				{
-					self.advance() // C
+					memClsName = self.advance().text // C
 					self.advance() // ::
 				}
-				self.advance() // *
+				if self.peek().kind == cpplex.TokAmp { isRefFunc = true }
+				self.advance() // * or &
+				if isPtrConstToFunc { self.advance() } // const
 				self.advance() // )
 				self.advance() // (
 				prevInTA = self.inTemplateArgs
@@ -582,16 +606,49 @@ class parser
 					for !self.atEOF()
 					{
 						if self.eat(cpplex.TokEllipsis) { break }
-						append(ptypes, self.parseType())
+						pt = self.parseType()
+						if self.eat(cpplex.TokEllipsis) { pt = pt.clone(); pt.isPack = true }
+						if self.peek().kind == cpplex.TokLParen and self.peekAt(1).kind == cpplex.TokStar
+						{
+							self.advance() // (
+							self.advance() // *
+							if self.peek().kind == cpplex.TokIdent { self.advance() }
+							self.expect(cpplex.TokRParen, "')'")
+							if self.eat(cpplex.TokLParen)
+							{
+								subPtypes = new([]Type)
+								if !self.eat(cpplex.TokRParen)
+								{
+									for !self.atEOF()
+									{
+										if self.eat(cpplex.TokEllipsis) { break }
+										spt = self.parseType()
+										if self.peek().kind == cpplex.TokIdent { self.advance() }
+										spt = self.parseArraySuffixes(spt)
+										append(subPtypes, spt)
+										if !self.eat(cpplex.TokComma) { break }
+									}
+									self.expect(cpplex.TokRParen, "')'")
+								}
+								pt = MakePtrType(MakeFuncType(pt, subPtypes))
+							}
+						}
+						else
+						{
+							if self.peek().kind == cpplex.TokIdent { self.advance() }
+							pt = self.parseArraySuffixes(pt)
+						}
+						append(ptypes, pt)
 						if !self.eat(cpplex.TokComma) { break }
 					}
 					self.expect(cpplex.TokRParen, "')'")
 				}
 				self.inTemplateArgs = prevInTA
 				// Trailing cv/ref/noexcept qualifiers on function/member-function type
+				isConstMemFn = false
 				for
 				{
-					if self.eat(cpplex.TokConst) { continue }
+					if self.eat(cpplex.TokConst) { isConstMemFn = true; continue }
 					if self.peek().kind == cpplex.TokIdent and self.peek().text == "volatile" { self.advance(); continue }
 					if self.eat(cpplex.TokAmp) { continue }
 					if self.eat(cpplex.TokAndAnd) { continue }
@@ -611,7 +668,11 @@ class parser
 					}
 					break
 				}
-				t = MakePtrType(MakeFuncType(t, ptypes))
+				ft = MakeFuncType(t, ptypes)
+				if isConstMemFn { ft.isConst = true }
+				if memClsName != "" { ft.enclosingClass = MakeNamedType(new([]string), memClsName) }
+				if isRefFunc { t = MakeRefType(ft) }
+				else { t = MakePtrType(ft) }
 			}
 			else if self.inTemplateArgs
 			{
@@ -624,7 +685,39 @@ class parser
 					for !self.atEOF()
 					{
 						if self.eat(cpplex.TokEllipsis) { break }
-						append(ptypes, self.parseType())
+						pt = self.parseType()
+						if self.eat(cpplex.TokEllipsis) { pt = pt.clone(); pt.isPack = true }
+						if self.peek().kind == cpplex.TokLParen and self.peekAt(1).kind == cpplex.TokStar
+						{
+							self.advance() // (
+							self.advance() // *
+							if self.peek().kind == cpplex.TokIdent { self.advance() }
+							self.expect(cpplex.TokRParen, "')'")
+							if self.eat(cpplex.TokLParen)
+							{
+								subPtypes = new([]Type)
+								if !self.eat(cpplex.TokRParen)
+								{
+									for !self.atEOF()
+									{
+										if self.eat(cpplex.TokEllipsis) { break }
+										spt = self.parseType()
+										if self.peek().kind == cpplex.TokIdent { self.advance() }
+										spt = self.parseArraySuffixes(spt)
+										append(subPtypes, spt)
+										if !self.eat(cpplex.TokComma) { break }
+									}
+									self.expect(cpplex.TokRParen, "')'")
+								}
+								pt = MakePtrType(MakeFuncType(pt, subPtypes))
+							}
+						}
+						else
+						{
+							if self.peek().kind == cpplex.TokIdent { self.advance() }
+							pt = self.parseArraySuffixes(pt)
+						}
+						append(ptypes, pt)
 						if !self.eat(cpplex.TokComma) { break }
 					}
 					self.expect(cpplex.TokRParen, "')'")
