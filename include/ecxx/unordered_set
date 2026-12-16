@@ -1,0 +1,236 @@
+#ifndef _ECXX_UNORDERED_SET
+#define _ECXX_UNORDERED_SET
+
+#include <cstdint>
+#include <type_traits>
+#include <utility>
+#include <memory>
+#include <functional>
+#include <initializer_list>
+
+namespace std {
+	template<typename K>
+	struct __uset_slot {
+		unsigned char state;
+		K key;
+		__uset_slot() : state(0) {}
+	};
+
+	template<typename K, typename Hash = std::hash<K>>
+	class unordered_set {
+	private:
+		__uset_slot<K>* buckets_;
+		size_t cap_;
+		size_t len_;
+		size_t used_;
+
+		void rehash(size_t new_cap) {
+			if (new_cap < 8) { new_cap = 8; }
+			__uset_slot<K>* nb = static_cast<__uset_slot<K>*>(allocate_bytes(new_cap * sizeof(__uset_slot<K>)));
+			for (size_t i = 0; i < new_cap; ++i) { nb[i].state = 0; }
+			Hash hasher;
+			if (buckets_ != nullptr) {
+				for (size_t i = 0; i < cap_; ++i) {
+					if (buckets_[i].state == 1) {
+						size_t idx = hasher(buckets_[i].key) % new_cap;
+						while (nb[idx].state == 1) { idx = (idx + 1) % new_cap; }
+						nb[idx].state = 1;
+						new (&nb[idx].key) K(std::move(buckets_[i].key));
+						buckets_[i].key.~K();
+					}
+				}
+				deallocate_bytes(buckets_);
+			}
+			buckets_ = nb;
+			cap_ = new_cap;
+			used_ = len_;
+		}
+
+		size_t probe_find(const K& key) const {
+			if (cap_ == 0) { return 0; }
+			Hash hasher;
+			size_t idx = hasher(key) % cap_;
+			for (size_t step = 0; step < cap_; ++step) {
+				size_t pos = (idx + step) % cap_;
+				if (buckets_[pos].state == 0) { return cap_; }
+				if (buckets_[pos].state == 1 && buckets_[pos].key == key) { return pos; }
+			}
+			return cap_;
+		}
+
+	public:
+		using key_type = K;
+		using value_type = K;
+		using size_type = size_t;
+
+		struct iterator {
+			__uset_slot<K>* buckets;
+			size_t cap;
+			size_t pos;
+
+			void advance() {
+				while (pos < cap && buckets[pos].state != 1) { ++pos; }
+			}
+			const K& operator*() const { return buckets[pos].key; }
+			const K* operator->() const { return &buckets[pos].key; }
+			iterator& operator++() { ++pos; advance(); return *this; }
+			bool operator==(const iterator& o) const { return pos == o.pos && buckets == o.buckets; }
+			bool operator!=(const iterator& o) const { return !(*this == o); }
+		};
+		using const_iterator = iterator;
+
+		unordered_set() : buckets_(nullptr), cap_(0), len_(0), used_(0) {}
+
+		template<typename InputIt>
+		unordered_set(InputIt first, InputIt last) : buckets_(nullptr), cap_(0), len_(0), used_(0) {
+			for (; first != last; ++first) { insert(*first); }
+		}
+
+		unordered_set(initializer_list<K> il) : buckets_(nullptr), cap_(0), len_(0), used_(0) {
+			const K* p = il.begin();
+			for (size_t i = 0; i < il.size(); ++i) { insert(p[i]); }
+		}
+
+		unordered_set(const unordered_set<K, Hash>& other) : buckets_(nullptr), cap_(0), len_(0), used_(0) {
+			if (other.cap_ > 0 && other.buckets_ != nullptr) {
+				buckets_ = static_cast<__uset_slot<K>*>(allocate_bytes(other.cap_ * sizeof(__uset_slot<K>)));
+				cap_ = other.cap_;
+				len_ = other.len_;
+				used_ = other.used_;
+				for (size_t i = 0; i < cap_; ++i) {
+					buckets_[i].state = other.buckets_[i].state;
+					if (buckets_[i].state == 1) {
+						new (&buckets_[i].key) K(other.buckets_[i].key);
+					}
+				}
+			}
+		}
+
+		unordered_set(unordered_set<K, Hash>&& other) noexcept
+			: buckets_(other.buckets_), cap_(other.cap_), len_(other.len_), used_(other.used_) {
+			other.buckets_ = nullptr;
+			other.cap_ = 0;
+			other.len_ = 0;
+			other.used_ = 0;
+		}
+
+		~unordered_set() {
+			clear();
+			if (buckets_ != nullptr) { deallocate_bytes(buckets_); }
+		}
+
+		unordered_set<K, Hash>& operator=(const unordered_set<K, Hash>& other) {
+			if (this != &other) {
+				clear();
+				if (buckets_ != nullptr) { deallocate_bytes(buckets_); buckets_ = nullptr; cap_ = 0; }
+				if (other.cap_ > 0 && other.buckets_ != nullptr) {
+					buckets_ = static_cast<__uset_slot<K>*>(allocate_bytes(other.cap_ * sizeof(__uset_slot<K>)));
+					cap_ = other.cap_;
+					len_ = other.len_;
+					used_ = other.used_;
+					for (size_t i = 0; i < cap_; ++i) {
+						buckets_[i].state = other.buckets_[i].state;
+						if (buckets_[i].state == 1) {
+							new (&buckets_[i].key) K(other.buckets_[i].key);
+						}
+					}
+				}
+			}
+			return *this;
+		}
+
+		unordered_set& operator=(unordered_set&& other) noexcept {
+			if (this != &other) {
+				clear();
+				if (buckets_ != nullptr) { deallocate_bytes(buckets_); }
+				buckets_ = other.buckets_;
+				cap_ = other.cap_;
+				len_ = other.len_;
+				used_ = other.used_;
+				other.buckets_ = nullptr;
+				other.cap_ = 0;
+				other.len_ = 0;
+				other.used_ = 0;
+			}
+			return *this;
+		}
+
+		void clear() {
+			if (buckets_ != nullptr) {
+				for (size_t i = 0; i < cap_; ++i) {
+					if (buckets_[i].state == 1) { buckets_[i].key.~K(); }
+					buckets_[i].state = 0;
+				}
+			}
+			len_ = 0;
+			used_ = 0;
+		}
+
+		size_t size() const noexcept { return len_; }
+		bool empty() const noexcept { return len_ == 0; }
+
+		iterator begin() const noexcept {
+			iterator it{buckets_, cap_, 0};
+			it.advance();
+			return it;
+		}
+		iterator end() const noexcept { return iterator{buckets_, cap_, cap_}; }
+
+		template<typename InputIt>
+		void insert(InputIt first, InputIt last) {
+			for (; first != last; ++first) { insert(*first); }
+		}
+
+		pair<iterator, bool> insert(const K& key) {
+			if (cap_ == 0 || (used_ + 1) * 10 >= cap_ * 7) {
+				rehash(cap_ == 0 ? 8 : cap_ * 2);
+			}
+			Hash hasher;
+			size_t idx = hasher(key) % cap_;
+			size_t first_tomb = cap_;
+			for (size_t step = 0; step < cap_; ++step) {
+				size_t pos = (idx + step) % cap_;
+				if (buckets_[pos].state == 0) {
+					size_t dst = first_tomb < cap_ ? first_tomb : pos;
+					if (buckets_[dst].state == 0) { used_ += 1; }
+					buckets_[dst].state = 1;
+					new (&buckets_[dst].key) K(key);
+					len_ += 1;
+					return pair<iterator, bool>(iterator{buckets_, cap_, dst}, true);
+				}
+				if (buckets_[pos].state == 2 && first_tomb == cap_) {
+					first_tomb = pos;
+				} else if (buckets_[pos].state == 1 && buckets_[pos].key == key) {
+					return pair<iterator, bool>(iterator{buckets_, cap_, pos}, false);
+				}
+			}
+			return pair<iterator, bool>(end(), false);
+		}
+
+		template<typename... Args>
+		pair<iterator, bool> emplace(Args&&... args) {
+			K val(std::forward<Args>(args)...);
+			return insert(val);
+		}
+
+		size_t erase(const K& key) {
+			size_t pos = probe_find(key);
+			if (pos >= cap_) { return 0; }
+			buckets_[pos].key.~K();
+			buckets_[pos].state = 2;
+			len_ -= 1;
+			return 1;
+		}
+
+		iterator find(const K& key) const {
+			size_t pos = probe_find(key);
+			if (pos >= cap_) { return end(); }
+			return iterator{buckets_, cap_, pos};
+		}
+
+		size_t count(const K& key) const { return probe_find(key) < cap_ ? 1 : 0; }
+		bool contains(const K& key) const { return probe_find(key) < cap_; }
+	};
+}
+
+#endif

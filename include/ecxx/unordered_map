@@ -6,14 +6,14 @@
 #include <utility>
 #include <memory>
 #include <functional>
+#include <initializer_list>
 
 namespace std {
 	template<typename K, typename V>
 	struct __umap_slot {
 		// 0 = empty, 1 = occupied, 2 = tombstone
 		unsigned char state;
-		K key;
-		V value;
+		pair<K, V> kv;
 
 		__umap_slot() : state(0) {}
 	};
@@ -36,15 +36,13 @@ namespace std {
 			if (buckets_ != nullptr) {
 				for (size_t i = 0; i < cap_; ++i) {
 					if (buckets_[i].state == 1) {
-						size_t idx = hasher(buckets_[i].key) % new_cap;
+						size_t idx = hasher(buckets_[i].kv.first) % new_cap;
 						while (nb[idx].state == 1) {
 							idx = (idx + 1) % new_cap;
 						}
 						nb[idx].state = 1;
-						new (&nb[idx].key) K(std::move(buckets_[i].key));
-						new (&nb[idx].value) V(std::move(buckets_[i].value));
-						buckets_[i].key.~K();
-						buckets_[i].value.~V();
+						new (&nb[idx].kv) pair<K, V>(std::move(buckets_[i].kv.first), std::move(buckets_[i].kv.second));
+						buckets_[i].kv.~pair<K, V>();
 					}
 				}
 				deallocate_bytes(buckets_);
@@ -63,7 +61,7 @@ namespace std {
 				if (buckets_[pos].state == 0) {
 					return cap_;
 				}
-				if (buckets_[pos].state == 1 && buckets_[pos].key == key) {
+				if (buckets_[pos].state == 1 && buckets_[pos].kv.first == key) {
 					return pos;
 				}
 			}
@@ -71,7 +69,49 @@ namespace std {
 		}
 
 	public:
+		using key_type = K;
+		using mapped_type = V;
+		using value_type = pair<K, V>;
+		using size_type = size_t;
+
+		struct iterator {
+			__umap_slot<K, V>* buckets;
+			size_t cap;
+			size_t pos;
+
+			void advance() {
+				while (pos < cap && buckets[pos].state != 1) { ++pos; }
+			}
+			pair<K, V>& operator*() const { return buckets[pos].kv; }
+			pair<K, V>* operator->() const { return &buckets[pos].kv; }
+			iterator& operator++() { ++pos; advance(); return *this; }
+			iterator operator++(int) { iterator tmp = *this; ++(*this); return tmp; }
+			bool operator==(const iterator& o) const { return pos == o.pos && buckets == o.buckets; }
+			bool operator!=(const iterator& o) const { return !(*this == o); }
+		};
+
+		struct const_iterator {
+			const __umap_slot<K, V>* buckets;
+			size_t cap;
+			size_t pos;
+
+			void advance() {
+				while (pos < cap && buckets[pos].state != 1) { ++pos; }
+			}
+			const pair<K, V>& operator*() const { return buckets[pos].kv; }
+			const pair<K, V>* operator->() const { return &buckets[pos].kv; }
+			const_iterator& operator++() { ++pos; advance(); return *this; }
+			const_iterator operator++(int) { const_iterator tmp = *this; ++(*this); return tmp; }
+			bool operator==(const const_iterator& o) const { return pos == o.pos && buckets == o.buckets; }
+			bool operator!=(const const_iterator& o) const { return !(*this == o); }
+		};
+
 		unordered_map() : buckets_(nullptr), cap_(0), len_(0), used_(0) {}
+
+		unordered_map(initializer_list<pair<K, V>> il) : buckets_(nullptr), cap_(0), len_(0), used_(0) {
+			const pair<K, V>* p = il.begin();
+			for (size_t i = 0; i < il.size(); ++i) { insert(p[i].first, p[i].second); }
+		}
 
 		unordered_map(const unordered_map<K, V, Hash>& other) : buckets_(nullptr), cap_(0), len_(0), used_(0) {
 			if (other.cap_ > 0 && other.buckets_ != nullptr) {
@@ -82,8 +122,7 @@ namespace std {
 				for (size_t i = 0; i < cap_; ++i) {
 					buckets_[i].state = other.buckets_[i].state;
 					if (buckets_[i].state == 1) {
-						new (&buckets_[i].key) K(other.buckets_[i].key);
-						new (&buckets_[i].value) V(other.buckets_[i].value);
+						new (&buckets_[i].kv) pair<K, V>(other.buckets_[i].kv.first, other.buckets_[i].kv.second);
 					}
 				}
 			}
@@ -112,8 +151,7 @@ namespace std {
 				for (size_t i = 0; i < cap_; ++i) {
 					buckets_[i].state = other.buckets_[i].state;
 					if (buckets_[i].state == 1) {
-						new (&buckets_[i].key) K(other.buckets_[i].key);
-						new (&buckets_[i].value) V(other.buckets_[i].value);
+						new (&buckets_[i].kv) pair<K, V>(other.buckets_[i].kv.first, other.buckets_[i].kv.second);
 					}
 				}
 			}
@@ -146,23 +184,14 @@ namespace std {
 			cap_ = 0;
 		}
 
-		size_t size() const noexcept { return len_; }
-		bool empty() const noexcept { return len_ == 0; }
-		size_t bucket_count() const noexcept { return cap_; }
-
-		void reserve(size_t n) {
-			size_t want = n * 2;
-			if (want > cap_) {
-				rehash(want);
-			}
-		}
+		size_t size() const { return len_; }
+		bool empty() const { return len_ == 0; }
 
 		void clear() {
 			if (buckets_ != nullptr) {
 				for (size_t i = 0; i < cap_; ++i) {
 					if (buckets_[i].state == 1) {
-						buckets_[i].key.~K();
-						buckets_[i].value.~V();
+						buckets_[i].kv.~pair<K, V>();
 					}
 					buckets_[i].state = 0;
 				}
@@ -171,24 +200,60 @@ namespace std {
 			used_ = 0;
 		}
 
+		void reserve(size_t n) {
+			if (n * 10 >= cap_ * 7) {
+				size_t nc = cap_ == 0 ? 16 : cap_ * 2;
+				while (n * 10 >= nc * 7) { nc *= 2; }
+				rehash(nc);
+			}
+		}
+
 		bool contains(const K& key) const {
-			return probe_find(key) < cap_;
+			return cap_ > 0 && probe_find(key) < cap_;
 		}
 
-		V* find(const K& key) {
-			size_t pos = probe_find(key);
-			if (pos < cap_) {
-				return &buckets_[pos].value;
-			}
-			return nullptr;
+		size_t count(const K& key) const {
+			return contains(key) ? 1 : 0;
 		}
 
-		const V* find(const K& key) const {
+		iterator begin() {
+			iterator it{buckets_, cap_, 0};
+			it.advance();
+			return it;
+		}
+
+		iterator end() {
+			return iterator{buckets_, cap_, cap_};
+		}
+
+		const_iterator begin() const {
+			const_iterator it{buckets_, cap_, 0};
+			it.advance();
+			return it;
+		}
+
+		const_iterator end() const {
+			return const_iterator{buckets_, cap_, cap_};
+		}
+
+		iterator find(const K& key) {
 			size_t pos = probe_find(key);
-			if (pos < cap_) {
-				return &buckets_[pos].value;
-			}
-			return nullptr;
+			return iterator{buckets_, cap_, pos};
+		}
+
+		const_iterator find(const K& key) const {
+			size_t pos = probe_find(key);
+			return const_iterator{buckets_, cap_, pos};
+		}
+
+		V& at(const K& key) {
+			size_t pos = probe_find(key);
+			return buckets_[pos].kv.second;
+		}
+
+		const V& at(const K& key) const {
+			size_t pos = probe_find(key);
+			return buckets_[pos].kv.second;
 		}
 
 		bool insert(const K& key, const V& val) {
@@ -204,12 +269,11 @@ namespace std {
 					size_t target = first_tomb < cap_ ? first_tomb : pos;
 					if (buckets_[target].state == 0) { used_ += 1; }
 					buckets_[target].state = 1;
-					new (&buckets_[target].key) K(key);
-					new (&buckets_[target].value) V(val);
+					new (&buckets_[target].kv) pair<K, V>(key, val);
 					len_ += 1;
 					return true;
 				}
-				if (buckets_[pos].state == 1 && buckets_[pos].key == key) {
+				if (buckets_[pos].state == 1 && buckets_[pos].kv.first == key) {
 					return false;
 				}
 				if (buckets_[pos].state == 2 && first_tomb == cap_) {
@@ -217,6 +281,33 @@ namespace std {
 				}
 			}
 			return false;
+		}
+
+		pair<iterator, bool> emplace(const K& key, V val) {
+			if (cap_ == 0 || (used_ + 1) * 10 >= cap_ * 7) {
+				rehash(cap_ == 0 ? 16 : cap_ * 2);
+			}
+			Hash hasher;
+			size_t idx = hasher(key) % cap_;
+			size_t first_tomb = cap_;
+			for (size_t step = 0; step < cap_; ++step) {
+				size_t pos = (idx + step) % cap_;
+				if (buckets_[pos].state == 0) {
+					size_t target = first_tomb < cap_ ? first_tomb : pos;
+					if (buckets_[target].state == 0) { used_ += 1; }
+					buckets_[target].state = 1;
+					new (&buckets_[target].kv) pair<K, V>(key, std::move(val));
+					len_ += 1;
+					return pair<iterator, bool>(iterator{buckets_, cap_, target}, true);
+				}
+				if (buckets_[pos].state == 1 && buckets_[pos].kv.first == key) {
+					return pair<iterator, bool>(iterator{buckets_, cap_, pos}, false);
+				}
+				if (buckets_[pos].state == 2 && first_tomb == cap_) {
+					first_tomb = pos;
+				}
+			}
+			return pair<iterator, bool>(end(), false);
 		}
 
 		V& operator[](const K& key) {
@@ -232,31 +323,42 @@ namespace std {
 					size_t target = first_tomb < cap_ ? first_tomb : pos;
 					if (buckets_[target].state == 0) { used_ += 1; }
 					buckets_[target].state = 1;
-					new (&buckets_[target].key) K(key);
-					new (&buckets_[target].value) V();
+					new (&buckets_[target].kv) pair<K, V>(key, V());
 					len_ += 1;
-					return buckets_[target].value;
+					return buckets_[target].kv.second;
 				}
-				if (buckets_[pos].state == 1 && buckets_[pos].key == key) {
-					return buckets_[pos].value;
+				if (buckets_[pos].state == 1 && buckets_[pos].kv.first == key) {
+					return buckets_[pos].kv.second;
 				}
 				if (buckets_[pos].state == 2 && first_tomb == cap_) {
 					first_tomb = pos;
 				}
 			}
-			return buckets_[0].value;
+			return buckets_[0].kv.second;
 		}
 
 		bool erase(const K& key) {
 			size_t pos = probe_find(key);
 			if (pos >= cap_) { return false; }
-			buckets_[pos].key.~K();
-			buckets_[pos].value.~V();
+			buckets_[pos].kv.~pair<K, V>();
 			buckets_[pos].state = 2;
 			len_ -= 1;
 			return true;
 		}
+
+		iterator erase(iterator it) {
+			if (it.pos >= cap_ || buckets_[it.pos].state != 1) { return end(); }
+			buckets_[it.pos].kv.~pair<K, V>();
+			buckets_[it.pos].state = 2;
+			len_ -= 1;
+			iterator next{buckets_, cap_, it.pos + 1};
+			next.advance();
+			return next;
+		}
 	};
+
+	template<typename K, typename V, typename Hash = hash<K>>
+	using unordered_multimap = unordered_map<K, V, Hash>;
 }
 
 #endif

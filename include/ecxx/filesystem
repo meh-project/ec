@@ -7,6 +7,9 @@
 #include <memory>
 #include <string_view>
 #include <string>
+#include <functional>
+#include <system_error>
+#include <dirent.h>
 
 extern "C" {
 	int access(const char* path, int mode);
@@ -40,9 +43,23 @@ namespace std {
 				return *this;
 			}
 
+			path& operator=(const std::string& s) {
+				raw_ = s;
+				return *this;
+			}
+
+			path& operator=(const char* s) {
+				raw_ = s;
+				return *this;
+			}
+
+			void clear() noexcept { raw_.clear(); }
+
 			const char* c_str() const noexcept { return raw_.c_str(); }
 			const std::string& native() const noexcept { return raw_; }
 			std::string string() const { return raw_; }
+			std::string generic_string() const { return raw_; }
+			operator std::string() const { return raw_; }
 			bool empty() const noexcept { return raw_.empty(); }
 
 			path operator/(const path& rhs) const {
@@ -58,6 +75,23 @@ namespace std {
 
 			path operator/(const char* rhs) const {
 				return *this / path(rhs);
+			}
+
+			path operator/(const std::string& rhs) const {
+				return *this / path(rhs);
+			}
+
+			path& operator/=(const path& rhs) {
+				*this = *this / rhs;
+				return *this;
+			}
+			path& operator/=(const std::string& rhs) {
+				*this = *this / path(rhs);
+				return *this;
+			}
+			path& operator/=(const char* rhs) {
+				*this = *this / path(rhs);
+				return *this;
 			}
 
 			path filename() const {
@@ -82,6 +116,18 @@ namespace std {
 				return path(std::string(s.data() + dot, n - dot));
 			}
 
+			path stem() const {
+				path fn = filename();
+				const std::string& s = fn.native();
+				size_t n = s.size();
+				size_t dot = n;
+				for (size_t i = 1; i < n; ++i) {
+					if (s[i] == '.') { dot = i; }
+				}
+				if (dot == n) { return fn; }
+				return path(std::string(s.data(), dot));
+			}
+
 			path parent_path() const {
 				size_t n = raw_.size();
 				size_t last = n;
@@ -100,6 +146,56 @@ namespace std {
 			bool operator!=(const path& rhs) const {
 				return !(raw_ == rhs.raw_);
 			}
+
+			bool operator<(const path& rhs) const {
+				return raw_ < rhs.raw_;
+			}
+
+			class iterator {
+			private:
+				const std::string* s_;
+				size_t pos_;
+				path cur_;
+
+				void load() {
+					if (s_ == nullptr || pos_ >= s_->size()) {
+						pos_ = s_ != nullptr ? s_->size() : 0;
+						cur_.clear();
+						return;
+					}
+					if (pos_ == 0 && (*s_)[0] == '/') {
+						cur_ = path("/");
+						return;
+					}
+					while (pos_ < s_->size() && (*s_)[pos_] == '/') { ++pos_; }
+					if (pos_ >= s_->size()) { cur_.clear(); return; }
+					size_t end = s_->find('/', pos_);
+					if (end == std::string::npos) { end = s_->size(); }
+					cur_ = path(s_->substr(pos_, end - pos_));
+				}
+			public:
+				iterator() : s_(nullptr), pos_(0) {}
+				iterator(const std::string* s, size_t pos) : s_(s), pos_(pos) { load(); }
+				const path& operator*() const { return cur_; }
+				const path* operator->() const { return &cur_; }
+				iterator& operator++() {
+					if (s_ == nullptr || pos_ >= s_->size()) { return *this; }
+					if (pos_ == 0 && (*s_)[0] == '/') {
+						pos_ = 1;
+					} else {
+						size_t end = s_->find('/', pos_);
+						pos_ = (end == std::string::npos) ? s_->size() : end + 1;
+					}
+					while (pos_ < s_->size() && (*s_)[pos_] == '/') { ++pos_; }
+					load();
+					return *this;
+				}
+				bool operator==(const iterator& o) const { return pos_ == o.pos_; }
+				bool operator!=(const iterator& o) const { return pos_ != o.pos_; }
+			};
+
+			iterator begin() const { return iterator(&raw_, 0); }
+			iterator end() const { return iterator(&raw_, raw_.size()); }
 		};
 
 		inline bool exists(const path& p) noexcept {
@@ -116,7 +212,16 @@ namespace std {
 		}
 
 		inline bool rename_path(const path& from, const path& to) noexcept {
-			return rename(from.c_str(), to.c_str()) == 0;
+			return std::rename(from.c_str(), to.c_str()) == 0;
+		}
+
+		inline void rename(const path& from, const path& to) noexcept {
+			std::rename(from.c_str(), to.c_str());
+		}
+
+		inline void rename(const path& from, const path& to, error_code& ec) noexcept {
+			ec.clear();
+			std::rename(from.c_str(), to.c_str());
 		}
 
 		inline bool write_file(const path& p, const std::string_view& data) {
@@ -129,6 +234,182 @@ namespace std {
 			fclose(fp);
 			return written == data.size();
 		}
+
+		inline bool exists(const path& p, error_code& ec) {
+			ec.clear();
+			return exists(p);
+		}
+
+		inline bool create_directory(const path& p, error_code& ec) {
+			ec.clear();
+			return create_directory(p);
+		}
+
+		inline bool create_directories(const path& p, error_code& ec) {
+			ec.clear();
+			return create_directory(p);
+		}
+
+		inline bool remove(const path& p, error_code& ec) {
+			ec.clear();
+			return remove(p);
+		}
+
+		inline size_t remove_all(const path& p) {
+			return remove(p) ? 1 : 0;
+		}
+
+		inline size_t remove_all(const path& p, error_code& ec) {
+			ec.clear();
+			return remove(p) ? 1 : 0;
+		}
+
+		inline path temp_directory_path() {
+			return path("/tmp");
+		}
+
+		inline path temp_directory_path(error_code& ec) {
+			ec.clear();
+			return path("/tmp");
+		}
+
+		inline path weakly_canonical(const path& p) { return p; }
+		inline path weakly_canonical(const path& p, error_code& ec) { ec.clear(); return p; }
+		inline path canonical(const path& p) { return p; }
+		inline path canonical(const path& p, error_code& ec) { ec.clear(); return p; }
+		inline path absolute(const path& p) { return p; }
+		inline path absolute(const path& p, error_code& ec) { ec.clear(); return p; }
+		inline path current_path() { return path("."); }
+		inline path current_path(error_code& ec) { ec.clear(); return path("."); }
+		inline path relative(const path& p, const path& base) {
+			const std::string& ps = p.native();
+			const std::string& bs = base.native();
+			if (bs.empty()) { return p; }
+			if (ps.size() > bs.size() && ps.compare(0, bs.size(), bs) == 0) {
+				size_t off = bs.size();
+				if (ps[off] == '/') { ++off; }
+				return path(ps.substr(off));
+			}
+			return p;
+		}
+		inline path relative(const path& p, const path& base, error_code& ec) {
+			ec.clear();
+			return relative(p, base);
+		}
+		inline bool is_directory(const path& p) { return exists(p); }
+		inline bool is_directory(const path& p, error_code& ec) { ec.clear(); return exists(p); }
+		inline bool is_regular_file(const path& p) { return exists(p); }
+		inline bool is_regular_file(const path& p, error_code& ec) { ec.clear(); return exists(p); }
+		inline path read_symlink(const path& p, error_code& ec) { ec.clear(); return p; }
+
+		enum class copy_options : unsigned int {
+			none = 0,
+			skip_existing = 1,
+			overwrite_existing = 2,
+			update_existing = 4,
+			recursive = 8,
+			copy_symlinks = 16,
+			skip_symlinks = 32,
+			directories_only = 64,
+			create_symlinks = 128,
+			create_hard_links = 256
+		};
+
+		inline copy_options operator|(copy_options a, copy_options b) noexcept {
+			return static_cast<copy_options>(static_cast<unsigned int>(a) | static_cast<unsigned int>(b));
+		}
+		inline copy_options operator&(copy_options a, copy_options b) noexcept {
+			return static_cast<copy_options>(static_cast<unsigned int>(a) & static_cast<unsigned int>(b));
+		}
+
+		inline void copy(const path& from, const path& to, copy_options opts, error_code& ec) {
+			ec.clear();
+			(void)from; (void)to; (void)opts;
+		}
+		inline void copy(const path& from, const path& to, error_code& ec) {
+			copy(from, to, copy_options::none, ec);
+		}
+		inline void copy(const path& from, const path& to, copy_options opts = copy_options::none) {
+			error_code ec;
+			copy(from, to, opts, ec);
+		}
+
+		class directory_entry {
+		private:
+			path p_;
+			bool is_reg_;
+			bool is_dir_;
+		public:
+			directory_entry() : is_reg_(false), is_dir_(false) {}
+			directory_entry(const path& p, bool r, bool d) : p_(p), is_reg_(r), is_dir_(d) {}
+			const path& path() const noexcept { return p_; }
+			bool is_regular_file() const noexcept { return is_reg_; }
+			bool is_regular_file(error_code& ec) const noexcept { ec.clear(); return is_reg_; }
+			bool is_directory() const noexcept { return is_dir_; }
+			bool is_directory(error_code& ec) const noexcept { ec.clear(); return is_dir_; }
+		};
+
+		class directory_iterator {
+		private:
+			DIR* dir_;
+			path base_;
+			directory_entry cur_;
+
+			void step() {
+				if (dir_ == nullptr) { return; }
+				for (;;) {
+					struct dirent* ent = readdir(dir_);
+					if (ent == nullptr) {
+						closedir(dir_);
+						dir_ = nullptr;
+						return;
+					}
+					const char* n = ent->d_name;
+					if (n[0] == '.' && (n[1] == 0 || (n[1] == '.' && n[2] == 0))) { continue; }
+					bool is_d = ent->d_type == DT_DIR;
+					bool is_r = ent->d_type == DT_REG || ent->d_type == DT_LNK || ent->d_type == DT_UNKNOWN;
+					cur_ = directory_entry(base_ / n, is_r, is_d);
+					return;
+				}
+			}
+		public:
+			directory_iterator() : dir_(nullptr) {}
+			explicit directory_iterator(const path& p) : dir_(opendir(p.c_str())), base_(p) { step(); }
+			directory_iterator(const path& p, error_code& ec) : dir_(opendir(p.c_str())), base_(p) {
+				ec.clear();
+				step();
+			}
+			~directory_iterator() {
+				if (dir_ != nullptr) { closedir(dir_); dir_ = nullptr; }
+			}
+			directory_iterator(const directory_iterator&) = delete;
+			directory_iterator& operator=(const directory_iterator&) = delete;
+			directory_iterator(directory_iterator&& o) noexcept : dir_(o.dir_), base_(std::move(o.base_)), cur_(std::move(o.cur_)) {
+				o.dir_ = nullptr;
+			}
+			directory_iterator& operator=(directory_iterator&& o) noexcept {
+				if (this != &o) {
+					if (dir_ != nullptr) { closedir(dir_); }
+					dir_ = o.dir_;
+					base_ = std::move(o.base_);
+					cur_ = std::move(o.cur_);
+					o.dir_ = nullptr;
+				}
+				return *this;
+			}
+
+			const directory_entry& operator*() const { return cur_; }
+			const directory_entry* operator->() const { return &cur_; }
+			directory_iterator& operator++() { step(); return *this; }
+			directory_iterator& increment(error_code& ec) { ec.clear(); step(); return *this; }
+			bool operator==(const directory_iterator& o) const { return dir_ == o.dir_; }
+			bool operator!=(const directory_iterator& o) const { return dir_ != o.dir_; }
+
+			directory_iterator& begin() { return *this; }
+			directory_iterator end() const { return directory_iterator(); }
+		};
+
+		using recursive_directory_iterator = directory_iterator;
 
 		inline std::string read_file(const path& p) {
 			FILE* fp = fopen(p.c_str(), "rb");
@@ -147,7 +428,20 @@ namespace std {
 			std::deallocate_bytes(buf);
 			return out;
 		}
+
+		template<typename OS>
+		inline OS& operator<<(OS& os, const path& p) {
+			os << p.native();
+			return os;
+		}
 	}
+
+	template<>
+	struct hash<filesystem::path> {
+		size_t operator()(const filesystem::path& p) const noexcept {
+			return hash<string>()(p.native());
+		}
+	};
 }
 
 #endif

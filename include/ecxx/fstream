@@ -1,0 +1,188 @@
+#ifndef _ECXX_FSTREAM
+#define _ECXX_FSTREAM
+
+#include <cstdio>
+#include <cstring>
+#include <cstdint>
+#include <string>
+#include <string_view>
+#include <filesystem>
+
+extern "C" int fgetc(FILE*);
+
+namespace std {
+	struct ios_base {
+		using openmode = unsigned int;
+		static constexpr openmode in     = 1u;
+		static constexpr openmode out    = 2u;
+		static constexpr openmode binary = 4u;
+		static constexpr openmode trunc  = 8u;
+		static constexpr openmode app    = 16u;
+		static constexpr openmode ate    = 32u;
+	};
+	using ios = ios_base;
+
+	class ifstream {
+	private:
+		FILE* fp_;
+		bool eof_;
+		bool fail_;
+
+	public:
+		ifstream() : fp_(nullptr), eof_(false), fail_(false) {}
+		explicit ifstream(const char* path, ios_base::openmode mode = ios_base::in) : fp_(nullptr), eof_(false), fail_(false) {
+			open(path, mode);
+		}
+		explicit ifstream(const string& path, ios_base::openmode mode = ios_base::in) : fp_(nullptr), eof_(false), fail_(false) {
+			open(path.c_str(), mode);
+		}
+		explicit ifstream(const filesystem::path& path, ios_base::openmode mode = ios_base::in) : fp_(nullptr), eof_(false), fail_(false) {
+			open(path.c_str(), mode);
+		}
+		~ifstream() { close(); }
+
+		void open(const char* path, ios_base::openmode mode = ios_base::in) {
+			close();
+			const char* m = (mode & ios_base::binary) ? "rb" : "r";
+			fp_ = fopen(path, m);
+			eof_ = false;
+			fail_ = (fp_ == nullptr);
+		}
+		void close() {
+			if (fp_ != nullptr) { fclose(fp_); fp_ = nullptr; }
+		}
+		bool is_open() const noexcept { return fp_ != nullptr; }
+		bool good() const noexcept { return fp_ != nullptr && !fail_ && !eof_; }
+		bool fail() const noexcept { return fail_; }
+		bool eof() const noexcept { return eof_; }
+		explicit operator bool() const noexcept { return fp_ != nullptr && !fail_; }
+		bool operator!() const noexcept { return fp_ == nullptr || fail_; }
+		FILE* __raw_file() const noexcept { return fp_; }
+
+		ifstream& read(char* s, long n) {
+			if (fp_ == nullptr || n <= 0) { fail_ = true; return *this; }
+			size_t got = fread(s, 1, static_cast<size_t>(n), fp_);
+			if (got < static_cast<size_t>(n)) { eof_ = true; fail_ = true; }
+			return *this;
+		}
+
+		string read_all() {
+			string out;
+			if (fp_ == nullptr) { fail_ = true; return out; }
+			char buf[4096];
+			for (;;) {
+				size_t n = fread(buf, 1, sizeof(buf), fp_);
+				if (n > 0) { out.append(string_view(buf, n)); }
+				if (n < sizeof(buf)) { eof_ = true; break; }
+			}
+			return out;
+		}
+
+		FILE* rdbuf() const noexcept { return fp_; }
+	};
+
+	inline bool getline(ifstream& in, string& line) {
+		line.clear();
+		FILE* fp = in.rdbuf();
+		if (fp == nullptr) { return false; }
+		int ch = fgetc(fp);
+		if (ch == -1) { return false; }
+		while (ch != -1 && ch != '\n') {
+			if (ch != '\r') { line.push_back(static_cast<char>(ch)); }
+			ch = fgetc(fp);
+		}
+		return true;
+	}
+
+	class ofstream {
+	private:
+		FILE* fp_;
+		bool fail_;
+
+	public:
+		ofstream() : fp_(nullptr), fail_(false) {}
+		explicit ofstream(const char* path, ios_base::openmode mode = ios_base::out) : fp_(nullptr), fail_(false) {
+			open(path, mode);
+		}
+		explicit ofstream(const string& path, ios_base::openmode mode = ios_base::out) : fp_(nullptr), fail_(false) {
+			open(path.c_str(), mode);
+		}
+		explicit ofstream(const filesystem::path& path, ios_base::openmode mode = ios_base::out) : fp_(nullptr), fail_(false) {
+			open(path.c_str(), mode);
+		}
+		~ofstream() { close(); }
+
+		void open(const char* path, ios_base::openmode mode = ios_base::out) {
+			close();
+			const char* m = (mode & ios_base::app)
+				? ((mode & ios_base::binary) ? "ab" : "a")
+				: ((mode & ios_base::binary) ? "wb" : "w");
+			fp_ = fopen(path, m);
+			fail_ = (fp_ == nullptr);
+		}
+		void close() {
+			if (fp_ != nullptr) { fclose(fp_); fp_ = nullptr; }
+		}
+		bool is_open() const noexcept { return fp_ != nullptr; }
+		bool good() const noexcept { return fp_ != nullptr && !fail_; }
+		bool fail() const noexcept { return fail_; }
+		explicit operator bool() const noexcept { return fp_ != nullptr && !fail_; }
+		bool operator!() const noexcept { return fp_ == nullptr || fail_; }
+		FILE* __raw_file() const noexcept { return fp_; }
+
+		ofstream& write(const char* s, long n) {
+			if (fp_ == nullptr) { fail_ = true; return *this; }
+			if (n > 0) {
+				size_t put = fwrite(s, 1, static_cast<size_t>(n), fp_);
+				if (put < static_cast<size_t>(n)) { fail_ = true; }
+			}
+			return *this;
+		}
+
+		ofstream& operator<<(const char* s) {
+			if (s != nullptr) { write(s, static_cast<long>(strlen(s))); }
+			return *this;
+		}
+		ofstream& operator<<(char c) { return write(&c, 1); }
+		ofstream& operator<<(const string& s) { return write(s.data(), static_cast<long>(s.size())); }
+		ofstream& operator<<(const string_view& sv) { return write(sv.data(), static_cast<long>(sv.size())); }
+		ofstream& operator<<(FILE* in_fp) {
+			if (fp_ == nullptr || in_fp == nullptr) { return *this; }
+			char buf[4096];
+			for (;;) {
+				size_t n = fread(buf, 1, sizeof(buf), in_fp);
+				if (n == 0) { break; }
+				write(buf, static_cast<long>(n));
+			}
+			return *this;
+		}
+		ofstream& flush() {
+			if (fp_ != nullptr) { fflush(fp_); }
+			return *this;
+		}
+	};
+	template<typename CharT>
+	class istreambuf_iterator {
+	private:
+		FILE* fp_;
+		int cur_;
+		bool at_end_;
+
+		void fetch() {
+			if (fp_ == nullptr) { at_end_ = true; return; }
+			int ch = fgetc(fp_);
+			if (ch == EOF) { at_end_ = true; fp_ = nullptr; }
+			else { cur_ = ch; at_end_ = false; }
+		}
+	public:
+		istreambuf_iterator() noexcept : fp_(nullptr), cur_(0), at_end_(true) {}
+		explicit istreambuf_iterator(ifstream& s) : fp_(s.__raw_file()), cur_(0), at_end_(true) { fetch(); }
+		CharT operator*() const { return static_cast<CharT>(cur_); }
+		istreambuf_iterator<CharT>& operator++() { fetch(); return *this; }
+		istreambuf_iterator<CharT> operator++(int) { istreambuf_iterator<CharT> tmp = *this; fetch(); return tmp; }
+		bool operator==(const istreambuf_iterator<CharT>& o) const noexcept { return at_end_ == o.at_end_; }
+		bool operator!=(const istreambuf_iterator<CharT>& o) const noexcept { return at_end_ != o.at_end_; }
+	};
+}
+
+#endif

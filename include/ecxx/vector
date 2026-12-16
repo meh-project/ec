@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <type_traits>
 #include <memory>
+#include <initializer_list>
 
 namespace std {
 	template<typename T>
@@ -32,7 +33,50 @@ namespace std {
 			cap_ = next_cap;
 		}
 	public:
+		using value_type = T;
+		using size_type = size_t;
+		using iterator = T*;
+		using const_iterator = const T*;
+
 		vector() : data_(nullptr), len_(0), cap_(0) {}
+
+		explicit vector(size_t n) : data_(nullptr), len_(0), cap_(0) {
+			if (n > 0) {
+				grow(n);
+				for (size_t i = 0; i < n; ++i) {
+					new (&data_[i]) T();
+				}
+				len_ = n;
+			}
+		}
+
+		vector(size_t n, const T& val) : data_(nullptr), len_(0), cap_(0) {
+			if (n > 0) {
+				grow(n);
+				for (size_t i = 0; i < n; ++i) {
+					new (&data_[i]) T(val);
+				}
+				len_ = n;
+			}
+		}
+
+		vector(initializer_list<T> il) : data_(nullptr), len_(0), cap_(0) {
+			if (il.size() > 0) {
+				grow(il.size());
+				const T* p = il.begin();
+				for (size_t i = 0; i < il.size(); ++i) {
+					new (&data_[i]) T(p[i]);
+				}
+				len_ = il.size();
+			}
+		}
+
+		template<typename InputIt, typename = decltype(*std::declval<InputIt>())>
+		vector(InputIt first, InputIt last) : data_(nullptr), len_(0), cap_(0) {
+			for (; first != last; ++first) {
+				push_back(*first);
+			}
+		}
 
 		vector(vector<T>&& other) : data_(other.data_), len_(other.len_), cap_(other.cap_) {
 			other.data_ = nullptr;
@@ -52,7 +96,7 @@ namespace std {
 		~vector() {
 			clear();
 			if (data_ != nullptr) {
-				deallocate_bytes(data_);
+				deallocate_bytes(const_cast<void*>(static_cast<const void*>(data_)));
 				data_ = nullptr;
 			}
 			cap_ = 0;
@@ -166,6 +210,147 @@ namespace std {
 				}
 			}
 		}
+
+		T* insert(T* pos, const T& val) {
+			size_t idx = (data_ != nullptr && pos >= data_) ? static_cast<size_t>(pos - data_) : 0;
+			if (idx > len_) { idx = len_; }
+			T tmp(val);
+			if (len_ == cap_) { grow(len_ + 1); }
+			for (size_t i = len_; i > idx; --i) {
+				new (&data_[i]) T(std::move(data_[i - 1]));
+				if constexpr (!is_trivially_destructible_v<T>) { data_[i - 1].~T(); }
+			}
+			new (&data_[idx]) T(std::move(tmp));
+			len_ += 1;
+			return data_ + idx;
+		}
+
+		T* insert(T* pos, T&& val) {
+			size_t idx = (data_ != nullptr && pos >= data_) ? static_cast<size_t>(pos - data_) : 0;
+			if (idx > len_) { idx = len_; }
+			T tmp(std::move(val));
+			if (len_ == cap_) { grow(len_ + 1); }
+			for (size_t i = len_; i > idx; --i) {
+				new (&data_[i]) T(std::move(data_[i - 1]));
+				if constexpr (!is_trivially_destructible_v<T>) { data_[i - 1].~T(); }
+			}
+			new (&data_[idx]) T(std::move(tmp));
+			len_ += 1;
+			return data_ + idx;
+		}
+
+		template<typename InputIt, typename = enable_if_t<!is_integral_v<InputIt>>>
+		T* insert(T* pos, InputIt first, InputIt last) {
+			size_t idx = (data_ != nullptr && pos >= data_) ? static_cast<size_t>(pos - data_) : 0;
+			if (idx > len_) { idx = len_; }
+			size_t cur = idx;
+			for (; first != last; ++first) {
+				insert(data_ + cur, *first);
+				++cur;
+			}
+			return data_ + idx;
+		}
+
+		void resize(size_t n) {
+			if (n < len_) {
+				if constexpr (!is_trivially_destructible_v<T>) {
+					for (size_t i = n; i < len_; ++i) { data_[i].~T(); }
+				}
+				len_ = n;
+			} else if (n > len_) {
+				if (n > cap_) { grow(n); }
+				for (size_t i = len_; i < n; ++i) { new (&data_[i]) T(); }
+				len_ = n;
+			}
+		}
+
+		void resize(size_t n, const T& val) {
+			if (n < len_) {
+				if constexpr (!is_trivially_destructible_v<T>) {
+					for (size_t i = n; i < len_; ++i) { data_[i].~T(); }
+				}
+				len_ = n;
+			} else if (n > len_) {
+				if (n > cap_) { grow(n); }
+				for (size_t i = len_; i < n; ++i) { new (&data_[i]) T(val); }
+				len_ = n;
+			}
+		}
+
+		void swap(vector<T>& other) noexcept {
+			T* td = data_; data_ = other.data_; other.data_ = td;
+			size_t tl = len_; len_ = other.len_; other.len_ = tl;
+			size_t tc = cap_; cap_ = other.cap_; other.cap_ = tc;
+		}
+
+		void assign(size_t count, const T& val) {
+			clear();
+			if (count > cap_) { grow(count); }
+			for (size_t i = 0; i < count; ++i) { new (&data_[i]) T(val); }
+			len_ = count;
+		}
+
+		template<typename InputIt>
+		void insert(iterator pos, InputIt first, InputIt last) {
+			size_t idx = data_ != nullptr ? static_cast<size_t>(pos - data_) : 0;
+			if (idx >= len_) {
+				for (; first != last; ++first) { push_back(*first); }
+				return;
+			}
+			vector<T> tail;
+			for (size_t i = idx; i < len_; ++i) {
+				tail.push_back(std::move(data_[i]));
+				if constexpr (!is_trivially_destructible_v<T>) { data_[i].~T(); }
+			}
+			len_ = idx;
+			for (; first != last; ++first) { push_back(*first); }
+			for (size_t i = 0; i < tail.size(); ++i) { push_back(std::move(tail[i])); }
+		}
+
+		iterator erase(iterator pos) {
+			if (data_ == nullptr || pos < data_ || pos >= data_ + len_) { return end(); }
+			size_t idx = static_cast<size_t>(pos - data_);
+			for (size_t i = idx + 1; i < len_; ++i) {
+				data_[i - 1] = std::move(data_[i]);
+			}
+			len_ -= 1;
+			if constexpr (!is_trivially_destructible_v<T>) { data_[len_].~T(); }
+			return data_ + idx;
+		}
+
+		struct reverse_iterator {
+			T* cur;
+			T& operator*() const { return *(cur - 1); }
+			T* operator->() const { return cur - 1; }
+			reverse_iterator& operator++() { --cur; return *this; }
+			reverse_iterator operator++(int) { reverse_iterator t = *this; --cur; return t; }
+			bool operator==(const reverse_iterator& o) const { return cur == o.cur; }
+			bool operator!=(const reverse_iterator& o) const { return cur != o.cur; }
+		};
+
+		struct const_reverse_iterator {
+			const T* cur;
+			const T& operator*() const { return *(cur - 1); }
+			const T* operator->() const { return cur - 1; }
+			const_reverse_iterator& operator++() { --cur; return *this; }
+			const_reverse_iterator operator++(int) { const_reverse_iterator t = *this; --cur; return t; }
+			bool operator==(const const_reverse_iterator& o) const { return cur == o.cur; }
+			bool operator!=(const const_reverse_iterator& o) const { return cur != o.cur; }
+		};
+
+		reverse_iterator rbegin() noexcept { return reverse_iterator{data_ + len_}; }
+		reverse_iterator rend() noexcept { return reverse_iterator{data_}; }
+		const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator{data_ + len_}; }
+		const_reverse_iterator rend() const noexcept { return const_reverse_iterator{data_}; }
+
+		bool operator==(const vector<T>& other) const {
+			if (len_ != other.len_) { return false; }
+			for (size_t i = 0; i < len_; ++i) {
+				if (!(data_[i] == other.data_[i])) { return false; }
+			}
+			return true;
+		}
+		bool operator!=(const vector<T>& other) const { return !(*this == other); }
 	};
 }
 
