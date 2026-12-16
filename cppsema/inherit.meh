@@ -173,6 +173,21 @@ fn isFriendOf(c:checker, ownerCls:cppparse.Type) bool
 }
 
 // layoutClassBases lays out direct base subobjects and returns (nextOff, maxAlign, hasVtable, trivialDtor).
+fn isEmptyClass(bt:cppparse.Type) bool
+{
+	if bt == nil or bt.kind != cppparse.TypeStruct { ret false }
+	if bt.hasVtable { ret false }
+	for f = bt.fields
+	{
+		if !f.isStatic { ret false }
+	}
+	for bs = bt.bases
+	{
+		if bs.baseType != nil and !isEmptyClass(bs.baseType) { ret false }
+	}
+	ret true
+}
+
 fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int64, bool, bool
 {
 	off:int64 = 0
@@ -200,6 +215,18 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 	for i = 0; i < len(decl.baseTypes); i += 1
 	{
 		bt = resolveType(c, decl.baseTypes[i], decl.span)
+		if bt.kind == cppparse.TypeStruct and !bt.isComplete
+		{
+			bKey = qualKey(bt.nsPath, bt.name)
+			bDecl, hasBD = c.classDecls[bKey]
+			if hasBD and bDecl != nil and bDecl != decl
+			{
+				prevNsB = c.nsPath
+				c.nsPath = bt.nsPath
+				layoutStruct(c, bt, bDecl)
+				c.nsPath = prevNsB
+			}
+		}
 		if bt.kind != cppparse.TypeStruct or !bt.isComplete
 		{
 			c.diags.addError(decl.span, "base class '" + bt.name + "' is incomplete or not a class type")
@@ -228,13 +255,18 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 		maxAlign = 8
 	}
 
-	// Place each direct base subobject
+	// Place each direct base subobject (with Empty Base Optimization for empty bases)
 	for i = 0; i < len(resolvedBases); i += 1
 	{
 		bt = resolvedBases[i]
 		ba = bt.align
 		if ba <= 0 { ba = 1 }
 		if ba > maxAlign { maxAlign = ba }
+		if isEmptyClass(bt)
+		{
+			append(st.bases, new cppparse.BaseSpec(bt, resolvedAccs[i], 0))
+			continue
+		}
 		off = alignUp(off, ba)
 		append(st.bases, new cppparse.BaseSpec(bt, resolvedAccs[i], off))
 		bsz = bt.size

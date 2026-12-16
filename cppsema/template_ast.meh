@@ -86,6 +86,11 @@ fn findPackInType(t:cppparse.Type, env:substEnv) string
 		p = findPackInType(pt, env)
 		if p != "" { ret p }
 	}
+	if t.decltypeExpr != nil
+	{
+		p, _ = findPackInExpr(t.decltypeExpr, env)
+		if p != "" { ret p }
+	}
 	ret ""
 }
 
@@ -98,6 +103,11 @@ fn findPackInExpr(e:cppparse.Expr, env:substEnv) string, bool
 		if ok { ret e.name, true }
 		_, ok2 = env.typePacks[e.name]
 		if ok2 { ret e.name, false }
+	}
+	if e.kind == cppparse.ExprIdent and len(e.qualifiers) > 0
+	{
+		_, okQ = env.typePacks[e.qualifiers[0]]
+		if okQ { ret e.qualifiers[0], false }
 	}
 	if e.left != nil
 	{
@@ -300,6 +310,10 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 			append(nt.paramTypes, substType(pt, env))
 		}
 	}
+	if t.kind == cppparse.TypeFunc and t.enclosingClass != nil
+	{
+		nt.enclosingClass = substType(t.enclosingClass, env)
+	}
 	ret nt
 }
 
@@ -344,9 +358,113 @@ fn substExprList(exprs:[]cppparse.Expr, env:substEnv) []cppparse.Expr
 	ret out
 }
 
+fn expandFoldPack(pattern:cppparse.Expr, env:substEnv) []cppparse.Expr
+{
+	out = new([]cppparse.Expr)
+	pName, isValPack = findPackInExpr(pattern, env)
+	if pName == "" { ret out }
+	packLen:int64 = 0
+	if isValPack { packLen = len(env.valPacks[pName]) }
+	else { packLen = len(env.typePacks[pName]) }
+	for i = 0; i < packLen; i += 1
+	{
+		subEnv = env.clone()
+		for tpName, tpList = env.typePacks
+		{
+			if i < len(tpList) { subEnv.typeParams[tpName] = tpList[i] }
+		}
+		for vpName, vpList = env.valPacks
+		{
+			if i < len(vpList)
+			{
+				single = new([]string)
+				append(single, vpList[i])
+				subEnv.valPacks[vpName] = single
+			}
+		}
+		append(out, substExpr(pattern, subEnv))
+	}
+	ret out
+}
+
+fn foldEmptyIdentity(op:int64, sp:diag.Span) cppparse.Expr
+{
+	lit = new cppparse.Expr(cppparse.ExprIntLit, sp)
+	if op == cppparse.BinLogAnd { lit.intVal = 1 }
+	else { lit.intVal = 0 }
+	ret lit
+}
+
 fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 {
 	if e == nil { ret nil }
+
+	// C++17 fold expressions: (init op ... op E), (E op ... op init), (E op ...), (... op E)
+	if e.kind == cppparse.ExprBinary
+	{
+		// Binary left fold: (init op ... op E)
+		if e.left != nil and e.left.kind == cppparse.ExprBinary and e.left.op == e.op and e.left.right != nil and e.left.right.kind == cppparse.ExprPackExpand and e.left.right.left == nil
+		{
+			acc = substExpr(e.left.left, env)
+			elems = expandFoldPack(e.right, env)
+			for el = elems
+			{
+				b = new cppparse.Expr(cppparse.ExprBinary, e.span)
+				b.op = e.op
+				b.left = acc
+				b.right = el
+				acc = b
+			}
+			ret acc
+		}
+		// Binary right fold: (E op ... op init)
+		if e.right != nil and e.right.kind == cppparse.ExprBinary and e.right.op == e.op and e.right.left != nil and e.right.left.kind == cppparse.ExprPackExpand and e.right.left.left == nil
+		{
+			acc = substExpr(e.right.right, env)
+			elems = expandFoldPack(e.left, env)
+			for i = len(elems) - 1; i >= 0; i -= 1
+			{
+				b = new cppparse.Expr(cppparse.ExprBinary, e.span)
+				b.op = e.op
+				b.left = elems[i]
+				b.right = acc
+				acc = b
+			}
+			ret acc
+		}
+		// Unary right fold: (E op ...)
+		if e.right != nil and e.right.kind == cppparse.ExprPackExpand and e.right.left == nil
+		{
+			elems = expandFoldPack(e.left, env)
+			if len(elems) == 0 { ret foldEmptyIdentity(e.op, e.span) }
+			acc = elems[len(elems) - 1]
+			for i = len(elems) - 2; i >= 0; i -= 1
+			{
+				b = new cppparse.Expr(cppparse.ExprBinary, e.span)
+				b.op = e.op
+				b.left = elems[i]
+				b.right = acc
+				acc = b
+			}
+			ret acc
+		}
+		// Unary left fold: (... op E)
+		if e.left != nil and e.left.kind == cppparse.ExprPackExpand and e.left.left == nil
+		{
+			elems = expandFoldPack(e.right, env)
+			if len(elems) == 0 { ret foldEmptyIdentity(e.op, e.span) }
+			acc = elems[0]
+			for i = 1; i < len(elems); i += 1
+			{
+				b = new cppparse.Expr(cppparse.ExprBinary, e.span)
+				b.op = e.op
+				b.left = acc
+				b.right = elems[i]
+				acc = b
+			}
+			ret acc
+		}
+	}
 
 	if e.kind == cppparse.ExprSizeofPack
 	{
@@ -597,6 +715,7 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 	nd.isExtern = d.isExtern
 	nd.isConstexpr = d.isConstexpr
 	nd.isInline = d.isInline
+	nd.isExplicit = d.isExplicit
 	nd.isNoReturn = d.isNoReturn
 	nd.isClass = d.isClass
 	nd.isUnion = d.isUnion
@@ -612,8 +731,32 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 	nd.isMutable = d.isMutable
 	nd.isNoexcept = d.isNoexcept
 	nd.noexceptExpr = substExpr(d.noexceptExpr, env)
-	for bt = d.baseTypes { append(nd.baseTypes, substType(bt, env)) }
-	for ba = d.baseAccesses { append(nd.baseAccesses, ba) }
+	for bi = 0; bi < len(d.baseTypes); bi += 1
+	{
+		bt = d.baseTypes[bi]
+		ba:int64 = cppparse.AccessPublic
+		if bi < len(d.baseAccesses) { ba = d.baseAccesses[bi] }
+		if bt != nil and bt.isPack
+		{
+			pName = findPackInType(bt, env)
+			if pName != ""
+			{
+				packTypes = env.typePacks[pName]
+				baseT = bt.clone()
+				baseT.isPack = false
+				for pi = 0; pi < len(packTypes); pi += 1
+				{
+					subEnv = env.clone()
+					subEnv.typeParams[pName] = packTypes[pi]
+					append(nd.baseTypes, substType(baseT, subEnv))
+					append(nd.baseAccesses, ba)
+				}
+				continue
+			}
+		}
+		append(nd.baseTypes, substType(bt, env))
+		append(nd.baseAccesses, ba)
+	}
 	nd.friendDecl = substDecl(d.friendDecl, env)
 	nd.friendType = substType(d.friendType, env)
 	nd.isTemplateInst = true
@@ -625,7 +768,22 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 	nd.initExpr = substExpr(d.initExpr, env)
 	nd.initArgs = substExprList(d.initArgs, env)
 	nd.alignExpr = substExpr(d.alignExpr, env)
-	nd.alignType = substType(d.alignType, env)
+	if d.alignType != nil and d.alignType.kind == cppparse.TypeNamed and len(d.alignType.qualifiers) == 0 and len(d.alignType.templateArgs) == 0
+	{
+		aval, isVP = env.valParams[d.alignType.name]
+		if isVP
+		{
+			ae = new cppparse.Expr(cppparse.ExprIntLit, d.span)
+			ae.intVal = uint64(aval)
+			nd.alignExpr = ae
+			nd.alignType = nil
+		}
+		else { nd.alignType = substType(d.alignType, env) }
+	}
+	else
+	{
+		nd.alignType = substType(d.alignType, env)
+	}
 	nd.assertCond = substExpr(d.assertCond, env)
 	nd.requiresClause = substExpr(d.requiresClause, env)
 

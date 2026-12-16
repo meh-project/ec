@@ -6,6 +6,13 @@
 fn checkStmt(c:checker, s:cppparse.Stmt)
 {
 	if s == nil { ret }
+	checkStmtInner(c, s)
+	if s.resolvedCtor != nil { ensureMethodInstantiated(c, s.resolvedCtor) }
+}
+
+fn checkStmtInner(c:checker, s:cppparse.Stmt)
+{
+	if s == nil { ret }
 
 	if s.kind == cppparse.StmtBlock
 	{
@@ -37,7 +44,15 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 
 	if s.kind == cppparse.StmtUsingNamespace
 	{
-		append(c.usingNamespaces, strings.Split(s.varName, "::"))
+		partsU = strings.Split(s.varName, "::")
+		append(c.usingNamespaces, partsU)
+		for depth = len(c.nsPath); depth >= 1; depth -= 1
+		{
+			fullU = new([]string)
+			for idx = 0; idx < depth; idx += 1 { append(fullU, c.nsPath[idx]) }
+			for p = partsU { append(fullU, p) }
+			append(c.usingNamespaces, fullU)
+		}
 		ret
 	}
 
@@ -100,8 +115,8 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			prevScope = c.scope
 			prevCls = c.curClass
 			c.scope = nil
-			c.curClass = st
 			layoutStruct(c, st, cd)
+			c.curClass = st
 			for m = cd.methods
 			{
 				if m.body != nil
@@ -123,7 +138,10 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		v, ok = evalConstInt(c, s.cond)
 		if !ok
 		{
-			c.diags.addError(s.span, "static_assert condition is not a constant expression")
+			if c.curClass == nil or len(c.curClass.templateArgs) == 0
+			{
+				c.diags.addError(s.span, "static_assert condition is not a constant expression")
+			}
 		}
 		else if v == 0
 		{
@@ -163,13 +181,32 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 				if s.isConstexpr { vt = vt.withConst(true) }
 			}
 		}
-		if vt.kind == cppparse.TypeArray and vt.arrayLen == 0 and s.varInit != nil and s.varInit.kind == cppparse.ExprStringLit
+		if vt.kind == cppparse.TypeArray and vt.arrayLen <= 0
 		{
-			vt = vt.clone()
-			vt.arrayLen = len(s.varInit.strVal) + 1
-			elemSz:int64 = 1
-			if vt.elem != nil and vt.elem.size > 0 { elemSz = vt.elem.size }
-			vt.size = vt.arrayLen * elemSz
+			if s.varInit != nil and s.varInit.kind == cppparse.ExprStringLit
+			{
+				vt = vt.clone()
+				vt.arrayLen = len(s.varInit.strVal) + 1
+				elemSz:int64 = 1
+				if vt.elem != nil and vt.elem.size > 0 { elemSz = vt.elem.size }
+				vt.size = vt.arrayLen * elemSz
+			}
+			else if s.varInit != nil and s.varInit.kind == cppparse.ExprInitList and len(s.varInit.args) > 0
+			{
+				vt = vt.clone()
+				vt.arrayLen = len(s.varInit.args)
+				elemSz:int64 = 1
+				if vt.elem != nil and vt.elem.size > 0 { elemSz = vt.elem.size }
+				vt.size = vt.arrayLen * elemSz
+			}
+			else if s.hasDirectInit and len(s.varInitArgs) > 0
+			{
+				vt = vt.clone()
+				vt.arrayLen = len(s.varInitArgs)
+				elemSz:int64 = 1
+				if vt.elem != nil and vt.elem.size > 0 { elemSz = vt.elem.size }
+				vt.size = vt.arrayLen * elemSz
+			}
 		}
 		s.varType = vt
 		if !vt.isAnyRef() and vt.kind == cppparse.TypeStruct and vt.isAbstract
@@ -180,6 +217,10 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		sym = new VarSym(s.varName, vt)
 		sym.isConst = vt.isConst
 		sym.isConstExpr = s.isConstexpr
+		if !checkedInit and s.varName != ""
+		{
+			c.scope.define(sym)
+		}
 
 		if vt.isAnyRef()
 		{
@@ -200,6 +241,11 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		}
 		else if s.hasDirectInit
 		{
+			// Unwrap double-braced aggregate init `std::array<T, N> a = {{1, 2, 3}};`
+			if vt.kind == cppparse.TypeStruct and len(vt.ctors) == 0 and len(vt.fields) == 1 and vt.fields[0].type.kind == cppparse.TypeArray and len(s.varInitArgs) == 1 and s.varInitArgs[0].kind == cppparse.ExprInitList
+			{
+				s.varInitArgs = s.varInitArgs[0].args
+			}
 			argTypes = new([]cppparse.Type)
 			argValCats = new([]int64)
 			for a = s.varInitArgs
@@ -214,6 +260,191 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 				if len(vt.ctors) > 0
 				{
 					ctor, _ = tryResolveOverloadCat(c, vt.ctors, argTypes, argValCats, s.span)
+					if ctor == nil
+					{
+						// Retry with braced init-list arguments materialised (e.g. `Parser p({}, ...)`)
+						dummyCall = new cppparse.Expr(cppparse.ExprCall, s.span)
+						dummyCall.args = s.varInitArgs
+						ctor, _ = tryMaterialiseInitListArgs(c, dummyCall, vt.ctors, argTypes, argValCats)
+						s.varInitArgs = dummyCall.args
+					}
+				}
+				if ctor == nil and len(vt.ctors) > 0
+				{
+					// Match std::initializer_list<E> constructor for braced init: `std::vector<T> v = {a, b, c};`
+					for candC = vt.ctors
+					{
+						if len(candC.paramTypes) == 1
+						{
+							pt0 = candC.paramTypes[0].stripRef()
+							if pt0.kind == cppparse.TypeStruct and pt0.name == "initializer_list" and len(pt0.templateArgs) == 1 and pt0.templateArgs[0].isType
+							{
+								elemT = pt0.templateArgs[0].typeArg
+								allMatch = true
+								for ai = 0; ai < len(s.varInitArgs); ai += 1
+								{
+									at = argTypes[ai]
+									if s.varInitArgs[ai].kind == cppparse.ExprInitList and elemT.kind == cppparse.TypeStruct
+									{
+										// Nested braced element: e.g. `{"const", TokenKind::KeywordConst}` for `pair<string, TokenKind>`
+										subArgTs = new([]cppparse.Type)
+										subArgVCs = new([]int64)
+										for sa = s.varInitArgs[ai].args
+										{
+											sat = checkExpr(c, sa)
+											if sat.kind == cppparse.TypeArray and sat.elem != nil { sat = cppparse.MakePtrType(sat.elem) }
+											append(subArgTs, sat)
+											append(subArgVCs, exprValCat(sa))
+										}
+										eCtor, ambEC = tryResolveOverloadCat(c, elemT.ctors, subArgTs, subArgVCs, s.varInitArgs[ai].span)
+										if !ambEC and eCtor != nil and !eCtor.isDeleted
+										{
+											ce = new cppparse.Expr(cppparse.ExprConstruct, s.varInitArgs[ai].span)
+											ce.targetType = elemT
+											ce.type = elemT
+											ce.resolvedFunc = eCtor
+											for sai = 0; sai < len(s.varInitArgs[ai].args); sai += 1
+											{
+												subA = s.varInitArgs[ai].args[sai]
+												if sai < len(eCtor.paramTypes)
+												{
+													cpt = eCtor.paramTypes[sai].stripRef()
+													if cpt.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(subArgTs[sai].stripRef(), cpt)
+													{
+														cArgTs = new([]cppparse.Type); append(cArgTs, subArgTs[sai])
+														cArgVCs = new([]int64); append(cArgVCs, subArgVCs[sai])
+														cCtor, ambCC = tryResolveOverloadCat(c, cpt.ctors, cArgTs, cArgVCs, subA.span)
+														if !ambCC and cCtor != nil and !cCtor.isDeleted
+														{
+															subCE = new cppparse.Expr(cppparse.ExprConstruct, subA.span)
+															subCE.targetType = cpt
+															subCE.type = cpt
+															subCE.resolvedFunc = cCtor
+															append(subCE.args, subA)
+															subA = subCE
+														}
+													}
+												}
+												append(ce.args, subA)
+											}
+											s.varInitArgs[ai] = ce
+											continue
+										}
+										// Aggregate struct element (no user ctors, or only implicit default ctor): e.g. `vector<Plugin> = { {f1, f2, ...}, ... }`
+										isAggElem = len(elemT.ctors) == 0 or (len(elemT.ctors) == 1 and len(elemT.ctors[0].paramTypes) == 0)
+										if isAggElem and len(s.varInitArgs[ai].args) <= len(elemT.fields)
+										{
+											ce = new cppparse.Expr(cppparse.ExprConstruct, s.varInitArgs[ai].span)
+											ce.targetType = elemT
+											ce.type = elemT
+											for sai = 0; sai < len(s.varInitArgs[ai].args); sai += 1
+											{
+												subA = s.varInitArgs[ai].args[sai]
+												ft = elemT.fields[sai].type.stripRef()
+												if subA.kind == cppparse.ExprInitList and ft.kind == cppparse.TypeStruct
+												{
+													// Nested init-list field inside aggregate (e.g. vector<string> field = {"a", "b"})
+													subIL = new cppparse.Expr(cppparse.ExprConstruct, subA.span)
+													subIL.targetType = ft
+													subIL.type = ft
+													for cc = ft.ctors
+													{
+														if len(cc.paramTypes) == 1
+														{
+															pt0c = cc.paramTypes[0].stripRef()
+															if pt0c.kind == cppparse.TypeStruct and pt0c.name == "initializer_list" and len(pt0c.templateArgs) == 1 and pt0c.templateArgs[0].isType
+															{
+																subIL.resolvedFunc = cc
+																subElemT = pt0c.templateArgs[0].typeArg
+																for sa2 = subA.args
+																{
+																	sat2 = checkExpr(c, sa2)
+																	if sat2.kind == cppparse.TypeArray and sat2.elem != nil { sat2 = cppparse.MakePtrType(sat2.elem) }
+																	if subElemT.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(sat2.stripRef(), subElemT)
+																	{
+																		eTs2 = new([]cppparse.Type); append(eTs2, sat2)
+																		eVCs2 = new([]int64); append(eVCs2, exprValCat(sa2))
+																		ec2, amb2 = tryResolveOverloadCat(c, subElemT.ctors, eTs2, eVCs2, sa2.span)
+																		if !amb2 and ec2 != nil and !ec2.isDeleted
+																		{
+																			ce2 = new cppparse.Expr(cppparse.ExprConstruct, sa2.span)
+																			ce2.targetType = subElemT
+																			ce2.type = subElemT
+																			ce2.resolvedFunc = ec2
+																			append(ce2.args, sa2)
+																			sa2 = ce2
+																		}
+																	}
+																	append(subIL.args, sa2)
+																}
+																break
+															}
+														}
+													}
+													subA = subIL
+												}
+												else if ft.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(subArgTs[sai].stripRef(), ft)
+												{
+													cArgTs = new([]cppparse.Type); append(cArgTs, subArgTs[sai])
+													cArgVCs = new([]int64); append(cArgVCs, subArgVCs[sai])
+													cCtor, ambCC = tryResolveOverloadCat(c, ft.ctors, cArgTs, cArgVCs, subA.span)
+													if !ambCC and cCtor != nil and !cCtor.isDeleted
+													{
+														subCE = new cppparse.Expr(cppparse.ExprConstruct, subA.span)
+														subCE.targetType = ft
+														subCE.type = ft
+														subCE.resolvedFunc = cCtor
+														append(subCE.args, subA)
+														subA = subCE
+													}
+												}
+												append(ce.args, subA)
+											}
+											s.varInitArgs[ai] = ce
+											continue
+										}
+										allMatch = false
+										break
+									}
+									if at.kind == cppparse.TypeArray and at.elem != nil
+									{
+										at = cppparse.MakePtrType(at.elem)
+									}
+									if !cppparse.TypesEqualIgnoringTopConst(at.stripRef(), elemT)
+									{
+										if elemT.kind == cppparse.TypeStruct and len(elemT.ctors) > 0
+										{
+											eArgTs = new([]cppparse.Type)
+											append(eArgTs, at)
+											eArgVCs = new([]int64)
+											append(eArgVCs, argValCats[ai])
+											eCtor, ambEC = tryResolveOverloadCat(c, elemT.ctors, eArgTs, eArgVCs, s.varInitArgs[ai].span)
+											if !ambEC and eCtor != nil and !eCtor.isDeleted
+											{
+												ce = new cppparse.Expr(cppparse.ExprConstruct, s.varInitArgs[ai].span)
+												ce.targetType = elemT
+												ce.type = elemT
+												ce.resolvedFunc = eCtor
+												append(ce.args, s.varInitArgs[ai])
+												s.varInitArgs[ai] = ce
+												continue
+											}
+										}
+										if !(elemT.isArithmetic() and at.isArithmetic()) and !(elemT.kind == cppparse.TypePtr and at.kind == cppparse.TypeNullptr) and conversionRankCat(at, elemT, argValCats[ai]) < 0
+										{
+											allMatch = false
+											break
+										}
+									}
+								}
+								if allMatch
+								{
+									ctor = candC
+									break
+								}
+							}
+						}
+					}
 				}
 				if ctor == nil
 				{
@@ -225,6 +456,7 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 					if ctor.isDeleted { c.diags.addError(s.span, "use of deleted constructor for '" + vt.name + "'") }
 					checkAccess(c, vt, ctor.access, ctor.name, s.span)
 					s.resolvedCtor = ctor
+					ensureMethodInstantiated(c, ctor)
 				}
 				else if len(argTypes) == 1 and cppparse.TypesEqualIgnoringTopConst(argTypes[0].stripRef(), vt)
 				{
@@ -270,7 +502,7 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			if !checkedInit { it = checkExpr(c, s.varInit) }
 			if vt.kind != cppparse.TypeStruct and it.kind == cppparse.TypeStruct
 			{
-				vi, _ = tryApplyConvOp(s.varInit, vt, false)
+				vi, _ = tryApplyConvOp(c, s.varInit, vt, false)
 				s.varInit = vi
 			}
 			else if vt.kind == cppparse.TypeStruct and len(vt.ctors) > 0
@@ -290,12 +522,20 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 						ambig = false
 					}
 				}
+				if ctor != nil and cppparse.TypesEqualIgnoringTopConst(it.stripRef(), vt) and len(ctor.paramTypes) >= 1 and !cppparse.TypesEqualIgnoringTopConst(ctor.paramTypes[0].stripRef(), vt)
+				{
+					// Prefer implicitly-declared public copy/move ctor over a base-class converting ctor
+					ctor = nil
+					ambig = false
+				}
 				if ctor != nil
 				{
 					if ambig { c.diags.addError(s.span, "ambiguous constructor call for '" + vt.name + "'") }
 					if ctor.isDeleted { c.diags.addError(s.span, "use of deleted constructor for '" + vt.name + "'") }
 					checkAccess(c, vt, ctor.access, ctor.name, s.span)
 					s.resolvedCtor = ctor
+					ensureMethodInstantiated(c, ctor)
+					ensureMethodInstantiated(c, ctor)
 					s.hasDirectInit = true
 					append(s.varInitArgs, s.varInit)
 				}
@@ -306,17 +546,32 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			}
 			if s.isConstexpr or vt.isConst
 			{
-				cv, ok = evalConstInt(c, s.varInit)
-				if ok
+				if s.varInit.kind == cppparse.ExprStringLit
 				{
-					sym.hasConstVal = true
-					sym.constIntVal = cv
-					s.hasConstVal = true
-					s.constIntVal = cv
+					if vt.kind == cppparse.TypeArray and vt.arrayLen < 0 and vt.elem != nil
+					{
+						vt.arrayLen = len(s.varInit.strVal) + 1
+						vt.size = vt.arrayLen * vt.elem.size
+					}
 				}
-				else if s.isConstexpr
+				else
 				{
-					c.diags.addError(s.span, "constexpr variable '" + s.varName + "' must have a constant initialiser")
+					cv, ok = evalConstInt(c, s.varInit)
+					if ok
+					{
+						sym.hasConstVal = true
+						sym.constIntVal = cv
+						s.hasConstVal = true
+						s.constIntVal = cv
+					}
+					else if s.isConstexpr
+					{
+						allowNonConst = vt.kind == cppparse.TypeStruct or vt.kind == cppparse.TypeArray or vt.kind == cppparse.TypeFloat or (s.varInit.kind == cppparse.ExprCall and s.varInit.resolvedFunc != nil and s.varInit.resolvedFunc.isConstexpr)
+						if !allowNonConst
+						{
+							c.diags.addError(s.span, "constexpr variable '" + s.varName + "' must have a constant initialiser")
+						}
+					}
 				}
 			}
 		}
@@ -332,6 +587,8 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 				{
 					checkAccess(c, vt, ctor.access, ctor.name, s.span)
 					s.resolvedCtor = ctor
+					ensureMethodInstantiated(c, ctor)
+					ensureMethodInstantiated(c, ctor)
 					s.hasDirectInit = true
 				}
 			}
@@ -359,6 +616,11 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 	{
 		if s.expr != nil
 		{
+			if s.expr.kind == cppparse.ExprInitList and c.curFunc != nil and c.curFunc.retType != nil and !containsAuto(c.curFunc.retType) and c.curFunc.retType.kind != cppparse.TypeVoid
+			{
+				s.expr.kind = cppparse.ExprConstruct
+				s.expr.targetType = c.curFunc.retType.stripRef()
+			}
 			rt = checkExpr(c, s.expr)
 			if c.curFunc != nil and c.curFunc.retType != nil
 			{
@@ -369,28 +631,54 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 				else if c.curFunc.retType.kind != cppparse.TypeVoid
 				{
 					r = conversionRankCat(rt, c.curFunc.retType, exprValCat(s.expr))
-					if r < 0 and c.curFunc.retType.kind == cppparse.TypeStruct and len(c.curFunc.retType.ctors) > 0
+					if (r < 0 or r == 4) and c.curFunc.retType.kind == cppparse.TypeStruct
 					{
-						// Implicit converting constructor on return: e.g. `return val;` -> `expected<T, E>(val)`
+						// Implicit converting constructor on return: e.g. `return val;` -> `expected<T, E>(val)` or `unique_ptr<Base>(unique_ptr<Derived>&&)`
 						aTypes = new([]cppparse.Type)
 						aCats = new([]int64)
 						append(aTypes, rt)
-						append(aCats, exprValCat(s.expr))
-						ctor, ambig = tryResolveOverloadCat(c, c.curFunc.retType.ctors, aTypes, aCats, s.span)
+						retCat = exprValCat(s.expr)
+						append(aCats, retCat)
+						ctor:cppparse.FuncSig = nil
+						ambig = false
+						if len(c.curFunc.retType.ctors) > 0
+						{
+							ctor, ambig = tryResolveOverloadCat(c, c.curFunc.retType.ctors, aTypes, aCats, s.span)
+						}
+						if ctor == nil
+						{
+							mSig, okMT = tryInstantiateMemberFuncTemplate(c, c.curFunc.retType, c.curFunc.retType.name, new([]cppparse.TemplateArg), aTypes, aCats, s.span)
+							if okMT and mSig != nil { ctor = mSig; ambig = false }
+						}
+						// C++ implicit move on `return localVar;`
+						if ctor == nil and s.expr.kind == cppparse.ExprIdent and retCat == cppparse.ValLValue
+						{
+							aCats[0] = cppparse.ValXValue
+							if len(c.curFunc.retType.ctors) > 0
+							{
+								ctor, ambig = tryResolveOverloadCat(c, c.curFunc.retType.ctors, aTypes, aCats, s.span)
+							}
+							if ctor == nil
+							{
+								mSig, okMT = tryInstantiateMemberFuncTemplate(c, c.curFunc.retType, c.curFunc.retType.name, new([]cppparse.TemplateArg), aTypes, aCats, s.span)
+								if okMT and mSig != nil { ctor = mSig; ambig = false }
+							}
+						}
 						if ctor != nil and !ambig and !ctor.isDeleted
 						{
 							ce = new cppparse.Expr(cppparse.ExprConstruct, s.expr.span)
 							ce.targetType = c.curFunc.retType
 							ce.type = c.curFunc.retType
 							ce.resolvedFunc = ctor
+							ensureMethodInstantiated(c, ctor)
 							append(ce.args, s.expr)
 							s.expr = ce
 							r = 2
 						}
 					}
-					if r < 0 and rt.kind == cppparse.TypeStruct
+					if (r < 0 or r == 4) and rt.kind == cppparse.TypeStruct
 					{
-						convExpr, okConv = tryApplyConvOp(s.expr, c.curFunc.retType, false)
+						convExpr, okConv = tryApplyConvOp(c, s.expr, c.curFunc.retType, false)
 						if okConv
 						{
 							s.expr = convExpr
@@ -437,7 +725,7 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			ret
 		}
 		checkExpr(c, s.cond)
-		sc, _ = tryApplyConvOp(s.cond, cppparse.MakeBoolType(), true)
+		sc, _ = tryApplyConvOp(c, s.cond, cppparse.MakeBoolType(), true)
 		s.cond = sc
 		checkStmt(c, s.thenBranch)
 		if s.elseBranch != nil
@@ -450,7 +738,7 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 	if s.kind == cppparse.StmtWhile
 	{
 		checkExpr(c, s.cond)
-		sc, _ = tryApplyConvOp(s.cond, cppparse.MakeBoolType(), true)
+		sc, _ = tryApplyConvOp(c, s.cond, cppparse.MakeBoolType(), true)
 		s.cond = sc
 		c.loopDepth += 1
 		checkStmt(c, s.thenBranch)
@@ -464,7 +752,7 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		checkStmt(c, s.thenBranch)
 		c.loopDepth -= 1
 		checkExpr(c, s.cond)
-		sc, _ = tryApplyConvOp(s.cond, cppparse.MakeBoolType(), true)
+		sc, _ = tryApplyConvOp(c, s.cond, cppparse.MakeBoolType(), true)
 		s.cond = sc
 		ret
 	}
@@ -484,20 +772,37 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 	{
 		rt = checkExpr(c, s.expr)
 		elemT:cppparse.Type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
-		if rt.kind == cppparse.TypeArray and rt.elem != nil
+		if s.expr.kind == cppparse.ExprInitList and len(s.expr.args) > 0
+		{
+			et = checkExpr(c, s.expr.args[0])
+			if et.kind == cppparse.TypeArray and et.elem != nil { et = cppparse.MakePtrType(et.elem) }
+			elemT = et
+			for ai = 1; ai < len(s.expr.args); ai += 1
+			{
+				_ = checkExpr(c, s.expr.args[ai])
+			}
+			s.expr.type = cppparse.MakeArrayType(elemT, len(s.expr.args))
+		}
+		else if rt.kind == cppparse.TypeArray and rt.elem != nil
 		{
 			elemT = rt.elem
 		}
 		else if rt.kind == cppparse.TypeStruct
 		{
-			// Find begin() and end() member functions
+			// Find begin() and end() member functions (including inherited bases, e.g. SmallVector -> SmallVectorTemplateCommon)
 			bCands = new([]cppparse.FuncSig)
 			eCands = new([]cppparse.FuncSig)
-			for m = rt.methods
+			allBeg = collectMethodsInHierarchy(rt, "begin", false)
+			for m = allBeg
 			{
 				if rt.isConst and !m.isConstMethod { continue }
-				if m.name == "begin" and len(m.paramTypes) == 0 { append(bCands, m) }
-				if m.name == "end" and len(m.paramTypes) == 0 { append(eCands, m) }
+				if len(m.paramTypes) == 0 { append(bCands, m) }
+			}
+			allEnd = collectMethodsInHierarchy(rt, "end", false)
+			for m = allEnd
+			{
+				if rt.isConst and !m.isConstMethod { continue }
+				if len(m.paramTypes) == 0 { append(eCands, m) }
 			}
 			if len(bCands) == 0 or len(eCands) == 0
 			{
@@ -507,6 +812,8 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 			{
 				s.rangeBegin = bCands[0]
 				s.rangeEnd = eCands[0]
+				ensureMethodInstantiated(c, s.rangeBegin)
+				ensureMethodInstantiated(c, s.rangeEnd)
 				iterT = resolveType(c, s.rangeBegin.retType, s.span).stripRef()
 				if iterT.kind == cppparse.TypePtr and iterT.elem != nil
 				{
@@ -535,13 +842,32 @@ fn checkStmt(c:checker, s:cppparse.Stmt)
 		{
 			vt = deduceAutoType(vt, elemT, cppparse.ValLValue, s.span, c)
 		}
-		if vt.kind == cppparse.TypeArray and vt.arrayLen == 0 and s.varInit != nil and s.varInit.kind == cppparse.ExprStringLit
+		if vt.kind == cppparse.TypeArray and vt.arrayLen <= 0
 		{
-			vt = vt.clone()
-			vt.arrayLen = len(s.varInit.strVal) + 1
-			elemSz:int64 = 1
-			if vt.elem != nil and vt.elem.size > 0 { elemSz = vt.elem.size }
-			vt.size = vt.arrayLen * elemSz
+			if s.varInit != nil and s.varInit.kind == cppparse.ExprStringLit
+			{
+				vt = vt.clone()
+				vt.arrayLen = len(s.varInit.strVal) + 1
+				elemSz:int64 = 1
+				if vt.elem != nil and vt.elem.size > 0 { elemSz = vt.elem.size }
+				vt.size = vt.arrayLen * elemSz
+			}
+			else if s.varInit != nil and s.varInit.kind == cppparse.ExprInitList and len(s.varInit.args) > 0
+			{
+				vt = vt.clone()
+				vt.arrayLen = len(s.varInit.args)
+				elemSz:int64 = 1
+				if vt.elem != nil and vt.elem.size > 0 { elemSz = vt.elem.size }
+				vt.size = vt.arrayLen * elemSz
+			}
+			else if s.hasDirectInit and len(s.varInitArgs) > 0
+			{
+				vt = vt.clone()
+				vt.arrayLen = len(s.varInitArgs)
+				elemSz:int64 = 1
+				if vt.elem != nil and vt.elem.size > 0 { elemSz = vt.elem.size }
+				vt.size = vt.arrayLen * elemSz
+			}
 		}
 		s.varType = vt
 		if !vt.isAnyRef() and vt.kind == cppparse.TypeStruct and vt.isAbstract

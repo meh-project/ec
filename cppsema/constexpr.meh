@@ -35,6 +35,13 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 		if cppparse.TypesEqual(t0, t1) { ret 1, true }
 		ret 0, true
 	}
+	if name == "__is_convertible" and len(targs) == 2 and targs[0].isType and targs[1].isType
+	{
+		t0 = resolveType(c, targs[0].typeArg, sp)
+		t1 = resolveType(c, targs[1].typeArg, sp)
+		if conversionRankCat(t0, t1, cppparse.ValPRValue) >= 0 { ret 1, true }
+		ret 0, true
+	}
 	if name == "__is_integral" and len(targs) == 1 and targs[0].isType
 	{
 		t0 = resolveType(c, targs[0].typeArg, sp)
@@ -321,6 +328,28 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 	}
 	if e.kind == cppparse.ExprCall
 	{
+		if e.left != nil and e.left.kind == cppparse.ExprIdent and (e.left.name == "min" or e.left.name == "max") and len(e.args) == 1 and e.args[0].kind == cppparse.ExprInitList and len(e.args[0].args) > 0
+		{
+			bestVal, okBest = evalConstExprInFrame(c, e.args[0].args[0], fr)
+			if okBest
+			{
+				allOkMM = true
+				for mi = 1; mi < len(e.args[0].args); mi += 1
+				{
+					mv, okMV = evalConstExprInFrame(c, e.args[0].args[mi], fr)
+					if !okMV { allOkMM = false; break }
+					if e.left.name == "min"
+					{
+						if mv < bestVal { bestVal = mv }
+					}
+					else
+					{
+						if mv > bestVal { bestVal = mv }
+					}
+				}
+				if allOkMM { ret bestVal, true }
+			}
+		}
 		ret evalConstexprCallWithFrame(c, e, fr)
 	}
 	ret 0, false
@@ -457,6 +486,10 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 		fr.continued = true
 		ret true
 	}
+	if s.kind == cppparse.StmtStaticAssert
+	{
+		ret true
+	}
 	ret false
 }
 
@@ -543,7 +576,17 @@ fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) i
 		append(argPtrIdxs, 0)
 		append(argIsPtr, false)
 		at = a.type
-		if at == nil { at = cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+		if at == nil
+		{
+			if a.kind == cppparse.ExprIntLit and a.isUnsigned
+			{
+				at = cppparse.MakeIntType(cppparse.IntLong, 8, true)
+			}
+			else
+			{
+				at = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			}
+		}
 		append(argTypes, at)
 		append(argCats, cppparse.ValPRValue)
 	}

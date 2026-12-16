@@ -86,6 +86,24 @@ class Result
 	}
 }
 
+class lazyMethodEntry
+{
+	decl:cppparse.Decl
+	body:cppparse.Stmt
+	nsPath:[]string
+	ownerClass:cppparse.Type
+	checked:bool
+
+	fn init(decl:cppparse.Decl, body:cppparse.Stmt, nsPath:[]string, ownerClass:cppparse.Type)
+	{
+		self.decl = decl
+		self.body = body
+		self.nsPath = nsPath
+		self.ownerClass = ownerClass
+		self.checked = false
+	}
+}
+
 class checker
 {
 	diags:diag.List
@@ -121,13 +139,19 @@ class checker
 	exportedVars:[]cppbmi.ExportedVar
 	exportedTemplates:[]cppbmi.ExportedTemplate
 	exportedBlobs:[][]byte
+	classDecls:map[string]cppparse.Decl
 
 	// Current traversal context
 	nsPath:[]string
 	usingNamespaces:[][]string
 	inBodyPass:bool
 	pendingInstClasses:[]cppparse.Decl
+	lazyMethods:map[string]lazyMethodEntry
+	pendingLazyMethods:[]lazyMethodEntry
+	usedMethods:map[string]bool
+	layoutInProgress:map[string]bool
 	curClass:cppparse.Type
+	enclosingClasses:[]cppparse.Type
 	lambdaOuterClass:cppparse.Type
 	curFunc:cppparse.FuncSig
 	inExternC:bool
@@ -169,9 +193,15 @@ class checker
 		self.exportedVars = new([]cppbmi.ExportedVar)
 		self.exportedTemplates = new([]cppbmi.ExportedTemplate)
 		self.exportedBlobs = new([][]byte)
+		self.classDecls = new(map[string]cppparse.Decl)
 		self.nsPath = new([]string)
 		self.usingNamespaces = new([][]string)
 		self.pendingInstClasses = new([]cppparse.Decl)
+		self.lazyMethods = new(map[string]lazyMethodEntry)
+		self.pendingLazyMethods = new([]lazyMethodEntry)
+		self.usedMethods = new(map[string]bool)
+		self.layoutInProgress = new(map[string]bool)
+		self.enclosingClasses = new([]cppparse.Type)
 	}
 
 	fn addExportedBlob(blob:[]byte) int64
@@ -514,6 +544,13 @@ fn pass1RegisterTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 		if d.kind == cppparse.DeclUsingNamespace
 		{
 			append(c.usingNamespaces, d.qualifiers)
+			for depth = len(c.nsPath); depth >= 1; depth -= 1
+			{
+				fullU = new([]string)
+				for idx = 0; idx < depth; idx += 1 { append(fullU, c.nsPath[idx]) }
+				for q = d.qualifiers { append(fullU, q) }
+				append(c.usingNamespaces, fullU)
+			}
 			c.moduleName = prevMod
 			continue
 		}
@@ -554,32 +591,55 @@ fn pass1RegisterTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 		{
 			ns = c.cloneNsPath()
 			key = qualKey(ns, d.name)
-			t = new cppparse.Type(cppparse.TypeStruct)
-			t.name = d.name
-			t.nsPath = ns
-			t.ownerModule = c.moduleName
-			t.isClass = d.isClass
-			t.isUnion = d.isUnion
-			t.isComplete = false
-			c.types[key] = t
+			t:cppparse.Type = nil
+			existing, ok = c.types[key]
+			if ok and existing.kind == cppparse.TypeStruct
+			{
+				t = existing
+			}
+			else
+			{
+				t = new cppparse.Type(cppparse.TypeStruct)
+				t.name = d.name
+				t.nsPath = ns
+				t.ownerModule = c.moduleName
+				t.isClass = d.isClass
+				t.isUnion = d.isUnion
+				t.isComplete = false
+				c.types[key] = t
+			}
 			d.nsPath = ns
 			d.ownerModule = c.moduleName
 			d.resolvedType = t
 			d.isExported = exp
+			if !d.isForwardDecl { c.classDecls[key] = d }
 		}
 		else if d.kind == cppparse.DeclEnum
 		{
 			ns = c.cloneNsPath()
-			t = new cppparse.Type(cppparse.TypeEnum)
-			t.name = d.name
-			t.nsPath = ns
-			t.ownerModule = c.moduleName
-			t.isClass = d.isClass
-			t.isComplete = false
+			t:cppparse.Type = nil
 			if d.name != ""
 			{
 				key = qualKey(ns, d.name)
-				c.types[key] = t
+				existing, ok = c.types[key]
+				if ok and existing.kind == cppparse.TypeEnum
+				{
+					t = existing
+				}
+			}
+			if t == nil
+			{
+				t = new cppparse.Type(cppparse.TypeEnum)
+				t.name = d.name
+				t.nsPath = ns
+				t.ownerModule = c.moduleName
+				t.isClass = d.isClass
+				t.isComplete = false
+				if d.name != ""
+				{
+					key = qualKey(ns, d.name)
+					c.types[key] = t
+				}
 			}
 			d.nsPath = ns
 			d.ownerModule = c.moduleName
@@ -649,6 +709,14 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				if okCT { c.classTemplates[curKey] = ct }
 				at, okAT = c.aliasTemplates[d.name]
 				if okAT { c.aliasTemplates[curKey] = at }
+				ft, okFT = c.funcTemplates[d.name]
+				if okFT
+				{
+					dstFT, hasDstFT = c.funcTemplates[curKey]
+					if !hasDstFT { dstFT = new([]TemplateEntry) }
+					for fe = ft { append(dstFT, fe) }
+					c.funcTemplates[curKey] = dstFT
+				}
 			}
 			else
 			{
@@ -658,6 +726,14 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				if okCT { c.classTemplates[curKey] = ct }
 				at, okAT = lookupAliasTemplate(c, d.qualifiers, d.name)
 				if okAT { c.aliasTemplates[curKey] = at }
+				ft = lookupFuncTemplates(c, d.qualifiers, d.name, new([]cppparse.Type))
+				if len(ft) > 0
+				{
+					dstFT, hasDstFT = c.funcTemplates[curKey]
+					if !hasDstFT { dstFT = new([]TemplateEntry) }
+					for fe = ft { append(dstFT, fe) }
+					c.funcTemplates[curKey] = dstFT
+				}
 			}
 			c.moduleName = prevMod
 			continue
@@ -685,28 +761,27 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			{
 				under = resolveType(c, d.type, d.span)
 			}
-			t.underlying = under
-			t.size = under.size
-			t.align = under.align
-			t.isUnsigned = under.isUnsigned
+			if !t.isComplete
+			{
+				t.underlying = under
+				t.size = under.size
+				t.align = under.align
+				t.isUnsigned = under.isUnsigned
+			}
+			if d.isForwardDecl
+			{
+				c.moduleName = prevMod
+				continue
+			}
 			nextVal:int64 = 0
+			prevEnumSc = c.scope
+			enumSc = new Scope(prevEnumSc)
+			c.scope = enumSc
 			for item = d.enumItems
 			{
 				if item.valueExpr != nil
 				{
 					v, ok = evalConstInt(c, item.valueExpr)
-					if !ok and item.valueExpr.kind == cppparse.ExprIdent and len(item.valueExpr.qualifiers) == 0
-					{
-						for prevE = t.enumerators
-						{
-							if prevE.name == item.valueExpr.name
-							{
-								v = prevE.value
-								ok = true
-								break
-							}
-						}
-					}
 					if ok
 					{
 						nextVal = v
@@ -717,6 +792,10 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 					}
 				}
 				append(t.enumerators, new cppparse.Enumerator(item.name, nextVal))
+				esLocal = new VarSym(item.name, under.withConst(true))
+				esLocal.hasConstVal = true
+				esLocal.constIntVal = nextVal
+				enumSc.define(esLocal)
 				if !d.isClass
 				{
 					esym = new VarSym(item.name, under.withConst(true))
@@ -731,6 +810,7 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				}
 				nextVal += 1
 			}
+			c.scope = prevEnumSc
 			t.isComplete = true
 			if exp and c.isModuleInterface
 			{
@@ -744,6 +824,55 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			{
 				append(c.exportedTypes, d.resolvedType)
 			}
+		}
+		else if d.kind == cppparse.DeclVar and len(d.qualifiers) == 0 and d.initExpr != nil and (d.isConstexpr or (d.type != nil and d.type.isConst))
+		{
+			nsV = c.cloneNsPath()
+			cvV, okV = evalConstInt(c, d.initExpr)
+			if okV
+			{
+				rtV = resolveType(c, d.type, d.span)
+				if rtV != nil and (rtV.isIntegral() or rtV.kind == cppparse.TypeEnum)
+				{
+					symV = new VarSym(d.name, rtV.withConst(true))
+					symV.isGlobal = true
+					symV.isConst = true
+					symV.isConstExpr = true
+					symV.hasConstVal = true
+					symV.constIntVal = cvV
+					symV.nsPath = nsV
+					symV.ownerModule = c.moduleName
+					c.globals[qualKey(nsV, d.name)] = symV
+				}
+			}
+		}
+		else if d.kind == cppparse.DeclFunc and d.isConstexpr and len(d.templateParams) == 0 and d.body != nil and d.ownerClass == nil
+		{
+			// Pre-register non-template constexpr functions so class templates laid out in pass2
+			// (e.g. SmallDenseMap calling llvm::densemap::detail::usedWords) can evaluate them.
+			prevDF = c.diags
+			c.diags = new diag.List()
+			d.nsPath = c.cloneNsPath()
+			d.ownerModule = c.moduleName
+			sigCE = buildFuncSig(c, d, nil)
+			if len(c.diags.items) == 0 and sigCE != nil
+			{
+				c.constexprBodies[sigCE.mangledName] = d
+				keyCE = qualKey(c.nsPath, d.name)
+				listCE, okCE = c.funcs[keyCE]
+				if !okCE { listCE = new([]cppparse.FuncSig) }
+				dupCE = false
+				for ex = listCE
+				{
+					if ex.mangledName == sigCE.mangledName { dupCE = true; break }
+				}
+				if !dupCE
+				{
+					append(listCE, sigCE)
+					c.funcs[keyCE] = listCE
+				}
+			}
+			c.diags = prevDF
 		}
 		c.moduleName = prevMod
 	}
@@ -795,17 +924,36 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 		{
 			ns = c.cloneNsPath()
 			curKey = qualKey(ns, d.name)
+			qTrim = d.qualifiers
+			if len(qTrim) > 0 and qTrim[0] == "" { qTrim = qTrim[1:] }
 			tKey = d.name
-			if !(len(d.qualifiers) == 1 and d.qualifiers[0] == "")
+			if len(qTrim) > 0
 			{
-				tKey = qualKey(d.qualifiers, d.name)
+				tKey = qualKey(qTrim, d.name)
 			}
 			g, okG = c.globals[tKey]
 			if okG { c.globals[curKey] = g }
 			fnList, okFn = c.funcs[tKey]
-			if okFn { c.funcs[curKey] = fnList }
+			if okFn
+			{
+				exFn, hasExFn = c.funcs[curKey]
+				if !hasExFn { exFn = new([]cppparse.FuncSig) }
+				for fnS = fnList
+				{
+					dupFn = false
+					for eS = exFn { if eS.mangledName != "" and eS.mangledName == fnS.mangledName { dupFn = true; break } }
+					if !dupFn { append(exFn, fnS) }
+				}
+				c.funcs[curKey] = exFn
+			}
 			ftList, okFt = c.funcTemplates[tKey]
-			if okFt { c.funcTemplates[curKey] = ftList }
+			if okFt
+			{
+				exFt, hasExFt = c.funcTemplates[curKey]
+				if !hasExFt { exFt = new([]TemplateEntry) }
+				for ftE = ftList { append(exFt, ftE) }
+				c.funcTemplates[curKey] = exFt
+			}
 			c.moduleName = prevMod
 			continue
 		}
@@ -880,20 +1028,31 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 
 			if d.initExpr != nil
 			{
-				cv, ok = evalConstInt(c, d.initExpr)
-				if ok
+				if d.initExpr.kind == cppparse.ExprStringLit
 				{
-					if d.isConstexpr or sym.isConst
+					if rt.kind == cppparse.TypeArray and rt.arrayLen < 0 and rt.elem != nil
 					{
-						sym.hasConstVal = true
-						sym.constIntVal = cv
+						rt.arrayLen = len(d.initExpr.strVal) + 1
+						rt.size = rt.arrayLen * rt.elem.size
 					}
-					d.hasConstVal = true
-					d.constIntVal = cv
 				}
-				else if d.isConstexpr
+				else
 				{
-					c.diags.addError(d.span, "constexpr variable '" + d.name + "' must have a constant initialiser")
+					cv, ok = evalConstInt(c, d.initExpr)
+					if ok
+					{
+						if d.isConstexpr or sym.isConst
+						{
+							sym.hasConstVal = true
+							sym.constIntVal = cv
+						}
+						d.hasConstVal = true
+						d.constIntVal = cv
+					}
+					else if d.isConstexpr and (rt.kind == cppparse.TypeInt or rt.kind == cppparse.TypeBool or rt.kind == cppparse.TypeEnum)
+					{
+						c.diags.addError(d.span, "constexpr variable '" + d.name + "' must have a constant initialiser")
+					}
 				}
 			}
 			key = qualKey(d.nsPath, d.name)
@@ -917,6 +1076,33 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 	}
 }
 
+fn mergeOutOfLineSig(oldSig:cppparse.FuncSig, newSig:cppparse.FuncSig)
+{
+	if oldSig.minArgs < newSig.minArgs
+	{
+		newSig.minArgs = oldSig.minArgs
+	}
+	if len(oldSig.defaultArgExprs) == len(newSig.paramTypes) and len(newSig.defaultArgExprs) == len(newSig.paramTypes)
+	{
+		for di = 0; di < len(oldSig.defaultArgExprs); di += 1
+		{
+			if newSig.defaultArgExprs[di] == nil and oldSig.defaultArgExprs[di] != nil
+			{
+				newSig.defaultArgExprs[di] = oldSig.defaultArgExprs[di]
+			}
+			if di < len(oldSig.hasConstDefaults) and di < len(newSig.hasConstDefaults) and !newSig.hasConstDefaults[di] and oldSig.hasConstDefaults[di]
+			{
+				newSig.hasConstDefaults[di] = true
+				newSig.constDefaultVals[di] = oldSig.constDefaultVals[di]
+			}
+		}
+	}
+	newSig.access = oldSig.access
+	if oldSig.isStatic { newSig.isStatic = true }
+	if oldSig.isInline { newSig.isInline = true }
+	if oldSig.isVirtual { newSig.isVirtual = true; newSig.vtableSlot = oldSig.vtableSlot }
+}
+
 fn attachOutOfLineMethod(cls:cppparse.Type, sig:cppparse.FuncSig)
 {
 	if sig.isCtor
@@ -925,6 +1111,7 @@ fn attachOutOfLineMethod(cls:cppparse.Type, sig:cppparse.FuncSig)
 		{
 			if cls.ctors[i].mangledName == sig.mangledName
 			{
+				mergeOutOfLineSig(cls.ctors[i], sig)
 				cls.ctors[i] = sig
 				ret
 			}
@@ -934,16 +1121,37 @@ fn attachOutOfLineMethod(cls:cppparse.Type, sig:cppparse.FuncSig)
 	}
 	if sig.isDtor
 	{
+		if cls.dtor != nil { mergeOutOfLineSig(cls.dtor, sig) }
 		cls.dtor = sig
 		cls.hasTrivialDtor = false
 		ret
 	}
 	for i = 0; i < len(cls.methods); i += 1
 	{
-		if cls.methods[i].mangledName == sig.mangledName
+		em = cls.methods[i]
+		if em.mangledName == sig.mangledName
 		{
+			mergeOutOfLineSig(em, sig)
 			cls.methods[i] = sig
 			ret
+		}
+		if em.name == sig.name and em.isConstMethod == sig.isConstMethod and len(em.paramTypes) == len(sig.paramTypes)
+		{
+			sameP = true
+			for pi = 0; pi < len(em.paramTypes); pi += 1
+			{
+				if !cppparse.TypesEqualIgnoringTopConst(em.paramTypes[pi], sig.paramTypes[pi])
+				{
+					sameP = false
+					break
+				}
+			}
+			if sameP
+			{
+				mergeOutOfLineSig(em, sig)
+				cls.methods[i] = sig
+				ret
+			}
 		}
 	}
 	append(cls.methods, sig)
@@ -951,6 +1159,8 @@ fn attachOutOfLineMethod(cls:cppparse.Type, sig:cppparse.FuncSig)
 
 fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.FuncSig
 {
+	prevClsB = c.curClass
+	if ownerCls != nil { c.curClass = ownerCls }
 	sig = new cppparse.FuncSig(d.name)
 	sig.nsPath = d.nsPath
 	sig.ownerModule = d.ownerModule
@@ -968,6 +1178,11 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	sig.isDtor = d.isDtor
 	sig.isExported = d.isExported
 	sig.isStatic = d.isStatic
+	if ownerCls != nil and (d.name == "operator new" or d.name == "operator new[]" or d.name == "operator delete" or d.name == "operator delete[]")
+	{
+		sig.isStatic = true
+		d.isStatic = true
+	}
 	sig.isInline = d.isInline
 	sig.isExplicit = d.isExplicit
 	sig.isConstexpr = d.isConstexpr
@@ -982,26 +1197,26 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	sig.opKind = d.opKind
 	sig.access = d.access
 
-	if d.isCtor or d.isDtor
-	{
-		sig.retType = cppparse.MakeVoidType()
-	}
-	else
-	{
-		sig.retType = resolveType(c, d.type, d.span)
-	}
-
 	minA:int64 = 0
 	seenDefault = false
 	for p = d.params
 	{
 		pt = resolveType(c, p.type, p.span)
+		if pt.kind == cppparse.TypeArray and pt.elem != nil
+		{
+			pt = cppparse.MakePtrType(pt.elem)
+		}
 		p.type = pt
 		append(sig.paramTypes, pt)
 		append(sig.paramNames, p.name)
 		append(sig.defaultArgExprs, p.defaultVal)
 		if p.defaultVal != nil
 		{
+			if p.defaultVal.kind == cppparse.ExprInitList
+			{
+				p.defaultVal.kind = cppparse.ExprConstruct
+				p.defaultVal.targetType = pt.stripRef()
+			}
 			seenDefault = true
 			cv, ok = evalConstInt(c, p.defaultVal)
 			append(sig.hasConstDefaults, ok)
@@ -1019,6 +1234,29 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 		}
 	}
 	sig.minArgs = minA
+
+	if d.isCtor or d.isDtor
+	{
+		sig.retType = cppparse.MakeVoidType()
+	}
+	else
+	{
+		prevScopeB = c.scope
+		if len(d.params) > 0 and d.type != nil and d.type.kind == cppparse.TypeDecltype
+		{
+			pScope = new Scope(prevScopeB)
+			for pi = 0; pi < len(d.params); pi += 1
+			{
+				if d.params[pi].name != ""
+				{
+					pScope.define(new VarSym(d.params[pi].name, sig.paramTypes[pi]))
+				}
+			}
+			c.scope = pScope
+		}
+		sig.retType = resolveType(c, d.type, d.span)
+		c.scope = prevScopeB
+	}
 	if d.isNoexcept and d.noexceptExpr != nil
 	{
 		prevSc = c.scope
@@ -1047,6 +1285,7 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	{
 		sig.bodyBlobIdx = c.addExportedBlob(cppbmi.EncodeStmtBlob(d.body))
 	}
+	c.curClass = prevClsB
 	ret sig
 }
 
@@ -1101,16 +1340,25 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 			for m = d.methods
 			{
 				if len(m.templateParams) > 0 { continue }
+				if canDeferHeaderInline(c, m)
+				{
+					entM = new lazyMethodEntry(m, m.body, c.cloneNsPath(), c.curClass)
+					c.lazyMethods[m.mangledName] = entM
+					m.body = nil
+					continue
+				}
 				checkFuncBody(c, m)
 			}
 			c.curClass = prevCls
 			for sd = d.decls
 			{
-				if sd.kind == cppparse.DeclFriend and sd.friendDecl != nil and sd.friendDecl.body != nil
+				if sd.kind == cppparse.DeclFriend and sd.friendDecl != nil and sd.friendDecl.body != nil and len(sd.friendDecl.templateParams) == 0
 				{
 					prevFCls = c.curClass
 					c.curClass = nil
+					if d.resolvedType != nil { append(c.enclosingClasses, d.resolvedType) }
 					checkFuncBody(c, sd.friendDecl)
+					if d.resolvedType != nil { c.enclosingClasses = c.enclosingClasses[:len(c.enclosingClasses) - 1] }
 					c.curClass = prevFCls
 				}
 			}
@@ -1122,6 +1370,14 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 			if d.ownerClass != nil
 			{
 				c.curClass = d.ownerClass
+			}
+			if canDeferHeaderInline(c, d)
+			{
+				entFn = new lazyMethodEntry(d, d.body, c.cloneNsPath(), c.curClass)
+				c.lazyMethods[d.mangledName] = entFn
+				d.body = nil
+				c.curClass = prevCls
+				continue
 			}
 			checkFuncBody(c, d)
 			c.curClass = prevCls
@@ -1149,6 +1405,168 @@ fn checkClassFieldInits(c:checker, cls:cppparse.Type)
 	}
 }
 
+fn canDeferHeaderInline(c:checker, d:cppparse.Decl) bool
+{
+	if c.isModuleInterface { ret false }
+	if d == nil or d.body == nil or d.mangledName == "" { ret false }
+	if d.isVirtual or (d.resolvedSig != nil and d.resolvedSig.isVirtual) or d.isDtor or d.isConstexpr { ret false }
+	if !d.isInline { ret false }
+	if c.usedMethods[d.mangledName] { ret false }
+	if d.span.file == "" or d.span.file == c.unit.file { ret false }
+	ret true
+}
+
+fn ensureMemberDefaultCtors(c:checker, cls:cppparse.Type)
+{
+	if cls == nil or cls.kind != cppparse.TypeStruct { ret }
+	for bs = cls.bases
+	{
+		if bs.baseType != nil and bs.baseType.kind == cppparse.TypeStruct
+		{
+			for ctor = bs.baseType.ctors
+			{
+				if ctor.minArgs == 0 { ensureMethodInstantiated(c, ctor); break }
+			}
+		}
+	}
+	for fld = cls.fields
+	{
+		if fld.isStatic or fld.type == nil { continue }
+		ft = fld.type.stripRef()
+		if ft.kind == cppparse.TypeStruct
+		{
+			for ctor = ft.ctors
+			{
+				if ctor.minArgs == 0 { ensureMethodInstantiated(c, ctor); break }
+			}
+		}
+	}
+}
+
+fn ensureVtableMethods(c:checker, cls:cppparse.Type)
+{
+	if cls == nil or cls.kind != cppparse.TypeStruct { ret }
+	for slot = cls.vtableSlots
+	{
+		if slot.implSig != nil { ensureMethodInstantiated(c, slot.implSig) }
+		if slot.sig != nil { ensureMethodInstantiated(c, slot.sig) }
+	}
+	for m = cls.methods
+	{
+		if m.isVirtual { ensureMethodInstantiated(c, m) }
+	}
+}
+
+fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
+{
+	if sig == nil or sig.mangledName == "" { ret }
+	c.usedMethods[sig.mangledName] = true
+	ent, ok = c.lazyMethods[sig.mangledName]
+	if !ok or ent.checked { ret }
+	ent.checked = true
+	ent.decl.body = ent.body
+	if ent.decl.isCtor and ent.ownerClass != nil
+	{
+		ensureMemberDefaultCtors(c, ent.ownerClass)
+		ensureVtableMethods(c, ent.ownerClass)
+	}
+	if sig.retType != nil and containsAuto(sig.retType)
+	{
+		prevNs = c.nsPath
+		prevCls = c.curClass
+		prevFn = c.curFunc
+		prevScope = c.scope
+		c.nsPath = ent.nsPath
+		c.curClass = ent.ownerClass
+		checkFuncBody(c, ent.decl)
+		c.nsPath = prevNs
+		c.curClass = prevCls
+		c.curFunc = prevFn
+		c.scope = prevScope
+		ret
+	}
+	append(c.pendingLazyMethods, ent)
+}
+
+fn ensureCopyCtorsInstantiated(c:checker, t:cppparse.Type)
+{
+	if t == nil { ret }
+	bt = t.stripRef()
+	if bt.kind != cppparse.TypeStruct { ret }
+	for ctor = bt.ctors
+	{
+		if len(ctor.paramTypes) == 1 and ctor.paramTypes[0] != nil and cppparse.TypesEqualIgnoringTopConst(ctor.paramTypes[0].stripRef(), bt)
+		{
+			ensureMethodInstantiated(c, ctor)
+		}
+	}
+}
+
+fn isTemplateClassContext(cls:cppparse.Type) bool
+{
+	cur = cls
+	depth:int64 = 0
+	for cur != nil and depth < 16
+	{
+		if len(cur.templateArgs) > 0 { ret true }
+		cur = cur.enclosingClass
+		depth += 1
+	}
+	ret false
+}
+
+fn checkInstClassMethod(c:checker, md:cppparse.Decl)
+{
+	if len(md.templateParams) > 0 { ret }
+	if md.isDtor
+	{
+		checkFuncBody(c, md)
+		ret
+	}
+	// Per C++ [temp.inst], member functions (including virtuals) of a class template
+	// are only instantiated when ODR-used (or when a ctor ODR-uses the vtable).
+	// Defer body checking (and hide md.body from lowering) until ensureMethodInstantiated is called.
+	if md.body != nil and md.mangledName != "" and !c.usedMethods[md.mangledName] and isTemplateClassContext(c.curClass)
+	{
+		ent = new lazyMethodEntry(md, md.body, c.cloneNsPath(), c.curClass)
+		c.lazyMethods[md.mangledName] = ent
+		md.body = nil
+		ret
+	}
+	// Non-template nested class or body-less method: check immediately
+	saveErrs = len(c.diags.items)
+	saveErrCnt = c.diags.errorCount
+	checkFuncBody(c, md)
+	if len(c.diags.items) > saveErrs
+	{
+		c.diags.items = c.diags.items[:saveErrs]
+		c.diags.errorCount = saveErrCnt
+		md.body = nil
+		if md.resolvedSig != nil { md.resolvedSig.isDeleted = true }
+	}
+}
+
+fn checkPendingInstClasses(c:checker)
+{
+	pending = c.pendingInstClasses
+	c.pendingInstClasses = new([]cppparse.Decl)
+	for pi = 0; pi < len(pending); pi += 1
+	{
+		instD = pending[pi]
+		prevNs = c.nsPath
+		prevCls = c.curClass
+		c.nsPath = instD.nsPath
+		c.curClass = instD.resolvedType
+		checkClassFieldInits(c, instD.resolvedType)
+		for md = instD.methods
+		{
+			checkInstClassMethod(c, md)
+		}
+		c.nsPath = prevNs
+		c.curClass = prevCls
+	}
+}
+
 fn checkFuncBody(c:checker, d:cppparse.Decl)
 {
 	prevScope = c.scope
@@ -1163,6 +1581,11 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 		{
 			_ = checkExpr(c, d.params[i].defaultVal)
 		}
+	}
+	if d.isCtor and c.curClass != nil
+	{
+		ensureMemberDefaultCtors(c, c.curClass)
+		ensureVtableMethods(c, c.curClass)
 	}
 	if d.body == nil
 	{
@@ -1208,7 +1631,10 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 				mi.baseType = c.curClass
 				if len(c.curClass.ctors) > 0
 				{
-					mi.resolvedCtor = resolveOverloadCat(c, c.curClass.ctors, argTypes, argValCats, mi.span, c.curClass.name)
+					dCand, dAmb = tryResolveOverloadCat(c, c.curClass.ctors, argTypes, argValCats, mi.span)
+					if dCand == nil { dCand, dAmb = tryMaterialiseInitListArgsSlice(c, mi.args, c.curClass.ctors, argTypes, argValCats, mi.span) }
+					if dCand != nil and !dAmb { mi.resolvedCtor = dCand }
+					else { mi.resolvedCtor = resolveOverloadCat(c, c.curClass.ctors, argTypes, argValCats, mi.span, c.curClass.name) }
 				}
 				continue
 			}
@@ -1243,6 +1669,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 						else
 						{
 							cand, _ = tryResolveOverloadCat(c, bs.baseType.ctors, argTypes, argValCats, mi.span)
+							if cand == nil { cand, _ = tryMaterialiseInitListArgsSlice(c, mi.args, bs.baseType.ctors, argTypes, argValCats, mi.span) }
 							if cand != nil { mi.resolvedCtor = cand }
 							else
 							{
@@ -1261,9 +1688,34 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 					break
 				}
 			}
-			if matchedBase { continue }
+			if matchedBase
+			{
+				if mi.resolvedCtor != nil { ensureMethodInstantiated(c, mi.resolvedCtor) }
+				continue
+			}
 
 			fld, ok = c.curClass.findField(mi.fieldName)
+			if !ok
+			{
+				bStackF = new([]cppparse.Type)
+				for bsF = c.curClass.bases
+				{
+					if bsF.baseType != nil { append(bStackF, bsF.baseType) }
+				}
+				for len(bStackF) > 0 and !ok
+				{
+					curBF = bStackF[len(bStackF) - 1]
+					bStackF = bStackF[:len(bStackF) - 1]
+					fld, ok = curBF.findField(mi.fieldName)
+					if !ok
+					{
+						for bsF2 = curBF.bases
+						{
+							if bsF2.baseType != nil { append(bStackF, bsF2.baseType) }
+						}
+					}
+				}
+			}
 			if !ok
 			{
 				c.diags.addError(mi.span, "class '" + c.curClass.name + "' has no field or direct base '" + mi.fieldName + "'")
@@ -1302,6 +1754,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 					if okMF and mSigF != nil { mi.resolvedCtor = mSigF }
 				}
 			}
+			if mi.resolvedCtor != nil { ensureMethodInstantiated(c, mi.resolvedCtor) }
 		}
 	}
 
@@ -1345,23 +1798,39 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	}
 	pass3RegisterDecls(c, unit.decls, false, false)
 	c.inBodyPass = true
-	for pi = 0; pi < len(c.pendingInstClasses); pi += 1
-	{
-		instD = c.pendingInstClasses[pi]
-		prevNs = c.nsPath
-		prevCls = c.curClass
-		c.nsPath = instD.nsPath
-		c.curClass = instD.resolvedType
-		checkClassFieldInits(c, instD.resolvedType)
-		for md = instD.methods
-		{
-			if len(md.templateParams) > 0 { continue }
-			checkFuncBody(c, md)
-		}
-		c.nsPath = prevNs
-		c.curClass = prevCls
-	}
+	checkPendingInstClasses(c)
 	pass4CheckBodies(c, unit.decls)
+	for len(c.pendingInstClasses) > 0 or len(c.pendingLazyMethods) > 0
+	{
+		if len(c.pendingInstClasses) > 0
+		{
+			checkPendingInstClasses(c)
+		}
+		if len(c.pendingLazyMethods) > 0
+		{
+			batch = c.pendingLazyMethods
+			c.pendingLazyMethods = new([]lazyMethodEntry)
+			for ent = batch
+			{
+				prevNs = c.nsPath
+				prevCls = c.curClass
+				c.nsPath = ent.nsPath
+				c.curClass = ent.ownerClass
+				saveErrs = len(c.diags.items)
+				saveErrCnt = c.diags.errorCount
+				checkFuncBody(c, ent.decl)
+				if ent.decl.isTemplateInst and len(c.diags.items) > saveErrs
+				{
+					c.diags.items = c.diags.items[:saveErrs]
+					c.diags.errorCount = saveErrCnt
+					ent.decl.body = nil
+					if ent.decl.resolvedSig != nil { ent.decl.resolvedSig.isDeleted = true }
+				}
+				c.nsPath = prevNs
+				c.curClass = prevCls
+			}
+		}
+	}
 
 	// Append all monomorphised template instantiations to unit.decls for lowering
 	for instD = c.instantiatedDecls

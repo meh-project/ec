@@ -28,33 +28,54 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		if ok { ret t, true }
 		al, ok2 = c.aliases[k]
 		if ok2 { ret al, true }
-		// Also try relative to enclosing class member aliases (`base_type::width_c`)
+		// Also try when `quals` names a class (or `c.curClass` injected class name / member alias), walking its base hierarchy
+		qCls:cppparse.Type = nil
 		if c.curClass != nil and len(quals) == 1
 		{
-			curKey = qualKey(c.curClass.nsPath, c.curClass.name)
-			if len(c.curClass.templateArgs) > 0
+			if quals[0] == c.curClass.name
 			{
-				curKey = templateArgsKey(curKey, c.curClass.templateArgs)
+				qCls = c.curClass
 			}
-			baseT, okB = c.aliases[curKey + "::" + quals[0]]
-			if okB and baseT != nil and baseT.kind == cppparse.TypeStruct
+			else
 			{
-				bStack = new([]cppparse.Type)
-				append(bStack, baseT)
-				for len(bStack) > 0
+				curKey = qualKey(c.curClass.nsPath, c.curClass.name)
+				if len(c.curClass.templateArgs) > 0
 				{
-					curP = bStack[len(bStack) - 1]
-					bStack = bStack[:len(bStack) - 1]
-					pKey = qualKey(curP.nsPath, curP.name)
-					if len(curP.templateArgs) > 0 { pKey = templateArgsKey(pKey, curP.templateArgs) }
-					alB, okAlB = c.aliases[pKey + "::" + name]
-					if okAlB { ret alB, true }
-					tpB, okTpB = c.types[pKey + "::" + name]
-					if okTpB { ret tpB, true }
-					for bs = curP.bases
-					{
-						if bs.baseType != nil { append(bStack, bs.baseType) }
-					}
+					curKey = templateArgsKey(curKey, c.curClass.templateArgs)
+				}
+				baseT, okB = c.aliases[curKey + "::" + quals[0]]
+				if okB and baseT != nil and baseT.kind == cppparse.TypeStruct
+				{
+					qCls = baseT
+				}
+			}
+		}
+		if qCls == nil and len(quals) >= 1
+		{
+			qt, okQ = lookupType(c, quals[:len(quals) - 1], quals[len(quals) - 1])
+			if okQ and qt != nil and qt.kind == cppparse.TypeStruct
+			{
+				qCls = qt
+			}
+		}
+		if qCls != nil
+		{
+			bStack = new([]cppparse.Type)
+			append(bStack, qCls)
+			for len(bStack) > 0
+			{
+				curP = bStack[len(bStack) - 1]
+				bStack = bStack[:len(bStack) - 1]
+				if curP.name == name { ret curP, true }
+				pKey = qualKey(curP.nsPath, curP.name)
+				if len(curP.templateArgs) > 0 { pKey = templateArgsKey(pKey, curP.templateArgs) }
+				alB, okAlB = c.aliases[pKey + "::" + name]
+				if okAlB { ret alB, true }
+				tpB, okTpB = c.types[pKey + "::" + name]
+				if okTpB { ret tpB, true }
+				for bs = curP.bases
+				{
+					if bs.baseType != nil { append(bStack, bs.baseType) }
 				}
 			}
 		}
@@ -80,15 +101,55 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		{
 			ret c.curClass, true
 		}
-		curKey = qualKey(c.curClass.nsPath, c.curClass.name)
-		if len(c.curClass.templateArgs) > 0
+		bStack2 = new([]cppparse.Type)
+		encWalk = c.curClass
+		for encWalk != nil
 		{
-			curKey = templateArgsKey(curKey, c.curClass.templateArgs)
+			append(bStack2, encWalk)
+			encWalk = encWalk.enclosingClass
 		}
-		alCur, okCur = c.aliases[curKey + "::" + name]
-		if okCur { ret alCur, true }
-		tpCur, okTpCur = c.types[curKey + "::" + name]
-		if okTpCur { ret tpCur, true }
+		for len(bStack2) > 0
+		{
+			curP = bStack2[len(bStack2) - 1]
+			bStack2 = bStack2[:len(bStack2) - 1]
+			if curP.name == name { ret curP, true }
+			curKey = qualKey(curP.nsPath, curP.name)
+			if len(curP.templateArgs) > 0
+			{
+				curKey = templateArgsKey(curKey, curP.templateArgs)
+			}
+			alCur, okCur = c.aliases[curKey + "::" + name]
+			if okCur { ret alCur, true }
+			tpCur, okTpCur = c.types[curKey + "::" + name]
+			if okTpCur { ret tpCur, true }
+			for bs = curP.bases
+			{
+				if bs.baseType != nil { append(bStack2, bs.baseType) }
+			}
+		}
+	}
+	for ei = len(c.enclosingClasses) - 1; ei >= 0; ei -= 1
+	{
+		ec = c.enclosingClasses[ei]
+		if ec == nil { continue }
+		ecStack = new([]cppparse.Type)
+		append(ecStack, ec)
+		for len(ecStack) > 0
+		{
+			curEc = ecStack[len(ecStack) - 1]
+			ecStack = ecStack[:len(ecStack) - 1]
+			if curEc.name == name { ret curEc, true }
+			ecKey = qualKey(curEc.nsPath, curEc.name)
+			if len(curEc.templateArgs) > 0 { ecKey = templateArgsKey(ecKey, curEc.templateArgs) }
+			alEc, okAlEc = c.aliases[ecKey + "::" + name]
+			if okAlEc { ret alEc, true }
+			tpEc, okTpEc = c.types[ecKey + "::" + name]
+			if okTpEc { ret tpEc, true }
+			for bs = curEc.bases
+			{
+				if bs.baseType != nil { append(ecStack, bs.baseType) }
+			}
+		}
 	}
 	for depth = len(c.nsPath); depth >= 0; depth -= 1
 	{
@@ -172,14 +233,39 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 		if t.elem != nil
 		{
 			parentT = resolveType(c, t.elem, sp)
+			if parentT != nil { parentT = parentT.stripRef() }
 			if parentT != nil and parentT.kind == cppparse.TypeStruct
 			{
+				if !parentT.isComplete
+				{
+					pDeclKey = qualKey(parentT.nsPath, parentT.name)
+					if parentT.enclosingClass != nil
+					{
+						encK = qualKey(parentT.enclosingClass.nsPath, parentT.enclosingClass.name)
+						if len(parentT.enclosingClass.templateArgs) > 0 { encK = templateArgsKey(encK, parentT.enclosingClass.templateArgs) }
+						pDeclKey = encK + "::" + parentT.name
+					}
+					pDecl, hasPD = c.classDecls[pDeclKey]
+					if !hasPD { pDecl, hasPD = c.classDecls[qualKey(parentT.nsPath, parentT.name)] }
+					if hasPD and pDecl != nil
+					{
+						prevNsP = c.nsPath
+						c.nsPath = parentT.nsPath
+						layoutStruct(c, parentT, pDecl)
+						c.nsPath = prevNsP
+					}
+				}
 				bStack = new([]cppparse.Type)
 				append(bStack, parentT)
 				for len(bStack) > 0
 				{
 					curP = bStack[len(bStack) - 1]
 					bStack = bStack[:len(bStack) - 1]
+					if curP.name == t.name and len(t.templateArgs) == 0 and !t.hasTemplateArgs
+					{
+						if t.isConst and !curP.isConst { ret curP.withConst(true) }
+						ret curP
+					}
 					pKey = qualKey(curP.nsPath, curP.name)
 					if len(curP.templateArgs) > 0
 					{
@@ -197,10 +283,23 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 								ret atResM
 							}
 						}
+						_, okCtM = c.classTemplates[pKey + "::" + t.name]
+						if okCtM
+						{
+							qM = new([]string)
+							append(qM, pKey)
+							ctResM, okResC = instantiateClassTemplate(c, qM, t.name, t.templateArgs, sp)
+							if okResC and ctResM != nil
+							{
+								if t.isConst and !ctResM.isConst and !ctResM.isAnyRef() { ret ctResM.withConst(true) }
+								ret ctResM
+							}
+						}
 					}
 					al, okAl = c.aliases[pKey + "::" + t.name]
 					if okAl
 					{
+						if al.kind == cppparse.TypeNamed { al = resolveType(c, al, sp) }
 						if t.isConst and !al.isConst and !al.isAnyRef() { ret al.withConst(true) }
 						ret al
 					}
@@ -236,8 +335,48 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 				if t.isConst and !ctRes.isConst { ret ctRes.withConst(true) }
 				ret ctRes
 			}
+			// Qualified member template on a class or alias: `HelperT::template Lookup<HelperT::MinTag>`
+			if len(t.qualifiers) > 0
+			{
+				qOwnerT, okQO = lookupType(c, t.qualifiers[:len(t.qualifiers) - 1], t.qualifiers[len(t.qualifiers) - 1])
+				if okQO and qOwnerT != nil
+				{
+					if qOwnerT.kind == cppparse.TypeNamed { qOwnerT = resolveType(c, qOwnerT, sp) }
+					if qOwnerT != nil and qOwnerT.kind == cppparse.TypeStruct
+					{
+						qOwnerKey = qualKey(qOwnerT.nsPath, qOwnerT.name)
+						if len(qOwnerT.templateArgs) > 0 { qOwnerKey = templateArgsKey(qOwnerKey, qOwnerT.templateArgs) }
+						atQ, okAtQ = c.aliasTemplates[qOwnerKey + "::" + t.name]
+						if okAtQ
+						{
+							atResQ, okResAQ = instantiateAliasTemplate(c, atQ, t.templateArgs, sp)
+							if okResAQ and atResQ != nil
+							{
+								if t.isConst and !atResQ.isConst and !atResQ.isAnyRef() { ret atResQ.withConst(true) }
+								ret atResQ
+							}
+						}
+						_, okCtQ = c.classTemplates[qOwnerKey + "::" + t.name]
+						if okCtQ
+						{
+							qQual = new([]string)
+							append(qQual, qOwnerKey)
+							ctResQ, okResCQ = instantiateClassTemplate(c, qQual, t.name, t.templateArgs, sp)
+							if okResCQ and ctResQ != nil
+							{
+								if t.isConst and !ctResQ.isConst { ret ctResQ.withConst(true) }
+								ret ctResQ
+							}
+						}
+					}
+				}
+			}
 		}
 		found, ok = lookupType(c, t.qualifiers, t.name)
+		if ok and found != nil and found.kind == cppparse.TypeNamed
+		{
+			found = resolveType(c, found, sp)
+		}
 		if !ok and len(t.templateArgs) == 0 and !t.isElaborated
 		{
 			// Zero-argument template instantiation (e.g. `variant_storage<>` or `mp_all<>` after empty pack expansion)
@@ -400,16 +539,66 @@ fn evalAlignas(c:checker, alignExpr:cppparse.Expr, alignType:cppparse.Type, sp:d
 	ret 0
 }
 
+fn isDecltypeOfClassField(t:cppparse.Type, fields:[]cppparse.Decl) bool
+{
+	if t == nil { ret false }
+	dt:cppparse.Type = nil
+	if t.kind == cppparse.TypeDecltype { dt = t }
+	else if t.elem != nil and t.elem.kind == cppparse.TypeDecltype { dt = t.elem }
+	if dt == nil or dt.decltypeExpr == nil { ret false }
+	if dt.decltypeExpr.kind == cppparse.ExprIdent and len(dt.decltypeExpr.qualifiers) == 0
+	{
+		for fd = fields
+		{
+			if !fd.isStatic and fd.name == dt.decltypeExpr.name { ret true }
+		}
+	}
+	ret false
+}
+
 fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 {
-	if st.isComplete { ret }
+	stLayoutKey = qualKey(st.nsPath, st.name)
+	if len(st.templateArgs) > 0 { stLayoutKey = templateArgsKey(stLayoutKey, st.templateArgs) }
+	if st.isComplete or decl.isForwardDecl or c.layoutInProgress[stLayoutKey] { ret }
+	c.layoutInProgress[stLayoutKey] = true
 	off, maxAlign, hasVtable, trivialDtor = layoutClassBases(c, st, decl)
 	st.hasVtable = hasVtable
 	maxSize:int64 = off
+	// If this class has no non-static fields, its size/align are already final from its bases.
+	// Mark complete before processing member `using` aliases so CRTP / mutually-referential
+	// templates (e.g. `SpecificNodeAccess` -> `ilist_node_impl` -> `ilist_iterator : SpecificNodeAccess`)
+	// see the empty base as complete.
+	hasNonStaticField = false
+	for fd0 = decl.fields
+	{
+		if !fd0.isStatic { hasNonStaticField = true; break }
+	}
+	if !hasNonStaticField
+	{
+		if off == 0
+		{
+			st.size = maxAlign
+			st.align = maxAlign
+		}
+		else
+		{
+			st.size = alignUp(off, maxAlign)
+			st.align = maxAlign
+		}
+		st.isComplete = true
+	}
 	prevCls = c.curClass
+	pushedEnc = false
+	if prevCls != nil and prevCls != st
+	{
+		append(c.enclosingClasses, prevCls)
+		pushedEnc = true
+	}
 	c.curClass = st
 
-	// Pre-register static constexpr fields (scalar & array) so member `using` declarations can reference them (e.g. `mp11::mp_find_impl::_v`)
+	// Pre-register nested enums and simple non-template member `using` aliases BEFORE static constexpr fields
+	// so static constexpr fields can use member typedefs/enums (e.g. `using openmode = unsigned int; static constexpr openmode in = 1;`)
 	clsBaseKey = qualKey(st.nsPath, st.name)
 	if len(st.templateArgs) > 0
 	{
@@ -418,9 +607,119 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	clsNsPre = new([]string)
 	for s = st.nsPath { append(clsNsPre, s) }
 	append(clsNsPre, st.name)
+	// Pre-register nested class templates and nested classes BEFORE member `using` aliases
+	// so member aliases like `using use_iterator = use_iterator_impl<Use>;` and `using const_iterator = iterator;` find them.
+	for sd = decl.decls
+	{
+		if sd.kind == cppparse.DeclClass and len(sd.templateParams) > 0
+		{
+			cePre = new TemplateEntry(sd.name, st.nsPath, st.ownerModule, cppparse.DeclClass)
+			cePre.decl = sd
+			cePre.enclosingClass = st
+			ctKeyPre = clsBaseKey + "::" + sd.name
+			ctListPre, okCTPre = c.classTemplates[ctKeyPre]
+			if !okCTPre { ctListPre = new([]TemplateEntry) }
+			append(ctListPre, cePre)
+			c.classTemplates[ctKeyPre] = ctListPre
+		}
+		else if sd.kind == cppparse.DeclClass and len(sd.templateParams) == 0 and sd.name != ""
+		{
+			nstPre = new cppparse.Type(cppparse.TypeStruct)
+			nstPre.name = sd.name
+			nstPre.nsPath = st.nsPath
+			nstPre.ownerModule = st.ownerModule
+			nstPre.enclosingClass = st
+			nstPre.isClass = sd.isClass
+			nstPre.isUnion = sd.isUnion
+			nstPre.isComplete = false
+			sd.resolvedType = nstPre
+			c.types[clsBaseKey + "::" + sd.name] = nstPre
+			c.classDecls[clsBaseKey + "::" + sd.name] = sd
+		}
+	}
+	for sd = decl.decls
+	{
+		if sd.kind == cppparse.DeclEnum
+		{
+			ut = resolveType(c, sd.type, sd.span)
+			if ut == nil
+			{
+				ut = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			}
+			et = new cppparse.Type(cppparse.TypeEnum)
+			et.name = sd.name
+			et.nsPath = clsNsPre
+			et.ownerModule = st.ownerModule
+			et.underlying = ut
+			et.size = ut.size
+			et.align = ut.align
+			et.isUnsigned = ut.isUnsigned
+			et.isClass = sd.isClass
+			et.isComplete = true
+			nextVal:int64 = 0
+			for item = sd.enumItems
+			{
+				if item.valueExpr != nil
+				{
+					cv, ok = evalConstInt(c, item.valueExpr)
+					if ok { nextVal = cv }
+				}
+				append(et.enumerators, new cppparse.Enumerator(item.name, nextVal))
+				symT = ut
+				if sd.name != "" { symT = et }
+				sym = new VarSym(item.name, symT)
+				sym.isGlobal = true
+				sym.isConst = true
+				sym.isConstExpr = true
+				sym.hasConstVal = true
+				sym.constIntVal = nextVal
+				c.globals[clsBaseKey + "::" + item.name] = sym
+				if sd.name != ""
+				{
+					c.globals[clsBaseKey + "::" + sd.name + "::" + item.name] = sym
+				}
+				nextVal += 1
+			}
+			if sd.name != ""
+			{
+				sd.resolvedType = et
+				c.types[clsBaseKey + "::" + sd.name] = et
+			}
+		}
+		else if sd.kind == cppparse.DeclUsing and len(sd.templateParams) > 0
+		{
+			aePre = new TemplateEntry(sd.name, st.nsPath, st.ownerModule, cppparse.DeclUsing)
+			aePre.decl = sd
+			c.aliasTemplates[clsBaseKey + "::" + sd.name] = aePre
+		}
+		else if sd.kind == cppparse.DeclUsing and len(sd.templateParams) == 0 and sd.type != nil
+		{
+			if isDecltypeOfClassField(sd.type, decl.fields)
+			{
+				continue
+			}
+			// Avoid eager self-referential class template recursion (e.g. `mpl::int_<N>::next`)
+			if len(st.templateArgs) > 0 and sd.type.kind == cppparse.TypeNamed and sd.type.name == st.name and len(sd.type.templateArgs) > 0
+			{
+				continue
+			}
+			prevDPre = c.diags
+			c.diags = new diag.List()
+			rt = resolveType(c, sd.type, sd.span)
+			hadEPre = c.diags.hasErrors()
+			c.diags = prevDPre
+			if !hadEPre and rt != nil
+			{
+				c.aliases[clsBaseKey + "::" + sd.name] = rt
+			}
+		}
+	}
+
+	// Pre-register static constexpr / static const integral fields so template member `using` declarations can reference them (e.g. `is_simple_type::value`)
 	for fd = decl.fields
 	{
-		if !fd.isStatic or !fd.isConstexpr { continue }
+		if !fd.isStatic { continue }
+		if !fd.isConstexpr and (fd.initExpr == nil or fd.type == nil or !fd.type.isConst) { continue }
 		ftPre = resolveType(c, fd.type, fd.span)
 		symPre = new VarSym(fd.name, ftPre)
 		symPre.mangledName = cppmangle.MangleStaticMember(st, fd.name)
@@ -461,6 +760,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	}
 
 	// Resolve member `using` aliases and `friend` declarations
+	deferredUsings = new([]cppparse.Decl)
 	for sd = decl.decls
 	{
 		if sd.kind == cppparse.DeclUsing
@@ -470,6 +770,12 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 				ae = new TemplateEntry(sd.name, st.nsPath, st.ownerModule, cppparse.DeclUsing)
 				ae.decl = sd
 				c.aliasTemplates[clsBaseKey + "::" + sd.name] = ae
+				continue
+			}
+			// Defer member `using` referencing `decltype(field)` until after fields are laid out
+			if isDecltypeOfClassField(sd.type, decl.fields)
+			{
+				append(deferredUsings, sd)
 				continue
 			}
 			// Avoid eager self-referential class template recursion (e.g. `mpl::int_<N>::next`)
@@ -483,16 +789,27 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 		else if sd.kind == cppparse.DeclClass
 		{
-			if len(sd.templateParams) > 0 { continue }
-			nst = new cppparse.Type(cppparse.TypeStruct)
-			nst.name = sd.name
-			nst.nsPath = st.nsPath
-			nst.ownerModule = st.ownerModule
-			nst.isClass = sd.isClass
-			nst.isUnion = sd.isUnion
-			nst.isComplete = false
-			sd.resolvedType = nst
-			c.types[clsBaseKey + "::" + sd.name] = nst
+			if len(sd.templateParams) > 0
+			{
+				// Already pre-registered before member `using` aliases above
+				continue
+			}
+			nst = sd.resolvedType
+			if nst == nil
+			{
+				nst = new cppparse.Type(cppparse.TypeStruct)
+				nst.name = sd.name
+				nst.nsPath = st.nsPath
+				nst.ownerModule = st.ownerModule
+				nst.enclosingClass = st
+				nst.isClass = sd.isClass
+				nst.isUnion = sd.isUnion
+				nst.isComplete = false
+				sd.resolvedType = nst
+				c.types[clsBaseKey + "::" + sd.name] = nst
+			}
+			// C++11 DR 45: nested classes have access to private/protected members of enclosing class
+			append(st.friendClasses, nst.name)
 			// Expose enclosing class's injected class name inside the nested class
 			c.aliases[clsBaseKey + "::" + sd.name + "::" + st.name] = st
 			c.aliases[qualKey(nst.nsPath, nst.name) + "::" + st.name] = st
@@ -500,14 +817,36 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			sd.ownerModule = st.ownerModule
 			sd.isTemplateInst = true
 			prevCls2 = c.curClass
-			c.curClass = nst
 			layoutStruct(c, nst, sd)
+			if sd.name == "" and len(nst.fields) > 0
+			{
+				// Flatten anonymous struct/union members directly into the enclosing class
+				aAlign = nst.align
+				if aAlign < 1 { aAlign = 1 }
+				off = alignUp(off, aAlign)
+				baseOff = off
+				for af = nst.fields
+				{
+					nf = new cppparse.Field(af.name, af.type, af.access)
+					nf.isMutable = af.isMutable
+					nf.offset = baseOff + af.offset
+					nf.isBitfield = af.isBitfield
+					nf.bitWidth = af.bitWidth
+					nf.bitOffset = af.bitOffset
+					nf.defaultInit = af.defaultInit
+					append(st.fields, nf)
+				}
+				off += nst.size
+				if aAlign > maxAlign { maxAlign = aAlign }
+				if off > maxSize { maxSize = off }
+			}
+			c.curClass = nst
 			if c.inBodyPass
 			{
 				for md = sd.methods
 				{
 					if len(md.templateParams) > 0 { continue }
-					checkFuncBody(c, md)
+					checkInstClassMethod(c, md)
 				}
 			}
 			else
@@ -519,32 +858,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 		else if sd.kind == cppparse.DeclEnum
 		{
-			ut = resolveType(c, sd.type, sd.span)
-			if ut == nil
-			{
-				ut = cppparse.MakeIntType(cppparse.IntInt, 4, false)
-			}
-			nextVal:int64 = 0
-			for item = sd.enumItems
-			{
-				if item.valueExpr != nil
-				{
-					cv, ok = evalConstInt(c, item.valueExpr)
-					if ok { nextVal = cv }
-				}
-				sym = new VarSym(item.name, ut)
-				sym.isGlobal = true
-				sym.isConst = true
-				sym.isConstExpr = true
-				sym.hasConstVal = true
-				sym.constIntVal = nextVal
-				c.globals[clsBaseKey + "::" + item.name] = sym
-				if sd.name != ""
-				{
-					c.globals[clsBaseKey + "::" + sd.name + "::" + item.name] = sym
-				}
-				nextVal += 1
-			}
+			// Already registered before static constexpr fields above
 		}
 		else if sd.kind == cppparse.DeclFriend
 		{
@@ -555,16 +869,16 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			else if sd.friendDecl != nil
 			{
 				append(st.friendFuncs, sd.friendDecl.name)
-				if sd.friendDecl.body != nil
+				if sd.friendDecl.kind == cppparse.DeclFunc and len(sd.friendDecl.templateParams) == 0 and len(sd.friendDecl.qualifiers) == 0
 				{
 					sd.friendDecl.nsPath = st.nsPath
 					sd.friendDecl.ownerModule = st.ownerModule
-					sd.friendDecl.isInline = true
+					if sd.friendDecl.body != nil { sd.friendDecl.isInline = true }
 					fsig = buildFuncSig(c, sd.friendDecl, nil)
 					sd.friendDecl.resolvedSig = fsig
 					sd.friendDecl.mangledName = fsig.mangledName
 					c.addFuncSig(qualKey(st.nsPath, sd.friendDecl.name), fsig)
-					append(c.instantiatedDecls, sd.friendDecl)
+					if sd.friendDecl.body != nil { append(c.instantiatedDecls, sd.friendDecl) }
 				}
 			}
 		}
@@ -714,6 +1028,19 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 	}
 
+	if len(deferredUsings) > 0
+	{
+		prevClsDU = c.curClass
+		c.curClass = st
+		for du = deferredUsings
+		{
+			rtDU = resolveType(c, du.type, du.span)
+			c.aliases[clsBaseKey + "::" + du.name] = rtDU
+			du.resolvedType = rtDU
+		}
+		c.curClass = prevClsDU
+	}
+
 	rawSize = off
 	if st.isUnion { rawSize = maxSize }
 	if rawSize == 0
@@ -779,6 +1106,49 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			append(st.methods, sig)
 		}
 	}
+	// Process member `using Base::Base;` (inheriting constructors) and `using Base::member;` declarations
+	for sd = decl.decls
+	{
+		if sd.kind != cppparse.DeclUsingDecl or len(sd.qualifiers) == 0 { continue }
+		uBase, okUB = lookupType(c, sd.qualifiers[:len(sd.qualifiers) - 1], sd.qualifiers[len(sd.qualifiers) - 1])
+		if okUB and uBase != nil and uBase.kind == cppparse.TypeNamed
+		{
+			uBase = resolveType(c, uBase, sd.span)
+		}
+		if !okUB or uBase == nil or uBase.kind != cppparse.TypeStruct { continue }
+		if sd.name == uBase.name or sd.name == sd.qualifiers[len(sd.qualifiers) - 1]
+		{
+			// Inheriting constructors: copy base constructors into derived class
+			for bc = uBase.ctors
+			{
+				append(st.ctors, bc)
+			}
+			// Also copy base's templated constructors if any
+			uBaseKey = qualKey(uBase.nsPath, uBase.name)
+			if len(uBase.templateArgs) > 0 { uBaseKey = templateArgsKey(uBaseKey, uBase.templateArgs) }
+			bCtorTpls, hasBCT = c.memberFuncTemplates[uBaseKey + "::" + uBase.name]
+			if hasBCT
+			{
+				myKey = clsBaseKey + "::" + st.name
+				myList, hasML = c.memberFuncTemplates[myKey]
+				if !hasML { myList = new([]TemplateEntry) }
+				for bce = bCtorTpls { append(myList, bce) }
+				c.memberFuncTemplates[myKey] = myList
+			}
+		}
+		else
+		{
+			for bm = collectMethodsInHierarchy(uBase, sd.name, false)
+			{
+				dupM = false
+				for em = st.methods
+				{
+					if em.mangledName != "" and em.mangledName == bm.mangledName { dupM = true; break }
+				}
+				if !dupM { append(st.methods, bm) }
+			}
+		}
+	}
 	if !st.isUnion and len(st.ctors) == 0
 	{
 		needsImpCtor = st.hasVtable
@@ -829,7 +1199,12 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	}
 	buildClassVtable(c, st, decl)
 	c.curClass = prevCls
+	if pushedEnc and len(c.enclosingClasses) > 0
+	{
+		c.enclosingClasses = c.enclosingClasses[:len(c.enclosingClasses) - 1]
+	}
 	st.hasTrivialDtor = trivialDtor
+	delete(c.layoutInProgress, stLayoutKey)
 }
 
 fn recomputeStructSize(st:cppparse.Type) bool
@@ -886,6 +1261,12 @@ fn deduceAutoType(declT:cppparse.Type, initT:cppparse.Type, initValCat:int64, sp
 	base = initT.stripRef()
 	if declT.kind == cppparse.TypeAuto
 	{
+		if declT.isElaborated
+		{
+			if initValCat == cppparse.ValLValue { ret cppparse.MakeRefType(base) }
+			if initValCat == cppparse.ValXValue { ret cppparse.MakeRValueRefType(base) }
+			ret base
+		}
 		ret base.withConst(declT.isConst)
 	}
 	if declT.kind == cppparse.TypeRef and declT.elem != nil and declT.elem.kind == cppparse.TypeAuto
@@ -971,17 +1352,30 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 			if f.isConst and isLVal { ret 0 }
 			ret 1
 		}
+		// Array qualification binding: T[N] -> const T (&)[N]
+		if f.kind == cppparse.TypeArray and target.kind == cppparse.TypeArray and f.elem != nil and target.elem != nil and f.arrayLen == target.arrayLen
+		{
+			if cppparse.TypesEqualIgnoringTopConst(f.elem, target.elem) and (!f.elem.isConst or target.elem.isConst)
+			{
+				if f.elem.isConst == target.elem.isConst { ret 0 }
+				ret 1
+			}
+		}
 		// Derived& -> Base& / const Base&
 		if f.kind == cppparse.TypeStruct and target.kind == cppparse.TypeStruct and isDerivedFrom(f, target)
 		{
 			if !target.isConst and (!isLVal or f.isConst) { ret -1 }
 			ret 2
 		}
-		// const T& can bind to a materialised temporary via standard conversion
+		// const T& can bind to a materialised temporary via standard or user-defined conversion
 		if target.isConst
 		{
 			sub = conversionRankCat(f, target.withConst(false), fromValCat)
-			if sub >= 0 { ret 2 }
+			if sub >= 0
+			{
+				if sub > 2 { ret sub }
+				ret 2
+			}
 		}
 		ret -1
 	}
@@ -1015,7 +1409,7 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 				ret 2
 			}
 		}
-		// Pointer qualification conversion: T* -> const T*
+		// Pointer qualification conversion: T* -> const T* (including multi-level T** -> const T* const*)
 		if f.kind == cppparse.TypePtr and f.elem != nil and to.elem != nil
 		{
 			if cppparse.TypesEqualIgnoringTopConst(f.elem, to.elem)
@@ -1029,6 +1423,26 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 					ret 0
 				}
 				ret -1
+			}
+			// Multi-level qualification conversion [conv.qual]: e.g. T** -> const T* const*
+			if f.elem.kind == cppparse.TypePtr and to.elem.kind == cppparse.TypePtr
+			{
+				fe = f.elem
+				te = to.elem
+				allInterConst = true
+				qualOk = true
+				for fe != nil and te != nil and fe.kind == cppparse.TypePtr and te.kind == cppparse.TypePtr
+				{
+					if fe.isConst and !te.isConst { qualOk = false; break }
+					if !te.isConst { allInterConst = false }
+					fe = fe.elem
+					te = te.elem
+				}
+				if qualOk and fe != nil and te != nil and cppparse.TypesEqualIgnoringTopConst(fe, te)
+				{
+					if !fe.isConst and te.isConst and allInterConst { ret 1 }
+					if fe.isConst == te.isConst { ret 1 }
+				}
 			}
 			// Derived* -> Base* / const Base*
 			if f.elem.kind == cppparse.TypeStruct and to.elem.kind == cppparse.TypeStruct and isDerivedFrom(f.elem, to.elem)
@@ -1070,13 +1484,113 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 				}
 			}
 		}
-		ret -1
+		// Fall through if `f` is a struct that may have a user-defined conversion operator to `to`
+		if f.kind != cppparse.TypeStruct { ret -1 }
 	}
 
-	// Arithmetic conversions (int <-> int, int <-> bool, int <-> float, float <-> double)
+	// Boolean conversion: pointer / nullptr_t -> bool
+	if to.kind == cppparse.TypeBool and (f.kind == cppparse.TypePtr or f.kind == cppparse.TypeNullptr)
+	{
+		ret 2
+	}
+
+	// Arithmetic conversions (int <-> int, int <-> bool, int <-> float, float <-> double, unscoped enum <-> int)
 	if f.isArithmetic() and to.isArithmetic()
 	{
 		ret 2
+	}
+	if (to.kind == cppparse.TypeEnum and !to.isClass and f.isArithmetic()) or (f.kind == cppparse.TypeEnum and !f.isClass and to.isArithmetic())
+	{
+		ret 2
+	}
+
+	// Derived struct -> Base struct by value (slicing / base move-or-copy construction, e.g. ErrorSuccess -> Error)
+	if f.kind == cppparse.TypeStruct and to.kind == cppparse.TypeStruct and isDerivedFrom(f, to)
+	{
+		ret 2
+	}
+
+	// User-defined conversion operator on `from`: `operator to()` (for any target type: struct, enum, arithmetic, pointer)
+	if f.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(f, to)
+	{
+		convStack = new([]cppparse.Type)
+		append(convStack, f)
+		for len(convStack) > 0
+		{
+			curC = convStack[len(convStack) - 1]
+			convStack = convStack[:len(convStack) - 1]
+			for m = curC.methods
+			{
+				if m.opKind == cppparse.OpConv and !m.isExplicit and m.retType != nil
+				{
+					mr = m.retType.stripRef()
+					if cppparse.TypesEqualIgnoringTopConst(mr, to)
+					{
+						ret 4
+					}
+					if mr.kind != cppparse.TypeStruct and to.kind != cppparse.TypeStruct
+					{
+						subC = conversionRankCat(mr, to, cppparse.ValPRValue)
+						if subC >= 0 and subC <= 2
+						{
+							ret 4
+						}
+					}
+				}
+			}
+			for bs = curC.bases
+			{
+				if bs.baseType != nil { append(convStack, bs.baseType) }
+			}
+		}
+	}
+
+	// User-defined implicit converting constructor: `T(from)` (single non-explicit ctor)
+	if to.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(f, to)
+	{
+		// Smart pointer upcast: unique_ptr<Derived> -> unique_ptr<Base> / shared_ptr<Derived> -> shared_ptr<Base>
+		if f.kind == cppparse.TypeStruct and f.name == to.name and (to.name == "unique_ptr" or to.name == "shared_ptr") and len(f.templateArgs) >= 1 and len(to.templateArgs) >= 1 and f.templateArgs[0].isType and to.templateArgs[0].isType
+		{
+			if isDerivedFrom(f.templateArgs[0].typeArg, to.templateArgs[0].typeArg)
+			{
+				ret 4
+			}
+		}
+		// Callable struct / lambda closure -> std::function<Sig> / llvm::function_ref<Sig>
+		if f.kind == cppparse.TypeStruct and (to.name == "function" or to.name == "function_ref")
+		{
+			if f.name == "__not_fn_t" { ret 4 }
+			for m = f.methods
+			{
+				if m.opKind == cppparse.OpCall { ret 4 }
+			}
+		}
+		for ctor = to.ctors
+		{
+			if ctor.isExplicit or ctor.isDeleted { continue }
+			if ctor.minArgs <= 1 and len(ctor.paramTypes) >= 1
+			{
+				pt0 = ctor.paramTypes[0]
+				if pt0 != nil and !cppparse.TypesEqualIgnoringTopConst(pt0.stripRef(), to)
+				{
+					if pt0.stripRef().kind == cppparse.TypeStruct
+					{
+						if cppparse.TypesEqualIgnoringTopConst(f, pt0.stripRef()) or (f.kind == cppparse.TypeStruct and isDerivedFrom(f, pt0.stripRef()))
+						{
+							ret 4
+						}
+					}
+					else
+					{
+						sub = conversionRankCat(f, pt0, fromValCat)
+						if sub >= 0 and sub <= 2
+						{
+							ret 4
+						}
+					}
+				}
+			}
+		}
 	}
 
 	ret -1
@@ -1107,6 +1621,36 @@ fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cpppars
 		{
 			pt = resolveType(c, cand.paramTypes[i], sp)
 			r = conversionRankCat(argTypes[i], pt, argValCats[i])
+			if r == 4 and cand.isCtor and pt.stripRef() != nil and cand.ownerClass == pt.stripRef().name
+			{
+				r = -1
+			}
+			if r < 0 and (best == nil or bestWorst >= 4)
+			{
+				// Check templated converting constructor on parameter type (e.g. ArrayRef(const C&), PointerUnion(T))
+				ptBase = pt.stripRef()
+				if ptBase != nil and ptBase.kind == cppparse.TypeStruct and !(cand.isCtor and cand.ownerClass == ptBase.name) and (!pt.isAnyRef() or (pt.elem != nil and pt.elem.isConst))
+				{
+					ptKey = qualKey(ptBase.nsPath, ptBase.name)
+					if len(ptBase.templateArgs) > 0 { ptKey = templateArgsKey(ptKey, ptBase.templateArgs) }
+					_, hasMTC = c.memberFuncTemplates[ptKey + "::" + ptBase.name]
+					if hasMTC
+					{
+						oneT = new([]cppparse.Type)
+						oneC = new([]int64)
+						append(oneT, argTypes[i])
+						append(oneC, argValCats[i])
+						prevD = c.diags
+						c.diags = new diag.List()
+						mSig, okMT = tryInstantiateMemberFuncTemplate(c, ptBase, ptBase.name, new([]cppparse.TemplateArg), oneT, oneC, sp)
+						c.diags = prevD
+						if okMT and mSig != nil and !mSig.isExplicit and !mSig.isDeleted
+						{
+							r = 4
+						}
+					}
+				}
+			}
 			if r < 0
 			{
 				viable = false
@@ -1134,10 +1678,58 @@ fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cpppars
 		}
 		else if worst == bestWorst and total == bestTotal
 		{
-			ambiguous = true
+			if cand != best and !(cand.mangledName != "" and cand.mangledName == best.mangledName)
+			{
+				// Prefer more-derived base pointer/reference parameter conversions ([over.ics.rank])
+				mdc = moreDerivedCandidate(c, cand, best, nCheck, sp)
+				if mdc > 0
+				{
+					best = cand
+					ambiguous = false
+				}
+				else if mdc == 0
+				{
+					// Prefer more-derived member function (earlier in collectMethodsInHierarchy) over hidden base-class member
+					if !(cand.ownerClass != "" and best.ownerClass != "" and cand.ownerClass != best.ownerClass)
+					{
+						ambiguous = true
+					}
+				}
+			}
 		}
 	}
 	ret best, ambiguous
+}
+
+// moreDerivedCandidate returns +1 if `a` has strictly more-derived pointer/reference base parameters than `b`,
+// -1 if `b` is strictly more derived than `a`, or 0 otherwise.
+fn moreDerivedCandidate(c:checker, a:cppparse.FuncSig, b:cppparse.FuncSig, nCheck:int64, sp:diag.Span) int64
+{
+	aBetter = false
+	bBetter = false
+	for i = 0; i < nCheck; i += 1
+	{
+		if i >= len(a.paramTypes) or i >= len(b.paramTypes) { break }
+		pa = resolveType(c, a.paramTypes[i], sp)
+		pb = resolveType(c, b.paramTypes[i], sp)
+		if pa == nil or pb == nil { continue }
+		if (pa.kind == cppparse.TypePtr and pb.kind == cppparse.TypePtr) or (pa.isAnyRef() and pb.isAnyRef())
+		{
+			ea = pa.elem
+			eb = pb.elem
+			if ea != nil and eb != nil and ea.kind == cppparse.TypeStruct and eb.kind == cppparse.TypeStruct
+			{
+				if !cppparse.TypesEqualIgnoringTopConst(ea, eb)
+				{
+					if isDerivedFrom(ea, eb) { aBetter = true }
+					else if isDerivedFrom(eb, ea) { bBetter = true }
+				}
+			}
+		}
+	}
+	if aBetter and !bBetter { ret 1 }
+	if bBetter and !aBetter { ret -1 }
+	ret 0
 }
 
 // resolveOverloadCat picks the best viable overload from `cands` using value categories.
@@ -1157,6 +1749,7 @@ fn resolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.T
 	{
 		c.diags.addError(sp, "use of deleted function '" + label + "'")
 	}
+	ensureMethodInstantiated(c, best)
 	ret best
 }
 
@@ -1177,13 +1770,20 @@ fn checkAccess(c:checker, owner:cppparse.Type, access:int64, memberName:string, 
 	{
 		ret
 	}
-	if c.curClass != nil and owner != nil and c.curClass.name == owner.name and c.curClass.ownerModule == owner.ownerModule
+	cur = c.curClass
+	depth:int64 = 0
+	for cur != nil and depth < 16
 	{
-		ret
-	}
-	if access == cppparse.AccessProtected and c.curClass != nil and owner != nil and isDerivedFrom(c.curClass, owner)
-	{
-		ret
+		if owner != nil and cur.name == owner.name and cur.ownerModule == owner.ownerModule
+		{
+			ret
+		}
+		if access == cppparse.AccessProtected and owner != nil and isDerivedFrom(cur, owner)
+		{
+			ret
+		}
+		cur = cur.enclosingClass
+		depth += 1
 	}
 	if isFriendOf(c, owner)
 	{

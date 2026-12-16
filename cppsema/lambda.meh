@@ -212,11 +212,25 @@ fn checkLambdaExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	{
 		opDecl.type = new cppparse.Type(cppparse.TypeAuto)
 	}
+	autoIdx:int64 = 0
 	for lp = e.lambdaParams
 	{
-		np = new cppparse.Param(lp.name, resolveType(c, lp.type, lp.span), lp.span)
-		append(opDecl.params, np)
+		if containsAuto(lp.type)
+		{
+			tpName = "__auto_" + autoIdx.str()
+			autoIdx += 1
+			tp = new cppparse.TemplateParam(tpName, true, lp.span)
+			append(opDecl.templateParams, tp)
+			repT = replaceAutoWithNamed(lp.type, tpName)
+			append(opDecl.params, new cppparse.Param(lp.name, repT, lp.span))
+		}
+		else
+		{
+			np = new cppparse.Param(lp.name, resolveType(c, lp.type, lp.span), lp.span)
+			append(opDecl.params, np)
+		}
 	}
+	isGenericLambda = len(opDecl.templateParams) > 0
 	opDecl.body = e.lambdaBody
 	append(clsDecl.methods, opDecl)
 
@@ -225,12 +239,13 @@ fn checkLambdaExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	st.name = clsName
 	st.nsPath = c.nsPath
 	st.ownerModule = c.unit.moduleName
+	st.enclosingClass = c.curClass
 	st.isComplete = false
 	clsDecl.resolvedType = st
 
 	// Clone body for captureless `__invoke` BEFORE `checkFuncBody(c, opDecl)` mutates `e.lambdaBody`
 	invBody:cppparse.Stmt = nil
-	if len(resolvedCaps) == 0
+	if len(resolvedCaps) == 0 and !isGenericLambda
 	{
 		invBody = substStmt(e.lambdaBody, new substEnv())
 	}
@@ -252,10 +267,13 @@ fn checkLambdaExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	c.scope = nil // isolate lambda body from enclosing locals (captures are fields on `this`)
 
 	layoutStruct(c, st, clsDecl)
-	checkFuncBody(c, opDecl)
+	if !isGenericLambda
+	{
+		checkFuncBody(c, opDecl)
+	}
 
 	// If captureless, synthesise `static Ret __invoke(params...)` for implicit conversion to function pointer
-	if len(resolvedCaps) == 0
+	if len(resolvedCaps) == 0 and !isGenericLambda
 	{
 		invDecl = new cppparse.Decl(cppparse.DeclFunc, "__invoke", e.span)
 		invDecl.isStatic = true
@@ -291,4 +309,18 @@ fn checkLambdaExpr(c:checker, e:cppparse.Expr) cppparse.Type
 	e.isLValue = false
 	e.valueCat = cppparse.ValPRValue
 	ret st
+}
+
+fn replaceAutoWithNamed(t:cppparse.Type, tpName:string) cppparse.Type
+{
+	if t == nil { ret nil }
+	if t.kind == cppparse.TypeAuto
+	{
+		nt = cppparse.MakeNamedType(new([]string), tpName)
+		nt.isConst = t.isConst
+		ret nt
+	}
+	c = t.clone()
+	if c.elem != nil { c.elem = replaceAutoWithNamed(c.elem, tpName) }
+	ret c
 }
