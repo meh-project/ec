@@ -498,6 +498,16 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 {
 	if pat == nil or concrete == nil { ret pat == nil and concrete == nil }
 
+	// Template-template empty specialisation `L<>`
+	if pat.kind == cppparse.TypeNamed and len(pat.qualifiers) == 0 and len(pat.templateArgs) == 0 and pat.hasTemplateArgs and isTemplateTemplateParam(tparams, pat.name)
+	{
+		if concrete.kind != cppparse.TypeStruct or len(concrete.templateArgs) != 0 { ret false }
+		existing, bound = env.typeParams[pat.name]
+		if bound { ret existing.name == concrete.name }
+		env.typeParams[pat.name] = cppparse.MakeNamedType(concrete.nsPath, concrete.name)
+		ret true
+	}
+
 	// Bare template type parameter `T` or `const T`
 	if pat.kind == cppparse.TypeNamed and len(pat.qualifiers) == 0 and len(pat.templateArgs) == 0 and isTemplateTypeParam(tparams, pat.name)
 	{
@@ -939,21 +949,6 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	}
 
 	// Resolve member `using` type aliases (`Box<int>::value_type`)
-	for sd = instDecl.decls
-	{
-		if sd.kind == cppparse.DeclUsing and len(sd.templateParams) == 0
-		{
-			// Avoid eager self-referential class template recursion (e.g. `mpl::int_<N>::next`)
-			if sd.type != nil and sd.type.kind == cppparse.TypeNamed and sd.type.name == st.name and len(sd.type.templateArgs) > 0
-			{
-				c.aliases[cacheKey + "::" + sd.name] = sd.type
-				continue
-			}
-			rt = resolveType(c, sd.type, sp)
-			c.aliases[cacheKey + "::" + sd.name] = rt
-		}
-	}
-
 	layoutStruct(c, st, instDecl)
 	append(c.instantiatedDecls, instDecl)
 
@@ -1479,14 +1474,17 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 	c.nsPath = prevDefNs
 	c.curClass = prevDefCls
 
-	// 4. Check `requires` clause constraint if present (in the template's defining namespace)
+	// 4. Check `requires` clause constraint if present (in the template's defining namespace and class)
 	if fnDecl.requiresClause != nil
 	{
 		prevNs = c.nsPath
+		prevClsR = c.curClass
 		if len(fnDecl.nsPath) > 0 { c.nsPath = fnDecl.nsPath }
+		if fnDecl.ownerClass != nil { c.curClass = fnDecl.ownerClass }
 		reqE = substExpr(fnDecl.requiresClause, env)
 		rv, okR = evalConstInt(c, reqE)
 		c.nsPath = prevNs
+		c.curClass = prevClsR
 		if !okR or rv == 0
 		{
 			ret nil, nil, false
@@ -1497,13 +1495,16 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 	if fnDecl.type != nil and (fnDecl.type.elem != nil or len(fnDecl.type.templateArgs) > 0)
 	{
 		prevNsS = c.nsPath
+		prevClsS = c.curClass
 		if len(fnDecl.nsPath) > 0 { c.nsPath = fnDecl.nsPath }
+		if fnDecl.ownerClass != nil { c.curClass = fnDecl.ownerClass }
 		prevDiagsS = c.diags
 		c.diags = new diag.List()
 		_ = resolveType(c, substType(fnDecl.type, env), sp)
 		sfinaeFailed = c.diags.hasErrors()
 		c.diags = prevDiagsS
 		c.nsPath = prevNsS
+		c.curClass = prevClsS
 		if sfinaeFailed
 		{
 			ret nil, nil, false
@@ -1643,7 +1644,13 @@ fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:stri
 	}
 	if len(entries) == 0 { ret nil, false }
 
-	cands = new([]cppparse.FuncSig)
+	// Prefer more-specialised non-variadic member templates (fewer non-defaulted template parameters,
+	// e.g. `mp_size_t<0>` over `mp_size_t<I>`) before instantiating bodies, avoiding bogus recursive
+	// instantiations such as `I - 1` when `I == 0` while preserving SFINAE `class = ...` defaults.
+	bestEntries = new([]TemplateEntry)
+	bestEnvs = new([]substEnv)
+	bestArgs = new([][]cppparse.TemplateArg)
+	bestTPCount:int64 = 1000000
 	for entry = entries
 	{
 		fnDecl = entry.getDecl()
@@ -1651,7 +1658,30 @@ fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:stri
 		if targetCls.isConst and !fnDecl.isConstMethod and !fnDecl.isStatic { continue }
 		env, concreteArgs, okD = probeFuncTemplateSubst(c, entry, targetCls, fnDecl, explicitRaw, argTypes, argCats, sp)
 		if !okD { continue }
-		sig = instantiateFuncFromEntry(c, entry, targetCls, env, concreteArgs)
+		tpCount:int64 = 0
+		for tp = fnDecl.templateParams
+		{
+			if tp.defaultType == nil and tp.defaultExpr == nil { tpCount += 1 }
+		}
+		if fnDecl.isVariadic { tpCount += 1000 }
+		if tpCount < bestTPCount
+		{
+			bestTPCount = tpCount
+			bestEntries = new([]TemplateEntry)
+			bestEnvs = new([]substEnv)
+			bestArgs = new([][]cppparse.TemplateArg)
+		}
+		if tpCount == bestTPCount
+		{
+			append(bestEntries, entry)
+			append(bestEnvs, env)
+			append(bestArgs, concreteArgs)
+		}
+	}
+	cands = new([]cppparse.FuncSig)
+	for bi = 0; bi < len(bestEntries); bi += 1
+	{
+		sig = instantiateFuncFromEntry(c, bestEntries[bi], targetCls, bestEnvs[bi], bestArgs[bi])
 		if sig != nil { append(cands, sig) }
 	}
 	if len(cands) == 0 { ret nil, false }
