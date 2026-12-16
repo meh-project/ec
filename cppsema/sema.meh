@@ -143,6 +143,10 @@ class checker
 		self.isModuleInterface = unit.isModuleInterface
 		self.types = new(map[string]cppparse.Type)
 		self.aliases = new(map[string]cppparse.Type)
+		self.aliases["wchar_t"] = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+		self.aliases["char16_t"] = cppparse.MakeIntType(cppparse.IntUShort, 2, true)
+		self.aliases["char32_t"] = cppparse.MakeIntType(cppparse.IntUInt, 4, true)
+		self.aliases["char8_t"] = cppparse.MakeIntType(cppparse.IntUChar, 1, true)
 		self.funcs = new(map[string][]cppparse.FuncSig)
 		self.globals = new(map[string]VarSym)
 		self.classTemplates = new(map[string][]TemplateEntry)
@@ -564,17 +568,29 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 		{
 			ns = c.cloneNsPath()
 			curKey = qualKey(ns, d.name)
-			tKey = d.name
-			if !(len(d.qualifiers) == 1 and d.qualifiers[0] == "")
+			isGlobalQ = len(d.qualifiers) == 1 and d.qualifiers[0] == ""
+			if isGlobalQ
 			{
-				tKey = qualKey(d.qualifiers, d.name)
+				al, okAl = c.aliases[d.name]
+				if okAl { c.aliases[curKey] = al }
+				else
+				{
+					st, okSt = c.types[d.name]
+					if okSt { c.aliases[curKey] = st }
+				}
+				ct, okCT = c.classTemplates[d.name]
+				if okCT { c.classTemplates[curKey] = ct }
+				at, okAT = c.aliasTemplates[d.name]
+				if okAT { c.aliasTemplates[curKey] = at }
 			}
-			al, okAl = c.aliases[tKey]
-			if okAl { c.aliases[curKey] = al }
 			else
 			{
-				st, okSt = c.types[tKey]
-				if okSt { c.aliases[curKey] = st }
+				lt, okLT = lookupType(c, d.qualifiers, d.name)
+				if okLT { c.aliases[curKey] = lt }
+				ct, okCT = lookupClassTemplates(c, d.qualifiers, d.name)
+				if okCT { c.classTemplates[curKey] = ct }
+				at, okAT = lookupAliasTemplate(c, d.qualifiers, d.name)
+				if okAT { c.aliasTemplates[curKey] = at }
 			}
 			c.moduleName = prevMod
 			continue
@@ -996,6 +1012,10 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 		{
 			prevCls = c.curClass
 			c.curClass = d.resolvedType
+			if d.resolvedType != nil
+			{
+				checkClassFieldInits(c, d.resolvedType)
+			}
 			for m = d.methods
 			{
 				if len(m.templateParams) > 0 { continue }
@@ -1035,6 +1055,18 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 	}
 }
 
+fn checkClassFieldInits(c:checker, cls:cppparse.Type)
+{
+	if cls == nil { ret }
+	for fld = cls.fields
+	{
+		if !fld.isStatic and fld.defaultInit != nil
+		{
+			checkExpr(c, fld.defaultInit)
+		}
+	}
+}
+
 fn checkFuncBody(c:checker, d:cppparse.Decl)
 {
 	if d.body == nil { ret }
@@ -1067,7 +1099,19 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 				append(argTypes, at)
 				append(argValCats, exprValCat(a))
 			}
-			// Check direct base class initialiser first: `: Base(args...)`
+			// Check delegating constructor first: `: ClassName(args...)`
+			if mi.fieldName == c.curClass.name
+			{
+				mi.isBaseInit = true
+				mi.baseOffset = 0
+				mi.baseType = c.curClass
+				if len(c.curClass.ctors) > 0
+				{
+					mi.resolvedCtor = resolveOverloadCat(c, c.curClass.ctors, argTypes, argValCats, mi.span, c.curClass.name)
+				}
+				continue
+			}
+			// Check direct base class initialiser: `: Base(args...)`
 			matchedBase = false
 			for bs = c.curClass.bases
 			{
@@ -1078,7 +1122,20 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 					mi.baseType = bs.baseType
 					if len(bs.baseType.ctors) > 0
 					{
-						mi.resolvedCtor = resolveOverloadCat(c, bs.baseType.ctors, argTypes, argValCats, mi.span, bs.baseType.name)
+						isSameBaseCopy = len(argTypes) == 1 and argTypes[0] != nil and cppparse.TypesEqual(argTypes[0].stripRef().withConst(false), bs.baseType.withConst(false))
+						if isSameBaseCopy
+						{
+							prevDiags = c.diags
+							c.diags = new diag.List()
+							cand = resolveOverloadCat(c, bs.baseType.ctors, argTypes, argValCats, mi.span, bs.baseType.name)
+							hadErr = c.diags.hasErrors()
+							c.diags = prevDiags
+							if !hadErr { mi.resolvedCtor = cand }
+						}
+						else
+						{
+							mi.resolvedCtor = resolveOverloadCat(c, bs.baseType.ctors, argTypes, argValCats, mi.span, bs.baseType.name)
+						}
 					}
 					matchedBase = true
 					break
@@ -1095,7 +1152,20 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 			mi.resolvedField = fld
 			if fld.type.kind == cppparse.TypeStruct and len(fld.type.ctors) > 0
 			{
-				mi.resolvedCtor = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name)
+				isSameTypeCopy = len(argTypes) == 1 and argTypes[0] != nil and cppparse.TypesEqual(argTypes[0].stripRef().withConst(false), fld.type.withConst(false))
+				if isSameTypeCopy
+				{
+					prevDiags = c.diags
+					c.diags = new diag.List()
+					cand = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name)
+					hadErr = c.diags.hasErrors()
+					c.diags = prevDiags
+					if !hadErr { mi.resolvedCtor = cand }
+				}
+				else
+				{
+					mi.resolvedCtor = resolveOverloadCat(c, fld.type.ctors, argTypes, argValCats, mi.span, fld.type.name)
+				}
 			}
 		}
 	}
@@ -1144,6 +1214,7 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 		prevCls = c.curClass
 		c.nsPath = instD.nsPath
 		c.curClass = instD.resolvedType
+		checkClassFieldInits(c, instD.resolvedType)
 		for md = instD.methods
 		{
 			checkFuncBody(c, md)

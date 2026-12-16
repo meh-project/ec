@@ -5,7 +5,7 @@
 fn looksLikeVarDecl(p:parser) bool
 {
 	k = p.peek().kind
-	if k == cpplex.TokConst or k == cpplex.TokConstexpr or k == cpplex.TokAuto or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokUnion or k == cpplex.TokEnum or k == cpplex.TokAlignas or k == cpplex.TokDecltype or k == cpplex.TokTypename
+	if k == cpplex.TokStatic or k == cpplex.TokConst or k == cpplex.TokConstexpr or k == cpplex.TokAuto or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokUnion or k == cpplex.TokEnum or k == cpplex.TokAlignas or k == cpplex.TokDecltype or k == cpplex.TokTypename
 	{
 		ret true
 	}
@@ -90,7 +90,14 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 {
 	sp = p.peek().span
 	alignE, alignT = parseAlignas(p)
-	isConstexpr = p.eat(cpplex.TokConstexpr)
+	isConstexpr = false
+	isStatic = false
+	for
+	{
+		if p.eat(cpplex.TokConstexpr) { isConstexpr = true; continue }
+		if p.eat(cpplex.TokStatic) { isStatic = true; continue }
+		break
+	}
 	ty = p.parseType()
 	if isConstexpr
 	{
@@ -127,6 +134,7 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 	s.varName = vname
 	s.varType = ty
 	s.isConstexpr = isConstexpr
+	s.isStatic = isStatic
 	s.alignExpr = alignE
 	s.alignType = alignT
 
@@ -139,14 +147,37 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 			{
 				for !p.atEOF()
 				{
-					argE = parseAssignExpr(p)
-					if p.eat(cpplex.TokEllipsis)
+					if p.eat(cpplex.TokLBrace)
 					{
-						pe = new Expr(ExprPackExpand, argE.span)
-						pe.left = argE
-						argE = pe
+						if p.peek().kind != cpplex.TokRBrace
+						{
+							for !p.atEOF()
+							{
+								argE = parseAssignExpr(p)
+								if p.eat(cpplex.TokEllipsis)
+								{
+									pe = new Expr(ExprPackExpand, argE.span)
+									pe.left = argE
+									argE = pe
+								}
+								append(s.varInitArgs, argE)
+								if !p.eat(cpplex.TokComma) { break }
+								if p.peek().kind == cpplex.TokRBrace { break }
+							}
+						}
+						p.expect(cpplex.TokRBrace, "'}'")
 					}
-					append(s.varInitArgs, argE)
+					else
+					{
+						argE = parseAssignExpr(p)
+						if p.eat(cpplex.TokEllipsis)
+						{
+							pe = new Expr(ExprPackExpand, argE.span)
+							pe.left = argE
+							argE = pe
+						}
+						append(s.varInitArgs, argE)
+					}
 					if !p.eat(cpplex.TokComma) { break }
 					if p.peek().kind == cpplex.TokRBrace { break }
 				}
@@ -399,7 +430,18 @@ fn parseStmt(p:parser) Stmt
 		p.advance()
 		isCexprIf = p.eat(cpplex.TokConstexpr)
 		p.expect(cpplex.TokLParen, "'('")
-		cond = parseExpr(p)
+		condDecl:Stmt = nil
+		cond:Expr = nil
+		if looksLikeVarDecl(p)
+		{
+			condDecl = parseVarDeclStmt(p, false)
+			cond = new Expr(ExprIdent, condDecl.span)
+			cond.name = condDecl.varName
+		}
+		else
+		{
+			cond = parseExpr(p)
+		}
 		p.expect(cpplex.TokRParen, "')'")
 		thenBr = parseStmt(p)
 		elseBr:Stmt = nil
@@ -412,6 +454,13 @@ fn parseStmt(p:parser) Stmt
 		s.cond = cond
 		s.thenBranch = thenBr
 		s.elseBranch = elseBr
+		if condDecl != nil
+		{
+			blk = new Stmt(StmtBlock, sp)
+			append(blk.stmts, condDecl)
+			append(blk.stmts, s)
+			ret blk
+		}
 		ret s
 	}
 	if k == cpplex.TokWhile

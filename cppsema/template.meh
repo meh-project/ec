@@ -60,9 +60,10 @@ fn templateArgsKey(baseKey:string, args:[]cppparse.TemplateArg) string
 	ret out + ">"
 }
 
-fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cppparse.TemplateParam, sp:diag.Span) []cppparse.TemplateArg, bool
+fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cppparse.TemplateParam, defNsPath:[]string, sp:diag.Span) []cppparse.TemplateArg, bool
 {
 	out = new([]cppparse.TemplateArg)
+	argEnv = new substEnv()
 	for i = 0; i < len(rawArgs); i += 1
 	{
 		ra = rawArgs[i]
@@ -79,6 +80,10 @@ fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppars
 			ta = new cppparse.TemplateArg(true)
 			ta.typeArg = rt
 			append(out, ta)
+			if i < len(tparams) and !tparams[i].isPack and tparams[i].name != ""
+			{
+				argEnv.typeParams[tparams[i].name] = rt
+			}
 		}
 		else
 		{
@@ -108,19 +113,25 @@ fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppars
 			ta.constVal = cv
 			if i < len(tparams) and tparams[i].valueType != nil
 			{
-				ta.typeArg = resolveType(c, tparams[i].valueType, sp)
+				ta.typeArg = resolveType(c, substType(tparams[i].valueType, argEnv), sp)
 			}
 			else
 			{
 				ta.typeArg = cppparse.MakeIntType(cppparse.IntULong, 8, true)
 			}
 			append(out, ta)
+			if i < len(tparams) and !tparams[i].isPack and tparams[i].name != ""
+			{
+				argEnv.valParams[tparams[i].name] = cv
+			}
 		}
 	}
 
-	// Fill default template arguments from primary template parameters
+	// Fill default template arguments from primary template parameters (in template's defining namespace)
 	if len(tparams) > len(out)
 	{
+		prevNsDef = c.nsPath
+		c.nsPath = defNsPath
 		tmpEnv = new substEnv()
 		for i = 0; i < len(out) and i < len(tparams); i += 1
 		{
@@ -143,7 +154,7 @@ fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppars
 			else if !tp.isType and tp.defaultExpr != nil
 			{
 				cv, ok = evalConstInt(c, substExpr(tp.defaultExpr, tmpEnv))
-				if !ok { ret nil, false }
+				if !ok { c.nsPath = prevNsDef; ret nil, false }
 				ta = new cppparse.TemplateArg(false)
 				ta.hasConstVal = true
 				ta.constVal = cv
@@ -156,6 +167,7 @@ fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppars
 				break
 			}
 		}
+		c.nsPath = prevNsDef
 	}
 	ret out, true
 }
@@ -167,9 +179,10 @@ fn lookupClassTemplates(c:checker, quals:[]string, name:string) []TemplateEntry,
 		k = qualKey(quals, name)
 		list, ok = c.classTemplates[k]
 		if ok { ret list, true }
-		if len(c.nsPath) > 0
+		for depth = len(c.nsPath); depth >= 1; depth -= 1
 		{
-			fullNs = c.cloneNsPath()
+			fullNs = new([]string)
+			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			list2, ok2 = c.classTemplates[qualKey(fullNs, name)]
 			if ok2 { ret list2, true }
@@ -197,9 +210,10 @@ fn lookupAliasTemplate(c:checker, quals:[]string, name:string) TemplateEntry, bo
 		k = qualKey(quals, name)
 		e, ok = c.aliasTemplates[k]
 		if ok { ret e, true }
-		if len(c.nsPath) > 0
+		for depth = len(c.nsPath); depth >= 1; depth -= 1
 		{
-			fullNs = c.cloneNsPath()
+			fullNs = new([]string)
+			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			e2, ok2 = c.aliasTemplates[qualKey(fullNs, name)]
 			if ok2 { ret e2, true }
@@ -227,9 +241,10 @@ fn lookupVarTemplate(c:checker, quals:[]string, name:string) TemplateEntry, bool
 		k = qualKey(quals, name)
 		e, ok = c.varTemplates[k]
 		if ok { ret e, true }
-		if len(c.nsPath) > 0
+		for depth = len(c.nsPath); depth >= 1; depth -= 1
 		{
-			fullNs = c.cloneNsPath()
+			fullNs = new([]string)
+			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			e2, ok2 = c.varTemplates[qualKey(fullNs, name)]
 			if ok2 { ret e2, true }
@@ -257,9 +272,10 @@ fn lookupConcept(c:checker, quals:[]string, name:string) TemplateEntry, bool
 		k = qualKey(quals, name)
 		e, ok = c.concepts[k]
 		if ok { ret e, true }
-		if len(c.nsPath) > 0
+		for depth = len(c.nsPath); depth >= 1; depth -= 1
 		{
-			fullNs = c.cloneNsPath()
+			fullNs = new([]string)
+			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			e2, ok2 = c.concepts[qualKey(fullNs, name)]
 			if ok2 { ret e2, true }
@@ -287,14 +303,16 @@ fn lookupFuncTemplates(c:checker, quals:[]string, name:string, argTypes:[]cpppar
 			for e = list { append(out, e) }
 			ret out
 		}
-		if len(c.nsPath) > 0
+		for depth = len(c.nsPath); depth >= 1; depth -= 1
 		{
-			fullNs = c.cloneNsPath()
+			fullNs = new([]string)
+			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			list2, ok2 = c.funcTemplates[qualKey(fullNs, name)]
 			if ok2
 			{
 				for e = list2 { append(out, e) }
+				ret out
 			}
 		}
 		ret out
@@ -316,7 +334,8 @@ fn lookupFuncTemplates(c:checker, quals:[]string, name:string, argTypes:[]cpppar
 			for e = list { append(out, e) }
 		}
 	}
-	// ADL for unqualified function template calls
+	// ADL for unqualified function template calls (including base classes' associated namespaces)
+	adlStack = new([]cppparse.Type)
 	for at = argTypes
 	{
 		if at == nil { continue }
@@ -326,12 +345,29 @@ fn lookupFuncTemplates(c:checker, quals:[]string, name:string, argTypes:[]cpppar
 			base = base.elem
 		}
 		if base == nil or (base.kind != cppparse.TypeStruct and base.kind != cppparse.TypeEnum) { continue }
-		if len(base.nsPath) == 0 { continue }
-		k = qualKey(base.nsPath, name)
-		list, ok = c.funcTemplates[k]
-		if ok
+		append(adlStack, base)
+	}
+	seenNs = new(map[string]bool)
+	for len(adlStack) > 0
+	{
+		curT = adlStack[len(adlStack) - 1]
+		adlStack = adlStack[:len(adlStack) - 1]
+		if len(curT.nsPath) > 0
 		{
-			for e = list { append(out, e) }
+			k = qualKey(curT.nsPath, name)
+			if !seenNs[k]
+			{
+				seenNs[k] = true
+				list, ok = c.funcTemplates[k]
+				if ok
+				{
+					for e = list { append(out, e) }
+				}
+			}
+		}
+		for bs = curT.bases
+		{
+			if bs.baseType != nil { append(adlStack, bs.baseType) }
 		}
 	}
 	ret out
@@ -517,7 +553,9 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 	}
 
 	// Concrete type comparison
+	prevErrs = c.diags.hasErrors()
 	rt = resolveType(c, pat, sp)
+	if !prevErrs and c.diags.hasErrors() { ret false }
 	ret cppparse.TypesEqual(rt, concrete)
 }
 
@@ -552,6 +590,15 @@ fn unifyTemplateArg(c:checker, pat:cppparse.TemplateArg, concrete:cppparse.Templ
 }
 
 fn matchSpecialisation(c:checker, specDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
+{
+	prevDiags = c.diags
+	c.diags = new diag.List()
+	env, matched = matchSpecialisationInner(c, specDecl, concreteArgs, sp)
+	c.diags = prevDiags
+	ret env, matched
+}
+
+fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
 {
 	env = new substEnv()
 	sargs = specDecl.specArgs
@@ -634,17 +681,24 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	entries, found = lookupClassTemplates(c, quals, name)
 	if !found or len(entries) == 0 { ret nil, false }
 
-	// Find primary template (isSpec == false)
+	// Find primary template (isSpec == false), preferring full definition over forward declaration
 	primary:TemplateEntry = nil
 	for e = entries
 	{
-		if !e.isSpec { primary = e; break }
+		if e.isSpec { continue }
+		ed = e.getDecl()
+		if ed != nil and (len(ed.fields) > 0 or len(ed.methods) > 0 or len(ed.decls) > 0 or len(ed.baseTypes) > 0)
+		{
+			primary = e
+			break
+		}
+		if primary == nil { primary = e }
 	}
 	if primary == nil { primary = entries[0] }
 	primDecl = primary.getDecl()
 	if primDecl == nil { ret nil, false }
 
-	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, primDecl.templateParams, sp)
+	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, primDecl.templateParams, primary.nsPath, sp)
 	if !okEval { ret nil, false }
 
 	baseKey = qualKey(primary.nsPath, primary.name)
@@ -719,6 +773,12 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	{
 		if sd.kind == cppparse.DeclUsing and len(sd.templateParams) == 0
 		{
+			// Avoid eager self-referential class template recursion (e.g. `mpl::int_<N>::next`)
+			if sd.type != nil and sd.type.kind == cppparse.TypeNamed and sd.type.name == st.name and len(sd.type.templateArgs) > 0
+			{
+				c.aliases[cacheKey + "::" + sd.name] = sd.type
+				continue
+			}
 			rt = resolveType(c, sd.type, sp)
 			c.aliases[cacheKey + "::" + sd.name] = rt
 		}
@@ -756,6 +816,7 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	}
 	else
 	{
+		checkClassFieldInits(c, st)
 		for md = instDecl.methods
 		{
 			checkFuncBody(c, md)
@@ -773,7 +834,7 @@ fn instantiateAliasTemplate(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.T
 {
 	d = entry.getDecl()
 	if d == nil { ret nil, false }
-	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, sp)
+	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, entry.nsPath, sp)
 	if !okEval { ret nil, false }
 	env, okB = bindPrimaryEnv(d.templateParams, concreteArgs)
 	if !okB { ret nil, false }
@@ -789,7 +850,7 @@ fn instantiateVarTemplate(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.Tem
 {
 	d = entry.getDecl()
 	if d == nil { ret nil, false }
-	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, sp)
+	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, entry.nsPath, sp)
 	if !okEval { ret nil, false }
 	baseKey = qualKey(entry.nsPath, entry.name)
 	cacheKey = templateArgsKey(baseKey, concreteArgs)
@@ -817,7 +878,7 @@ fn evalConcept(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.TemplateArg, s
 {
 	d = entry.getDecl()
 	if d == nil { ret false, false }
-	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, sp)
+	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, entry.nsPath, sp)
 	if !okEval { ret false, false }
 	env, okB = bindPrimaryEnv(d.templateParams, concreteArgs)
 	if !okB { ret false, false }

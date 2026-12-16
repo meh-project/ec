@@ -62,6 +62,44 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			{
 				emitCtorCallOnAddr(l, s.resolvedCtor, slotAddr, s.varInitArgs)
 			}
+			else if s.hasDirectInit and s.resolvedCtor == nil and len(s.varInitArgs) > 0
+			{
+				if len(vt.fields) == 1 and vt.fields[0].type != nil and vt.fields[0].type.kind == cppparse.TypeArray
+				{
+					et = vt.fields[0].type.elem
+					es = et.size
+					for idx:int64 = 0; idx < len(s.varInitArgs); idx += 1
+					{
+						v = lowerExpr(l, s.varInitArgs[idx])
+						v = emitConvert(l, v, s.varInitArgs[idx].type, et)
+						off = l.emitConst(vt.fields[0].offset + idx * es, 8)
+						ai = new ir.Inst(ir.OpAdd)
+						ai.dst = l.fnCur.newVreg()
+						ai.src1 = slotAddr
+						ai.src2 = off
+						ai.size = 8
+						l.fnCur.emit(ai)
+						l.emitStoreMem(ai.dst, v, es, et.isFloat())
+					}
+				}
+				else
+				{
+					for idx:int64 = 0; idx < len(s.varInitArgs) and idx < len(vt.fields); idx += 1
+					{
+						f = vt.fields[idx]
+						v = lowerExpr(l, s.varInitArgs[idx])
+						v = emitConvert(l, v, s.varInitArgs[idx].type, f.type)
+						off = l.emitConst(f.offset, 8)
+						ai = new ir.Inst(ir.OpAdd)
+						ai.dst = l.fnCur.newVreg()
+						ai.src1 = slotAddr
+						ai.src2 = off
+						ai.size = 8
+						l.fnCur.emit(ai)
+						l.emitStoreMem(ai.dst, v, f.type.size, f.type.isFloat())
+					}
+				}
+			}
 			else if s.varInit != nil
 			{
 				if s.varInit.kind == cppparse.ExprConstruct and s.varInit.resolvedFunc != nil
@@ -90,6 +128,16 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			}
 			// Register RAII cleanup after construction succeeds
 			l.registerRAII(slot, vt)
+			ret
+		}
+
+		if vt.kind == cppparse.TypeArray and s.varInit != nil and s.varInit.kind == cppparse.ExprStringLit
+		{
+			slotAddr = l.emitAddrLocal(slot)
+			srcAddr = lowerExpr(l, s.varInit)
+			copySz:int64 = len(s.varInit.strVal) + 1
+			if vt.size > 0 and vt.size < copySz { copySz = vt.size }
+			l.emitCopyMem(slotAddr, srcAddr, copySz)
 			ret
 		}
 

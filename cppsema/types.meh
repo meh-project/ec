@@ -28,10 +28,11 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		if ok { ret t, true }
 		al, ok2 = c.aliases[k]
 		if ok2 { ret al, true }
-		// Also try relative to current namespace prefix
-		if len(c.nsPath) > 0
+		// Also try relative to enclosing namespace prefixes (`c.nsPath[:depth] + quals`)
+		for depth = len(c.nsPath); depth >= 1; depth -= 1
 		{
-			fullNs = c.cloneNsPath()
+			fullNs = new([]string)
+			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			k2 = qualKey(fullNs, name)
 			t2, ok3 = c.types[k2]
@@ -56,6 +57,8 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		}
 		alCur, okCur = c.aliases[curKey + "::" + name]
 		if okCur { ret alCur, true }
+		tpCur, okTpCur = c.types[curKey + "::" + name]
+		if okTpCur { ret tpCur, true }
 	}
 	for depth = len(c.nsPath); depth >= 0; depth -= 1
 	{
@@ -146,12 +149,29 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 		found, ok = lookupType(c, t.qualifiers, t.name)
 		if !ok
 		{
-			// Check zero-argument variadic class template (e.g. `tuple<>` after empty pack expansion)
-			ctRes, okCT = instantiateClassTemplate(c, t.qualifiers, t.name, new([]cppparse.TemplateArg), sp)
-			if okCT and ctRes != nil
+			// Elaborated forward-declared tag type (`struct throw_function_`)
+			if t.isElaborated and len(t.templateArgs) == 0
 			{
-				if t.isConst and !ctRes.isConst { ret ctRes.withConst(true) }
-				ret ctRes
+				ft = new cppparse.Type(cppparse.TypeStruct)
+				ft.name = t.name
+				if len(t.qualifiers) > 0 { ft.nsPath = t.qualifiers }
+				else { ft.nsPath = c.cloneNsPath() }
+				ft.isComplete = false
+				ft.size = 1
+				ft.align = 1
+				c.types[qualKey(ft.nsPath, ft.name)] = ft
+				if t.isConst { ret ft.withConst(true) }
+				ret ft
+			}
+			// Check zero-argument variadic class template (e.g. `tuple<>` after empty pack expansion)
+			if len(t.templateArgs) == 0
+			{
+				ctRes, okCT = instantiateClassTemplate(c, t.qualifiers, t.name, new([]cppparse.TemplateArg), sp)
+				if okCT and ctRes != nil
+				{
+					if t.isConst and !ctRes.isConst { ret ctRes.withConst(true) }
+					ret ctRes
+				}
 			}
 			c.diags.addError(sp, "unknown type '" + qualKey(t.qualifiers, t.name) + "'")
 			ret cppparse.MakeIntType(cppparse.IntInt, 4, false)
@@ -287,8 +307,46 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		if sd.kind == cppparse.DeclUsing
 		{
 			if len(sd.templateParams) > 0 { continue }
+			// Avoid eager self-referential class template recursion (e.g. `mpl::int_<N>::next`)
+			if len(st.templateArgs) > 0 and sd.type != nil and sd.type.kind == cppparse.TypeNamed and sd.type.name == st.name and len(sd.type.templateArgs) > 0
+			{
+				c.aliases[clsBaseKey + "::" + sd.name] = sd.type
+				continue
+			}
 			rt = resolveType(c, sd.type, sd.span)
 			c.aliases[clsBaseKey + "::" + sd.name] = rt
+		}
+		else if sd.kind == cppparse.DeclClass
+		{
+			if len(sd.templateParams) > 0 { continue }
+			nst = new cppparse.Type(cppparse.TypeStruct)
+			nst.name = sd.name
+			nst.nsPath = st.nsPath
+			nst.ownerModule = st.ownerModule
+			nst.isClass = sd.isClass
+			nst.isUnion = sd.isUnion
+			nst.isComplete = false
+			sd.resolvedType = nst
+			c.types[clsBaseKey + "::" + sd.name] = nst
+			// Expose enclosing class's injected class name inside the nested class
+			c.aliases[clsBaseKey + "::" + sd.name + "::" + st.name] = st
+			c.aliases[qualKey(nst.nsPath, nst.name) + "::" + st.name] = st
+			sd.nsPath = st.nsPath
+			sd.ownerModule = st.ownerModule
+			sd.isTemplateInst = true
+			prevCls2 = c.curClass
+			c.curClass = nst
+			layoutStruct(c, nst, sd)
+			if c.inBodyPass
+			{
+				for md = sd.methods { checkFuncBody(c, md) }
+			}
+			else
+			{
+				append(c.pendingInstClasses, sd)
+			}
+			c.curClass = prevCls2
+			append(c.instantiatedDecls, sd)
 		}
 		else if sd.kind == cppparse.DeclEnum
 		{
@@ -790,12 +848,12 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 					ret 2
 				}
 			}
-			// T* -> void* / const void*
+			// T* -> void* / const void* (ranks worse than Derived* -> Base*)
 			if to.elem.kind == cppparse.TypeVoid
 			{
 				if !f.elem.isConst or to.elem.isConst
 				{
-					ret 2
+					ret 3
 				}
 			}
 		}
