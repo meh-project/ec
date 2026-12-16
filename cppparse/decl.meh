@@ -18,6 +18,12 @@ fn parseOperatorName(p:parser) string, int64
 		p.expect(cpplex.TokRParen, "')'")
 		ret "operator()", OpCall
 	}
+	if k == cpplex.TokStringLit
+	{
+		p.advance()
+		suf = p.expect(cpplex.TokIdent, "user-defined literal suffix").text
+		ret "operator\"\"" + suf, OpNone
+	}
 	p.advance()
 	if k == cpplex.TokEQ { ret "operator==", OpEq }
 	if k == cpplex.TokNE { ret "operator!=", OpNe }
@@ -201,6 +207,11 @@ fn parseFuncTail(p:parser, d:Decl)
 		if p.eat(cpplex.TokConst)
 		{
 			d.isConstMethod = true
+			continue
+		}
+		if p.peek().kind == cpplex.TokIdent and (p.peek().text == "volatile" or p.peek().text == "__volatile__")
+		{
+			p.advance()
 			continue
 		}
 		if p.eat(cpplex.TokAmp) or p.eat(cpplex.TokAndAnd)
@@ -411,7 +422,14 @@ fn parseMemInitList(p:parser) []MemInit
 			{
 				for !p.atEOF()
 				{
-					append(mi.args, parseAssignExpr(p))
+					argE = parseAssignExpr(p)
+					if p.eat(cpplex.TokEllipsis)
+					{
+						pe = new Expr(ExprPackExpand, argE.span)
+						pe.left = argE
+						argE = pe
+					}
+					append(mi.args, argE)
 					if !p.eat(cpplex.TokComma) { break }
 				}
 			}
@@ -460,6 +478,7 @@ fn parseMemInitList(p:parser) []MemInit
 			}
 			p.expect(cpplex.TokRBrace, "'}'")
 		}
+		_ = p.eat(cpplex.TokEllipsis)
 		append(inits, mi)
 		if !p.eat(cpplex.TokComma)
 		{
@@ -467,6 +486,19 @@ fn parseMemInitList(p:parser) []MemInit
 		}
 	}
 	ret inits
+}
+
+fn peekIsFriendDecl(p:parser) bool
+{
+	idx:int64 = 0
+	for
+	{
+		k = p.peekAt(idx).kind
+		if k == cpplex.TokFriend { ret true }
+		if k == cpplex.TokInline or k == cpplex.TokConstexpr { idx += 1; continue }
+		break
+	}
+	ret false
 }
 
 fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag.Span) Decl
@@ -582,16 +614,27 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 
 		// Friend declaration (leading attributes, `friend`, `inline friend`, or `template<...> friend`)
 		_ = p.parseAttributes()
-		if p.peek().kind == cpplex.TokFriend or (p.peek().kind == cpplex.TokInline and p.peekAt(1).kind == cpplex.TokFriend)
+		if peekIsFriendDecl(p)
 		{
-			fInl = p.eat(cpplex.TokInline)
+			fInl = false
+			for p.peek().kind == cpplex.TokInline or p.peek().kind == cpplex.TokConstexpr
+			{
+				if p.advance().kind == cpplex.TokInline { fInl = true }
+				_ = p.parseAttributes()
+			}
 			p.advance() // friend
-			if p.eat(cpplex.TokInline) { fInl = true }
+			_ = p.parseAttributes()
+			for p.peek().kind == cpplex.TokInline or p.peek().kind == cpplex.TokConstexpr
+			{
+				if p.advance().kind == cpplex.TokInline { fInl = true }
+				_ = p.parseAttributes()
+			}
 			fsp = p.peek().span
 			fd = new Decl(DeclFriend, "", fsp)
 			if p.peek().kind == cpplex.TokStruct or p.peek().kind == cpplex.TokClass
 			{
 				p.advance()
+				_ = p.parseAttributes()
 				ft = p.parseType()
 				if p.eat(cpplex.TokSemi)
 				{
@@ -626,6 +669,13 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 			{
 				_ = p.eat(cpplex.TokConstexpr)
 				ft = p.parseType()
+				for
+				{
+					_ = p.parseAttributes()
+					if p.eat(cpplex.TokInline) { fInl = true; continue }
+					if p.eat(cpplex.TokConstexpr) { continue }
+					break
+				}
 				if p.eat(cpplex.TokSemi)
 				{
 					fd.friendType = ft
@@ -649,6 +699,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 						fname, fop = parseOperatorName(p)
 					}
 				}
+				if p.peek().kind == cpplex.TokLT { _ = p.parseTemplateArgList() }
 				ff = new Decl(DeclFunc, fname, fsp)
 				ff.qualifiers = fquals
 				ff.type = ft
@@ -670,16 +721,27 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		}
 		memReq = parseRequiresClause(p)
 		_ = p.parseAttributes()
-		if p.peek().kind == cpplex.TokFriend or (p.peek().kind == cpplex.TokInline and p.peekAt(1).kind == cpplex.TokFriend)
+		if peekIsFriendDecl(p)
 		{
-			fInl = p.eat(cpplex.TokInline)
+			fInl = false
+			for p.peek().kind == cpplex.TokInline or p.peek().kind == cpplex.TokConstexpr
+			{
+				if p.advance().kind == cpplex.TokInline { fInl = true }
+				_ = p.parseAttributes()
+			}
 			p.advance() // friend
-			if p.eat(cpplex.TokInline) { fInl = true }
+			_ = p.parseAttributes()
+			for p.peek().kind == cpplex.TokInline or p.peek().kind == cpplex.TokConstexpr
+			{
+				if p.advance().kind == cpplex.TokInline { fInl = true }
+				_ = p.parseAttributes()
+			}
 			fsp = p.peek().span
 			fd = new Decl(DeclFriend, "", fsp)
 			if p.peek().kind == cpplex.TokStruct or p.peek().kind == cpplex.TokClass
 			{
 				p.advance()
+				_ = p.parseAttributes()
 				ft = p.parseType()
 				if p.eat(cpplex.TokSemi)
 				{
@@ -714,6 +776,13 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 			{
 				_ = p.eat(cpplex.TokConstexpr)
 				ft = p.parseType()
+				for
+				{
+					_ = p.parseAttributes()
+					if p.eat(cpplex.TokInline) { fInl = true; continue }
+					if p.eat(cpplex.TokConstexpr) { continue }
+					break
+				}
 				if p.eat(cpplex.TokSemi)
 				{
 					fd.friendType = ft
@@ -737,6 +806,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 						fname, fop = parseOperatorName(p)
 					}
 				}
+				if p.peek().kind == cpplex.TokLT { _ = p.parseTemplateArgList() }
 				ff = new Decl(DeclFunc, fname, fsp)
 				ff.qualifiers = fquals
 				ff.type = ft
@@ -753,35 +823,40 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		}
 		if p.eat(cpplex.TokUsing)
 		{
-			if p.peek().kind == cpplex.TokIdent and p.peekAt(1).kind == cpplex.TokAssign
+			if p.peek().kind == cpplex.TokIdent
 			{
+				saveUsingPos = p.pos
 				alTok = p.advance()
-				p.advance() // =
-				prevInTA = p.inTemplateArgs
-				p.inTemplateArgs = true
-				if (p.peek().kind == cpplex.TokStruct or p.peek().kind == cpplex.TokClass or p.peek().kind == cpplex.TokUnion) and p.peekAt(1).kind == cpplex.TokLBrace
+				_ = p.parseAttributes()
+				if p.eat(cpplex.TokAssign)
 				{
-					ukw = p.advance().kind
+					prevInTA = p.inTemplateArgs
+					p.inTemplateArgs = true
+					if (p.peek().kind == cpplex.TokStruct or p.peek().kind == cpplex.TokClass or p.peek().kind == cpplex.TokUnion) and p.peekAt(1).kind == cpplex.TokLBrace
+					{
+						ukw = p.advance().kind
+						p.inTemplateArgs = prevInTA
+						ucd = parseClassDecl(p, ukw == cpplex.TokClass, ukw == cpplex.TokUnion, false, msp)
+						ucd.name = alTok.text
+						ucd.access = curAccess
+						ucd.templateParams = memTParams
+						p.typeNames[alTok.text] = true
+						append(d.decls, ucd)
+						continue
+					}
+					alT = p.parseType()
 					p.inTemplateArgs = prevInTA
-					ucd = parseClassDecl(p, ukw == cpplex.TokClass, ukw == cpplex.TokUnion, false, msp)
-					ucd.name = alTok.text
-					ucd.access = curAccess
-					ucd.templateParams = memTParams
+					alT = p.parseArraySuffixes(alT)
+					p.expect(cpplex.TokSemi, "';'")
 					p.typeNames[alTok.text] = true
-					append(d.decls, ucd)
+					ud = new Decl(DeclUsing, alTok.text, msp)
+					ud.access = curAccess
+					ud.type = alT
+					ud.templateParams = memTParams
+					append(d.decls, ud)
 					continue
 				}
-				alT = p.parseType()
-				p.inTemplateArgs = prevInTA
-				alT = p.parseArraySuffixes(alT)
-				p.expect(cpplex.TokSemi, "';'")
-				p.typeNames[alTok.text] = true
-				ud = new Decl(DeclUsing, alTok.text, msp)
-				ud.access = curAccess
-				ud.type = alT
-				ud.templateParams = memTParams
-				append(d.decls, ud)
-				continue
+				p.pos = saveUsingPos
 			}
 			_ = p.eat(cpplex.TokTypename)
 			quals = new([]string)
@@ -941,7 +1016,17 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		for
 		{
 			k = p.peek().kind
-			if k == cpplex.TokExplicit { isExplicit = true; p.advance(); continue }
+			if k == cpplex.TokExplicit
+			{
+				isExplicit = true
+				p.advance()
+				if p.eat(cpplex.TokLParen)
+				{
+					_ = parseExpr(p)
+					p.expect(cpplex.TokRParen, "')'")
+				}
+				continue
+			}
 			if k == cpplex.TokInline { isInline = true; p.advance(); continue }
 			if k == cpplex.TokStatic { isStatic = true; p.advance(); continue }
 			if k == cpplex.TokConstexpr { isConstexpr = true; p.advance(); continue }
@@ -1040,6 +1125,16 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		// Method, operator overload, or data member
 		mt = p.parseType()
 		if leadingConst and !mt.isConst { mt = mt.withConst(true) }
+		for
+		{
+			if p.parseAttributes() { isNoRet = true }
+			k = p.peek().kind
+			if k == cpplex.TokConstexpr { isConstexpr = true; p.advance(); continue }
+			if k == cpplex.TokInline { isInline = true; p.advance(); continue }
+			if k == cpplex.TokStatic { isStatic = true; p.advance(); continue }
+			if k == cpplex.TokVirtual { isVirtual = true; p.advance(); continue }
+			break
+		}
 		mname = ""
 		opKind:int64 = OpNone
 		isFuncPtrField = false
@@ -1272,6 +1367,7 @@ fn parseEnumClassDecl(p:parser, isExported:bool, sp:diag.Span) Decl
 {
 	// `enum [class|struct] [Name] [: underlying] { A = 1, B };`
 	isScoped = p.eat(cpplex.TokClass) or p.eat(cpplex.TokStruct)
+	_ = p.parseAttributes()
 	ename = ""
 	if p.peek().kind == cpplex.TokIdent
 	{
@@ -1297,6 +1393,7 @@ fn parseEnumClassDecl(p:parser, isExported:bool, sp:diag.Span) Decl
 	for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
 	{
 		et = p.expect(cpplex.TokIdent, "enumerator name")
+		_ = p.parseAttributes()
 		item = new EnumItem(et.text, et.span)
 		if p.eat(cpplex.TokAssign)
 		{
@@ -1452,12 +1549,13 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		ret root
 	}
 
-	// `extern "C" { ... }` or `extern "C" <decl>`
+	// `extern "C" { ... }`, `extern "C++" { ... }`, or `extern "C" <decl>`
 	if p.peek().kind == cpplex.TokExtern and p.peekAt(1).kind == cpplex.TokStringLit
 	{
 		p.advance() // extern
 		abi = p.advance().text
-		if abi != "C"
+		isCAbi = abi == "C"
+		if abi != "C" and abi != "C++"
 		{
 			p.diags.addError(sp, "unsupported linkage specification '" + abi + "'")
 		}
@@ -1465,18 +1563,18 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		{
 			ec = new Decl(DeclExternC, "", sp)
 			ec.isExported = isExported
-			ec.isExternC = true
+			ec.isExternC = isCAbi
 			for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
 			{
 				prevPos = p.pos
-				sub = parseTopLevelDecl(p, isExported, true)
+				sub = parseTopLevelDecl(p, isExported, isCAbi)
 				if sub != nil { append(ec.decls, sub) }
 				if p.pos == prevPos and !p.atEOF() { p.advance() }
 			}
 			p.expect(cpplex.TokRBrace, "'}'")
 			ret ec
 		}
-		ret parseTopLevelDecl(p, isExported, true)
+		ret parseTopLevelDecl(p, isExported, isCAbi)
 	}
 
 	// `static_assert(cond[, "msg"]);`
@@ -1520,7 +1618,14 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		tparams = parseTemplateParamList(p)
 		reqClause = parseRequiresClause(p)
 		// C++17 CTAD deduction guide: `[explicit] Name(params...) -> TargetType;`
-		_ = p.eat(cpplex.TokExplicit)
+		if p.eat(cpplex.TokExplicit)
+		{
+			if p.eat(cpplex.TokLParen)
+			{
+				_ = parseExpr(p)
+				p.expect(cpplex.TokRParen, "')'")
+			}
+		}
 		if p.peek().kind == cpplex.TokIdent and p.peekAt(1).kind == cpplex.TokLParen and
 			p.peek().text != "__attribute__" and p.peek().text != "__attribute"
 		{
@@ -1694,21 +1799,26 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 			d.qualifiers = quals
 			ret d
 		}
-		if p.peek().kind == cpplex.TokIdent and p.peekAt(1).kind == cpplex.TokAssign
+		if p.peek().kind == cpplex.TokIdent
 		{
+			saveUsingPos = p.pos
 			aliasTok = p.advance()
-			p.advance() // =
-			prevInTA = p.inTemplateArgs
-			p.inTemplateArgs = true
-			targetT = p.parseType()
-			p.inTemplateArgs = prevInTA
-			targetT = p.parseArraySuffixes(targetT)
-			p.expect(cpplex.TokSemi, "';'")
-			p.typeNames[aliasTok.text] = true
-			d = new Decl(DeclUsing, aliasTok.text, sp)
-			d.isExported = isExported
-			d.type = targetT
-			ret d
+			_ = p.parseAttributes()
+			if p.eat(cpplex.TokAssign)
+			{
+				prevInTA = p.inTemplateArgs
+				p.inTemplateArgs = true
+				targetT = p.parseType()
+				p.inTemplateArgs = prevInTA
+				targetT = p.parseArraySuffixes(targetT)
+				p.expect(cpplex.TokSemi, "';'")
+				p.typeNames[aliasTok.text] = true
+				d = new Decl(DeclUsing, aliasTok.text, sp)
+				d.isExported = isExported
+				d.type = targetT
+				ret d
+			}
+			p.pos = saveUsingPos
 		}
 		_ = p.eat(cpplex.TokTypename)
 		hasGlobal = p.eat(cpplex.TokColonColon)
@@ -1872,12 +1982,31 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 	ty = p.parseType()
 	for
 	{
+		if p.parseAttributes() { isNoRet = true }
 		k = p.peek().kind
 		if k == cpplex.TokConstexpr { isConstexpr = true; p.advance(); continue }
 		if k == cpplex.TokInline { isInline = true; p.advance(); continue }
 		if k == cpplex.TokStatic { isStatic = true; p.advance(); continue }
 		if k == cpplex.TokExtern { isExtern = true; p.advance(); continue }
 		break
+	}
+	// Out-of-line class template destructor: `ClassName<TArgs>::~ClassName() { ... }`
+	if ty != nil and ty.kind == TypeNamed and p.peek().kind == cpplex.TokColonColon and p.peekAt(1).kind == cpplex.TokTilde
+	{
+		p.advance() // ::
+		p.advance() // ~
+		dname = p.expect(cpplex.TokIdent, "destructor name").text
+		d = new Decl(DeclFunc, "~" + dname, sp)
+		d.qualifiers = new([]string)
+		append(d.qualifiers, ty.name)
+		d.isDtor = true
+		d.isExported = isExported
+		d.isInline = isInline
+		d.isConstexpr = isConstexpr
+		d.type = MakeVoidType()
+		parseDeclParams(p, d)
+		parseFuncTail(p, d)
+		ret d
 	}
 	// Out-of-line class template constructor: `ClassName<TArgs>::ClassName(...) : memInits { ... }`
 	if ty != nil and ty.kind == TypeNamed and ty.elem != nil and ty.elem.name == ty.name and p.peek().kind == cpplex.TokLParen

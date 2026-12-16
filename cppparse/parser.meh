@@ -277,13 +277,14 @@ class parser
 		}
 
 		// Builtin primitive type specifiers
-		if self.isBuiltinTypeToken(self.peek().kind)
+		if self.isBuiltinTypeToken(self.peek().kind) or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "__int128" or self.peek().text == "__int128_t" or self.peek().text == "__uint128_t"))
 		{
 			hasSigned = false
 			hasUnsigned = false
 			hasChar = false
 			hasShort = false
 			hasInt = false
+			hasInt128 = false
 			longCount:int64 = 0
 			hasVoid = false
 			hasBool = false
@@ -304,6 +305,19 @@ class parser
 				if k == cpplex.TokBool { hasBool = true; self.advance(); continue }
 				if k == cpplex.TokFloat { hasFloat = true; self.advance(); continue }
 				if k == cpplex.TokDouble { hasDouble = true; self.advance(); continue }
+				if k == cpplex.TokIdent and (self.peek().text == "__int128" or self.peek().text == "__int128_t")
+				{
+					hasInt128 = true
+					self.advance()
+					continue
+				}
+				if k == cpplex.TokIdent and self.peek().text == "__uint128_t"
+				{
+					hasInt128 = true
+					hasUnsigned = true
+					self.advance()
+					continue
+				}
 				break
 			}
 
@@ -312,6 +326,11 @@ class parser
 			else if hasBool { t = MakeBoolType() }
 			else if hasFloat { t = MakeFloatType(4) }
 			else if hasDouble { t = MakeFloatType(8) }
+			else if hasInt128
+			{
+				if hasUnsigned { t = MakeIntType(IntUInt128, 16, true) }
+				else { t = MakeIntType(IntInt128, 16, false) }
+			}
 			else if hasChar
 			{
 				if hasUnsigned { t = MakeIntType(IntUChar, 1, true) }
@@ -402,6 +421,7 @@ class parser
 			self.peek().kind == cpplex.TokEnum
 		{
 			ek = self.advance().kind
+			_ = self.parseAttributes()
 			if ek == cpplex.TokStruct or ek == cpplex.TokClass or ek == cpplex.TokUnion
 			{
 				isElab = true
@@ -430,8 +450,9 @@ class parser
 			t.hasTemplateArgs = true
 		}
 		// Nested member type after template instantiation: `foo<T>::type` or `foo<T>::template fn<U>`
-		for self.eat(cpplex.TokColonColon)
+		for self.peek().kind == cpplex.TokColonColon and self.peekAt(1).kind != cpplex.TokTilde
 		{
+			self.advance()
 			_ = self.eat(cpplex.TokTemplate)
 			nxt = self.expect(cpplex.TokIdent, "nested type name")
 			if len(t.templateArgs) > 0 or t.hasTemplateArgs or t.elem != nil
@@ -594,9 +615,21 @@ class parser
 				self.advance()
 			}
 		}
-		// Function pointer type `R(*)(Args...)`, pointer-to-member-function `R(C::*)(Args...)`, or function type `R(Args...)`
+		// Function pointer type `R(*)(Args...)`, pointer-to-member-function `R(C::*)(Args...)`, pointer/ref to array `T(*)[]`, or function type `R(Args...)`
 		if self.peek().kind == cpplex.TokLParen
 		{
+			if (self.peekAt(1).kind == cpplex.TokStar or self.peekAt(1).kind == cpplex.TokAmp or self.peekAt(1).kind == cpplex.TokAndAnd) and
+				self.peekAt(2).kind == cpplex.TokRParen and self.peekAt(3).kind == cpplex.TokLBracket
+			{
+				self.advance() // (
+				ptrKind = self.advance().kind
+				self.advance() // )
+				t = self.parseArraySuffixes(t)
+				if ptrKind == cpplex.TokStar { t = MakePtrType(t) }
+				else if ptrKind == cpplex.TokAmp { t = MakeRefType(t) }
+				else { t = MakeRValueRefType(t) }
+				ret t
+			}
 			isPtrToFunc = (self.peekAt(1).kind == cpplex.TokStar or self.peekAt(1).kind == cpplex.TokAmp) and self.peekAt(2).kind == cpplex.TokRParen and self.peekAt(3).kind == cpplex.TokLParen
 			isPtrConstToFunc = self.peekAt(1).kind == cpplex.TokStar and self.peekAt(2).kind == cpplex.TokConst and self.peekAt(3).kind == cpplex.TokRParen and self.peekAt(4).kind == cpplex.TokLParen
 			isPtrToMemFunc = self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(2).kind == cpplex.TokColonColon and self.peekAt(3).kind == cpplex.TokStar and self.peekAt(4).kind == cpplex.TokRParen and self.peekAt(5).kind == cpplex.TokLParen

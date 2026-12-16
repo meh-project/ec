@@ -6,7 +6,7 @@
 fn looksLikeVarDecl(p:parser) bool
 {
 	k = p.peek().kind
-	if k == cpplex.TokStatic or k == cpplex.TokConst or k == cpplex.TokConstexpr or k == cpplex.TokAuto or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokUnion or k == cpplex.TokEnum or k == cpplex.TokAlignas or k == cpplex.TokDecltype or k == cpplex.TokTypename
+	if k == cpplex.TokStatic or k == cpplex.TokConst or k == cpplex.TokConstexpr or k == cpplex.TokAuto or p.isBuiltinTypeToken(k) or k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokUnion or k == cpplex.TokEnum or k == cpplex.TokAlignas or k == cpplex.TokDecltype or k == cpplex.TokTypename or (k == cpplex.TokIdent and (p.peek().text == "volatile" or p.peek().text == "__volatile__"))
 	{
 		ret true
 	}
@@ -87,8 +87,9 @@ fn looksLikeVarDecl(p:parser) bool
 		}
 		ret afterVar == cpplex.TokAssign or afterVar == cpplex.TokSemi or afterVar == cpplex.TokColon or afterVar == cpplex.TokLBrace or afterVar == cpplex.TokLBracket
 	}
-	// `Type varName ...`
-	ret true
+	// `Type varName ...`: after varName must be `=`, `;`, `,`, `(`, `{`, `[`, or `:`
+	afterVar = p.peekAt(idx + 1).kind
+	ret afterVar == cpplex.TokAssign or afterVar == cpplex.TokSemi or afterVar == cpplex.TokComma or afterVar == cpplex.TokLParen or afterVar == cpplex.TokLBrace or afterVar == cpplex.TokLBracket or afterVar == cpplex.TokColon
 }
 
 fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
@@ -358,21 +359,26 @@ fn parseStmt(p:parser) Stmt
 			s.varName = nsName
 			ret s
 		}
-		if p.peek().kind == cpplex.TokIdent and p.peekAt(1).kind == cpplex.TokAssign
+		if p.peek().kind == cpplex.TokIdent
 		{
+			saveUsingPos = p.pos
 			alName = p.advance().text
-			p.advance() // =
-			prevInTA = p.inTemplateArgs
-			p.inTemplateArgs = true
-			alT = p.parseType()
-			p.inTemplateArgs = prevInTA
-			alT = p.parseArraySuffixes(alT)
-			p.expect(cpplex.TokSemi, "';'")
-			p.typeNames[alName] = true
-			s = new Stmt(StmtTypeAlias, sp)
-			s.varName = alName
-			s.varType = alT
-			ret s
+			_ = p.parseAttributes()
+			if p.eat(cpplex.TokAssign)
+			{
+				prevInTA = p.inTemplateArgs
+				p.inTemplateArgs = true
+				alT = p.parseType()
+				p.inTemplateArgs = prevInTA
+				alT = p.parseArraySuffixes(alT)
+				p.expect(cpplex.TokSemi, "';'")
+				p.typeNames[alName] = true
+				s = new Stmt(StmtTypeAlias, sp)
+				s.varName = alName
+				s.varType = alT
+				ret s
+			}
+			p.pos = saveUsingPos
 		}
 		// Function-local `using [typename] [::]ns::name;` (e.g. `using std::swap;`)
 		_ = p.eat(cpplex.TokTypename)
