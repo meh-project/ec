@@ -92,22 +92,49 @@ fn inlineNsQualKeys(c:checker, nsPath:[]string, name:string) []string
 	ret out
 }
 
+fn lookupTypeOrLazyAlias(c:checker, k:string) cppparse.Type, bool
+{
+	t, ok = c.types[k]
+	if ok { ret t, true }
+	al, ok2 = c.aliases[k]
+	if ok2 { ret al, true }
+	ad, ok3 = c.aliasDecls[k]
+	if ok3 and ad != nil
+	{
+		_, busy = c.aliasInProgress[k]
+		if !busy
+		{
+			c.aliasInProgress[k] = true
+			prevNs = c.nsPath
+			prevMod = c.moduleName
+			prevCls = c.curClass
+			c.nsPath = ad.nsPath
+			c.moduleName = ad.ownerModule
+			c.curClass = nil
+			rt = resolveType(c, ad.type, ad.span)
+			c.nsPath = prevNs
+			c.moduleName = prevMod
+			c.curClass = prevCls
+			delete(c.aliasInProgress, k)
+			c.aliases[k] = rt
+			ret rt, true
+		}
+	}
+	ret nil, false
+}
+
 fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 {
 	// 1. Explicit qualifiers
 	if len(quals) > 0
 	{
 		k = qualKey(quals, name)
-		t, ok = c.types[k]
+		t, ok = lookupTypeOrLazyAlias(c, k)
 		if ok { ret t, true }
-		al, ok2 = c.aliases[k]
-		if ok2 { ret al, true }
 		for ik = inlineNsQualKeys(c, quals, name)
 		{
-			ti, oki = c.types[ik]
+			ti, oki = lookupTypeOrLazyAlias(c, ik)
 			if oki { ret ti, true }
-			ali, oki2 = c.aliases[ik]
-			if oki2 { ret ali, true }
 		}
 		// Also try when `quals` names a class (or `c.curClass` injected class name / member alias), walking its base hierarchy
 		qCls:cppparse.Type = nil
@@ -167,16 +194,12 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			k2 = qualKey(fullNs, name)
-			t2, ok3 = c.types[k2]
+			t2, ok3 = lookupTypeOrLazyAlias(c, k2)
 			if ok3 { ret t2, true }
-			al2, ok4 = c.aliases[k2]
-			if ok4 { ret al2, true }
 			for ik = inlineNsQualKeys(c, fullNs, name)
 			{
-				ti, oki = c.types[ik]
+				ti, oki = lookupTypeOrLazyAlias(c, ik)
 				if oki { ret ti, true }
-				ali, oki2 = c.aliases[ik]
-				if oki2 { ret ali, true }
 			}
 		}
 		ret nil, false
@@ -242,31 +265,23 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 	for depth = len(c.nsPath); depth >= 0; depth -= 1
 	{
 		k = qualKey(c.nsPath[:depth], name)
-		t, ok = c.types[k]
+		t, ok = lookupTypeOrLazyAlias(c, k)
 		if ok { ret t, true }
-		al, ok2 = c.aliases[k]
-		if ok2 { ret al, true }
 		for ik = inlineNsQualKeys(c, c.nsPath[:depth], name)
 		{
-			ti, oki = c.types[ik]
+			ti, oki = lookupTypeOrLazyAlias(c, ik)
 			if oki { ret ti, true }
-			ali, oki2 = c.aliases[ik]
-			if oki2 { ret ali, true }
 		}
 	}
 	for uns = c.usingNamespaces
 	{
 		k = qualKey(uns, name)
-		t, ok = c.types[k]
+		t, ok = lookupTypeOrLazyAlias(c, k)
 		if ok { ret t, true }
-		al, ok2 = c.aliases[k]
-		if ok2 { ret al, true }
 		for ik = inlineNsQualKeys(c, uns, name)
 		{
-			ti, oki = c.types[ik]
+			ti, oki = lookupTypeOrLazyAlias(c, ik)
 			if oki { ret ti, true }
-			ali, oki2 = c.aliases[ik]
-			if oki2 { ret ali, true }
 		}
 	}
 	ret nil, false
