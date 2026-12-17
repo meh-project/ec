@@ -176,9 +176,25 @@ fn parseEqExpr(p:parser) Expr
 	ret lhs
 }
 
-fn parseRelExpr(p:parser) Expr
+fn parseSpaceshipExpr(p:parser) Expr
 {
 	lhs = parseShiftExpr(p)
+	for p.peek().kind == cpplex.TokSpaceship
+	{
+		p.advance()
+		rhs = parseShiftExpr(p)
+		b = new Expr(ExprBinary, lhs.span)
+		b.op = BinSpaceship
+		b.left = lhs
+		b.right = rhs
+		lhs = b
+	}
+	ret lhs
+}
+
+fn parseRelExpr(p:parser) Expr
+{
+	lhs = parseSpaceshipExpr(p)
 	for p.peek().kind == cpplex.TokLT or p.peek().kind == cpplex.TokLE or (!p.inTemplateArgs and p.peek().kind == cpplex.TokGT) or p.peek().kind == cpplex.TokGE
 	{
 		k = p.advance().kind
@@ -186,7 +202,7 @@ fn parseRelExpr(p:parser) Expr
 		if k == cpplex.TokLE { op = BinLe }
 		else if k == cpplex.TokGT { op = BinGt }
 		else if k == cpplex.TokGE { op = BinGe }
-		rhs = parseShiftExpr(p)
+		rhs = parseSpaceshipExpr(p)
 		b = new Expr(ExprBinary, lhs.span)
 		b.op = op
 		b.left = lhs
@@ -599,7 +615,7 @@ fn parsePostfixExpr(p:parser) Expr
 			e = call
 			continue
 		}
-		if k == cpplex.TokLBracket
+		if k == cpplex.TokLBracket and !(p.inRequiresClause and p.peekAt(1).kind == cpplex.TokLBracket)
 		{
 			p.advance()
 			idx = parseExpr(p)
@@ -673,11 +689,11 @@ fn parsePostfixExpr(p:parser) Expr
 			saveErrCnt = p.diags.errorCount
 			targs = p.parseTemplateArgList()
 			nkCheck = p.peek().kind
-			validAfterTA = nkCheck != cpplex.TokIdent and nkCheck != cpplex.TokIntLit and nkCheck != cpplex.TokFloatLit and nkCheck != cpplex.TokStringLit and nkCheck != cpplex.TokCharLit and nkCheck != cpplex.TokTrue and nkCheck != cpplex.TokFalse and nkCheck != cpplex.TokNullptr and nkCheck != cpplex.TokThis and !(p.inTemplateArgs and nkCheck == cpplex.TokAssign)
+			validAfterTA = (p.inRequiresClause or nkCheck != cpplex.TokIdent) and nkCheck != cpplex.TokIntLit and nkCheck != cpplex.TokFloatLit and nkCheck != cpplex.TokStringLit and nkCheck != cpplex.TokCharLit and nkCheck != cpplex.TokTrue and nkCheck != cpplex.TokFalse and nkCheck != cpplex.TokNullptr and nkCheck != cpplex.TokThis and !(p.inTemplateArgs and nkCheck == cpplex.TokAssign)
 			if len(p.diags.items) == saveErrs and validAfterTA and (len(targs) > 0 or nkCheck == cpplex.TokLParen or nkCheck == cpplex.TokLBrace or nkCheck == cpplex.TokColonColon)
 			{
 				nk = p.peek().kind
-				if nk == cpplex.TokLBrace and e.kind == ExprIdent
+				if nk == cpplex.TokLBrace and e.kind == ExprIdent and !p.inRequiresClause
 				{
 					tt = new Type(TypeNamed)
 					tt.qualifiers = e.qualifiers
@@ -736,7 +752,7 @@ fn parsePostfixExpr(p:parser) Expr
 					e = se
 					continue
 				}
-				if nk != cpplex.TokIntLit and nk != cpplex.TokFloatLit and nk != cpplex.TokCharLit and nk != cpplex.TokStringLit and nk != cpplex.TokNullptr and nk != cpplex.TokTrue and nk != cpplex.TokFalse and nk != cpplex.TokIdent and nk != cpplex.TokThis and nk != cpplex.TokSizeof and nk != cpplex.TokAlignof and nk != cpplex.TokStaticCast and nk != cpplex.TokReinterpretCast and nk != cpplex.TokConstCast and nk != cpplex.TokDynamicCast
+				if nk != cpplex.TokIntLit and nk != cpplex.TokFloatLit and nk != cpplex.TokCharLit and nk != cpplex.TokStringLit and nk != cpplex.TokNullptr and nk != cpplex.TokTrue and nk != cpplex.TokFalse and (p.inRequiresClause or nk != cpplex.TokIdent) and nk != cpplex.TokThis and nk != cpplex.TokSizeof and nk != cpplex.TokAlignof and nk != cpplex.TokStaticCast and nk != cpplex.TokReinterpretCast and nk != cpplex.TokConstCast and nk != cpplex.TokDynamicCast
 				{
 					e.templateArgs = targs
 					continue
@@ -752,7 +768,7 @@ fn parsePostfixExpr(p:parser) Expr
 			}
 		}
 		// Braced functional construction: `std::size_t{ N::value }`, `mp_identity<T>{}`
-		if k == cpplex.TokLBrace and e.kind == ExprIdent and (len(e.qualifiers) > 0 or len(e.templateArgs) > 0 or p.typeNames[e.name])
+		if k == cpplex.TokLBrace and !p.inRequiresClause and e.kind == ExprIdent and (len(e.qualifiers) > 0 or len(e.templateArgs) > 0 or p.typeNames[e.name])
 		{
 			p.advance() // {
 			ce = new Expr(ExprConstruct, sp)
@@ -1036,7 +1052,6 @@ fn parsePrimaryExpr(p:parser) Expr
 			e.lambdaTemplateParams = parseTemplateParamListBody(p)
 			if p.peek().kind == cpplex.TokRequires
 			{
-				p.advance()
 				_ = parseRequiresClause(p)
 			}
 		}
@@ -1046,11 +1061,22 @@ fn parsePrimaryExpr(p:parser) Expr
 		}
 		for
 		{
+			if p.peek().kind == cpplex.TokLBracket and p.peekAt(1).kind == cpplex.TokLBracket
+			{
+				_ = p.parseAttributes()
+				continue
+			}
 			if p.eat(cpplex.TokMutable) { e.lambdaMutable = true; continue }
+			if p.eat(cpplex.TokConstexpr) { continue }
 			if p.eat(cpplex.TokNoexcept)
 			{
 				e.lambdaNoexcept = true
 				if p.eat(cpplex.TokLParen) { parseExpr(p); p.expect(cpplex.TokRParen, "')'") }
+				continue
+			}
+			if p.peek().kind == cpplex.TokRequires
+			{
+				_ = parseRequiresClause(p)
 				continue
 			}
 			break
@@ -1058,6 +1084,10 @@ fn parsePrimaryExpr(p:parser) Expr
 		if p.eat(cpplex.TokArrow)
 		{
 			e.lambdaRetType = p.parseType()
+		}
+		if p.peek().kind == cpplex.TokRequires
+		{
+			_ = parseRequiresClause(p)
 		}
 		e.lambdaBody = parseBlock(p)
 		ret e
@@ -1230,6 +1260,12 @@ fn parsePrimaryExpr(p:parser) Expr
 			for !p.atEOF()
 			{
 				if p.peek().kind == cpplex.TokRBrace { break }
+				if p.peek().kind == cpplex.TokDot and p.peekAt(1).kind == cpplex.TokIdent and (p.peekAt(2).kind == cpplex.TokAssign or p.peekAt(2).kind == cpplex.TokLBrace)
+				{
+					p.advance()
+					p.advance()
+					_ = p.eat(cpplex.TokAssign)
+				}
 				arg = parseAssignExpr(p)
 				if p.eat(cpplex.TokEllipsis)
 				{

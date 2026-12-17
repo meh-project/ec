@@ -27,6 +27,7 @@ fn parseOperatorName(p:parser) string, int64
 	p.advance()
 	if k == cpplex.TokEQ { ret "operator==", OpEq }
 	if k == cpplex.TokNE { ret "operator!=", OpNe }
+	if k == cpplex.TokSpaceship { ret "operator<=>", OpSpaceship }
 	if k == cpplex.TokLT { ret "operator<", OpLt }
 	if k == cpplex.TokLE { ret "operator<=", OpLe }
 	if k == cpplex.TokGT { ret "operator>", OpGt }
@@ -121,23 +122,32 @@ fn parseTemplateParamListBody(p:parser) []TemplateParam
 		}
 		else
 		{
-			// Non-type template parameter: e.g. `size_t N` or `int N = 4`
+			// Non-type template parameter (`size_t N = 4`) or C++20 concept-constrained type parameter (`Concept T = DefaultT`)
 			vt = p.parseType()
 			isPack = vt.isPack or p.eat(cpplex.TokEllipsis)
+			isConceptTP = vt.kind == TypeNamed and p.concepts[vt.name]
 			pname = ""
 			if p.peek().kind == cpplex.TokIdent
 			{
 				pname = p.advance().text
+				if isConceptTP { p.typeNames[pname] = true }
 			}
-			tp = new TemplateParam(pname, false, sp)
+			tp = new TemplateParam(pname, isConceptTP, sp)
 			tp.isPack = isPack
-			tp.valueType = vt
+			if !isConceptTP { tp.valueType = vt }
 			if p.eat(cpplex.TokAssign)
 			{
-				prevInTA = p.inTemplateArgs
-				p.inTemplateArgs = true
-				tp.defaultExpr = parseTernaryExpr(p)
-				p.inTemplateArgs = prevInTA
+				if isConceptTP
+				{
+					tp.defaultType = p.parseType()
+				}
+				else
+				{
+					prevInTA = p.inTemplateArgs
+					p.inTemplateArgs = true
+					tp.defaultExpr = parseTernaryExpr(p)
+					p.inTemplateArgs = prevInTA
+				}
 			}
 			append(tparams, tp)
 		}
@@ -192,7 +202,11 @@ fn parseRequiresClause(p:parser) Expr
 	{
 		ret nil
 	}
-	ret parseLogOrExpr(p)
+	prevReq = p.inRequiresClause
+	p.inRequiresClause = true
+	res = parseLogOrExpr(p)
+	p.inRequiresClause = prevReq
+	ret res
 }
 
 fn parseFuncTail(p:parser, d:Decl)
@@ -247,6 +261,12 @@ fn parseFuncTail(p:parser, d:Decl)
 		if p.eat(cpplex.TokArrow)
 		{
 			d.type = p.parseType()
+			continue
+		}
+		if p.peek().kind == cpplex.TokRequires
+		{
+			req = parseRequiresClause(p)
+			if d.requiresClause == nil { d.requiresClause = req }
 			continue
 		}
 		if p.peek().kind == cpplex.TokIdent and p.peek().text == "override"
@@ -448,6 +468,13 @@ fn parseMemInitList(p:parser) []MemInit
 			{
 				for !p.atEOF()
 				{
+					if p.peek().kind == cpplex.TokRBrace { break }
+					if p.peek().kind == cpplex.TokDot and p.peekAt(1).kind == cpplex.TokIdent and (p.peekAt(2).kind == cpplex.TokAssign or p.peekAt(2).kind == cpplex.TokLBrace)
+					{
+						p.advance()
+						p.advance()
+						_ = p.eat(cpplex.TokAssign)
+					}
 					argE = parseAssignExpr(p)
 					if p.eat(cpplex.TokEllipsis)
 					{
@@ -1174,6 +1201,11 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 				md.isNoexcept = true
 				if p.eat(cpplex.TokLParen) { md.noexceptExpr = parseExpr(p); p.expect(cpplex.TokRParen, "')'") }
 			}
+			if p.peek().kind == cpplex.TokRequires
+			{
+				req = parseRequiresClause(p)
+				if md.requiresClause == nil { md.requiresClause = req }
+			}
 			md.memInits = parseMemInitList(p)
 			parseFuncTail(p, md)
 			if md.body != nil or md.hasDeferredBody { md.isInline = true }
@@ -1320,6 +1352,13 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 				{
 					for !p.atEOF()
 					{
+						if p.peek().kind == cpplex.TokRBrace { break }
+						if p.peek().kind == cpplex.TokDot and p.peekAt(1).kind == cpplex.TokIdent and (p.peekAt(2).kind == cpplex.TokAssign or p.peekAt(2).kind == cpplex.TokLBrace)
+						{
+							p.advance()
+							p.advance()
+							_ = p.eat(cpplex.TokAssign)
+						}
 						argE = parseAssignExpr(p)
 						if p.eat(cpplex.TokEllipsis)
 						{
@@ -1347,6 +1386,13 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 			{
 				for !p.atEOF()
 				{
+					if p.peek().kind == cpplex.TokRBrace { break }
+					if p.peek().kind == cpplex.TokDot and p.peekAt(1).kind == cpplex.TokIdent and (p.peekAt(2).kind == cpplex.TokAssign or p.peekAt(2).kind == cpplex.TokLBrace)
+					{
+						p.advance()
+						p.advance()
+						_ = p.eat(cpplex.TokAssign)
+					}
 					argE = parseAssignExpr(p)
 					if fd.initArgs == nil { fd.initArgs = new([]Expr) }
 					append(fd.initArgs, argE)
@@ -1746,6 +1792,7 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 	if p.eat(cpplex.TokConcept)
 	{
 		cnameTok = p.expect(cpplex.TokIdent, "concept name")
+		p.concepts[cnameTok.text] = true
 		p.expect(cpplex.TokAssign, "'='")
 		cexpr = parseAssignExpr(p)
 		p.expect(cpplex.TokSemi, "';'")
@@ -2213,7 +2260,27 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		}
 	}
 
-	if p.peek().kind == cpplex.TokLParen
+	isDirectInitVar = false
+	if p.peek().kind == cpplex.TokLParen and isConstexpr and len(quals) > 0
+	{
+		// Out-of-line `inline constexpr T C::x(args);` is a static data member definition, not a function.
+		scanIdx:int64 = 1
+		scanDepth:int64 = 1
+		for scanDepth > 0
+		{
+			sk = p.peekAt(scanIdx).kind
+			if sk == cpplex.TokEOF { break }
+			if sk == cpplex.TokLParen { scanDepth += 1 }
+			else if sk == cpplex.TokRParen { scanDepth -= 1 }
+			scanIdx += 1
+		}
+		if scanDepth == 0 and p.peekAt(scanIdx).kind == cpplex.TokSemi
+		{
+			isDirectInitVar = true
+		}
+	}
+
+	if p.peek().kind == cpplex.TokLParen and !isDirectInitVar
 	{
 		d = new Decl(DeclFunc, name, sp)
 		d.qualifiers = quals
@@ -2268,6 +2335,20 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 	{
 		d.initExpr = parseAssignExpr(p)
 	}
+	else if p.eat(cpplex.TokLParen)
+	{
+		d.hasDirectInit = true
+		if p.peek().kind != cpplex.TokRParen
+		{
+			for !p.atEOF()
+			{
+				if d.initArgs == nil { d.initArgs = new([]Expr) }
+				append(d.initArgs, parseAssignExpr(p))
+				if !p.eat(cpplex.TokComma) { break }
+			}
+		}
+		p.expect(cpplex.TokRParen, "')'")
+	}
 	else if p.eat(cpplex.TokLBrace)
 	{
 		d.hasDirectInit = true
@@ -2275,6 +2356,13 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		{
 			for !p.atEOF()
 			{
+				if p.peek().kind == cpplex.TokRBrace { break }
+				if p.peek().kind == cpplex.TokDot and p.peekAt(1).kind == cpplex.TokIdent and (p.peekAt(2).kind == cpplex.TokAssign or p.peekAt(2).kind == cpplex.TokLBrace)
+				{
+					p.advance()
+					p.advance()
+					_ = p.eat(cpplex.TokAssign)
+				}
 				if d.initArgs == nil { d.initArgs = new([]Expr) }
 				append(d.initArgs, parseAssignExpr(p))
 				if !p.eat(cpplex.TokComma) { break }
