@@ -116,6 +116,24 @@ fn ehAppendU64LE(buf:[]byte, v:uint64) []byte
 	ret buf
 }
 
+fn ehAppendPaddedULEB128(buf:[]byte, v:uint64, targetLen:int64) []byte
+{
+	// Encode v as ULEB128 padded with continuation zero bytes to exact targetLen bytes
+	// so following 8-byte absolute pointers stay 8-byte aligned for Mach-O chained fixups.
+	val = v
+	for i = 0; i < targetLen; i += 1
+	{
+		b = byte(val & uint64(0x7f))
+		val = val >> uint64(7)
+		if i + 1 < targetLen
+		{
+			b = b | byte(0x80)
+		}
+		append(buf, b)
+	}
+	ret buf
+}
+
 // BuildEHFrameChunks builds DWARF CFI .eh_frame chunks (CIE + FDEs + zero terminator)
 // using DW_EH_PE_absptr (8-byte absolute pointers) for personality, PC_begin, and LSDA.
 fn BuildEHFrameChunks(isARM64:bool, personalitySym:string, funcs:[]EHFunc) []EHChunk
@@ -144,13 +162,16 @@ fn BuildEHFrameChunks(isARM64:bool, personalitySym:string, funcs:[]EHFunc) []EHC
 	ciePre = appendULEB128(ciePre, codeAlign)
 	ciePre = appendSLEB128(ciePre, -8)
 	ciePre = appendULEB128(ciePre, raReg)
-	// Augmentation data length: 1 (P enc) + 8 (P ptr) + 1 (L enc) + 1 (R enc) = 11
-	ciePre = appendULEB128(ciePre, uint64(11))
-	append(ciePre, byte(0x00)) // P encoding: DW_EH_PE_absptr
+	// Augmentation data length: 1 (P enc) + 8 (P ptr) + 1 (L enc) + 1 (R enc) = 11.
+	// Pad the ULEB128 length so the 8-byte personality pointer lands on an 8-byte boundary.
+	augLenBytes = (8 - ((len(ciePre) + 1) % 8)) % 8
+	if augLenBytes == 0 { augLenBytes = 8 }
+	ciePre = ehAppendPaddedULEB128(ciePre, uint64(11), augLenBytes)
+	append(ciePre, byte(0x00)) // P encoding: DW_EH_PE_absptr (8-byte aligned)
 
 	ciePost = bytes(0)
-	append(ciePost, byte(0x00)) // L encoding: DW_EH_PE_absptr
-	append(ciePost, byte(0x00)) // R encoding: DW_EH_PE_absptr
+	append(ciePost, byte(0x00)) // L encoding: DW_EH_PE_absptr (8-byte aligned)
+	append(ciePost, byte(0x00)) // R encoding: DW_EH_PE_absptr (8-byte aligned)
 	if isARM64
 	{
 		// DW_CFA_def_cfa reg=31 (sp), offset=0
@@ -189,8 +210,9 @@ fn BuildEHFrameChunks(isARM64:bool, personalitySym:string, funcs:[]EHFunc) []EHC
 		fdePre = ehAppendU32LE(fdePre, uint64(fdeStart + 4))    // CIE pointer (distance back to 0)
 
 		fdeMid = bytes(0)
-		fdeMid = ehAppendU64LE(fdeMid, uint64(f.codeSize))      // PC_range
-		fdeMid = appendULEB128(fdeMid, uint64(8))               // augmentation data length = 8
+		fdeMid = ehAppendU64LE(fdeMid, uint64(f.codeSize))      // PC_range (offset 16..23)
+		// Augmentation data length = 8, padded to 8 bytes so LSDA pointer lands at offset 32 (8-byte aligned)
+		fdeMid = ehAppendPaddedULEB128(fdeMid, uint64(8), 8)
 
 		hasLSDA = len(f.callSites) > 0 and len(f.lsdaSym) > 0
 		if !hasLSDA
