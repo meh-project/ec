@@ -980,6 +980,25 @@ fn isEmptyStructType(t:cppparse.Type) bool
 	ret true
 }
 
+fn emitZeroMem(l:lowerer, addr:int64, size:int64)
+{
+	if size <= 0 { ret }
+	rem = size
+	zOff:int64 = 0
+	for rem >= 8
+	{
+		l.emitStoreMem(l.emitPtrAddConst(addr, zOff), l.emitConst(0, 8), 8, false)
+		zOff += 8
+		rem -= 8
+	}
+	for rem > 0
+	{
+		l.emitStoreMem(l.emitPtrAddConst(addr, zOff), l.emitConst(0, 1), 1, false)
+		zOff += 1
+		rem -= 1
+	}
+}
+
 fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 {
 	thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
@@ -1010,6 +1029,10 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		}
 		if baseMi != nil and baseMi.resolvedCtor != nil
 		{
+			if len(baseMi.args) == 0 and baseMi.resolvedCtor.isDefaulted and !isEmptyStructType(bs.baseType)
+			{
+				emitZeroMem(l, bAddr, bs.baseType.size)
+			}
 			emitCtorCallOnAddr(l, baseMi.resolvedCtor, bAddr, baseMi.args)
 		}
 		else if baseMi != nil and len(baseMi.args) == 1
@@ -1018,6 +1041,10 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		}
 		else
 		{
+			if baseMi != nil and len(baseMi.args) == 0 and !isEmptyStructType(bs.baseType)
+			{
+				emitZeroMem(l, bAddr, bs.baseType.size)
+			}
 			for ct = bs.baseType.ctors
 			{
 				if ct.minArgs == 0 and !ct.isDeleted
@@ -1054,6 +1081,10 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		{
 			if fld.type.kind == cppparse.TypeStruct and varMi.resolvedCtor != nil
 			{
+				if len(varMi.args) == 0 and varMi.resolvedCtor.isDefaulted and !isEmptyStructType(fld.type)
+				{
+					emitZeroMem(l, fAddr, fld.type.size)
+				}
 				emitCtorCallOnAddr(l, varMi.resolvedCtor, fAddr, varMi.args)
 			}
 			else if fld.type.kind == cppparse.TypeStruct and len(varMi.args) == 1
@@ -1076,6 +1107,28 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 					v = lowerExpr(l, varMi.args[0])
 					v = emitConvert(l, v, varMi.args[0].type, fld.type)
 					l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+				}
+			}
+			else if len(varMi.args) == 0
+			{
+				if fld.type.kind == cppparse.TypeStruct
+				{
+					if !isEmptyStructType(fld.type)
+					{
+						emitZeroMem(l, fAddr, fld.type.size)
+					}
+					for ct = fld.type.ctors
+					{
+						if ct.minArgs == 0 and !ct.isDeleted
+						{
+							emitCtorCallOnAddr(l, ct, fAddr, new([]cppparse.Expr))
+							break
+						}
+					}
+				}
+				else
+				{
+					emitZeroMem(l, fAddr, fld.type.size)
 				}
 			}
 		}

@@ -1579,6 +1579,34 @@ fn canDeferHeaderInline(c:checker, d:cppparse.Decl) bool
 	ret true
 }
 
+fn ensureTypeDefaultCtor(c:checker, t:cppparse.Type)
+{
+	if t == nil or t.kind != cppparse.TypeStruct { ret }
+	for ctor = t.ctors
+	{
+		if ctor.minArgs == 0 and !ctor.isDeleted
+		{
+			ensureMethodInstantiated(c, ctor)
+			ret
+		}
+	}
+	prevDiags = c.diags
+	c.diags = new diag.List()
+	sig, ok = tryInstantiateMemberFuncTemplate(c, t, t.name, new([]cppparse.TemplateArg), new([]cppparse.Type), new([]int64), new diag.Span("", 0, 0))
+	hadErr = c.diags.hasErrors()
+	c.diags = prevDiags
+	if ok and sig != nil and !hadErr and !sig.isDeleted
+	{
+		found = false
+		for existing = t.ctors
+		{
+			if existing.mangledName == sig.mangledName { found = true; break }
+		}
+		if !found { append(t.ctors, sig) }
+		ensureMethodInstantiated(c, sig)
+	}
+}
+
 fn ensureMemberDefaultCtors(c:checker, cls:cppparse.Type)
 {
 	if cls == nil or cls.kind != cppparse.TypeStruct { ret }
@@ -1586,10 +1614,7 @@ fn ensureMemberDefaultCtors(c:checker, cls:cppparse.Type)
 	{
 		if bs.baseType != nil and bs.baseType.kind == cppparse.TypeStruct
 		{
-			for ctor = bs.baseType.ctors
-			{
-				if ctor.minArgs == 0 { ensureMethodInstantiated(c, ctor); break }
-			}
+			ensureTypeDefaultCtor(c, bs.baseType)
 		}
 	}
 	for fld = cls.fields
@@ -1598,10 +1623,7 @@ fn ensureMemberDefaultCtors(c:checker, cls:cppparse.Type)
 		ft = fld.type.stripRef()
 		if ft.kind == cppparse.TypeStruct
 		{
-			for ctor = ft.ctors
-			{
-				if ctor.minArgs == 0 { ensureMethodInstantiated(c, ctor); break }
-			}
+			ensureTypeDefaultCtor(c, ft)
 		}
 	}
 }
@@ -1937,7 +1959,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 						}
 					}
 				}
-				else if len(argTypes) > 0
+				else
 				{
 					mSigF, okMF = tryInstantiateMemberFuncTemplate(c, fld.type, fld.type.name, new([]cppparse.TemplateArg), argTypes, argValCats, mi.span)
 					if okMF and mSigF != nil { mi.resolvedCtor = mSigF }
