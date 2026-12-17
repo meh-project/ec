@@ -1457,6 +1457,25 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				ensureCopyCtorsInstantiated(c, rt)
 			}
 		}
+		if e.placementExpr == nil and rt.kind == cppparse.TypeStruct
+		{
+			opNewName = "operator new"
+			if e.isArrayNewDel { opNewName = "operator new[]" }
+			allocCands = collectMethodsInHierarchy(rt, opNewName, false)
+			if len(allocCands) > 0
+			{
+				szArgT = new([]cppparse.Type)
+				append(szArgT, cppparse.MakeIntType(cppparse.IntULong, 8, true))
+				szArgVC = new([]int64)
+				append(szArgVC, cppparse.ValPRValue)
+				allocFn, ambAlloc = tryResolveOverloadCat(c, allocCands, szArgT, szArgVC, e.span)
+				if allocFn != nil and !ambAlloc and !allocFn.isDeleted
+				{
+					e.resolvedAllocFunc = allocFn
+					ensureMethodInstantiated(c, allocFn)
+				}
+			}
+		}
 		e.type = cppparse.MakePtrType(rt)
 		e.isLValue = false
 		e.valueCat = cppparse.ValPRValue
@@ -1473,6 +1492,31 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		else
 		{
 			e.targetType = resolveType(c, lt.elem, e.span)
+			if e.targetType != nil and e.targetType.kind == cppparse.TypeStruct
+			{
+				opDelName = "operator delete"
+				if e.isArrayNewDel { opDelName = "operator delete[]" }
+				delCands = collectMethodsInHierarchy(e.targetType, opDelName, false)
+				if len(delCands) > 0
+				{
+					vpArgT = new([]cppparse.Type)
+					append(vpArgT, cppparse.MakePtrType(cppparse.MakeVoidType()))
+					vpArgVC = new([]int64)
+					append(vpArgVC, cppparse.ValPRValue)
+					delFn, ambDel = tryResolveOverloadCat(c, delCands, vpArgT, vpArgVC, e.span)
+					if delFn == nil
+					{
+						append(vpArgT, cppparse.MakeIntType(cppparse.IntULong, 8, true))
+						append(vpArgVC, cppparse.ValPRValue)
+						delFn, ambDel = tryResolveOverloadCat(c, delCands, vpArgT, vpArgVC, e.span)
+					}
+					if delFn != nil and !ambDel and !delFn.isDeleted
+					{
+						e.resolvedAllocFunc = delFn
+						ensureMethodInstantiated(c, delFn)
+					}
+				}
+			}
 		}
 		e.type = cppparse.MakeVoidType()
 		e.isLValue = false
