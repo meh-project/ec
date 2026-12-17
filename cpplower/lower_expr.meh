@@ -222,7 +222,7 @@ fn emitCtorCallOnAddr(l:lowerer, ctorSig:cppparse.FuncSig, objAddr:int64, args:[
 {
 	if ctorSig == nil { ret }
 	// Special handling for `std::initializer_list<E>` constructor when given raw elements
-	if len(ctorSig.paramTypes) == 1
+	if len(ctorSig.paramTypes) >= 1 and ctorSig.minArgs <= 1
 	{
 		pt0 = ctorSig.paramTypes[0].stripRef()
 		isAlreadyIL = len(args) == 1 and args[0].type != nil and args[0].type.stripRef().kind == cppparse.TypeStruct and args[0].type.stripRef().name == "initializer_list"
@@ -283,6 +283,10 @@ fn emitCtorCallOnAddr(l:lowerer, ctorSig:cppparse.FuncSig, objAddr:int64, args:[
 			append(call.argIsFloat, false)
 			if ctorSig.paramTypes[0].isAnyRef() { append(call.argSizes, 8) }
 			else { append(call.argSizes, 16) }
+			for di = 1; di < len(ctorSig.paramTypes); di += 1
+			{
+				appendDefaultCallArg(l, call, ctorSig, di)
+			}
 			l.emitCall(call)
 
 			if elemT.kind == cppparse.TypeStruct and elemT.dtor != nil and !elemT.hasTrivialDtor and nElems > 0
@@ -311,6 +315,68 @@ fn emitCtorCallOnAddr(l:lowerer, ctorSig:cppparse.FuncSig, objAddr:int64, args:[
 
 	appendCallArgs(l, call, ctorSig, args)
 	l.emitCall(call)
+}
+
+fn appendDefaultCallArg(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, i:int64)
+{
+	pt = sig.paramTypes[i]
+	if i < len(sig.defaultArgExprs) and sig.defaultArgExprs[i] != nil
+	{
+		de = sig.defaultArgExprs[i]
+		if pt.isAnyRef()
+		{
+			av = lowerRefBinding(l, de, pt)
+			append(call.args, av)
+			append(call.argIsFloat, false)
+			append(call.argSizes, 8)
+			ret
+		}
+		if pt.kind == cppparse.TypeStruct
+		{
+			addr = lowerAddr(l, de)
+			if pt.size <= 8
+			{
+				sv = l.emitLoadMem(addr, pt.size, false, false)
+				append(call.args, sv)
+				append(call.argIsFloat, false)
+				append(call.argSizes, pt.size)
+			}
+			else
+			{
+				append(call.args, addr)
+				append(call.argIsFloat, false)
+				append(call.argSizes, pt.size)
+			}
+			ret
+		}
+		dv = lowerExpr(l, de)
+		dv = emitConvert(l, dv, de.type, pt)
+		append(call.args, dv)
+		append(call.argIsFloat, pt.isFloat())
+		psz = pt.size
+		if psz <= 0 { psz = 8 }
+		append(call.argSizes, psz)
+		ret
+	}
+	dv:int64 = -1
+	if i < len(sig.hasConstDefaults) and sig.hasConstDefaults[i]
+	{
+		dv = l.emitConst(sig.constDefaultVals[i], pt.size)
+	}
+	else if pt.isAnyRef() and pt.elem != nil
+	{
+		tmpSlot = l.defineLocal("", pt.elem, false)
+		dv = l.emitAddrLocal(tmpSlot)
+	}
+	else
+	{
+		dv = l.emitConst(0, pt.size)
+	}
+	append(call.args, dv)
+	append(call.argIsFloat, pt.isFloat())
+	psz = pt.size
+	if pt.isAnyRef() or psz <= 0 { psz = 8 }
+	append(call.argSizes, psz)
 }
 
 fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse.Expr)
@@ -361,25 +427,7 @@ fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse
 		else
 		{
 			// Fill missing trailing default argument
-			dv:int64 = -1
-			if i < len(sig.defaultArgExprs) and sig.defaultArgExprs[i] != nil
-			{
-				dv = lowerExpr(l, sig.defaultArgExprs[i])
-				dv = emitConvert(l, dv, sig.defaultArgExprs[i].type, pt)
-			}
-			else if i < len(sig.hasConstDefaults) and sig.hasConstDefaults[i]
-			{
-				dv = l.emitConst(sig.constDefaultVals[i], pt.size)
-			}
-			else
-			{
-				dv = l.emitConst(0, pt.size)
-			}
-			append(call.args, dv)
-			append(call.argIsFloat, pt.isFloat())
-			psz = pt.size
-			if psz <= 0 { psz = 8 }
-			append(call.argSizes, psz)
+			appendDefaultCallArg(l, call, sig, i)
 		}
 	}
 	// Trailing variadic arguments (`...`): apply C default argument promotions
