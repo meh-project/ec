@@ -71,6 +71,7 @@ class lowerer
 	nextStaticId:int64
 	externSet:map[string]bool
 	definedSet:map[string]bool
+	noexceptSyms:map[string]bool
 	emittedFuncs:map[string]bool
 	enableRTTI:bool
 	enableExceptions:bool
@@ -98,6 +99,7 @@ class lowerer
 		self.nextPreScopeId = 1
 		self.externSet = new(map[string]bool)
 		self.definedSet = new(map[string]bool)
+		self.noexceptSyms = new(map[string]bool)
 		self.emittedFuncs = new(map[string]bool)
 		self.tryStack = new([]tryFrame)
 		self.dynInitGlobals = new([]cppparse.Decl)
@@ -128,7 +130,10 @@ class lowerer
 		}
 		if self.enableExceptions
 		{
-			attachLandingPad(self, inst)
+			if inst.op != ir.OpCall or !self.noexceptSyms[inst.callee]
+			{
+				attachLandingPad(self, inst)
+			}
 		}
 		self.fnCur.emit(inst)
 	}
@@ -665,19 +670,41 @@ fn collectDefinedSymbols(l:lowerer, decls:[]cppparse.Decl)
 				else if d.resolvedType.name == "bad_cast" { l.stdBadCast = d.resolvedType }
 				else if d.resolvedType.name == "bad_typeid" { l.stdBadTypeid = d.resolvedType }
 			}
+			if d.resolvedType != nil
+			{
+				for ms = d.resolvedType.methods
+				{
+					if ms.isNoexcept and ms.mangledName != "" { l.noexceptSyms[ms.mangledName] = true }
+				}
+				for cs = d.resolvedType.ctors
+				{
+					if cs.isNoexcept and cs.mangledName != ""
+					{
+						l.noexceptSyms[cs.mangledName] = true
+						l.noexceptSyms[cppmangle.MangleCtor(cs, "C2")] = true
+					}
+				}
+				if d.resolvedType.dtor != nil and d.resolvedType.dtor.isNoexcept
+				{
+					l.noexceptSyms[cppmangle.MangleDtor(d.resolvedType.dtor, "D1")] = true
+					l.noexceptSyms[cppmangle.MangleDtor(d.resolvedType.dtor, "D2")] = true
+				}
+			}
 			for m = d.methods
 			{
-				if m.body != nil and m.mangledName != ""
+				if m.mangledName != ""
 				{
-					l.definedSet[m.mangledName] = true
+					if m.body != nil { l.definedSet[m.mangledName] = true }
+					if m.isNoexcept or (m.resolvedSig != nil and m.resolvedSig.isNoexcept) { l.noexceptSyms[m.mangledName] = true }
 				}
 			}
 			collectDefinedSymbols(l, d.decls)
 			continue
 		}
-		if d.kind == cppparse.DeclFunc and d.body != nil and d.mangledName != ""
+		if d.kind == cppparse.DeclFunc and d.mangledName != ""
 		{
-			l.definedSet[d.mangledName] = true
+			if d.body != nil { l.definedSet[d.mangledName] = true }
+			if d.isNoexcept or (d.resolvedSig != nil and d.resolvedSig.isNoexcept) { l.noexceptSyms[d.mangledName] = true }
 		}
 	}
 }
@@ -705,7 +732,11 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			if d.ownerClass != nil { gvStatic = false }
 			if d.ownerClass == nil and !d.isInline and (d.isConstexpr or rt.isConst) { gvStatic = true }
 			gv = new ir.GlobalVar(d.mangledName, sz, al, gvStatic)
-			if d.isInline or (d.ownerClass != nil and d.isStatic and d.isConstexpr) { gv.isWeak = true }
+			if d.isInline or (d.ownerClass != nil and d.isStatic and d.isConstexpr)
+			{
+				gv.isWeak = true
+				gv.isLinkOnce = true
+			}
 			l.definedSet[d.mangledName] = true
 			gv.isConst = rt.isConst
 			if d.initExpr != nil and d.initExpr.kind == cppparse.ExprStringLit
@@ -770,6 +801,10 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			if !gv.hasInit and (d.initExpr != nil or (rt.kind == cppparse.TypeStruct and structNeedsDynDefaultInit(rt, 0)))
 			{
 				skipDyn = d.isConstexpr and rt.kind != cppparse.TypeStruct and rt.kind != cppparse.TypeArray
+				if !skipDyn and d.isConstexpr and rt.kind == cppparse.TypeStruct and isEmptyTrivialStruct(rt, 0)
+				{
+					skipDyn = true
+				}
 				if d.initExpr != nil and d.initExpr.kind == cppparse.ExprIdent and d.initExpr.type == nil { skipDyn = true }
 				if !skipDyn
 				{
@@ -820,6 +855,7 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 								if fal <= 0 { fal = 1 }
 								gv = new ir.GlobalVar(fld.mangledName, fsz, fal, false)
 								gv.isWeak = true
+								gv.isLinkOnce = true
 								gv.isConst = fld.type.isConst
 								if hasCV
 								{
@@ -1410,6 +1446,21 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	}
 }
 
+fn isEmptyTrivialStruct(st:cppparse.Type, depth:int64) bool
+{
+	if st == nil or st.kind != cppparse.TypeStruct or depth > 12 { ret false }
+	if st.hasVtable { ret false }
+	for fld = st.fields
+	{
+		if !fld.isStatic { ret false }
+	}
+	for bs = st.bases
+	{
+		if bs.baseType != nil and !isEmptyTrivialStruct(bs.baseType, depth + 1) { ret false }
+	}
+	ret true
+}
+
 // Lower lowers a checked C++ translation unit into an `ec` IR Module.
 fn structNeedsDynDefaultInit(st:cppparse.Type, depth:int64) bool
 {
@@ -1434,6 +1485,31 @@ fn structNeedsDynDefaultInit(st:cppparse.Type, depth:int64) bool
 
 fn emitGlobalVarInitCtor(l:lowerer)
 {
+	refGlobals = new(map[string]bool)
+	for mf = l.mod.functions
+	{
+		for mi = mf.insts
+		{
+			if len(mi.globalName) > 0 { refGlobals[mi.globalName] = true }
+		}
+	}
+	for mg = l.mod.globals
+	{
+		for mr = mg.relocs
+		{
+			if !mr.isStr and len(mr.symName) > 0 { refGlobals[mr.symName] = true }
+		}
+	}
+	activeDyn = new([]cppparse.Decl)
+	for d = l.dynInitGlobals
+	{
+		if d.isConstexpr and (d.isStatic or d.isInline or d.ownerClass == nil) and !refGlobals[d.mangledName]
+		{
+			continue
+		}
+		append(activeDyn, d)
+	}
+	if len(activeDyn) == 0 { ret }
 	f = new ir.Function("__ecxx_global_var_init", true, 0, false)
 	f.isConstructor = true
 	prevFn = l.fnCur
@@ -1445,7 +1521,7 @@ fn emitGlobalVarInitCtor(l:lowerer)
 	l.curSig = nil
 	l.thisSlot = -1
 	l.pushScope()
-	for d = l.dynInitGlobals
+	for d = activeDyn
 	{
 		rt = d.resolvedType
 		if rt == nil { continue }
