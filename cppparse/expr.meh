@@ -976,30 +976,77 @@ fn parsePrimaryExpr(p:parser) Expr
 	{
 		// C++20 requires-expression: `requires [(params)] { requirements... }`
 		p.advance()
+		e = new Expr(ExprRequires, sp)
 		if p.peek().kind == cpplex.TokLParen
 		{
-			p.advance()
-			pdepth:int64 = 1
-			for !p.atEOF() and pdepth > 0
-			{
-				pk = p.advance().kind
-				if pk == cpplex.TokLParen { pdepth += 1 }
-				else if pk == cpplex.TokRParen { pdepth -= 1 }
-			}
+			e.reqParams = parseParamList(p)
 		}
 		if p.peek().kind == cpplex.TokLBrace
 		{
 			p.advance()
-			bdepth:int64 = 1
-			for !p.atEOF() and bdepth > 0
+			for !p.atEOF() and p.peek().kind != cpplex.TokRBrace
 			{
-				bk = p.advance().kind
-				if bk == cpplex.TokLBrace { bdepth += 1 }
-				else if bk == cpplex.TokRBrace { bdepth -= 1 }
+				if p.peek().kind == cpplex.TokTypename
+				{
+					p.advance()
+					rt = p.parseType()
+					if rt != nil { append(e.reqTypes, rt) }
+					p.eat(cpplex.TokSemi)
+				}
+				else if p.peek().kind == cpplex.TokRequires
+				{
+					p.advance()
+					re = parseExpr(p)
+					if re != nil { append(e.reqExprs, re) }
+					p.eat(cpplex.TokSemi)
+				}
+				else if p.peek().kind == cpplex.TokLBrace
+				{
+					// Compound requirement: `{ expr } [noexcept] [-> constraint];`
+					p.advance()
+					ce = parseExpr(p)
+					if ce != nil { append(e.reqCheckExprs, ce) }
+					p.eat(cpplex.TokRBrace)
+					p.eat(cpplex.TokNoexcept)
+					if p.eat(cpplex.TokArrow)
+					{
+						// Skip return-type-requirement up to `;`
+						rdepth:int64 = 0
+						for !p.atEOF()
+						{
+							rk = p.peek().kind
+							if (rk == cpplex.TokSemi or rk == cpplex.TokRBrace) and rdepth == 0 { break }
+							p.advance()
+							if rk == cpplex.TokLT or rk == cpplex.TokLParen or rk == cpplex.TokLBrace { rdepth += 1 }
+							else if rk == cpplex.TokRShift { rdepth -= 2; if rdepth < 0 { rdepth = 0 } }
+							else if rk == cpplex.TokGT or rk == cpplex.TokRParen or rk == cpplex.TokRBrace { if rdepth > 0 { rdepth -= 1 } }
+						}
+					}
+					p.eat(cpplex.TokSemi)
+				}
+				else
+				{
+					// Simple requirement: `expr;`
+					se = parseExpr(p)
+					if se != nil { append(e.reqCheckExprs, se) }
+					if !p.eat(cpplex.TokSemi)
+					{
+						// Recover to next `;` or `}`
+						sdepth:int64 = 0
+						for !p.atEOF()
+						{
+							sk = p.peek().kind
+							if sk == cpplex.TokRBrace and sdepth == 0 { break }
+							p.advance()
+							if sk == cpplex.TokLBrace or sk == cpplex.TokLParen { sdepth += 1 }
+							else if sk == cpplex.TokRBrace or sk == cpplex.TokRParen { if sdepth > 0 { sdepth -= 1 } }
+							else if sk == cpplex.TokSemi and sdepth == 0 { break }
+						}
+					}
+				}
 			}
+			p.eat(cpplex.TokRBrace)
 		}
-		e = new Expr(ExprBoolLit, sp)
-		e.boolVal = true
 		ret e
 	}
 	if k == cpplex.TokLBracket

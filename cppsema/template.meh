@@ -785,6 +785,8 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 		}
 		else if concrete.name != pat.name
 		{
+			_, isAliasTpl = lookupAliasTemplate(c, pat.qualifiers, pat.name)
+			if isAliasTpl { ret true }
 			ret false
 		}
 		pargs = pat.templateArgs
@@ -970,6 +972,11 @@ fn specPatternRank(sd:cppparse.Decl) int64
 		if tp.name != "" { tpSet[tp.name] = true }
 	}
 	score:int64 = 0
+	for tp = sd.templateParams
+	{
+		if tp.conceptType != nil { score += 2 }
+	}
+	if sd.requiresClause != nil { score += 2 }
 	for sa = sd.specArgs
 	{
 		if sa.isType
@@ -1036,16 +1043,80 @@ fn allTemplateParamsBound(tparams:[]cppparse.TemplateParam, env:substEnv) bool
 	ret true
 }
 
-fn matchSpecialisation(c:checker, specDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
+fn checkTemplateConstraints(c:checker, decl:cppparse.Decl, env:substEnv, sp:diag.Span) bool
+{
+	if decl == nil { ret true }
+	prevNs = c.nsPath
+	prevCls = c.curClass
+	if len(decl.nsPath) > 0 { c.nsPath = decl.nsPath }
+	if decl.ownerClass != nil { c.curClass = decl.ownerClass }
+	for tp = decl.templateParams
+	{
+		if tp.conceptType == nil or tp.name == "" { continue }
+		boundT, okB = env.typeParams[tp.name]
+		if !okB or boundT == nil { continue }
+		cEntry, okC = lookupConcept(c, tp.conceptType.qualifiers, tp.conceptType.name)
+		if !okC { continue }
+		cArgs = new([]cppparse.TemplateArg)
+		arg0 = new cppparse.TemplateArg(true)
+		arg0.typeArg = boundT
+		append(cArgs, arg0)
+		for ta = tp.conceptType.templateArgs
+		{
+			if ta.isType
+			{
+				na = new cppparse.TemplateArg(true)
+				na.typeArg = substType(ta.typeArg, env)
+				append(cArgs, na)
+			}
+			else if ta.hasConstVal
+			{
+				na = new cppparse.TemplateArg(false)
+				na.hasConstVal = true
+				na.constVal = ta.constVal
+				append(cArgs, na)
+			}
+			else if ta.exprArg != nil
+			{
+				na = new cppparse.TemplateArg(false)
+				na.exprArg = substExpr(ta.exprArg, env)
+				append(cArgs, na)
+			}
+		}
+		cv, okEv = evalConcept(c, cEntry, cArgs, sp)
+		if !okEv or !cv
+		{
+			c.nsPath = prevNs
+			c.curClass = prevCls
+			ret false
+		}
+	}
+	if decl.requiresClause != nil
+	{
+		reqE = substExpr(decl.requiresClause, env)
+		rv, okR = evalConstInt(c, reqE)
+		if !okR or rv == 0
+		{
+			c.nsPath = prevNs
+			c.curClass = prevCls
+			ret false
+		}
+	}
+	c.nsPath = prevNs
+	c.curClass = prevCls
+	ret true
+}
+
+fn matchSpecialisation(c:checker, specDecl:cppparse.Decl, primDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
 {
 	prevDiags = c.diags
 	c.diags = new diag.List()
-	env, matched = matchSpecialisationInner(c, specDecl, concreteArgs, sp)
+	env, matched = matchSpecialisationInner(c, specDecl, primDecl, concreteArgs, sp)
 	c.diags = prevDiags
 	ret env, matched
 }
 
-fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
+fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, primDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
 {
 	env = new substEnv()
 	sargs = specDecl.specArgs
@@ -1093,12 +1164,23 @@ fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, concreteArgs:[]cp
 					ret nil, false
 				}
 			}
+			if !checkTemplateConstraints(c, specDecl, env, sp) { ret nil, false }
 			ret env, true
 		}
 		ret nil, false
 	}
 
-	if len(sargs) != len(concreteArgs) { ret nil, false }
+	if len(sargs) > len(concreteArgs) { ret nil, false }
+	if len(sargs) < len(concreteArgs)
+	{
+		// Allow partial specialisations that omit trailing primary default template arguments (e.g. `template <class T, class = void>`)
+		if primDecl == nil or len(concreteArgs) > len(primDecl.templateParams) { ret nil, false }
+		for ti = len(sargs); ti < len(concreteArgs); ti += 1
+		{
+			ptp = primDecl.templateParams[ti]
+			if ptp.defaultType == nil and ptp.defaultExpr == nil { ret nil, false }
+		}
+	}
 	deferred2 = new([]int64)
 	for i = 0; i < len(sargs); i += 1
 	{
@@ -1125,6 +1207,7 @@ fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, concreteArgs:[]cp
 			ret nil, false
 		}
 	}
+	if !checkTemplateConstraints(c, specDecl, env, sp) { ret nil, false }
 	ret env, true
 }
 
@@ -1263,7 +1346,7 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		if sd == nil { continue }
 		prevNsSpec = c.nsPath
 		c.nsPath = e.nsPath
-		env, matched = matchSpecialisation(c, sd, concreteArgs, sp)
+		env, matched = matchSpecialisation(c, sd, primDecl, concreteArgs, sp)
 		c.nsPath = prevNsSpec
 		if !matched { continue }
 		rank = specPatternRank(sd)
@@ -1549,7 +1632,7 @@ fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse
 		if sd == nil { continue }
 		prevNsSpec = c.nsPath
 		c.nsPath = e.nsPath
-		env, matched = matchSpecialisation(c, sd, concreteArgs, sp)
+		env, matched = matchSpecialisation(c, sd, primDecl, concreteArgs, sp)
 		c.nsPath = prevNsSpec
 		if !matched { continue }
 		rank = specPatternRank(sd)
@@ -1679,6 +1762,11 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 	// Concrete non-template named type (e.g. `mp11::mp_false` vs `mp11::mp_true`)
 	if pat.kind == cppparse.TypeNamed and len(pat.templateArgs) == 0 and !isTemplateTypeParam(tparams, pat.name)
 	{
+		// Non-deduced dependent member type (e.g. `typename type_identity<T>::type`, `typename T::value_type`)
+		if pat.elem != nil and typeMentionsTemplateParam(pat.elem, tparams)
+		{
+			ret true
+		}
 		savedDiags = c.diags
 		c.diags = new diag.List()
 		rPat = resolveType(c, pat, sp)
@@ -1864,6 +1952,8 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 					if bs2.baseType != nil { append(bStack, bs2.baseType) }
 				}
 			}
+			_, isAliasTplD = lookupAliasTemplate(c, pat.qualifiers, pat.name)
+			if isAliasTplD { ret true }
 			ret false
 		}
 		lastPatTA = pat.templateArgs[len(pat.templateArgs) - 1]
@@ -2210,21 +2300,10 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 	c.nsPath = prevDefNs
 	c.curClass = prevDefCls
 
-	// 4. Check `requires` clause constraint if present (in the template's defining namespace and class)
-	if fnDecl.requiresClause != nil
+	// 4. Check concept-constrained template parameters and `requires` clause constraint if present
+	if !checkTemplateConstraints(c, fnDecl, env, sp)
 	{
-		prevNs = c.nsPath
-		prevClsR = c.curClass
-		if len(fnDecl.nsPath) > 0 { c.nsPath = fnDecl.nsPath }
-		if fnDecl.ownerClass != nil { c.curClass = fnDecl.ownerClass }
-		reqE = substExpr(fnDecl.requiresClause, env)
-		rv, okR = evalConstInt(c, reqE)
-		c.nsPath = prevNs
-		c.curClass = prevClsR
-		if !okR or rv == 0
-		{
-			ret nil, nil, false
-		}
+		ret nil, nil, false
 	}
 
 	// 5. Return-type SFINAE check (e.g. `typename std::enable_if<...>::type`)

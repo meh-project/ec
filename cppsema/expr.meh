@@ -539,6 +539,16 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		ret checkLambdaExpr(c, e)
 	}
 
+	if e.kind == cppparse.ExprRequires
+	{
+		rvReq = evalRequiresExpr(c, e)
+		e.type = cppparse.MakeBoolType()
+		e.isLValue = false
+		e.hasConstVal = true
+		if rvReq { e.constIntVal = 1 } else { e.constIntVal = 0 }
+		ret e.type
+	}
+
 	if e.kind == cppparse.ExprNoexcept
 	{
 		prevUnevalN = c.inUnevaluated
@@ -1638,6 +1648,63 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 					e.right = nil
 					e.type = cppparse.MakeBoolType()
 					ret e.type
+				}
+			}
+			if !convFallback and e.op == cppparse.BinEq and !isEnumOnly and !cppparse.TypesEqualIgnoringTopConst(lt, rt)
+			{
+				// C++20 [over.match.oper]: reversed `a == b` -> `b == a`
+				revEq = new cppparse.Expr(cppparse.ExprBinary, e.span)
+				revEq.op = cppparse.BinEq
+				revEq.left = e.right
+				revEq.right = e.left
+				prevDRev = c.diags
+				c.diags = new diag.List()
+				revT = checkExpr(c, revEq)
+				okRev = !c.diags.hasErrors()
+				c.diags = prevDRev
+				if okRev and revT != nil
+				{
+					e.left = revEq.left
+					e.right = revEq.right
+					e.resolvedOp = revEq.resolvedOp
+					e.type = revT
+					ret revT
+				}
+			}
+			if !convFallback and (e.op == cppparse.BinLt or e.op == cppparse.BinLe or e.op == cppparse.BinGt or e.op == cppparse.BinGe) and !isEnumOnly
+			{
+				// C++20 [over.match.oper]: synthesize `a op b` as `(a <=> b) op 0`
+				spExpr = new cppparse.Expr(cppparse.ExprBinary, e.span)
+				spExpr.op = cppparse.BinSpaceship
+				spExpr.left = e.left
+				spExpr.right = e.right
+				prevDSp = c.diags
+				c.diags = new diag.List()
+				spT = checkExpr(c, spExpr)
+				okSp = !c.diags.hasErrors() and spT != nil and spExpr.resolvedOp != nil
+				c.diags = prevDSp
+				if okSp
+				{
+					zeroE = new cppparse.Expr(cppparse.ExprIntLit, e.span)
+					zeroE.intVal = 0
+					zeroE.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+					cmpExpr = new cppparse.Expr(cppparse.ExprBinary, e.span)
+					cmpExpr.op = e.op
+					cmpExpr.left = spExpr
+					cmpExpr.right = zeroE
+					prevDCmp = c.diags
+					c.diags = new diag.List()
+					cmpT = checkExpr(c, cmpExpr)
+					okCmp = !c.diags.hasErrors() and cmpT != nil
+					c.diags = prevDCmp
+					if okCmp
+					{
+						e.left = cmpExpr.left
+						e.right = cmpExpr.right
+						e.resolvedOp = cmpExpr.resolvedOp
+						e.type = cmpT
+						ret cmpT
+					}
 				}
 			}
 			if !convFallback
@@ -3099,6 +3166,77 @@ fn evalOffsetof(c:checker, e:cppparse.Expr) int64, bool
 	ret totalOff, true
 }
 
+fn evalRequiresExpr(c:checker, e:cppparse.Expr) bool
+{
+	if e == nil { ret true }
+	prevD = c.diags
+	prevUneval = c.inUnevaluated
+	prevScope = c.scope
+	c.inUnevaluated = true
+	if len(e.reqParams) > 0
+	{
+		c.scope = new Scope(prevScope)
+		for rp = e.reqParams
+		{
+			c.diags = new diag.List()
+			pt = resolveType(c, rp.type, rp.span)
+			if c.diags.hasErrors() or pt == nil or pt.kind == cppparse.TypeNamed
+			{
+				c.scope = prevScope
+				c.diags = prevD
+				c.inUnevaluated = prevUneval
+				ret false
+			}
+			if rp.name != ""
+			{
+				vs = new VarSym(rp.name, pt)
+				vs.isConst = pt.isConst
+				c.scope.define(vs)
+			}
+		}
+	}
+	for rt = e.reqTypes
+	{
+		c.diags = new diag.List()
+		res = resolveType(c, rt, e.span)
+		if c.diags.hasErrors() or res == nil or res.kind == cppparse.TypeNamed
+		{
+			c.scope = prevScope
+			c.diags = prevD
+			c.inUnevaluated = prevUneval
+			ret false
+		}
+	}
+	for re = e.reqExprs
+	{
+		c.diags = new diag.List()
+		v, ok = evalConstInt(c, re)
+		if c.diags.hasErrors() or !ok or v == 0
+		{
+			c.scope = prevScope
+			c.diags = prevD
+			c.inUnevaluated = prevUneval
+			ret false
+		}
+	}
+	for ce = e.reqCheckExprs
+	{
+		c.diags = new diag.List()
+		_ = checkExpr(c, ce)
+		if c.diags.hasErrors()
+		{
+			c.scope = prevScope
+			c.diags = prevD
+			c.inUnevaluated = prevUneval
+			ret false
+		}
+	}
+	c.scope = prevScope
+	c.diags = prevD
+	c.inUnevaluated = prevUneval
+	ret true
+}
+
 fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 {
 	if e == nil { ret 0, false }
@@ -3357,6 +3495,11 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		if !okC { ret 0, false }
 		if cv != 0 { ret evalConstInt(c, e.left) }
 		ret evalConstInt(c, e.right)
+	}
+	if e.kind == cppparse.ExprRequires
+	{
+		if evalRequiresExpr(c, e) { ret 1, true }
+		ret 0, true
 	}
 	if e.kind == cppparse.ExprNoexcept
 	{
