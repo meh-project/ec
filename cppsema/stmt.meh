@@ -804,6 +804,52 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				if rt.isConst and !m.isConstMethod { continue }
 				if len(m.paramTypes) == 0 { append(eCands, m) }
 			}
+			// Fallback to ADL free begin(range) / end(range) (e.g. std::filesystem::directory_iterator)
+			if len(bCands) == 0 or len(eCands) == 0
+			{
+				rArgTypes = new([]cppparse.Type)
+				rArgCats = new([]int64)
+				append(rArgTypes, rt)
+				append(rArgCats, cppparse.ValLValue)
+				if len(bCands) == 0
+				{
+					baseB, _ = lookupFuncSet(c, new([]string), "begin")
+					adlB = collectADLCands(c, "begin", rArgTypes, baseB)
+					bSig, bAmb = tryResolveOverloadCat(c, adlB, rArgTypes, rArgCats, s.span)
+					if bSig != nil and !bAmb
+					{
+						append(bCands, bSig)
+					}
+					else
+					{
+						tBSig, okBT = tryInstantiateFuncTemplate(c, new([]string), "begin", new([]cppparse.TemplateArg), rArgTypes, rArgCats, s.span)
+						if (!okBT or tBSig == nil) and len(rt.nsPath) > 0
+						{
+							tBSig, okBT = tryInstantiateFuncTemplate(c, rt.nsPath, "begin", new([]cppparse.TemplateArg), rArgTypes, rArgCats, s.span)
+						}
+						if okBT and tBSig != nil { append(bCands, tBSig) }
+					}
+				}
+				if len(eCands) == 0
+				{
+					baseE, _ = lookupFuncSet(c, new([]string), "end")
+					adlE = collectADLCands(c, "end", rArgTypes, baseE)
+					eSig, eAmb = tryResolveOverloadCat(c, adlE, rArgTypes, rArgCats, s.span)
+					if eSig != nil and !eAmb
+					{
+						append(eCands, eSig)
+					}
+					else
+					{
+						tESig, okET = tryInstantiateFuncTemplate(c, new([]string), "end", new([]cppparse.TemplateArg), rArgTypes, rArgCats, s.span)
+						if (!okET or tESig == nil) and len(rt.nsPath) > 0
+						{
+							tESig, okET = tryInstantiateFuncTemplate(c, rt.nsPath, "end", new([]cppparse.TemplateArg), rArgTypes, rArgCats, s.span)
+						}
+						if okET and tESig != nil { append(eCands, tESig) }
+					}
+				}
+			}
 			if len(bCands) == 0 or len(eCands) == 0
 			{
 				c.diags.addError(s.span, "range-based for requires begin() and end() on '" + rt.name + "'")
@@ -815,18 +861,108 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				ensureMethodInstantiated(c, s.rangeBegin)
 				ensureMethodInstantiated(c, s.rangeEnd)
 				iterT = resolveType(c, s.rangeBegin.retType, s.span).stripRef()
+				s.rangeIterType = iterT
 				if iterT.kind == cppparse.TypePtr and iterT.elem != nil
 				{
 					elemT = iterT.elem
 				}
 				else if iterT.kind == cppparse.TypeStruct
 				{
-					for im = iterT.methods
+					// Resolve operator* (dereference)
+					allDeref = collectMethodsInHierarchy(iterT, "operator*", false)
+					for im = allDeref
 					{
-						if im.opKind == cppparse.OpDeref and len(im.paramTypes) == 0
+						if len(im.paramTypes) == 0
 						{
+							s.rangeDeref = im
+							ensureMethodInstantiated(c, im)
 							elemT = resolveType(c, im.retType, s.span).stripRef()
 							break
+						}
+					}
+					// Resolve prefix operator++
+					allInc = collectMethodsInHierarchy(iterT, "operator++", false)
+					for im = allInc
+					{
+						if len(im.paramTypes) == 0
+						{
+							s.rangeInc = im
+							ensureMethodInstantiated(c, im)
+							break
+						}
+					}
+					// Resolve operator!= (member, ADL free, or ADL template; fallback to operator==)
+					iArg1 = new([]cppparse.Type)
+					iCat1 = new([]int64)
+					append(iArg1, iterT)
+					append(iCat1, cppparse.ValLValue)
+					iArg2 = new([]cppparse.Type)
+					iCat2 = new([]int64)
+					append(iArg2, iterT)
+					append(iArg2, iterT)
+					append(iCat2, cppparse.ValLValue)
+					append(iCat2, cppparse.ValLValue)
+
+					neMem = collectMethodsInHierarchy(iterT, "operator!=", false)
+					neSig, neAmb = tryResolveOverloadCat(c, neMem, iArg1, iCat1, s.span)
+					if neSig != nil and !neAmb
+					{
+						s.rangeNe = neSig
+					}
+					else
+					{
+						baseNe, _ = lookupFuncSet(c, new([]string), "operator!=")
+						adlNe = collectADLCands(c, "operator!=", iArg2, baseNe)
+						neSig, neAmb = tryResolveOverloadCat(c, adlNe, iArg2, iCat2, s.span)
+						if neSig != nil and !neAmb
+						{
+							s.rangeNe = neSig
+						}
+						else
+						{
+							tNe, okNe = tryInstantiateFuncTemplate(c, new([]string), "operator!=", new([]cppparse.TemplateArg), iArg2, iCat2, s.span)
+							if (!okNe or tNe == nil) and len(iterT.nsPath) > 0
+							{
+								tNe, okNe = tryInstantiateFuncTemplate(c, iterT.nsPath, "operator!=", new([]cppparse.TemplateArg), iArg2, iCat2, s.span)
+							}
+							if okNe and tNe != nil { s.rangeNe = tNe }
+						}
+					}
+					if s.rangeNe != nil
+					{
+						ensureMethodInstantiated(c, s.rangeNe)
+					}
+					else
+					{
+						// Fallback: !(it == end)
+						eqMem = collectMethodsInHierarchy(iterT, "operator==", false)
+						eqSig, eqAmb = tryResolveOverloadCat(c, eqMem, iArg1, iCat1, s.span)
+						if eqSig != nil and !eqAmb
+						{
+							s.rangeEq = eqSig
+						}
+						else
+						{
+							baseEq, _ = lookupFuncSet(c, new([]string), "operator==")
+							adlEq = collectADLCands(c, "operator==", iArg2, baseEq)
+							eqSig, eqAmb = tryResolveOverloadCat(c, adlEq, iArg2, iCat2, s.span)
+							if eqSig != nil and !eqAmb
+							{
+								s.rangeEq = eqSig
+							}
+							else
+							{
+								tEq, okEq = tryInstantiateFuncTemplate(c, new([]string), "operator==", new([]cppparse.TemplateArg), iArg2, iCat2, s.span)
+								if (!okEq or tEq == nil) and len(iterT.nsPath) > 0
+								{
+									tEq, okEq = tryInstantiateFuncTemplate(c, iterT.nsPath, "operator==", new([]cppparse.TemplateArg), iArg2, iCat2, s.span)
+								}
+								if okEq and tEq != nil { s.rangeEq = tEq }
+							}
+						}
+						if s.rangeEq != nil
+						{
+							ensureMethodInstantiated(c, s.rangeEq)
 						}
 					}
 				}

@@ -535,6 +535,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 
 		itSlot = l.defineLocal("", ptrT, false)
 		endSlot = l.defineLocal("", ptrT, false)
+		isStructIter = s.rangeIterType != nil and s.rangeIterType.kind == cppparse.TypeStruct
 
 		if s.expr.kind == cppparse.ExprInitList
 		{
@@ -578,24 +579,34 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			l.noteCallee(s.rangeBegin.mangledName)
 			cb = new ir.Inst(ir.OpCall)
 			cb.callee = s.rangeBegin.mangledName
-			append(cb.args, rangeAddr)
-			append(cb.argIsFloat, false)
-			append(cb.argSizes, 8)
-			cb.dst = l.fnCur.newVreg()
-			cb.size = 8
-			l.emitCall(cb)
-			l.emitStoreLocal(itSlot, cb.dst, 8, false)
+			if s.rangeBegin.ownerClass != ""
+			{
+				append(cb.args, rangeAddr)
+				append(cb.argIsFloat, false)
+				append(cb.argSizes, 8)
+			}
+			else if len(s.rangeBegin.paramTypes) >= 1
+			{
+				appendRangeArg(l, cb, rangeAddr, s.rangeBegin.paramTypes[0])
+			}
+			itVal = emitCallAndReturn(l, cb, s.rangeBegin.retType, true)
+			l.emitStoreLocal(itSlot, itVal, 8, false)
 
 			l.noteCallee(s.rangeEnd.mangledName)
 			ce = new ir.Inst(ir.OpCall)
 			ce.callee = s.rangeEnd.mangledName
-			append(ce.args, rangeAddr)
-			append(ce.argIsFloat, false)
-			append(ce.argSizes, 8)
-			ce.dst = l.fnCur.newVreg()
-			ce.size = 8
-			l.emitCall(ce)
-			l.emitStoreLocal(endSlot, ce.dst, 8, false)
+			if s.rangeEnd.ownerClass != ""
+			{
+				append(ce.args, rangeAddr)
+				append(ce.argIsFloat, false)
+				append(ce.argSizes, 8)
+			}
+			else if len(s.rangeEnd.paramTypes) >= 1
+			{
+				appendRangeArg(l, ce, rangeAddr, s.rangeEnd.paramTypes[0])
+			}
+			endVal = emitCallAndReturn(l, ce, s.rangeEnd.retType, true)
+			l.emitStoreLocal(endSlot, endVal, 8, false)
 		}
 
 		bodyDepth = len(l.cleanupScopes)
@@ -605,21 +616,128 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		l.emitLabel(condLbl)
 		itV = l.emitLoadLocal(itSlot, 8, true, false)
 		endV = l.emitLoadLocal(endSlot, 8, true, false)
-		cmpV = l.fnCur.newVreg()
-		ci = new ir.Inst(ir.OpCmpNe)
-		ci.dst = cmpV
-		ci.src1 = itV
-		ci.src2 = endV
-		ci.size = 8
-		ci.isUnsigned = true
-		l.fnCur.emit(ci)
+		cmpV:int64 = -1
+		if isStructIter and (s.rangeNe != nil or s.rangeEq != nil)
+		{
+			cmpSig = s.rangeNe
+			negateCmp = false
+			if cmpSig == nil
+			{
+				cmpSig = s.rangeEq
+				negateCmp = true
+			}
+			l.noteCallee(cmpSig.mangledName)
+			cc = new ir.Inst(ir.OpCall)
+			cc.callee = cmpSig.mangledName
+			if cmpSig.ownerClass != ""
+			{
+				append(cc.args, itV)
+				append(cc.argIsFloat, false)
+				append(cc.argSizes, 8)
+				if len(cmpSig.paramTypes) >= 1
+				{
+					appendRangeArg(l, cc, endV, cmpSig.paramTypes[0])
+				}
+			}
+			else
+			{
+				if len(cmpSig.paramTypes) >= 1 { appendRangeArg(l, cc, itV, cmpSig.paramTypes[0]) }
+				if len(cmpSig.paramTypes) >= 2 { appendRangeArg(l, cc, endV, cmpSig.paramTypes[1]) }
+			}
+			cmpV = emitCallAndReturn(l, cc, cmpSig.retType, false)
+			if negateCmp
+			{
+				zV = l.emitConst(0, 1)
+				invV = l.fnCur.newVreg()
+				eqZ = new ir.Inst(ir.OpCmpEq)
+				eqZ.dst = invV
+				eqZ.src1 = cmpV
+				eqZ.src2 = zV
+				eqZ.size = 1
+				eqZ.isUnsigned = true
+				l.fnCur.emit(eqZ)
+				cmpV = invV
+			}
+		}
+		else
+		{
+			cmpV = l.fnCur.newVreg()
+			ci = new ir.Inst(ir.OpCmpNe)
+			ci.dst = cmpV
+			ci.src1 = itV
+			ci.src2 = endV
+			ci.size = 8
+			ci.isUnsigned = true
+			l.fnCur.emit(ci)
+		}
 		l.emitCondBr(cmpV, bodyLbl, endLbl)
 
 		l.emitLabel(bodyLbl)
 		l.pushScopeWithId(s.scopeId + 1)
 		curPtr = l.emitLoadLocal(itSlot, 8, true, false)
 		elemSlot = l.defineLocal(s.varName, elemVT, elemIsRef)
-		if elemIsRef
+		if isStructIter and s.rangeDeref != nil
+		{
+			l.noteCallee(s.rangeDeref.mangledName)
+			cd = new ir.Inst(ir.OpCall)
+			cd.callee = s.rangeDeref.mangledName
+			append(cd.args, curPtr)
+			append(cd.argIsFloat, false)
+			append(cd.argSizes, 8)
+			dRet = s.rangeDeref.retType
+			if dRet != nil and (dRet.isAnyRef() or dRet.kind == cppparse.TypeStruct)
+			{
+				dAddr = emitCallAndReturn(l, cd, dRet, true)
+				if elemIsRef
+				{
+					l.emitStoreLocal(elemSlot, dAddr, 8, false)
+				}
+				else if elemBaseT.kind == cppparse.TypeStruct
+				{
+					dstAddr = l.emitAddrLocal(elemSlot)
+					cCtor = findCopyCtor(elemBaseT)
+					if cCtor != nil
+					{
+						l.noteCallee(cCtor.mangledName)
+						cp = new ir.Inst(ir.OpCall)
+						cp.callee = cCtor.mangledName
+						append(cp.args, dstAddr)
+						append(cp.argIsFloat, false)
+						append(cp.argSizes, 8)
+						append(cp.args, dAddr)
+						append(cp.argIsFloat, false)
+						append(cp.argSizes, 8)
+						cp.size = 0
+						l.emitCall(cp)
+					}
+					else
+					{
+						l.emitCopyMem(dstAddr, dAddr, elemBaseT.size)
+					}
+					l.registerRAII(elemSlot, elemBaseT)
+				}
+				else
+				{
+					ev = l.emitLoadMem(dAddr, elemBaseT.size, elemBaseT.isUnsigned, elemBaseT.isFloat())
+					l.emitStoreLocal(elemSlot, ev, elemBaseT.size, elemBaseT.isFloat())
+				}
+			}
+			else
+			{
+				ev = emitCallAndReturn(l, cd, dRet, false)
+				if elemIsRef
+				{
+					tmpSlot = l.defineLocal("", elemBaseT, false)
+					l.emitStoreLocal(tmpSlot, ev, elemBaseT.size, elemBaseT.isFloat())
+					l.emitStoreLocal(elemSlot, l.emitAddrLocal(tmpSlot), 8, false)
+				}
+				else
+				{
+					l.emitStoreLocal(elemSlot, ev, elemBaseT.size, elemBaseT.isFloat())
+				}
+			}
+		}
+		else if elemIsRef
 		{
 			l.emitStoreLocal(elemSlot, curPtr, 8, false)
 		}
@@ -640,8 +758,21 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		l.emitBr(postLbl)
 		l.emitLabel(postLbl)
 		curIt = l.emitLoadLocal(itSlot, 8, true, false)
-		nextIt = l.emitPtrAddConst(curIt, elemSz)
-		l.emitStoreLocal(itSlot, nextIt, 8, false)
+		if isStructIter and s.rangeInc != nil
+		{
+			l.noteCallee(s.rangeInc.mangledName)
+			cinc = new ir.Inst(ir.OpCall)
+			cinc.callee = s.rangeInc.mangledName
+			append(cinc.args, curIt)
+			append(cinc.argIsFloat, false)
+			append(cinc.argSizes, 8)
+			_ = emitCallAndReturn(l, cinc, s.rangeInc.retType, true)
+		}
+		else
+		{
+			nextIt = l.emitPtrAddConst(curIt, elemSz)
+			l.emitStoreLocal(itSlot, nextIt, 8, false)
+		}
 		l.emitBr(condLbl)
 		l.emitLabel(endLbl)
 
@@ -836,4 +967,68 @@ fn lowerCond(l:lowerer, e:cppparse.Expr) int64
 		ret dst
 	}
 	ret v
+}
+
+fn findCopyCtor(st:cppparse.Type) cppparse.FuncSig
+{
+	if st == nil or len(st.ctors) == 0 { ret nil }
+	for ct = st.ctors
+	{
+		if !ct.isDeleted and len(ct.paramTypes) == 1 and ct.paramTypes[0].kind == cppparse.TypeRef and cppparse.TypesEqualIgnoringTopConst(ct.paramTypes[0].elem, st)
+		{
+			ret ct
+		}
+	}
+	ret nil
+}
+
+fn appendRangeArg(l:lowerer, call:ir.Inst, addr:int64, pt:cppparse.Type)
+{
+	if pt == nil or pt.isAnyRef()
+	{
+		append(call.args, addr)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+		ret
+	}
+	if pt.kind == cppparse.TypeStruct
+	{
+		srcAddr = addr
+		cCtor = findCopyCtor(pt)
+		if cCtor != nil
+		{
+			tmpSlot = l.defineLocal("", pt, false)
+			tmpAddr = l.emitAddrLocal(tmpSlot)
+			l.noteCallee(cCtor.mangledName)
+			cp = new ir.Inst(ir.OpCall)
+			cp.callee = cCtor.mangledName
+			append(cp.args, tmpAddr)
+			append(cp.argIsFloat, false)
+			append(cp.argSizes, 8)
+			append(cp.args, addr)
+			append(cp.argIsFloat, false)
+			append(cp.argSizes, 8)
+			cp.size = 0
+			l.emitCall(cp)
+			l.registerRAII(tmpSlot, pt)
+			srcAddr = tmpAddr
+		}
+		if pt.size <= 8
+		{
+			sv = l.emitLoadMem(srcAddr, pt.size, false, false)
+			append(call.args, sv)
+			append(call.argIsFloat, false)
+			append(call.argSizes, pt.size)
+		}
+		else
+		{
+			append(call.args, srcAddr)
+			append(call.argIsFloat, false)
+			append(call.argSizes, pt.size)
+		}
+		ret
+	}
+	append(call.args, addr)
+	append(call.argIsFloat, false)
+	append(call.argSizes, 8)
 }
