@@ -6,26 +6,41 @@ fn lookupFuncSet(c:checker, quals:[]string, name:string) []cppparse.FuncSig, boo
 {
 	if len(quals) > 0
 	{
+		outQ = new([]cppparse.FuncSig)
 		k = qualKey(quals, name)
 		list, ok = c.funcs[k]
-		if ok { ret list, true }
+		if ok
+		{
+			for f = list { append(outQ, f) }
+		}
 		for ik = inlineNsQualKeys(c, quals, name)
 		{
 			listI, okI = c.funcs[ik]
-			if okI { ret listI, true }
+			if okI
+			{
+				for f = listI { append(outQ, f) }
+			}
 		}
+		if len(outQ) > 0 { ret outQ, true }
 		for depth = len(c.nsPath); depth >= 1; depth -= 1
 		{
 			fullNs = new([]string)
 			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			list2, ok2 = c.funcs[qualKey(fullNs, name)]
-			if ok2 { ret list2, true }
+			if ok2
+			{
+				for f = list2 { append(outQ, f) }
+			}
 			for ik = inlineNsQualKeys(c, fullNs, name)
 			{
 				listI, okI = c.funcs[ik]
-				if okI { ret listI, true }
+				if okI
+				{
+					for f = listI { append(outQ, f) }
+				}
 			}
+			if len(outQ) > 0 { ret outQ, true }
 		}
 		ret nil, false
 	}
@@ -3024,6 +3039,58 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			e.resolvedFunc = tSig2
 			ret applyCallRetType(c, e, tSig2)
+		}
+		// Deduce `std::initializer_list<T>` for braced-init arguments (e.g. `std::min({a, b, c})`)
+		hasILArg = false
+		for ai = 0; ai < len(e.args); ai += 1
+		{
+			if e.args[ai].kind == cppparse.ExprInitList and len(e.args[ai].args) > 0 { hasILArg = true; break }
+		}
+		if hasILArg
+		{
+			ilArgTypes = new([]cppparse.Type)
+			stdQual = new([]string)
+			append(stdQual, "std")
+			builtIL = false
+			for ai = 0; ai < len(argTypes); ai += 1
+			{
+				if ai < len(e.args) and e.args[ai].kind == cppparse.ExprInitList and len(e.args[ai].args) > 0 and e.args[ai].args[0].type != nil
+				{
+					et0 = e.args[ai].args[0].type.stripRef().withConst(false)
+					ilTArgs = new([]cppparse.TemplateArg)
+					ilTA = new cppparse.TemplateArg(true)
+					ilTA.typeArg = et0
+					append(ilTArgs, ilTA)
+					ilT, okIL = instantiateClassTemplate(c, stdQual, "initializer_list", ilTArgs, e.args[ai].span)
+					if okIL and ilT != nil
+					{
+						append(ilArgTypes, ilT)
+						builtIL = true
+						continue
+					}
+				}
+				append(ilArgTypes, argTypes[ai])
+			}
+			if builtIL
+			{
+				tSigIL, okFTIL = tryInstantiateFuncTemplate(c, id.qualifiers, id.name, id.templateArgs, ilArgTypes, argValCats, e.span)
+				if okFTIL and tSigIL != nil
+				{
+					for ai = 0; ai < len(e.args) and ai < len(ilArgTypes); ai += 1
+					{
+						if e.args[ai].kind == cppparse.ExprInitList and ilArgTypes[ai].kind == cppparse.TypeStruct and ilArgTypes[ai].name == "initializer_list"
+						{
+							ceIL = new cppparse.Expr(cppparse.ExprConstruct, e.args[ai].span)
+							ceIL.targetType = ilArgTypes[ai]
+							ceIL.type = ilArgTypes[ai]
+							for subA = e.args[ai].args { append(ceIL.args, subA) }
+							e.args[ai] = ceIL
+						}
+					}
+					e.resolvedFunc = tSigIL
+					ret applyCallRetType(c, e, tSigIL)
+				}
+			}
 		}
 		if !found
 		{
