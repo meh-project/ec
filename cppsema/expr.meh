@@ -1435,7 +1435,9 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			isEnumOnly = lt.kind != cppparse.TypeStruct and rt.kind != cppparse.TypeStruct
 			opName = opKindToName(opK)
-			// 1. Try member operator on LHS
+			// 1. Try member operator on LHS (if it needs a conversion of rank >= 2, also check free operators for a better match)
+			fallbackMsig:cppparse.FuncSig = nil
+			fallbackMRank:int64 = 99
 			if lt.kind == cppparse.TypeStruct
 			{
 				mcands = new([]cppparse.FuncSig)
@@ -1455,10 +1457,20 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 					msig, _ = tryResolveOverloadCat(c, mcands, aTypes, aCats, e.span)
 					if msig != nil
 					{
-						if msig.isDeleted { c.diags.addError(e.span, "use of deleted operator '" + opName + "'") }
-						checkAccess(c, lt, msig.access, msig.name, e.span)
-						e.resolvedOp = msig
-						ret applyCallRetType(c, e, msig)
+						mRank:int64 = 0
+						if len(msig.paramTypes) >= 1
+						{
+							mRank = conversionRankCat(rt, resolveType(c, msig.paramTypes[0], e.span), exprValCat(e.right))
+						}
+						if mRank <= 1
+						{
+							if msig.isDeleted { c.diags.addError(e.span, "use of deleted operator '" + opName + "'") }
+							checkAccess(c, lt, msig.access, msig.name, e.span)
+							e.resolvedOp = msig
+							ret applyCallRetType(c, e, msig)
+						}
+						fallbackMsig = msig
+						fallbackMRank = mRank
 					}
 				}
 			}
@@ -1505,8 +1517,24 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 			if okOpT and tOpSig != nil
 			{
-				e.resolvedOp = tOpSig
-				ret applyCallRetType(c, e, tOpSig)
+				useTOp = true
+				if fallbackMsig != nil and len(tOpSig.paramTypes) >= 2
+				{
+					tr1 = conversionRankCat(aTypes2[1], resolveType(c, tOpSig.paramTypes[1], e.span), aCats2[1])
+					if tr1 < 0 or tr1 >= fallbackMRank { useTOp = false }
+				}
+				if useTOp
+				{
+					e.resolvedOp = tOpSig
+					ret applyCallRetType(c, e, tOpSig)
+				}
+			}
+			if fallbackMsig != nil
+			{
+				if fallbackMsig.isDeleted { c.diags.addError(e.span, "use of deleted operator '" + opName + "'") }
+				checkAccess(c, lt, fallbackMsig.access, fallbackMsig.name, e.span)
+				e.resolvedOp = fallbackMsig
+				ret applyCallRetType(c, e, fallbackMsig)
 			}
 			// 4. Built-in operator fallback via implicit user-defined conversion operator (e.g. `Use == const Value*`)
 			convFallback = false
@@ -2092,7 +2120,30 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			charPtr = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false))
 			sizeT = cppparse.MakeIntType(cppparse.IntULong, 8, true)
 			intT = cppparse.MakeIntType(cppparse.IntInt, 4, false)
-			if id.name == "__builtin_memcpy" or id.name == "__builtin_memmove"
+			if id.name == "__builtin_clzg" or id.name == "__builtin_ctzg" or
+				id.name == "__builtin_clz" or id.name == "__builtin_clzl" or id.name == "__builtin_clzll" or
+				id.name == "__builtin_ctz" or id.name == "__builtin_ctzl" or id.name == "__builtin_ctzll"
+			{
+				e.type = intT
+				e.isLValue = false
+				ret intT
+			}
+			fltT = cppparse.MakeFloatType(4)
+			dblT = cppparse.MakeFloatType(8)
+			if id.name == "__builtin_ceilf" or id.name == "__builtin_floorf" or id.name == "__builtin_fabsf" or id.name == "__builtin_sqrtf"
+			{
+				cName = strings.Substring(id.name, 10, len(id.name) - 10)
+				retT = fltT
+				append(pTypes, fltT)
+			}
+			else if id.name == "__builtin_ceil" or id.name == "__builtin_floor" or id.name == "__builtin_fabs" or id.name == "__builtin_sqrt" or
+				id.name == "__builtin_ceill" or id.name == "__builtin_floorl" or id.name == "__builtin_fabsl" or id.name == "__builtin_sqrtl"
+			{
+				cName = strings.Substring(id.name, 10, len(id.name) - 10)
+				retT = dblT
+				append(pTypes, dblT)
+			}
+			else if id.name == "__builtin_memcpy" or id.name == "__builtin_memmove"
 			{
 				cName = strings.Substring(id.name, 10, len(id.name) - 10)
 				retT = voidPtr
