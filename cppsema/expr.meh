@@ -217,6 +217,14 @@ fn wrapImplicitArg(c:checker, a:cppparse.Expr, paramT:cppparse.Type) cppparse.Ex
 	if pt != nil and pt.kind == cppparse.TypeStruct and pt.isConst { pt = pt.withConst(false) }
 	if pt != nil and pt.kind == cppparse.TypeStruct and a.kind == cppparse.ExprInitList
 	{
+		if len(a.args) == 1 and a.args[0].kind != cppparse.ExprInitList
+		{
+			at0 = checkExpr(c, a.args[0])
+			if at0 != nil and cppparse.TypesEqualIgnoringTopConst(at0.stripRef(), pt)
+			{
+				ret a.args[0]
+			}
+		}
 		a.kind = cppparse.ExprConstruct
 		a.targetType = pt
 		checkExpr(c, a)
@@ -336,6 +344,23 @@ fn wrapAggregateFieldArgs(c:checker, typ:cppparse.Type, args:[]cppparse.Expr)
 			ensureCopyCtorsInstantiated(c, fld.type)
 		}
 		fi += 1
+	}
+}
+
+fn wrapCtorArgs(c:checker, args:[]cppparse.Expr, ctor:cppparse.FuncSig)
+{
+	if ctor == nil { ret }
+	// Don't wrap raw element lists targeting an initializer_list<E> constructor
+	if len(ctor.paramTypes) >= 1 and ctor.paramTypes[0].stripRef().name == "initializer_list"
+	{
+		if len(args) != 1 or args[0].type == nil or args[0].type.stripRef().name != "initializer_list"
+		{
+			ret
+		}
+	}
+	for ai = 0; ai < len(args) and ai < len(ctor.paramTypes); ai += 1
+	{
+		args[ai] = wrapImplicitArg(c, args[ai], ctor.paramTypes[ai])
 	}
 }
 
@@ -1399,6 +1424,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				checkAccess(c, rt, ctor.access, ctor.name, e.span)
 				e.resolvedFunc = ctor
 				ensureMethodInstantiated(c, ctor)
+				wrapCtorArgs(c, e.args, ctor)
 			}
 			else if !ambNew and len(argTypes) == 1 and cppparse.TypesEqualIgnoringTopConst(argTypes[0].stripRef(), rt)
 			{
@@ -1412,6 +1438,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				{
 					checkAccess(c, rt, mCtorN.access, mCtorN.name, e.span)
 					e.resolvedFunc = mCtorN
+					wrapCtorArgs(c, e.args, mCtorN)
 				}
 				else
 				{
@@ -2262,18 +2289,11 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			if len(typ.ctors) > 0
 			{
 				ctorSig, ambig = tryResolveOverloadCat(c, typ.ctors, argTypes, argValCats, e.span)
-				if ctorSig == nil
+				if ctorSig == nil and len(e.args) > 0
 				{
-					ctorSig, ambig = tryMaterialiseInitListArgs(c, e, typ.ctors, argTypes, argValCats)
-				}
-				if ctorSig != nil and !ambig
-				{
-					e.resolvedFunc = ctorSig
-					ensureMethodInstantiated(c, ctorSig)
-				}
-				if e.resolvedFunc == nil and len(e.args) > 0
-				{
-					// Match std::initializer_list<E> constructor for braced init: e.g. `vector<T>{a, b, c}`
+					// Prefer std::initializer_list<E> constructor for braced init before
+					// materialising nested braced elements as another constructor's argument
+					// (e.g. `vector<Type>{{ValueType::List, 0, "list:uint8"}}`).
 					for candC = typ.ctors
 					{
 						if len(candC.paramTypes) >= 1 and candC.minArgs <= 1
@@ -2282,16 +2302,29 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 							if pt0.kind == cppparse.TypeStruct and pt0.name == "initializer_list" and len(pt0.templateArgs) == 1 and pt0.templateArgs[0].isType
 							{
 								elemT = pt0.templateArgs[0].typeArg
-								for ai = 0; ai < len(e.args); ai += 1
+								if initListAllConvertible(c, e.args, elemT)
 								{
-									e.args[ai] = wrapImplicitArg(c, e.args[ai], elemT)
+									for ai = 0; ai < len(e.args); ai += 1
+									{
+										e.args[ai] = wrapImplicitArg(c, e.args[ai], elemT)
+									}
+									e.resolvedFunc = candC
+									ensureMethodInstantiated(c, candC)
+									break
 								}
-								e.resolvedFunc = candC
-								ensureMethodInstantiated(c, candC)
-								break
 							}
 						}
 					}
+				}
+				if e.resolvedFunc == nil and ctorSig == nil
+				{
+					ctorSig, ambig = tryMaterialiseInitListArgs(c, e, typ.ctors, argTypes, argValCats)
+				}
+				if e.resolvedFunc == nil and ctorSig != nil and !ambig
+				{
+					e.resolvedFunc = ctorSig
+					ensureMethodInstantiated(c, ctorSig)
+					wrapCtorArgs(c, e.args, ctorSig)
 				}
 			}
 			if e.resolvedFunc == nil and len(argTypes) > 0
@@ -2300,6 +2333,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				if okTC and tCtor != nil
 				{
 					e.resolvedFunc = tCtor
+					wrapCtorArgs(c, e.args, tCtor)
 				}
 				else
 				{
@@ -3960,6 +3994,37 @@ fn exprIsNoexcept(c:checker, e:cppparse.Expr) bool
 	ret true
 }
 
+fn initListAllConvertible(c:checker, elems:[]cppparse.Expr, elemT:cppparse.Type) bool
+{
+	for subA = elems
+	{
+		if subA.kind == cppparse.ExprInitList
+		{
+			if elemT.kind != cppparse.TypeStruct and len(subA.args) > 1 { ret false }
+			continue
+		}
+		sat = checkExpr(c, subA)
+		if sat.kind == cppparse.TypeArray and sat.elem != nil { sat = cppparse.MakePtrType(sat.elem) }
+		if conversionRankCat(sat, elemT, exprValCat(subA)) < 0
+		{
+			if elemT.kind == cppparse.TypeStruct
+			{
+				eArgTs = new([]cppparse.Type); append(eArgTs, sat)
+				eArgVCs = new([]int64); append(eArgVCs, exprValCat(subA))
+				if resolveStructCtor(c, elemT, eArgTs, eArgVCs, subA.span) == nil
+				{
+					ret false
+				}
+			}
+			else
+			{
+				ret false
+			}
+		}
+	}
+	ret true
+}
+
 fn tryMaterialiseInitListArgs(c:checker, e:cppparse.Expr, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type, argValCats:[]int64) cppparse.FuncSig, bool
 {
 	ret tryMaterialiseInitListArgsSlice(c, e.args, cands, argTypes, argValCats, e.span)
@@ -3991,10 +4056,12 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 			if pt.kind != cppparse.TypeStruct { candOk = false; break }
 			if pt.name == "initializer_list" and len(pt.templateArgs) == 1 and pt.templateArgs[0].isType
 			{
+				elemT = pt.templateArgs[0].typeArg
+				if !initListAllConvertible(c, args[ai].args, elemT) { candOk = false; break }
 				ce = new cppparse.Expr(cppparse.ExprConstruct, args[ai].span)
 				ce.targetType = pt
 				ce.type = pt
-				for subA = args[ai].args { append(ce.args, subA) }
+				for subA = args[ai].args { append(ce.args, wrapImplicitArg(c, subA, elemT)) }
 				args[ai] = ce
 				argTypes[ai] = pt
 				argValCats[ai] = cppparse.ValPRValue
@@ -4023,7 +4090,7 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 				argValCats[ai] = cppparse.ValPRValue
 				continue
 			}
-			if ilCtor != nil
+			if ilCtor != nil and initListAllConvertible(c, args[ai].args, ilCtor.paramTypes[0].stripRef().templateArgs[0].typeArg)
 			{
 				elemT = ilCtor.paramTypes[0].stripRef().templateArgs[0].typeArg
 				ce = new cppparse.Expr(cppparse.ExprConstruct, args[ai].span)
@@ -4031,27 +4098,7 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 				ce.type = pt
 				ce.resolvedFunc = ilCtor
 				ensureMethodInstantiated(c, ilCtor)
-				for subA = args[ai].args
-				{
-					sat = checkExpr(c, subA)
-					if sat.kind == cppparse.TypeArray and sat.elem != nil { sat = cppparse.MakePtrType(sat.elem) }
-					if elemT.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(sat.stripRef(), elemT)
-					{
-						eArgTs = new([]cppparse.Type); append(eArgTs, sat)
-						eArgVCs = new([]int64); append(eArgVCs, exprValCat(subA))
-						eCtor = resolveStructCtor(c, elemT, eArgTs, eArgVCs, subA.span)
-						if eCtor != nil
-						{
-							subCE = new cppparse.Expr(cppparse.ExprConstruct, subA.span)
-							subCE.targetType = elemT
-							subCE.type = elemT
-							subCE.resolvedFunc = eCtor
-							append(subCE.args, subA)
-							subA = subCE
-						}
-					}
-					append(ce.args, subA)
-				}
+				for subA = args[ai].args { append(ce.args, wrapImplicitArg(c, subA, elemT)) }
 				args[ai] = ce
 				argTypes[ai] = pt
 				argValCats[ai] = cppparse.ValPRValue
