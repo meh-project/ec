@@ -48,6 +48,45 @@ fn isTriviallyCopyableType(t:cppparse.Type) bool
 	ret true
 }
 
+fn canImplicitlyConvert(c:checker, fromT:cppparse.Type, toT:cppparse.Type, sp:diag.Span) bool
+{
+	if fromT == nil or toT == nil { ret false }
+	valCat:int64 = cppparse.ValPRValue
+	if fromT.kind == cppparse.TypeRef { valCat = cppparse.ValLValue }
+	else if fromT.kind == cppparse.TypeRValueRef { valCat = cppparse.ValXValue }
+	if conversionRankCat(fromT, toT, valCat) >= 0 { ret true }
+	fromBase = fromT.stripRef()
+	toBase = toT.stripRef()
+	if toBase != nil and toBase.kind == cppparse.TypeStruct and (!toT.isAnyRef() or (toT.elem != nil and toT.elem.isConst))
+	{
+		if c.deduceConvDepth < 2
+		{
+			c.deduceConvDepth += 1
+			aTs = new([]cppparse.Type)
+			aCs = new([]int64)
+			append(aTs, fromBase)
+			append(aCs, valCat)
+			prevD = c.diags
+			c.diags = new diag.List()
+			ctor = resolveStructCtor(c, toBase, aTs, aCs, sp)
+			c.diags = prevD
+			c.deduceConvDepth -= 1
+			if ctor != nil and !ctor.isExplicit { ret true }
+		}
+	}
+	if fromBase != nil and fromBase.kind == cppparse.TypeStruct
+	{
+		for m = fromBase.methods
+		{
+			if m.opKind == cppparse.OpConv and !m.isExplicit and m.retType != nil
+			{
+				if conversionRankCat(m.retType, toT, cppparse.ValPRValue) >= 0 { ret true }
+			}
+		}
+	}
+	ret false
+}
+
 fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, sp:diag.Span) int64, bool
 {
 	if name == "__is_same" and len(targs) == 2 and targs[0].isType and targs[1].isType
@@ -63,7 +102,7 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 		t1 = resolveType(c, targs[1].typeArg, sp)
 		if t0.kind == cppparse.TypeVoid and t1.kind == cppparse.TypeVoid { ret 1, true }
 		if t0.kind == cppparse.TypeVoid or t1.kind == cppparse.TypeVoid { ret 0, true }
-		if conversionRankCat(t0, t1, cppparse.ValPRValue) >= 0 { ret 1, true }
+		if canImplicitlyConvert(c, t0, t1, sp) { ret 1, true }
 		ret 0, true
 	}
 	if name == "__is_void" and len(targs) == 1 and targs[0].isType
@@ -351,7 +390,35 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 		if t0.isConst or (t0.isAnyRef() and t0.elem != nil and t0.elem.isConst) { ret 0, true }
 		base0 = t0.stripRef()
 		if name == "__is_trivially_assignable" and !isTriviallyCopyableType(base0) { ret 0, true }
-		if conversionRankCat(t1, base0, cppparse.ValPRValue) >= 0 { ret 1, true }
+		if canImplicitlyConvert(c, t1, base0, sp) { ret 1, true }
+		if base0.kind == cppparse.TypeStruct and c.deduceConvDepth < 2
+		{
+			c.deduceConvDepth += 1
+			valCat1:int64 = cppparse.ValPRValue
+			if t1.kind == cppparse.TypeRef { valCat1 = cppparse.ValLValue }
+			else if t1.kind == cppparse.TypeRValueRef { valCat1 = cppparse.ValXValue }
+			aTs = new([]cppparse.Type)
+			aCs = new([]int64)
+			append(aTs, t1.stripRef())
+			append(aCs, valCat1)
+			opCands = new([]cppparse.FuncSig)
+			for m = base0.methods
+			{
+				if m.opKind == cppparse.OpAssign { append(opCands, m) }
+			}
+			prevD = c.diags
+			c.diags = new diag.List()
+			msig:cppparse.FuncSig = nil
+			if len(opCands) > 0 { msig, _ = tryResolveOverloadCat(c, opCands, aTs, aCs, sp) }
+			if msig == nil
+			{
+				mSigT, okMT = tryInstantiateMemberFuncTemplate(c, base0, "operator=", new([]cppparse.TemplateArg), aTs, aCs, sp)
+				if okMT and mSigT != nil { msig = mSigT }
+			}
+			c.diags = prevD
+			c.deduceConvDepth -= 1
+			if msig != nil and !msig.isDeleted { ret 1, true }
+		}
 		ret 0, true
 	}
 	if name == "__array_rank" and len(targs) == 1 and targs[0].isType
