@@ -1184,7 +1184,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		elemSz = rt.size
 		if elemSz <= 0 { elemSz = 1 }
 		ptrV:int64 = -1
-		if e.placementExpr != nil
+		if e.placementExpr != nil and e.resolvedAllocFunc == nil
 		{
 			if e.placementExpr.type != nil and e.placementExpr.type.kind == cppparse.TypeArray
 			{
@@ -1229,6 +1229,47 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			append(mc.args, totalSz)
 			append(mc.argIsFloat, false)
 			append(mc.argSizes, 8)
+			if e.placementExpr != nil and e.resolvedAllocFunc != nil
+			{
+				pArgs = new([]cppparse.Expr)
+				curP = e.placementExpr
+				for curP != nil and curP.kind == cppparse.ExprBinary and curP.op == cppparse.BinComma
+				{
+					append(pArgs, curP.right)
+					curP = curP.left
+				}
+				if curP != nil { append(pArgs, curP) }
+				pIdx:int64 = 1
+				for pi = len(pArgs) - 1; pi >= 0; pi -= 1
+				{
+					pa = pArgs[pi]
+					pt:cppparse.Type = nil
+					if pIdx < len(e.resolvedAllocFunc.paramTypes) { pt = e.resolvedAllocFunc.paramTypes[pIdx] }
+					pIdx += 1
+					if pt != nil and pt.isAnyRef()
+					{
+						av = lowerRefBinding(l, pa, pt)
+						append(mc.args, av)
+						append(mc.argIsFloat, false)
+						append(mc.argSizes, 8)
+					}
+					else if pt != nil and pt.kind == cppparse.TypeStruct
+					{
+						srcA = lowerAddr(l, pa)
+						appendStructCallArg(l, mc, pt, srcA, pa.isLValue, pa.valueCat == cppparse.ValXValue)
+					}
+					else
+					{
+						av = lowerExpr(l, pa)
+						if pt != nil { av = emitConvert(l, av, pa.type, pt) }
+						append(mc.args, av)
+						append(mc.argIsFloat, pt != nil and pt.isFloat())
+						psz:int64 = 8
+						if pt != nil and pt.size > 0 { psz = pt.size }
+						append(mc.argSizes, psz)
+					}
+				}
+			}
 			mc.dst = l.fnCur.newVreg()
 			mc.size = 8
 			l.emitCall(mc)
