@@ -823,7 +823,7 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 	}
 
 	// Dependent qualified member type (e.g. `typename basic_string<...>::const_iterator`) is a non-deduced context.
-	if pat.kind == cppparse.TypeNamed and pat.elem != nil
+	if pat.kind == cppparse.TypeNamed and pat.elem != nil and typeMentionsTemplateParam(pat.elem, tparams)
 	{
 		ret true
 	}
@@ -833,6 +833,28 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 	rt = resolveType(c, pat, sp)
 	if !prevErrs and c.diags.hasErrors() { ret false }
 	ret cppparse.TypesEqual(rt, concrete)
+}
+
+fn typeMentionsTemplateParam(t:cppparse.Type, tparams:[]cppparse.TemplateParam) bool
+{
+	if t == nil { ret false }
+	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and t.elem == nil
+	{
+		if isTemplateTypeParam(tparams, t.name) or isTemplatePackParam(tparams, t.name) or isTemplateValParam(tparams, t.name) or isTemplateTemplateParam(tparams, t.name)
+		{
+			ret true
+		}
+	}
+	if t.elem != nil and typeMentionsTemplateParam(t.elem, tparams) { ret true }
+	for ta = t.templateArgs
+	{
+		if ta.isType and typeMentionsTemplateParam(ta.typeArg, tparams) { ret true }
+		if !ta.isType and ta.exprArg != nil and ta.exprArg.kind == cppparse.ExprIdent and len(ta.exprArg.qualifiers) == 0 and isTemplateValParam(tparams, ta.exprArg.name)
+		{
+			ret true
+		}
+	}
+	ret false
 }
 
 fn unifyTemplateArg(c:checker, pat:cppparse.TemplateArg, concrete:cppparse.TemplateArg, tparams:[]cppparse.TemplateParam, env:substEnv, sp:diag.Span) bool
@@ -2214,11 +2236,7 @@ fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:stri
 	{
 		cur = stack[len(stack) - 1]
 		stack = stack[:len(stack) - 1]
-		clsKey = qualKey(cur.nsPath, cur.name)
-		if len(cur.templateArgs) > 0
-		{
-			clsKey = templateArgsKey(clsKey, cur.templateArgs)
-		}
+		clsKey = classKey(cur)
 		lookupName = name
 		if isCtorLookup { lookupName = cur.name }
 		foundList, okF = c.memberFuncTemplates[clsKey + "::" + lookupName]
@@ -2289,8 +2307,7 @@ fn tryInstantiateFuncPtrTemplate(c:checker, ownerCls:cppparse.Type, quals:[]stri
 	targetCls:cppparse.Type = nil
 	if len(quals) == 0 and ownerCls != nil
 	{
-		clsKey = qualKey(ownerCls.nsPath, ownerCls.name)
-		if len(ownerCls.templateArgs) > 0 { clsKey = templateArgsKey(clsKey, ownerCls.templateArgs) }
+		clsKey = classKey(ownerCls)
 		foundList, okF = c.memberFuncTemplates[clsKey + "::" + name]
 		if okF and len(foundList) > 0
 		{
