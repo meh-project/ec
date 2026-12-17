@@ -1549,6 +1549,40 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				cr, okCR = tryApplyConvOp(c, e.right, lt, false)
 				if okCR { e.right = cr; rt = cr.type; convFallback = true }
 			}
+			if !convFallback and e.op == cppparse.BinNe and !isEnumOnly
+			{
+				// C++20 [over.match.oper]: synthesize `a != b` as `!(a == b)` (or `!(b == a)`)
+				eqExpr = new cppparse.Expr(cppparse.ExprBinary, e.span)
+				eqExpr.op = cppparse.BinEq
+				eqExpr.left = e.left
+				eqExpr.right = e.right
+				prevDEq = c.diags
+				c.diags = new diag.List()
+				eqT = checkExpr(c, eqExpr)
+				okEq = !c.diags.hasErrors()
+				c.diags = prevDEq
+				if !okEq
+				{
+					eqExpr = new cppparse.Expr(cppparse.ExprBinary, e.span)
+					eqExpr.op = cppparse.BinEq
+					eqExpr.left = e.right
+					eqExpr.right = e.left
+					prevDEq2 = c.diags
+					c.diags = new diag.List()
+					eqT = checkExpr(c, eqExpr)
+					okEq = !c.diags.hasErrors()
+					c.diags = prevDEq2
+				}
+				if okEq and eqT != nil
+				{
+					e.kind = cppparse.ExprUnary
+					e.op = cppparse.UnaryNot
+					e.left = eqExpr
+					e.right = nil
+					e.type = cppparse.MakeBoolType()
+					ret e.type
+				}
+			}
 			if !convFallback
 			{
 				if len(allCands) > 0 and !isEnumOnly
@@ -1592,6 +1626,15 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			e.op == cppparse.BinGt or e.op == cppparse.BinGe
 		{
 			e.type = cppparse.MakeBoolType()
+			ret e.type
+		}
+		if e.op == cppparse.BinSpaceship
+		{
+			ordQ = new([]string)
+			append(ordQ, "std")
+			ordT, okOrd = lookupType(c, ordQ, "strong_ordering")
+			if okOrd and ordT != nil { e.type = ordT; ret e.type }
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 			ret e.type
 		}
 		if e.op == cppparse.BinAdd
@@ -2878,6 +2921,28 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					}
 					e.type = ctInst0
 					ret ctInst0
+				}
+			}
+			// Qualified global callable object / C++20 niebloid (e.g. `std::ranges::upper_bound(...)`)
+			gvCall, okGVC = lookupGlobalVar(c, id.qualifiers, id.name)
+			if okGVC and gvCall != nil and gvCall.type != nil and gvCall.type.stripRef().kind == cppparse.TypeStruct
+			{
+				gt = checkExpr(c, id).stripRef()
+				ocandsG = collectMethodsInHierarchy(gt, "operator()", gt.isConst)
+				if len(ocandsG) > 0
+				{
+					sigG, ambG = tryResolveOverloadCat(c, ocandsG, argTypes, argValCats, e.span)
+					if sigG != nil and !ambG
+					{
+						e.resolvedOp = sigG
+						ret applyCallRetType(c, e, sigG)
+					}
+				}
+				mSigG, okMG = tryInstantiateMemberFuncTemplate(c, gt, "operator()", id.templateArgs, argTypes, argValCats, e.span)
+				if okMG and mSigG != nil
+				{
+					e.resolvedOp = mSigG
+					ret applyCallRetType(c, e, mSigG)
 				}
 			}
 			c.diags.addError(e.span, "undeclared function '" + qualKey(id.qualifiers, id.name) + "'")
