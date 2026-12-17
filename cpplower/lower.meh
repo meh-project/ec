@@ -510,10 +510,14 @@ fn emitConvert(l:lowerer, v:int64, from:cppparse.Type, to:cppparse.Type) int64
 	f = from.stripRef()
 	t = to.stripRef()
 
-	// Derived* -> Base* pointer adjustment (null-safe)
+	// Derived* -> Base* pointer adjustment (null-safe, including virtual base vbase_offset lookup)
 	if f.kind == cppparse.TypePtr and t.kind == cppparse.TypePtr and f.elem != nil and t.elem != nil
 	{
-		off, okB = findBaseOffsetLower(f.elem, t.elem)
+		off, isVB, okB = findBasePathLower(f.elem, t.elem)
+		if okB and isVB
+		{
+			ret emitAdjustPtrVBase(l, v, off)
+		}
 		if okB and off != 0
 		{
 			ret emitAdjustPtr(l, v, off)
@@ -795,6 +799,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	fnIR.isLinkOnce = isWeak
 	fnIR.isInline = isWeak
 	fnIR.retIsUnsigned = retIsU
+	fnIR.retIsSret = needsSretReturn(retT)
 	fnIR.declLine = d.span.line
 	fnIR.ehEnabled = l.enableExceptions
 
@@ -1197,16 +1202,108 @@ fn Lower(unit:cppparse.Unit) ir.Module
 
 fn findBaseOffsetLower(derived:cppparse.Type, base:cppparse.Type) int64, bool
 {
-	if derived == nil or base == nil { ret 0, false }
-	if derived.kind != cppparse.TypeStruct or base.kind != cppparse.TypeStruct { ret 0, false }
-	if cppparse.TypesEqualIgnoringTopConst(derived, base) { ret 0, true }
+	off, _, ok = findBasePathLower(derived, base)
+	ret off, ok
+}
+
+// findBasePathLower returns (offset, crossesVirtualBase, ok).
+// When crossesVirtualBase is true, offset is the sub-offset within the virtual base (usually 0),
+// and the virtual base's runtime offset is read from Itanium ABI vptr[-3] (*(int64_t*)(vptr - 24)).
+fn findBasePathLower(derived:cppparse.Type, base:cppparse.Type) int64, bool, bool
+{
+	if derived == nil or base == nil { ret 0, false, false }
+	if derived.kind != cppparse.TypeStruct or base.kind != cppparse.TypeStruct { ret 0, false, false }
+	if cppparse.TypesEqualIgnoringTopConst(derived, base) { ret 0, false, true }
 	for bs = derived.bases
 	{
 		if bs.baseType == nil { continue }
-		sub, ok = findBaseOffsetLower(bs.baseType, base)
-		if ok { ret bs.offset + sub, true }
+		sub, subVB, ok = findBasePathLower(bs.baseType, base)
+		if ok
+		{
+			if bs.isVirtual or subVB
+			{
+				if bs.isVirtual { ret sub, true, true }
+				ret sub, true, true
+			}
+			ret bs.offset + sub, false, true
+		}
 	}
-	ret 0, false
+	ret 0, false, false
+}
+
+fn emitVBaseAdjust(l:lowerer, ptrV:int64, subOff:int64) int64
+{
+	vptr = l.emitLoadMem(ptrV, 8, true, false)
+	vboAddr = l.emitPtrAddConst(vptr, -24)
+	vbo = l.emitLoadMem(vboAddr, 8, false, false)
+	adj = l.fnCur.newVreg()
+	add = new ir.Inst(ir.OpAdd)
+	add.dst = adj
+	add.src1 = ptrV
+	add.src2 = vbo
+	add.size = 8
+	l.fnCur.emit(add)
+	if subOff != 0 { ret l.emitPtrAddConst(adj, subOff) }
+	ret adj
+}
+
+fn emitAdjustPtrVBase(l:lowerer, ptrV:int64, subOff:int64) int64
+{
+	resSlot = l.defineLocal("", cppparse.MakePtrType(cppparse.MakeVoidType()), false)
+	nonNullLbl = l.fnCur.newLabel()
+	nullLbl = l.fnCur.newLabel()
+	doneLbl = l.fnCur.newLabel()
+	zv = l.emitConst(0, 8)
+	cmpV = l.fnCur.newVreg()
+	ci = new ir.Inst(ir.OpCmpNe)
+	ci.dst = cmpV
+	ci.src1 = ptrV
+	ci.src2 = zv
+	ci.size = 8
+	ci.isUnsigned = true
+	l.fnCur.emit(ci)
+	l.emitCondBr(cmpV, nonNullLbl, nullLbl)
+	l.emitLabel(nonNullLbl)
+	l.emitStoreLocal(resSlot, emitVBaseAdjust(l, ptrV, subOff), 8, false)
+	l.emitBr(doneLbl)
+	l.emitLabel(nullLbl)
+	l.emitStoreLocal(resSlot, l.emitConst(0, 8), 8, false)
+	l.emitBr(doneLbl)
+	l.emitLabel(doneLbl)
+	ret l.emitLoadLocal(resSlot, 8, true, false)
+}
+
+fn isNonTrivialForCalls(t:cppparse.Type, depth:int64) bool
+{
+	if t == nil or t.kind != cppparse.TypeStruct or depth > 16 { ret false }
+	if !t.hasTrivialDtor { ret true }
+	for ct = t.ctors
+	{
+		if !ct.isDefaulted and !ct.isDeleted and len(ct.paramTypes) == 1
+		{
+			p0 = ct.paramTypes[0]
+			if p0 != nil and p0.isAnyRef() and p0.elem != nil and cppparse.TypesEqualIgnoringTopConst(p0.elem, t)
+			{
+				ret true
+			}
+		}
+	}
+	for bs = t.bases
+	{
+		if bs.baseType != nil and isNonTrivialForCalls(bs.baseType, depth + 1) { ret true }
+	}
+	for f = t.fields
+	{
+		if !f.isStatic and f.type != nil and isNonTrivialForCalls(f.type, depth + 1) { ret true }
+	}
+	ret false
+}
+
+fn needsSretReturn(t:cppparse.Type) bool
+{
+	if t == nil or t.kind != cppparse.TypeStruct { ret false }
+	if t.size > 16 { ret true }
+	ret isNonTrivialForCalls(t, 0)
 }
 
 // emitAdjustPtr adjusts a non-null pointer by offset (preserving nullptr).
@@ -1386,6 +1483,7 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 	fnIR.isWeak = true
 	fnIR.isLinkOnce = true
 	fnIR.retIsUnsigned = retIsU
+	fnIR.retIsSret = needsSretReturn(retT)
 
 	prevFn = l.fnCur
 	l.fnCur = fnIR
@@ -1450,6 +1548,18 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 		call.size = 0
 		fnIR.emit(call)
 	}
+	else if needsSretReturn(retT)
+	{
+		// Hidden sret return (> 16 B or non-trivial for calls): pass local buffer via sretVreg and return its address
+		sretSlot = len(fnIR.locals)
+		append(fnIR.locals, new ir.LocalSlot(sretSlot, "", retSz, false, false))
+		sretAddr = l.emitAddrLocal(sretSlot)
+		call.sretVreg = sretAddr
+		call.size = retSz
+		fnIR.emit(call)
+		ri.src1 = sretAddr
+		ri.size = retSz
+	}
 	else if retSz <= 8
 	{
 		call.dst = fnIR.newVreg()
@@ -1461,7 +1571,7 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 		ri.size = retSz
 		ri.isFloat = retIsF
 	}
-	else if retSz <= 16
+	else
 	{
 		call.dst = fnIR.newVreg()
 		call.dst2 = fnIR.newVreg()
@@ -1469,18 +1579,6 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 		fnIR.emit(call)
 		ri.src1 = call.dst
 		ri.src2 = call.dst2
-		ri.size = retSz
-	}
-	else
-	{
-		// Hidden sret return (> 16 B): pass local buffer via sretVreg and return its address
-		sretSlot = len(fnIR.locals)
-		append(fnIR.locals, new ir.LocalSlot(sretSlot, "", retSz, false, false))
-		sretAddr = l.emitAddrLocal(sretSlot)
-		call.sretVreg = sretAddr
-		call.size = retSz
-		fnIR.emit(call)
-		ri.src1 = sretAddr
 		ri.size = retSz
 	}
 	fnIR.emit(ri)

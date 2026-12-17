@@ -80,9 +80,10 @@ fn lowerRefBinding(l:lowerer, e:cppparse.Expr, refType:cppparse.Type) int64
 		}
 		if target.kind == cppparse.TypeStruct and e.type != nil and e.type.stripRef().kind == cppparse.TypeStruct
 		{
-			offB, okB = findBaseOffsetLower(e.type.stripRef(), target)
+			offB, isVB, okB = findBasePathLower(e.type.stripRef(), target)
 			if okB
 			{
+				if isVB { ret emitVBaseAdjust(l, lowerAddr(l, e), offB) }
 				ret l.emitPtrAddConst(lowerAddr(l, e), offB)
 			}
 		}
@@ -136,7 +137,7 @@ fn emitCallAndReturn(l:lowerer, call:ir.Inst, retT:cppparse.Type, wantAddr:bool)
 
 	if retT.kind == cppparse.TypeStruct
 	{
-		if retT.size > 16
+		if needsSretReturn(retT)
 		{
 			// Hidden sret return: allocate temp slot, pass address in call.sretVreg
 			slot = l.defineLocal("", retT, false)
@@ -1202,9 +1203,9 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		{
 			if e.targetType.dtor.isVirtual and e.targetType.dtor.vtableSlot >= 0
 			{
-				// Virtual deleting destructor (`__D0`) adjusts `this` for secondary bases, runs dtor, and calls `free(completeObj)`
+				// Virtual deleting destructor (`__D0`) is at vtableSlot + 1 (Itanium ABI: D1 at vtableSlot, D0 at vtableSlot + 1)
 				vptr = l.emitLoadMem(ptrV, 8, true, false)
-				slotAddr = l.emitPtrAddConst(vptr, e.targetType.dtor.vtableSlot * 8)
+				slotAddr = l.emitPtrAddConst(vptr, (e.targetType.dtor.vtableSlot + 1) * 8)
 				fnPtr = l.emitLoadMem(slotAddr, 8, true, false)
 				vc = new ir.Inst(ir.OpCallIndirect)
 				vc.src1 = fnPtr
@@ -1762,9 +1763,32 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 		{
 			objAddr = l.emitLoadLocal(l.thisSlot, 8, true, false)
 		}
-		if objAddr >= 0 and e.baseOffset != 0
+		if objAddr >= 0
 		{
-			objAddr = l.emitPtrAddConst(objAddr, e.baseOffset)
+			recvT:cppparse.Type = nil
+			if e.left != nil and e.left.kind == cppparse.ExprMember and e.left.left != nil and e.left.left.type != nil
+			{
+				recvT = e.left.left.type.stripRef()
+				if e.left.isArrow and recvT.kind == cppparse.TypePtr and recvT.elem != nil { recvT = recvT.elem }
+			}
+			else if l.curClass != nil
+			{
+				recvT = l.curClass
+			}
+			vbAdj = false
+			if recvT != nil and sig.ownerClassType != nil and recvT.kind == cppparse.TypeStruct
+			{
+				vbOff, isVB, okVB = findBasePathLower(recvT, sig.ownerClassType)
+				if okVB and isVB
+				{
+					objAddr = emitVBaseAdjust(l, objAddr, vbOff)
+					vbAdj = true
+				}
+			}
+			if !vbAdj and e.baseOffset != 0
+			{
+				objAddr = l.emitPtrAddConst(objAddr, e.baseOffset)
+			}
 		}
 	}
 

@@ -218,6 +218,7 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 	// Resolve direct bases
 	resolvedBases = new([]cppparse.Type)
 	resolvedAccs = new([]int64)
+	resolvedVirts = new([]bool)
 	anyBaseHasVtable = false
 	for i = 0; i < len(decl.baseTypes); i += 1
 	{
@@ -251,8 +252,11 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 		}
 		bAcc:int64 = cppparse.AccessPublic
 		if i < len(decl.baseAccesses) { bAcc = decl.baseAccesses[i] }
+		bVirt = false
+		if i < len(decl.baseIsVirtual) { bVirt = decl.baseIsVirtual[i] }
 		append(resolvedBases, bt)
 		append(resolvedAccs, bAcc)
+		append(resolvedVirts, bVirt)
 		if bt.hasVtable { anyBaseHasVtable = true }
 		if !bt.hasTrivialDtor { trivialDtor = false }
 	}
@@ -261,7 +265,7 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 
 	// If this class has a vtable and the first base does NOT provide a primary vptr at offset 0,
 	// reserve 8 bytes at offset 0 for this class's own vptr.
-	primaryBaseHasVptr = len(resolvedBases) > 0 and resolvedBases[0].hasVtable
+	primaryBaseHasVptr = len(resolvedBases) > 0 and resolvedBases[0].hasVtable and !resolvedVirts[0]
 	if hasVtable and !primaryBaseHasVptr
 	{
 		off = 8
@@ -277,11 +281,15 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 		if ba > maxAlign { maxAlign = ba }
 		if isEmptyClass(bt)
 		{
-			append(st.bases, new cppparse.BaseSpec(bt, resolvedAccs[i], 0))
+			bsE = new cppparse.BaseSpec(bt, resolvedAccs[i], 0)
+			bsE.isVirtual = resolvedVirts[i]
+			append(st.bases, bsE)
 			continue
 		}
 		off = alignUp(off, ba)
-		append(st.bases, new cppparse.BaseSpec(bt, resolvedAccs[i], off))
+		bsN = new cppparse.BaseSpec(bt, resolvedAccs[i], off)
+		bsN.isVirtual = resolvedVirts[i]
+		append(st.bases, bsN)
 		bsz = bt.size
 		if bsz <= 0 { bsz = 1 }
 		off += bsz
@@ -323,10 +331,25 @@ fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 	}
 
-	// 3. Process this class's own methods (and dtor)
+	// 3. Process this class's own methods (and dtor) in declaration order (Itanium ABI)
 	allOwn = new([]cppparse.FuncSig)
-	for m = st.methods { append(allOwn, m) }
-	if st.dtor != nil { append(allOwn, st.dtor) }
+	dtorAdded = false
+	if decl != nil and len(decl.methods) > 0
+	{
+		for md = decl.methods
+		{
+			if md.resolvedSig != nil and !md.isCtor
+			{
+				append(allOwn, md.resolvedSig)
+				if md.isDtor { dtorAdded = true }
+			}
+		}
+	}
+	else
+	{
+		for m = st.methods { append(allOwn, m) }
+	}
+	if !dtorAdded and st.dtor != nil { append(allOwn, st.dtor) }
 
 	for m = allOwn
 	{
@@ -360,9 +383,22 @@ fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		{
 			idx = len(st.vtableSlots)
 			m.vtableSlot = idx
-			ns = new cppparse.VtableSlot(m, m, idx)
-			ns.isDtorSlot = m.isDtor
-			append(st.vtableSlots, ns)
+			if m.isDtor
+			{
+				// Itanium ABI: virtual destructor occupies two consecutive slots (D1 complete, D0 deleting)
+				ns1 = new cppparse.VtableSlot(m, m, idx)
+				ns1.isDtorSlot = false
+				append(st.vtableSlots, ns1)
+				ns0 = new cppparse.VtableSlot(m, m, idx + 1)
+				ns0.isDtorSlot = true
+				append(st.vtableSlots, ns0)
+			}
+			else
+			{
+				ns = new cppparse.VtableSlot(m, m, idx)
+				ns.isDtorSlot = false
+				append(st.vtableSlots, ns)
+			}
 		}
 	}
 
