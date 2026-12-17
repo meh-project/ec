@@ -613,7 +613,8 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		}
 
 		// Friend declaration (leading attributes, `friend`, `inline friend`, or `template<...> friend`)
-		_ = p.parseAttributes()
+		leadNoRet = p.parseAttributes()
+		leadNoUniqueAddr = p.lastNoUniqueAddr
 		if peekIsFriendDecl(p)
 		{
 			fInl = false
@@ -720,7 +721,8 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 			memTParams = parseTemplateParamList(p)
 		}
 		memReq = parseRequiresClause(p)
-		_ = p.parseAttributes()
+		if p.parseAttributes() { leadNoRet = true }
+		if p.lastNoUniqueAddr { leadNoUniqueAddr = true }
 		if peekIsFriendDecl(p)
 		{
 			fInl = false
@@ -999,13 +1001,28 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 				}
 				continue
 			}
+			if ncd.kind == DeclClass and ncd.name == ""
+			{
+				// Anonymous `struct [attrs] { ... };` or `union [attrs] { ... };` — keep declaration order via an anonFlat field.
+				ncd.name = "__anon_flat_" + msp.line.str() + "_" + msp.col.str()
+				ncd.access = curAccess
+				ncd.templateParams = memTParams
+				append(d.decls, ncd)
+				fd = new Decl(DeclVar, "", msp)
+				fd.access = curAccess
+				fd.isAnonFlat = true
+				fd.type = MakeNamedType(new([]string), ncd.name)
+				append(d.fields, fd)
+				continue
+			}
 			ncd.access = curAccess
 			ncd.templateParams = memTParams
 			append(d.decls, ncd)
 			continue
 		}
 		fAlignE, fAlignT = parseAlignas(p)
-		isNoRet = p.parseAttributes()
+		isNoRet = p.parseAttributes() or leadNoRet
+		isNoUniqueAddr = p.lastNoUniqueAddr or leadNoUniqueAddr
 		isExplicit = false
 		isInline = false
 		isStatic = false
@@ -1042,6 +1059,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 				(k == cpplex.TokIdent and (p.peek().text == "__attribute__" or p.peek().text == "__attribute" or p.peek().text == "__extension__"))
 			{
 				if p.parseAttributes() { isNoRet = true }
+				if p.lastNoUniqueAddr { isNoUniqueAddr = true }
 				continue
 			}
 			break
@@ -1214,6 +1232,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		fd.isStatic = isStatic
 		fd.isConstexpr = isConstexpr
 		fd.isMutable = isMutable
+		fd.noUniqueAddress = isNoUniqueAddr
 		fd.alignExpr = fAlignE
 		fd.alignType = fAlignT
 		if p.eat(cpplex.TokColon)

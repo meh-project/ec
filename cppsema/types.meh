@@ -287,6 +287,18 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 	ret nil, false
 }
 
+fn isTypeTransformIntrinsicName(name:string) bool
+{
+	ret name == "__remove_reference_t" or name == "__remove_reference" or
+		name == "__remove_const" or name == "__remove_volatile" or
+		name == "__remove_cv" or name == "__remove_cvref" or
+		name == "__remove_pointer" or name == "__remove_extent" or
+		name == "__remove_all_extents" or name == "__add_lvalue_reference" or
+		name == "__add_rvalue_reference" or name == "__add_pointer" or
+		name == "__decay" or name == "__underlying_type" or
+		name == "__make_signed" or name == "__make_unsigned"
+}
+
 fn resolveTypeTransformIntrinsic(c:checker, name:string, rawArg:cppparse.Type, sp:diag.Span) cppparse.Type, bool
 {
 	if name == "__remove_reference_t" or name == "__remove_reference"
@@ -1045,9 +1057,9 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 				}
 				nextVal += 1
 			}
+			sd.resolvedType = et
 			if sd.name != ""
 			{
-				sd.resolvedType = et
 				c.types[clsBaseKey + "::" + sd.name] = et
 			}
 		}
@@ -1183,28 +1195,6 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			sd.isTemplateInst = true
 			prevCls2 = c.curClass
 			layoutStruct(c, nst, sd)
-			if sd.name == "" and len(nst.fields) > 0
-			{
-				// Flatten anonymous struct/union members directly into the enclosing class
-				aAlign = nst.align
-				if aAlign < 1 { aAlign = 1 }
-				off = alignUp(off, aAlign)
-				baseOff = off
-				for af = nst.fields
-				{
-					nf = new cppparse.Field(af.name, af.type, af.access)
-					nf.isMutable = af.isMutable
-					nf.offset = baseOff + af.offset
-					nf.isBitfield = af.isBitfield
-					nf.bitWidth = af.bitWidth
-					nf.bitOffset = af.bitOffset
-					nf.defaultInit = af.defaultInit
-					append(st.fields, nf)
-				}
-				off += nst.size
-				if aAlign > maxAlign { maxAlign = aAlign }
-				if off > maxSize { maxSize = off }
-			}
 			c.curClass = nst
 			append(c.pendingInstClasses, sd)
 			c.curClass = prevCls2
@@ -1212,7 +1202,30 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 		else if sd.kind == cppparse.DeclEnum
 		{
-			// Already registered before static constexpr fields above
+			// Re-evaluate enum items now that preceding nested structs (e.g. `struct __long` before `enum { __min_cap = sizeof(__long) - 1 }`) are laid out.
+			et = sd.resolvedType
+			if et != nil
+			{
+				nextVal:int64 = 0
+				for eiIdx = 0; eiIdx < len(sd.enumItems); eiIdx += 1
+				{
+					ei = sd.enumItems[eiIdx]
+					if ei.valueExpr != nil
+					{
+						ev, okE = evalConstInt(c, ei.valueExpr)
+						if okE { nextVal = ev }
+					}
+					if eiIdx < len(et.enumerators) { et.enumerators[eiIdx].value = nextVal }
+					esym = c.globals[clsBaseKey + "::" + ei.name]
+					if esym != nil { esym.constIntVal = nextVal }
+					if sd.name != ""
+					{
+						esym2 = c.globals[clsBaseKey + "::" + sd.name + "::" + ei.name]
+						if esym2 != nil { esym2.constIntVal = nextVal }
+					}
+					nextVal += 1
+				}
+			}
 		}
 		else if sd.kind == cppparse.DeclFriend
 		{
@@ -1305,6 +1318,43 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		fAlignOv = evalAlignas(c, fd.alignExpr, fd.alignType, fd.span)
 		if fAlignOv > fAlign { fAlign = fAlignOv }
 		if fAlign < 1 { fAlign = 1 }
+		if fd.isAnonFlat and ft.kind == cppparse.TypeStruct
+		{
+			curBitUnitSize = 0
+			curBitUsed = 0
+			aAlign = ft.align
+			if aAlign < 1 { aAlign = 1 }
+			baseOff:int64 = 0
+			if !st.isUnion
+			{
+				off = alignUp(off, aAlign)
+				baseOff = off
+			}
+			for af = ft.fields
+			{
+				nf = new cppparse.Field(af.name, af.type, af.access)
+				nf.isMutable = af.isMutable
+				nf.noUniqueAddress = af.noUniqueAddress
+				nf.offset = baseOff + af.offset
+				nf.isBitfield = af.isBitfield
+				nf.bitWidth = af.bitWidth
+				nf.bitOffset = af.bitOffset
+				nf.defaultInit = af.defaultInit
+				append(st.fields, nf)
+			}
+			if st.isUnion
+			{
+				if ft.size > maxSize { maxSize = ft.size }
+			}
+			else
+			{
+				off += ft.size
+				if off > maxSize { maxSize = off }
+			}
+			if aAlign > maxAlign { maxAlign = aAlign }
+			if !ft.hasTrivialDtor { trivialDtor = false }
+			continue
+		}
 		if st.isUnion
 		{
 			fld = new cppparse.Field(fd.name, ft, fd.access)
@@ -1367,6 +1417,21 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		{
 			curBitUnitSize = 0
 			curBitUsed = 0
+			if fd.noUniqueAddress and isEmptyClass(ft)
+			{
+				fld = new cppparse.Field(fd.name, ft, fd.access)
+				fld.isMutable = fd.isMutable
+				fld.noUniqueAddress = true
+				fld.offset = 0
+				fld.defaultInit = fd.initExpr
+				append(st.fields, fld)
+				if fAlign > maxAlign { maxAlign = fAlign }
+				if ft.kind == cppparse.TypeStruct and !ft.hasTrivialDtor
+				{
+					trivialDtor = false
+				}
+				continue
+			}
 			off = alignUp(off, fAlign)
 			fld = new cppparse.Field(fd.name, ft, fd.access)
 			fld.isMutable = fd.isMutable
