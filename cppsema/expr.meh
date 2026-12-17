@@ -215,6 +215,13 @@ fn wrapImplicitArg(c:checker, a:cppparse.Expr, paramT:cppparse.Type) cppparse.Ex
 	if a == nil or paramT == nil { ret a }
 	pt = paramT.stripRef()
 	if pt != nil and pt.kind == cppparse.TypeStruct and pt.isConst { pt = pt.withConst(false) }
+	if pt != nil and pt.kind == cppparse.TypeStruct and a.kind == cppparse.ExprInitList
+	{
+		a.kind = cppparse.ExprConstruct
+		a.targetType = pt
+		checkExpr(c, a)
+		ret a
+	}
 	if pt != nil and pt.kind == cppparse.TypeStruct and a.type != nil and !cppparse.TypesEqualIgnoringTopConst(a.type.stripRef(), pt)
 	{
 		if a.type.stripRef().kind != cppparse.TypeStruct or !isDerivedFrom(a.type.stripRef(), pt)
@@ -2263,6 +2270,34 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				{
 					e.resolvedFunc = ctorSig
 					ensureMethodInstantiated(c, ctorSig)
+				}
+				if e.resolvedFunc == nil and len(e.args) > 0
+				{
+					// Match std::initializer_list<E> constructor for braced init: e.g. `vector<T>{a, b, c}`
+					for candC = typ.ctors
+					{
+						if len(candC.paramTypes) >= 1 and candC.minArgs <= 1
+						{
+							pt0 = candC.paramTypes[0].stripRef()
+							if pt0.kind == cppparse.TypeStruct and pt0.name == "initializer_list" and len(pt0.templateArgs) == 1 and pt0.templateArgs[0].isType
+							{
+								elemT = pt0.templateArgs[0].typeArg
+								ilExpr = new cppparse.Expr(cppparse.ExprConstruct, e.span)
+								ilExpr.targetType = pt0
+								ilExpr.type = pt0
+								for subA = e.args
+								{
+									append(ilExpr.args, wrapImplicitArg(c, subA, elemT))
+								}
+								newArgs = new([]cppparse.Expr)
+								append(newArgs, ilExpr)
+								e.args = newArgs
+								e.resolvedFunc = candC
+								ensureMethodInstantiated(c, candC)
+								break
+							}
+						}
+					}
 				}
 			}
 			if e.resolvedFunc == nil and len(argTypes) > 0
