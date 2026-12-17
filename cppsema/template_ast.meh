@@ -9,6 +9,7 @@ class substEnv
 	valParams:map[string]int64
 	typePacks:map[string][]cppparse.Type
 	valPacks:map[string][]string
+	constPacks:map[string][]int64
 
 	fn init()
 	{
@@ -16,6 +17,7 @@ class substEnv
 		self.valParams = new(map[string]int64)
 		self.typePacks = new(map[string][]cppparse.Type)
 		self.valPacks = new(map[string][]string)
+		self.constPacks = new(map[string][]int64)
 	}
 
 	fn clone() substEnv
@@ -25,6 +27,7 @@ class substEnv
 		for k, v = self.valParams { e.valParams[k] = v }
 		for k, v = self.typePacks { e.typePacks[k] = v }
 		for k, v = self.valPacks { e.valPacks[k] = v }
+		for k, v = self.constPacks { e.constPacks[k] = v }
 		ret e
 	}
 }
@@ -111,6 +114,8 @@ fn findPackInExpr(e:cppparse.Expr, env:substEnv) string, bool
 	{
 		_, ok = env.valPacks[e.name]
 		if ok { ret e.name, true }
+		_, okC = env.constPacks[e.name]
+		if okC { ret e.name, false }
 		_, ok2 = env.typePacks[e.name]
 		if ok2 { ret e.name, false }
 	}
@@ -179,6 +184,61 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 					subEnv.typeParams[pName] = packTypes[i]
 					nta = new cppparse.TemplateArg(true)
 					nta.typeArg = substType(baseT, subEnv)
+					append(out, nta)
+				}
+				continue
+			}
+			if ta.typeArg.kind == cppparse.TypeNamed and len(ta.typeArg.qualifiers) == 0 and len(ta.typeArg.templateArgs) == 0
+			{
+				cpack, okCP = env.constPacks[ta.typeArg.name]
+				if okCP
+				{
+					for ci = 0; ci < len(cpack); ci += 1
+					{
+						nta = new cppparse.TemplateArg(false)
+						nta.hasConstVal = true
+						nta.constVal = cpack[ci]
+						append(out, nta)
+					}
+					continue
+				}
+			}
+		}
+		if !ta.isType and ta.exprArg != nil and ta.exprArg.kind == cppparse.ExprPackExpand and ta.exprArg.left != nil
+		{
+			pName, isValPack = findPackInExpr(ta.exprArg.left, env)
+			if pName != ""
+			{
+				packLen:int64 = 0
+				if isValPack { packLen = len(env.valPacks[pName]) }
+				else
+				{
+					cp, okCP2 = env.constPacks[pName]
+					if okCP2 { packLen = len(cp) }
+					else { packLen = len(env.typePacks[pName]) }
+				}
+				for i = 0; i < packLen; i += 1
+				{
+					subEnv = env.clone()
+					for tpName, tpList = env.typePacks
+					{
+						if i < len(tpList) { subEnv.typeParams[tpName] = tpList[i] }
+					}
+					for cpName, cpList = env.constPacks
+					{
+						if i < len(cpList) { subEnv.valParams[cpName] = cpList[i] }
+					}
+					for vpName, vpList = env.valPacks
+					{
+						if i < len(vpList)
+						{
+							single = new([]string)
+							append(single, vpList[i])
+							subEnv.valPacks[vpName] = single
+						}
+					}
+					nta = new cppparse.TemplateArg(false)
+					nta.exprArg = substExpr(ta.exprArg.left, subEnv)
 					append(out, nta)
 				}
 				continue
@@ -346,7 +406,12 @@ fn substExprList(exprs:[]cppparse.Expr, env:substEnv) []cppparse.Expr
 			{
 				packLen:int64 = 0
 				if isValPack { packLen = len(env.valPacks[pName]) }
-				else { packLen = len(env.typePacks[pName]) }
+				else
+				{
+					cp, okCP = env.constPacks[pName]
+					if okCP { packLen = len(cp) }
+					else { packLen = len(env.typePacks[pName]) }
+				}
 				for i = 0; i < packLen; i += 1
 				{
 					subEnv = env.clone()
@@ -354,6 +419,10 @@ fn substExprList(exprs:[]cppparse.Expr, env:substEnv) []cppparse.Expr
 					for tpName, tpList = env.typePacks
 					{
 						if i < len(tpList) { subEnv.typeParams[tpName] = tpList[i] }
+					}
+					for cpName, cpList = env.constPacks
+					{
+						if i < len(cpList) { subEnv.valParams[cpName] = cpList[i] }
 					}
 					for vpName, vpList = env.valPacks
 					{
@@ -382,13 +451,22 @@ fn expandFoldPack(pattern:cppparse.Expr, env:substEnv) []cppparse.Expr
 	if pName == "" { ret out }
 	packLen:int64 = 0
 	if isValPack { packLen = len(env.valPacks[pName]) }
-	else { packLen = len(env.typePacks[pName]) }
+	else
+	{
+		cp, okCP = env.constPacks[pName]
+		if okCP { packLen = len(cp) }
+		else { packLen = len(env.typePacks[pName]) }
+	}
 	for i = 0; i < packLen; i += 1
 	{
 		subEnv = env.clone()
 		for tpName, tpList = env.typePacks
 		{
 			if i < len(tpList) { subEnv.typeParams[tpName] = tpList[i] }
+		}
+		for cpName, cpList = env.constPacks
+		{
+			if i < len(cpList) { subEnv.valParams[cpName] = cpList[i] }
 		}
 		for vpName, vpList = env.valPacks
 		{
@@ -493,6 +571,11 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 		{
 			vp, okV = env.valPacks[e.name]
 			if okV { n = len(vp); foundPack = true }
+			else
+			{
+				cp, okC = env.constPacks[e.name]
+				if okC { n = len(cp); foundPack = true }
+			}
 		}
 		if !foundPack
 		{
