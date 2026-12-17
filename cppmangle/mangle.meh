@@ -445,20 +445,93 @@ class mangler
 				}
 				rootNs = chain[len(chain) - 1].nsPath
 				if len(rootNs) == 0 { rootNs = t.nsPath }
+				key = "N"
 				out = "N"
 				rootStart:int64 = 0
 				if len(rootNs) > 0 and rootNs[0] == "std" and t.ownerModule == ""
 				{
+					key = "NSt"
 					out = "NSt"
 					rootStart = 1
 				}
-				for ri = rootStart; ri < len(rootNs); ri += 1 { out = out + self.encodeSourceName(rootNs[ri]) }
+				for ri = rootStart; ri < len(rootNs); ri += 1
+				{
+					seg = self.encodeSourceName(rootNs[ri])
+					key = key + seg
+					idx = self.findSub(key)
+					if idx >= 0
+					{
+						out = "N" + self.encodeSubIndex(idx)
+					}
+					else
+					{
+						out = out + seg
+						self.addSub(key)
+					}
+				}
 				for ci = len(chain) - 1; ci >= 0; ci -= 1
 				{
 					ec = chain[ci]
-					out = out + self.encodeSourceName(ec.name) + self.encodeTemplateArgs(ec.templateArgs)
+					ecName = self.encodeSourceName(ec.name)
+					if len(ec.templateArgs) > 0
+					{
+						tplKey = key + ecName
+						tplIdx = self.findSub(tplKey)
+						if tplIdx >= 0
+						{
+							out = "N" + self.encodeSubIndex(tplIdx)
+						}
+						else
+						{
+							out = out + ecName
+							self.addSub(tplKey)
+						}
+						taEnc = self.encodeTemplateArgs(ec.templateArgs)
+						key = tplKey + self.canonTemplateArgsKey(ec.templateArgs)
+						fullIdx = self.findSub(key + "E")
+						if fullIdx < 0 { fullIdx = self.findSub(key) }
+						if fullIdx >= 0
+						{
+							out = "N" + self.encodeSubIndex(fullIdx)
+						}
+						else
+						{
+							out = out + taEnc
+							self.addSub(key + "E")
+						}
+					}
+					else
+					{
+						key = key + ecName
+						idx = self.findSub(key + "E")
+						if idx < 0 { idx = self.findSub(key) }
+						if idx >= 0
+						{
+							out = "N" + self.encodeSubIndex(idx)
+						}
+						else
+						{
+							out = out + ecName
+							self.addSub(key + "E")
+						}
+					}
 				}
-				leaf = modPfx + self.encodeSourceName(t.name) + self.encodeTemplateArgs(t.templateArgs)
+				leafName = modPfx + self.encodeSourceName(t.name)
+				if len(t.templateArgs) > 0 and t.ownerModule == ""
+				{
+					tplKey = key + leafName
+					tplIdx = self.findSub(tplKey)
+					if tplIdx >= 0
+					{
+						out = "N" + self.encodeSubIndex(tplIdx)
+						leafName = ""
+					}
+					else
+					{
+						self.addSub(tplKey)
+					}
+				}
+				leaf = leafName + self.encodeTemplateArgs(t.templateArgs)
 				self.addSub(ck)
 				ret out + leaf + "E"
 			}
@@ -526,7 +599,7 @@ class mangler
 		ret "v"
 	}
 
-	fn encodeEntityName(nsPath:[]string, ownerClass:string, clsTArgs:[]cppparse.TemplateArg, ownerModule:string, leafName:string, fnTArgs:[]cppparse.TemplateArg, isConstMethod:bool, specialTag:string) string
+	fn encodeEntityName(nsPath:[]string, ownerClass:string, clsTArgs:[]cppparse.TemplateArg, ownerClsType:cppparse.Type, ownerModule:string, leafName:string, fnTArgs:[]cppparse.TemplateArg, isConstMethod:bool, specialTag:string) string
 	{
 		modPfx = self.encodeModulePrefix(ownerModule)
 		isNested = len(nsPath) > 0 or ownerClass != ""
@@ -581,6 +654,37 @@ class mangler
 		}
 		if ownerClass != ""
 		{
+			if ownerClsType != nil and ownerClsType.enclosingClass != nil
+			{
+				chain = new([]cppparse.Type)
+				cur = ownerClsType.enclosingClass
+				depth:int64 = 0
+				for cur != nil and depth < 16
+				{
+					append(chain, cur)
+					cur = cur.enclosingClass
+					depth += 1
+				}
+				for ci = len(chain) - 1; ci >= 0; ci -= 1
+				{
+					ec = chain[ci]
+					ecName = self.encodeSourceName(ec.name)
+					if len(ec.templateArgs) > 0
+					{
+						tplKey = key + ecName
+						self.addSub(tplKey)
+						out = out + ecName + self.encodeTemplateArgs(ec.templateArgs)
+						key = tplKey + self.canonTemplateArgsKey(ec.templateArgs)
+						self.addSub(key + "E")
+					}
+					else
+					{
+						out = out + ecName
+						key = key + ecName
+						self.addSub(key + "E")
+					}
+				}
+			}
 			clsTaKey = self.canonTemplateArgsKey(clsTArgs)
 			if len(clsTArgs) > 0 and ownerModule == ""
 			{
@@ -692,7 +796,7 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 		else if sig.name == "operator delete[]" { tag = "da" }
 	}
 
-	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerClassTArgs, sig.ownerModule, sig.name, sig.templateArgs, sig.isConstMethod, tag)
+	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerClassTArgs, sig.ownerClassType, sig.ownerModule, sig.name, sig.templateArgs, sig.isConstMethod, tag)
 
 	if len(sig.templateArgs) > 0 and !sig.isCtor and !sig.isDtor
 	{
@@ -747,7 +851,7 @@ fn MangleDtor(sig:cppparse.FuncSig, tag:string) string
 fn MangleStaticMember(cls:cppparse.Type, fieldName:string) string
 {
 	m = new mangler()
-	ret "_Z" + m.encodeEntityName(cls.nsPath, cls.name, cls.templateArgs, cls.ownerModule, fieldName, nil, false, "")
+	ret "_Z" + m.encodeEntityName(cls.nsPath, cls.name, cls.templateArgs, cls, cls.ownerModule, fieldName, nil, false, "")
 }
 
 // MangleVtable returns the Itanium ABI vtable symbol `_ZTV<type>` for a polymorphic class.
@@ -799,5 +903,5 @@ fn MangleVar(name:string, nsPath:[]string, ownerModule:string, isExternC:bool) s
 		ret name
 	}
 	m = new mangler()
-	ret "_Z" + m.encodeEntityName(nsPath, "", nil, ownerModule, name, nil, false, "")
+	ret "_Z" + m.encodeEntityName(nsPath, "", nil, nil, ownerModule, name, nil, false, "")
 }
