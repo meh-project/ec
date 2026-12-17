@@ -1674,6 +1674,120 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 			{
 				ret lowerExpr(l, e.args[0])
 			}
+			if e.left.name == "__atomic_thread_fence" or e.left.name == "__atomic_signal_fence"
+			{
+				l.fnCur.emit(new ir.Inst(ir.OpAtomicFence))
+				ret l.emitConst(0, 8)
+			}
+			if e.left.name == "__atomic_load_n" and len(e.args) >= 2
+			{
+				addr = lowerExpr(l, e.args[0])
+				et = e.type
+				if et == nil { et = cppparse.MakeIntType(cppparse.IntLong, 8, false) }
+				ld = new ir.Inst(ir.OpAtomicLoad)
+				ld.dst = l.fnCur.newVreg()
+				ld.src1 = addr
+				ld.size = et.size
+				ld.isUnsigned = et.isUnsigned
+				ld.isFloat = et.isFloat()
+				l.fnCur.emit(ld)
+				ret ld.dst
+			}
+			if e.left.name == "__atomic_store_n" and len(e.args) >= 3
+			{
+				addr = lowerExpr(l, e.args[0])
+				ptA = e.args[0].type.stripRef()
+				et = e.args[1].type.stripRef()
+				if ptA.kind == cppparse.TypePtr and ptA.elem != nil { et = ptA.elem }
+				val = emitConvert(l, lowerExpr(l, e.args[1]), e.args[1].type, et)
+				st = new ir.Inst(ir.OpAtomicStore)
+				st.src1 = addr
+				st.src2 = val
+				st.size = et.size
+				st.isFloat = et.isFloat()
+				l.fnCur.emit(st)
+				ret l.emitConst(0, 8)
+			}
+			if (e.left.name == "__atomic_exchange_n" or
+				e.left.name == "__atomic_fetch_add" or e.left.name == "__atomic_fetch_sub" or
+				e.left.name == "__atomic_fetch_and" or e.left.name == "__atomic_fetch_or" or e.left.name == "__atomic_fetch_xor" or
+				e.left.name == "__atomic_add_fetch" or e.left.name == "__atomic_sub_fetch" or
+				e.left.name == "__atomic_and_fetch" or e.left.name == "__atomic_or_fetch" or e.left.name == "__atomic_xor_fetch") and len(e.args) >= 3
+			{
+				bn = e.left.name
+				addr = lowerExpr(l, e.args[0])
+				et = e.type
+				if et == nil { et = cppparse.MakeIntType(cppparse.IntLong, 8, false) }
+				val = emitConvert(l, lowerExpr(l, e.args[1]), e.args[1].type, et)
+				subop:uint64 = 0
+				binOp = ir.OpAdd
+				if bn != "__atomic_exchange_n"
+				{
+					subop = 1
+					if bn == "__atomic_fetch_sub" or bn == "__atomic_sub_fetch" { subop = 2; binOp = ir.OpSub }
+					else if bn == "__atomic_fetch_and" or bn == "__atomic_and_fetch" { subop = 3; binOp = ir.OpAnd }
+					else if bn == "__atomic_fetch_or" or bn == "__atomic_or_fetch" { subop = 4; binOp = ir.OpOr }
+					else if bn == "__atomic_fetch_xor" or bn == "__atomic_xor_fetch" { subop = 5; binOp = ir.OpXor }
+				}
+				rmw = new ir.Inst(ir.OpAtomicRMW)
+				rmw.dst = l.fnCur.newVreg()
+				rmw.src1 = addr
+				rmw.src2 = val
+				rmw.imm = subop
+				rmw.size = et.size
+				rmw.isUnsigned = et.isUnsigned
+				rmw.isFloat = et.isFloat()
+				l.fnCur.emit(rmw)
+				if bn == "__atomic_add_fetch" or bn == "__atomic_sub_fetch" or bn == "__atomic_and_fetch" or bn == "__atomic_or_fetch" or bn == "__atomic_xor_fetch"
+				{
+					opSz = et.size
+					if opSz < 4 { opSz = 4 }
+					binst = new ir.Inst(binOp)
+					binst.dst = l.fnCur.newVreg()
+					binst.src1 = rmw.dst
+					binst.src2 = val
+					binst.size = opSz
+					binst.isUnsigned = et.isUnsigned
+					l.fnCur.emit(binst)
+					ret binst.dst
+				}
+				ret rmw.dst
+			}
+			if e.left.name == "__atomic_compare_exchange_n" and len(e.args) >= 4
+			{
+				addr = lowerExpr(l, e.args[0])
+				expAddr = lowerExpr(l, e.args[1])
+				ptA = e.args[0].type.stripRef()
+				et = e.args[2].type.stripRef()
+				if ptA.kind == cppparse.TypePtr and ptA.elem != nil { et = ptA.elem }
+				expVal = l.emitLoadMem(expAddr, et.size, et.isUnsigned, et.isFloat())
+				desVal = emitConvert(l, lowerExpr(l, e.args[2]), e.args[2].type, et)
+				cas = new ir.Inst(ir.OpAtomicCAS)
+				cas.dst = l.fnCur.newVreg()
+				cas.src1 = addr
+				cas.src2 = expVal
+				append(cas.args, desVal)
+				cas.size = et.size
+				cas.isUnsigned = et.isUnsigned
+				l.fnCur.emit(cas)
+				cmpSz = et.size
+				if cmpSz < 4 { cmpSz = 4 }
+				eq = new ir.Inst(ir.OpCmpEq)
+				eq.dst = l.fnCur.newVreg()
+				eq.src1 = cas.dst
+				eq.src2 = expVal
+				eq.size = cmpSz
+				eq.isUnsigned = et.isUnsigned
+				l.fnCur.emit(eq)
+				lblFail = l.fnCur.newLabel()
+				lblDone = l.fnCur.newLabel()
+				l.emitCondBr(eq.dst, lblDone, lblFail)
+				l.emitLabel(lblFail)
+				l.emitStoreMem(expAddr, cas.dst, et.size, et.isFloat())
+				l.emitBr(lblDone)
+				l.emitLabel(lblDone)
+				ret eq.dst
+			}
 			if (e.left.name == "__builtin_clzg" or e.left.name == "__builtin_ctzg" or
 				e.left.name == "__builtin_clz" or e.left.name == "__builtin_clzl" or e.left.name == "__builtin_clzll" or
 				e.left.name == "__builtin_ctz" or e.left.name == "__builtin_ctzl" or e.left.name == "__builtin_ctzll") and len(e.args) >= 1
