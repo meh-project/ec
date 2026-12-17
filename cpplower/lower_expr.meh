@@ -777,6 +777,34 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		ret emitOpCall(l, e.resolvedOp, e.left, nil, false, true)
 	}
 
+	if e.kind == cppparse.ExprCast and e.targetType != nil and !e.targetType.isAnyRef() and e.targetType.kind == cppparse.TypeStruct
+	{
+		tmpSlot = l.defineLocal("", e.targetType, false)
+		tmpAddr = l.emitAddrLocal(tmpSlot)
+		if e.resolvedFunc != nil
+		{
+			cArgs = new([]cppparse.Expr)
+			append(cArgs, e.left)
+			emitCtorCallOnAddr(l, e.resolvedFunc, tmpAddr, cArgs)
+		}
+		else if e.left != nil and e.left.type != nil and e.left.type.stripRef().kind == cppparse.TypeStruct
+		{
+			srcAddr = lowerAddr(l, e.left)
+			if !cppparse.TypesEqualIgnoringTopConst(e.left.type.stripRef(), e.targetType)
+			{
+				bOff, okB = findBaseOffsetLower(e.left.type.stripRef(), e.targetType)
+				if okB and bOff != 0 { srcAddr = l.emitPtrAddConst(srcAddr, bOff) }
+			}
+			emitCopyOrMoveConstruct(l, e.targetType, tmpAddr, srcAddr, !e.left.isLValue)
+		}
+		else
+		{
+			emitAggregateStructInit(l, e.targetType, tmpAddr, new([]cppparse.Expr))
+		}
+		l.registerRAII(tmpSlot, e.targetType)
+		ret tmpAddr
+	}
+
 	if e.kind == cppparse.ExprConstruct
 	{
 		ret lowerExpr(l, e)
@@ -1169,6 +1197,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 				ret l.emitPtrAddConst(lowerAddr(l, e.left), e.baseOffset)
 			}
 			ret lowerExpr(l, e.left)
+		}
+		if e.targetType != nil and e.targetType.kind == cppparse.TypeStruct
+		{
+			ret lowerAddr(l, e)
 		}
 		v = lowerExpr(l, e.left)
 		if e.baseOffset != 0 and e.targetType != nil and e.targetType.kind == cppparse.TypePtr
