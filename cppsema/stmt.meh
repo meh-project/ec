@@ -296,8 +296,8 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 											append(subArgTs, sat)
 											append(subArgVCs, exprValCat(sa))
 										}
-										eCtor, ambEC = tryResolveOverloadCat(c, elemT.ctors, subArgTs, subArgVCs, s.varInitArgs[ai].span)
-										if !ambEC and eCtor != nil and !eCtor.isDeleted
+										eCtor = resolveStructCtor(c, elemT, subArgTs, subArgVCs, s.varInitArgs[ai].span)
+										if eCtor != nil
 										{
 											ce = new cppparse.Expr(cppparse.ExprConstruct, s.varInitArgs[ai].span)
 											ce.targetType = elemT
@@ -313,8 +313,8 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 													{
 														cArgTs = new([]cppparse.Type); append(cArgTs, subArgTs[sai])
 														cArgVCs = new([]int64); append(cArgVCs, subArgVCs[sai])
-														cCtor, ambCC = tryResolveOverloadCat(c, cpt.ctors, cArgTs, cArgVCs, subA.span)
-														if !ambCC and cCtor != nil and !cCtor.isDeleted
+														cCtor = resolveStructCtor(c, cpt, cArgTs, cArgVCs, subA.span)
+														if cCtor != nil
 														{
 															subCE = new cppparse.Expr(cppparse.ExprConstruct, subA.span)
 															subCE.targetType = cpt
@@ -364,8 +364,8 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 																	{
 																		eTs2 = new([]cppparse.Type); append(eTs2, sat2)
 																		eVCs2 = new([]int64); append(eVCs2, exprValCat(sa2))
-																		ec2, amb2 = tryResolveOverloadCat(c, subElemT.ctors, eTs2, eVCs2, sa2.span)
-																		if !amb2 and ec2 != nil and !ec2.isDeleted
+																		ec2 = resolveStructCtor(c, subElemT, eTs2, eVCs2, sa2.span)
+																		if ec2 != nil
 																		{
 																			ce2 = new cppparse.Expr(cppparse.ExprConstruct, sa2.span)
 																			ce2.targetType = subElemT
@@ -412,14 +412,14 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 									}
 									if !cppparse.TypesEqualIgnoringTopConst(at.stripRef(), elemT)
 									{
-										if elemT.kind == cppparse.TypeStruct and len(elemT.ctors) > 0
+										if elemT.kind == cppparse.TypeStruct
 										{
 											eArgTs = new([]cppparse.Type)
 											append(eArgTs, at)
 											eArgVCs = new([]int64)
 											append(eArgVCs, argValCats[ai])
-											eCtor, ambEC = tryResolveOverloadCat(c, elemT.ctors, eArgTs, eArgVCs, s.varInitArgs[ai].span)
-											if !ambEC and eCtor != nil and !eCtor.isDeleted
+											eCtor = resolveStructCtor(c, elemT, eArgTs, eArgVCs, s.varInitArgs[ai].span)
+											if eCtor != nil
 											{
 												ce = new cppparse.Expr(cppparse.ExprConstruct, s.varInitArgs[ai].span)
 												ce.targetType = elemT
@@ -1231,4 +1231,27 @@ fn validateGotos(c:checker, body:cppparse.Stmt)
 			}
 		}
 	}
+}
+
+fn resolveStructCtor(c:checker, cls:cppparse.Type, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig
+{
+	if cls == nil or cls.kind != cppparse.TypeStruct { ret nil }
+	ctor:cppparse.FuncSig = nil
+	amb = false
+	if len(cls.ctors) > 0
+	{
+		ctor, amb = tryResolveOverloadCat(c, cls.ctors, argTypes, argCats, sp)
+		if amb { ctor = nil }
+	}
+	if ctor == nil
+	{
+		prevD = c.diags
+		c.diags = new diag.List()
+		mSig, okMT = tryInstantiateMemberFuncTemplate(c, cls, cls.name, new([]cppparse.TemplateArg), argTypes, argCats, sp)
+		c.diags = prevD
+		if okMT and mSig != nil { ctor = mSig }
+	}
+	if ctor == nil or ctor.isDeleted { ret nil }
+	ensureMethodInstantiated(c, ctor)
+	ret ctor
 }
