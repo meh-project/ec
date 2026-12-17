@@ -76,6 +76,7 @@ class lowerer
 	stdException:cppparse.Type
 	stdBadCast:cppparse.Type
 	stdBadTypeid:cppparse.Type
+	dynInitGlobals:[]cppparse.Decl
 
 	fn init(file:string)
 	{
@@ -93,6 +94,7 @@ class lowerer
 		self.definedSet = new(map[string]bool)
 		self.emittedFuncs = new(map[string]bool)
 		self.tryStack = new([]tryFrame)
+		self.dynInitGlobals = new([]cppparse.Decl)
 		self.deferredPads = new([]deferredPad)
 	}
 
@@ -731,6 +733,10 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 				gv.initData = buf
 			}
 			append(l.mod.globals, gv)
+			if !gv.hasInit and (d.initExpr != nil or (rt.kind == cppparse.TypeStruct and structNeedsDynDefaultInit(rt, 0)))
+			{
+				append(l.dynInitGlobals, d)
+			}
 			continue
 		}
 		if d.kind == cppparse.DeclClass
@@ -1320,6 +1326,106 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 }
 
 // Lower lowers a checked C++ translation unit into an `ec` IR Module.
+fn structNeedsDynDefaultInit(st:cppparse.Type, depth:int64) bool
+{
+	if st == nil or st.kind != cppparse.TypeStruct or st.isUnion or depth > 12 { ret false }
+	if st.hasVtable { ret true }
+	for ct = st.ctors
+	{
+		if ct.minArgs == 0 and !ct.isDeleted { ret true }
+	}
+	for bs = st.bases
+	{
+		if bs.baseType != nil and structNeedsDynDefaultInit(bs.baseType, depth + 1) { ret true }
+	}
+	for fld = st.fields
+	{
+		if fld.isStatic or fld.inUnion { continue }
+		if fld.defaultInit != nil { ret true }
+		if fld.type != nil and fld.type.kind == cppparse.TypeStruct and structNeedsDynDefaultInit(fld.type, depth + 1) { ret true }
+	}
+	ret false
+}
+
+fn emitGlobalVarInitCtor(l:lowerer)
+{
+	f = new ir.Function("__ecxx_global_var_init", true, 0, false)
+	f.isConstructor = true
+	prevFn = l.fnCur
+	prevCls = l.curClass
+	prevSig = l.curSig
+	prevThis = l.thisSlot
+	l.fnCur = f
+	l.curClass = nil
+	l.curSig = nil
+	l.thisSlot = -1
+	l.pushScope()
+	for d = l.dynInitGlobals
+	{
+		rt = d.resolvedType
+		if rt == nil { continue }
+		valAddr = f.newVreg()
+		vaI = new ir.Inst(ir.OpAddrGlobal)
+		vaI.dst = valAddr
+		vaI.globalName = d.mangledName
+		vaI.size = 8
+		f.emit(vaI)
+		if rt.kind == cppparse.TypeStruct
+		{
+			if d.initExpr != nil
+			{
+				if d.initExpr.kind == cppparse.ExprConstruct and d.initExpr.resolvedFunc != nil
+				{
+					emitCtorCallOnAddr(l, d.initExpr.resolvedFunc, valAddr, d.initExpr.args)
+				}
+				else
+				{
+					raiiTop = len(l.cleanupScopes) - 1
+					raiiBefore:int64 = 0
+					if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
+					srcAddr = lowerAddr(l, d.initExpr)
+					if d.initExpr.isLValue or d.initExpr.valueCat == cppparse.ValXValue
+					{
+						emitCopyOrMoveConstruct(l, rt, valAddr, srcAddr, d.initExpr.valueCat == cppparse.ValXValue)
+					}
+					else
+					{
+						l.emitCopyMem(valAddr, srcAddr, rt.size)
+						if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+						{
+							topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+							if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, rt)
+							{
+								l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+							}
+						}
+					}
+				}
+			}
+			else
+			{
+				emitDefaultConstruct(l, rt, valAddr)
+			}
+		}
+		else if d.initExpr != nil
+		{
+			v = lowerExpr(l, d.initExpr)
+			v = emitConvert(l, v, d.initExpr.type, rt)
+			l.emitStoreMem(valAddr, v, rt.size, rt.isFloat())
+		}
+	}
+	l.popScopeWithCleanup()
+	ri = new ir.Inst(ir.OpRet)
+	ri.src1 = -1
+	f.emit(ri)
+	l.definedSet[f.name] = true
+	append(l.mod.functions, f)
+	l.fnCur = prevFn
+	l.curClass = prevCls
+	l.curSig = prevSig
+	l.thisSlot = prevThis
+}
+
 fn Lower(unit:cppparse.Unit) ir.Module
 {
 	l = new lowerer(unit.file)
@@ -1334,6 +1440,10 @@ fn Lower(unit:cppparse.Unit) ir.Module
 	}
 	collectDefinedSymbols(l, unit.decls)
 	lowerDecls(l, unit.decls)
+	if len(l.dynInitGlobals) > 0
+	{
+		emitGlobalVarInitCtor(l)
+	}
 	// Strip any symbol that ended up defined in this module (e.g. implicit ctors/dtors, vtables, thunks, aliases)
 	for al = l.mod.aliases { l.definedSet[al.name] = true }
 	cleanExt = new([]string)
