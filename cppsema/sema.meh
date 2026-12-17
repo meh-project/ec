@@ -148,6 +148,9 @@ class checker
 	nsPath:[]string
 	usingNamespaces:[][]string
 	inlineNsChildren:map[string][]string
+	inlineNsPrefixCache:map[string][]string
+	conceptCache:map[string]int64
+	aliasInstCache:map[string]cppparse.Type
 	inBodyPass:bool
 	inUnevaluated:bool
 	inPtrOrRefDepth:int64
@@ -214,6 +217,9 @@ class checker
 		self.nsPath = new([]string)
 		self.usingNamespaces = new([][]string)
 		self.inlineNsChildren = new(map[string][]string)
+		self.inlineNsPrefixCache = new(map[string][]string)
+		self.conceptCache = new(map[string]int64)
+		self.aliasInstCache = new(map[string]cppparse.Type)
 		self.deferredLayouts = new([]cppparse.Decl)
 		self.pendingInstClasses = new([]cppparse.Decl)
 		self.lazyMethods = new(map[string]lazyMethodEntry)
@@ -243,6 +249,7 @@ class checker
 		}
 		append(list, childKey)
 		self.inlineNsChildren[parentKey] = list
+		self.inlineNsPrefixCache = new(map[string][]string)
 	}
 
 	fn registerInlineNs(parentNs:[]string, childName:string)
@@ -1141,6 +1148,24 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			d.nsPath = c.cloneNsPath()
 			d.ownerModule = c.moduleName
 			rt = resolveType(c, d.type, d.span)
+			if rt.kind == cppparse.TypeAuto and d.initExpr != nil
+			{
+				if d.initExpr.kind == cppparse.ExprConstruct and d.initExpr.targetType != nil
+				{
+					rt = resolveType(c, d.initExpr.targetType, d.span)
+				}
+				else
+				{
+					prevDiagsA = c.diags
+					c.diags = new diag.List
+					dt = checkExpr(c, d.initExpr)
+					c.diags = prevDiagsA
+					if dt != nil and dt.kind != cppparse.TypeVoid and dt.kind != cppparse.TypeAuto
+					{
+						rt = dt.stripRef()
+					}
+				}
+			}
 			if d.isConstexpr { rt = rt.withConst(true) }
 			d.resolvedType = rt
 
@@ -1536,6 +1561,13 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 			{
 				if sd.kind == cppparse.DeclFriend and sd.friendDecl != nil and (sd.friendDecl.body != nil or sd.friendDecl.hasDeferredBody) and len(sd.friendDecl.templateParams) == 0
 				{
+					if canDeferHeaderInline(c, sd.friendDecl)
+					{
+						entFD = new lazyMethodEntry(sd.friendDecl, sd.friendDecl.body, c.cloneNsPath(), nil)
+						c.lazyMethods[sd.friendDecl.mangledName] = entFD
+						sd.friendDecl.body = nil
+						continue
+					}
 					prevFCls = c.curClass
 					c.curClass = nil
 					if d.resolvedType != nil { append(c.enclosingClasses, d.resolvedType) }
@@ -1591,8 +1623,8 @@ fn canDeferHeaderInline(c:checker, d:cppparse.Decl) bool
 {
 	if c.isModuleInterface { ret false }
 	if d == nil or (d.body == nil and !d.hasDeferredBody) or d.mangledName == "" { ret false }
-	if d.isVirtual or (d.resolvedSig != nil and d.resolvedSig.isVirtual) or d.isDtor or d.isConstexpr { ret false }
-	if !d.isInline { ret false }
+	if d.isVirtual or (d.resolvedSig != nil and d.resolvedSig.isVirtual) or d.isDtor { ret false }
+	if !d.isInline and !d.isConstexpr { ret false }
 	if c.usedMethods[d.mangledName] { ret false }
 	if d.span.file == "" or d.span.file == c.unit.file { ret false }
 	ret true
@@ -1710,8 +1742,10 @@ fn ensureVtableMethods(c:checker, cls:cppparse.Type)
 
 fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 {
-	if sig == nil or sig.mangledName == "" or c.inUnevaluated { ret }
-	c.usedMethods[sig.mangledName] = true
+	if sig == nil or sig.mangledName == "" { ret }
+	needsAutoRet = sig.retType != nil and containsAuto(sig.retType)
+	if c.inUnevaluated and !needsAutoRet { ret }
+	if !c.inUnevaluated { c.usedMethods[sig.mangledName] = true }
 	ent, ok = c.lazyMethods[sig.mangledName]
 	if !ok or ent.checked { ret }
 	ent.checked = true
@@ -1729,15 +1763,18 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 		ensureMemberDefaultCtors(c, ent.ownerClass)
 		ensureVtableMethods(c, ent.ownerClass)
 	}
-	if sig.retType != nil and containsAuto(sig.retType)
+	if needsAutoRet
 	{
 		prevNs = c.nsPath
 		prevCls = c.curClass
 		prevFn = c.curFunc
 		prevScope = c.scope
+		prevUneval = c.inUnevaluated
 		c.nsPath = ent.nsPath
 		c.curClass = ent.ownerClass
+		c.inUnevaluated = false
 		checkFuncBody(c, ent.decl)
+		c.inUnevaluated = prevUneval
 		c.nsPath = prevNs
 		c.curClass = prevCls
 		c.curFunc = prevFn

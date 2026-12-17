@@ -51,41 +51,53 @@ fn expandInlinePrefixes(c:checker, prefixes:[]string) []string
 fn inlineNsQualKeys(c:checker, nsPath:[]string, name:string) []string
 {
 	if len(c.inlineNsChildren) == 0 { ret nil }
-	hasAny = false
-	_, ok0 = c.inlineNsChildren[""]
-	if ok0 { hasAny = true }
-	if !hasAny
-	{
-		cur = ""
-		for i = 0; i < len(nsPath); i += 1
-		{
-			if i > 0 { cur = cur + "::" }
-			cur = cur + nsPath[i]
-			_, okI = c.inlineNsChildren[cur]
-			if okI { hasAny = true; break }
-		}
-	}
-	if !hasAny { ret nil }
-
-	prefixes = new([]string)
-	append(prefixes, "")
-	prefixes = expandInlinePrefixes(c, prefixes)
-	for i = 0; i < len(nsPath); i += 1
-	{
-		seg = nsPath[i]
-		next = new([]string)
-		for p = prefixes
-		{
-			if p == "" { append(next, seg) }
-			else { append(next, p + "::" + seg) }
-		}
-		prefixes = expandInlinePrefixes(c, next)
-	}
 	orig = nsKey(nsPath)
-	out = new([]string)
-	for p = prefixes
+	cachedP, hitP = c.inlineNsPrefixCache[orig]
+	if !hitP
 	{
-		if p == orig { continue }
+		hasAny = false
+		_, ok0 = c.inlineNsChildren[""]
+		if ok0 { hasAny = true }
+		if !hasAny
+		{
+			cur = ""
+			for i = 0; i < len(nsPath); i += 1
+			{
+				if i > 0 { cur = cur + "::" }
+				cur = cur + nsPath[i]
+				_, okI = c.inlineNsChildren[cur]
+				if okI { hasAny = true; break }
+			}
+		}
+		cachedP = new([]string)
+		if hasAny
+		{
+			prefixes = new([]string)
+			append(prefixes, "")
+			prefixes = expandInlinePrefixes(c, prefixes)
+			for i = 0; i < len(nsPath); i += 1
+			{
+				seg = nsPath[i]
+				next = new([]string)
+				for p = prefixes
+				{
+					if p == "" { append(next, seg) }
+					else { append(next, p + "::" + seg) }
+				}
+				prefixes = expandInlinePrefixes(c, next)
+			}
+			for p = prefixes
+			{
+				if p == orig { continue }
+				append(cachedP, p)
+			}
+		}
+		c.inlineNsPrefixCache[orig] = cachedP
+	}
+	if len(cachedP) == 0 { ret nil }
+	out = new([]string)
+	for p = cachedP
+	{
 		if p == "" { append(out, name) }
 		else { append(out, p + "::" + name) }
 	}
@@ -1159,6 +1171,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 
 	// Resolve member `using` aliases and `friend` declarations
 	deferredUsings = new([]cppparse.Decl)
+	deferredMethodUsings = new([]cppparse.Decl)
 	for sd = decl.decls
 	{
 		if sd.kind == cppparse.DeclUsing
@@ -1174,6 +1187,12 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			if isDecltypeOfClassField(sd.type, decl.fields)
 			{
 				append(deferredUsings, sd)
+				continue
+			}
+			// Defer member `using` referencing `decltype(method())` until after methods are registered
+			if sd.type != nil and typeContainsDecltype(sd.type)
+			{
+				append(deferredMethodUsings, sd)
 				continue
 			}
 			// Avoid eager self-referential class template recursion (e.g. `mpl::int_<N>::next`)
@@ -1552,6 +1571,26 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		{
 			append(st.methods, sig)
 		}
+		if (md.body != nil or md.hasDeferredBody) and sig.mangledName != ""
+		{
+			_, hasLM = c.lazyMethods[sig.mangledName]
+			if !hasLM
+			{
+				c.lazyMethods[sig.mangledName] = new lazyMethodEntry(md, md.body, st.nsPath, st)
+			}
+		}
+	}
+	if len(deferredMethodUsings) > 0
+	{
+		prevClsDMU = c.curClass
+		c.curClass = st
+		for du = deferredMethodUsings
+		{
+			rtDU = resolveType(c, du.type, du.span)
+			c.aliases[clsBaseKey + "::" + du.name] = rtDU
+			du.resolvedType = rtDU
+		}
+		c.curClass = prevClsDMU
 	}
 	// Process member `using Base::Base;` (inheriting constructors) and `using Base::member;` declarations
 	for sd = decl.decls

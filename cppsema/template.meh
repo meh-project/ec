@@ -1489,14 +1489,27 @@ fn instantiateAliasTemplate(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.T
 	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, entry.nsPath, sp)
 	c.inPtrOrRefDepth = prevPtrAlias
 	if !okEval { c.templateDepth -= 1; ret nil, false }
+	baseKey = qualKey(entry.nsPath, entry.name)
+	if entry.enclosingClass != nil
+	{
+		baseKey = classKey(entry.enclosingClass) + "::" + entry.name
+	}
+	cacheKey = templateArgsKey(baseKey, concreteArgs)
+	cachedAT, hitAT = c.aliasInstCache[cacheKey]
+	if hitAT { c.templateDepth -= 1; ret cachedAT, true }
 	env, okB = bindPrimaryEnv(d.templateParams, concreteArgs)
 	if !okB { c.templateDepth -= 1; ret nil, false }
 	prevNs = c.nsPath
 	c.nsPath = entry.nsPath
+	diagBefore = len(c.diags.items)
 	st = substType(d.type, env)
 	rt = resolveType(c, st, sp)
 	c.nsPath = prevNs
 	c.templateDepth -= 1
+	if rt != nil and len(c.diags.items) == diagBefore
+	{
+		c.aliasInstCache[cacheKey] = rt
+	}
 	ret rt, true
 }
 
@@ -1579,6 +1592,13 @@ fn evalConcept(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.TemplateArg, s
 	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, entry.nsPath, sp)
 	c.inPtrOrRefDepth = prevPtrAlias
 	if !okEval { ret false, false }
+	cKey = templateArgsKey(qualKey(entry.nsPath, entry.name), concreteArgs)
+	cachedC, hitC = c.conceptCache[cKey]
+	if hitC
+	{
+		if cachedC < 0 { ret false, false }
+		ret cachedC != 0, true
+	}
 	env, okB = bindPrimaryEnv(d.templateParams, concreteArgs)
 	if !okB { ret false, false }
 	prevNs = c.nsPath
@@ -1586,7 +1606,12 @@ fn evalConcept(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.TemplateArg, s
 	condE = substExpr(d.assertCond, env)
 	cv, okC = evalConstInt(c, condE)
 	c.nsPath = prevNs
-	if !okC { ret false, false }
+	if !okC
+	{
+		c.conceptCache[cKey] = -1
+		ret false, false
+	}
+	if cv != 0 { c.conceptCache[cKey] = 1 } else { c.conceptCache[cKey] = 0 }
 	ret cv != 0, true
 }
 
