@@ -293,10 +293,16 @@ fn emitCtorCallOnAddr(l:lowerer, ctorSig:cppparse.FuncSig, objAddr:int64, args:[
 			append(call.args, objAddr)
 			append(call.argIsFloat, false)
 			append(call.argSizes, 8)
-			append(call.args, ilAddr)
-			append(call.argIsFloat, false)
-			if ctorSig.paramTypes[0].isAnyRef() { append(call.argSizes, 8) }
-			else { append(call.argSizes, 16) }
+			if ctorSig.paramTypes[0].isAnyRef()
+			{
+				append(call.args, ilAddr)
+				append(call.argIsFloat, false)
+				append(call.argSizes, 8)
+			}
+			else
+			{
+				appendStructCallArg(l, call, pt0, ilAddr, false, false)
+			}
 			for di = 1; di < len(ctorSig.paramTypes); di += 1
 			{
 				appendDefaultCallArg(l, call, ctorSig, di)
@@ -348,19 +354,7 @@ fn appendDefaultCallArg(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, i:int64)
 		if pt.kind == cppparse.TypeStruct
 		{
 			addr = lowerAddr(l, de)
-			if pt.size <= 8
-			{
-				sv = l.emitLoadMem(addr, pt.size, false, false)
-				append(call.args, sv)
-				append(call.argIsFloat, false)
-				append(call.argSizes, pt.size)
-			}
-			else
-			{
-				append(call.args, addr)
-				append(call.argIsFloat, false)
-				append(call.argSizes, pt.size)
-			}
+			appendStructCallArg(l, call, pt, addr, de.isLValue, de.valueCat == cppparse.ValXValue)
 			ret
 		}
 		dv = lowerExpr(l, de)
@@ -411,21 +405,8 @@ fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse
 			}
 			else if pt.kind == cppparse.TypeStruct
 			{
-				// Pass struct by value (<=8 bytes loaded; >8 bytes by pointer/copy)
 				addr = lowerAddr(l, a)
-				if pt.size <= 8
-				{
-					sv = l.emitLoadMem(addr, pt.size, false, false)
-					append(call.args, sv)
-					append(call.argIsFloat, false)
-					append(call.argSizes, pt.size)
-				}
-				else
-				{
-					append(call.args, addr)
-					append(call.argIsFloat, false)
-					append(call.argSizes, pt.size)
-				}
+				appendStructCallArg(l, call, pt, addr, a.isLValue, a.valueCat == cppparse.ValXValue)
 			}
 			else
 			{
@@ -445,6 +426,10 @@ fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse
 		}
 	}
 	// Trailing variadic arguments (`...`): apply C default argument promotions
+	if sig.isVariadic
+	{
+		call.fixedArgCount = len(call.args)
+	}
 	if sig.isVariadic and len(args) > nParams
 	{
 		for i = nParams; i < len(args); i += 1
@@ -1845,16 +1830,7 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 					else if pt != nil and pt.kind == cppparse.TypeStruct
 					{
 						addr = lowerAddr(l, a)
-						if pt.size <= 8
-						{
-							append(call.args, l.emitLoadMem(addr, pt.size, false, false))
-						}
-						else
-						{
-							append(call.args, addr)
-						}
-						append(call.argIsFloat, false)
-						append(call.argSizes, pt.size)
+						appendStructCallArg(l, call, pt, addr, a.isLValue, a.valueCat == cppparse.ValXValue)
 					}
 					else
 					{

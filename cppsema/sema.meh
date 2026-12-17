@@ -1875,7 +1875,14 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	}
 	if ent.decl.isCtor and ent.ownerClass != nil
 	{
-		ensureMemberDefaultCtors(c, ent.ownerClass)
+		if ent.decl.isDefaulted and len(ent.decl.params) == 1
+		{
+			ensureCopyCtorsInstantiated(c, ent.ownerClass)
+		}
+		else
+		{
+			ensureMemberDefaultCtors(c, ent.ownerClass)
+		}
 		ensureVtableMethods(c, ent.ownerClass)
 	}
 	if needsAutoRet
@@ -1899,18 +1906,45 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	append(c.pendingLazyMethods, ent)
 }
 
-fn ensureCopyCtorsInstantiated(c:checker, t:cppparse.Type)
+fn ensureCopyCtorsInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
 {
-	if t == nil { ret }
+	if t == nil or depth > 8 { ret }
 	bt = t.stripRef()
 	if bt.kind != cppparse.TypeStruct { ret }
+	needMemberwise = false
+	foundAny = false
 	for ctor = bt.ctors
 	{
 		if len(ctor.paramTypes) == 1 and ctor.paramTypes[0] != nil and cppparse.TypesEqualIgnoringTopConst(ctor.paramTypes[0].stripRef(), bt)
 		{
-			ensureMethodInstantiated(c, ctor)
+			foundAny = true
+			if !ctor.isDeleted
+			{
+				ensureMethodInstantiated(c, ctor)
+				if ctor.isDefaulted { needMemberwise = true }
+			}
 		}
 	}
+	if !foundAny { needMemberwise = true }
+	if needMemberwise and !bt.isUnion
+	{
+		for bs = bt.bases
+		{
+			if bs.baseType != nil { ensureCopyCtorsInstantiatedRec(c, bs.baseType, depth + 1) }
+		}
+		for fld = bt.fields
+		{
+			if !fld.isStatic and fld.type != nil and fld.type.kind == cppparse.TypeStruct
+			{
+				ensureCopyCtorsInstantiatedRec(c, fld.type, depth + 1)
+			}
+		}
+	}
+}
+
+fn ensureCopyCtorsInstantiated(c:checker, t:cppparse.Type)
+{
+	ensureCopyCtorsInstantiatedRec(c, t, 0)
 }
 
 fn isTemplateClassContext(cls:cppparse.Type) bool

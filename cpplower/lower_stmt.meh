@@ -36,7 +36,9 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 	{
 		if s.expr != nil
 		{
+			l.pushScope()
 			lowerExpr(l, s.expr)
+			l.popScopeWithCleanup()
 		}
 		ret
 	}
@@ -394,15 +396,35 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		thenLbl = l.fnCur.newLabel()
 		elseLbl = l.fnCur.newLabel()
 		endLbl = l.fnCur.newLabel()
+		l.pushScope()
 		cv = lowerCond(l, s.cond)
+		l.popScopeWithCleanup()
 		if s.elseBranch != nil
 		{
 			l.emitCondBr(cv, thenLbl, elseLbl)
 			l.emitLabel(thenLbl)
-			lowerStmt(l, s.thenBranch)
+			if s.thenBranch != nil and s.thenBranch.kind != cppparse.StmtBlock
+			{
+				l.pushScope()
+				lowerStmt(l, s.thenBranch)
+				l.popScopeWithCleanup()
+			}
+			else
+			{
+				lowerStmt(l, s.thenBranch)
+			}
 			l.emitBr(endLbl)
 			l.emitLabel(elseLbl)
-			lowerStmt(l, s.elseBranch)
+			if s.elseBranch.kind != cppparse.StmtBlock
+			{
+				l.pushScope()
+				lowerStmt(l, s.elseBranch)
+				l.popScopeWithCleanup()
+			}
+			else
+			{
+				lowerStmt(l, s.elseBranch)
+			}
 			l.emitBr(endLbl)
 			l.emitLabel(endLbl)
 		}
@@ -410,7 +432,16 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		{
 			l.emitCondBr(cv, thenLbl, endLbl)
 			l.emitLabel(thenLbl)
-			lowerStmt(l, s.thenBranch)
+			if s.thenBranch != nil and s.thenBranch.kind != cppparse.StmtBlock
+			{
+				l.pushScope()
+				lowerStmt(l, s.thenBranch)
+				l.popScopeWithCleanup()
+			}
+			else
+			{
+				lowerStmt(l, s.thenBranch)
+			}
 			l.emitBr(endLbl)
 			l.emitLabel(endLbl)
 		}
@@ -428,10 +459,21 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 
 		l.emitBr(condLbl)
 		l.emitLabel(condLbl)
+		l.pushScope()
 		cv = lowerCond(l, s.cond)
+		l.popScopeWithCleanup()
 		l.emitCondBr(cv, bodyLbl, endLbl)
 		l.emitLabel(bodyLbl)
-		lowerStmt(l, s.thenBranch)
+		if s.thenBranch != nil and s.thenBranch.kind != cppparse.StmtBlock
+		{
+			l.pushScope()
+			lowerStmt(l, s.thenBranch)
+			l.popScopeWithCleanup()
+		}
+		else
+		{
+			lowerStmt(l, s.thenBranch)
+		}
 		l.emitBr(condLbl)
 		l.emitLabel(endLbl)
 
@@ -450,10 +492,21 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 
 		l.emitBr(bodyLbl)
 		l.emitLabel(bodyLbl)
-		lowerStmt(l, s.thenBranch)
+		if s.thenBranch != nil and s.thenBranch.kind != cppparse.StmtBlock
+		{
+			l.pushScope()
+			lowerStmt(l, s.thenBranch)
+			l.popScopeWithCleanup()
+		}
+		else
+		{
+			lowerStmt(l, s.thenBranch)
+		}
 		l.emitBr(condLbl)
 		l.emitLabel(condLbl)
+		l.pushScope()
 		cv = lowerCond(l, s.cond)
+		l.popScopeWithCleanup()
 		l.emitCondBr(cv, bodyLbl, endLbl)
 		l.emitLabel(endLbl)
 
@@ -803,7 +856,9 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		l.emitLabel(condLbl)
 		if s.cond != nil
 		{
+			l.pushScope()
 			cv = lowerCond(l, s.cond)
+			l.popScopeWithCleanup()
 			l.emitCondBr(cv, bodyLbl, endLbl)
 		}
 		else
@@ -811,12 +866,23 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			l.emitBr(bodyLbl)
 		}
 		l.emitLabel(bodyLbl)
-		lowerStmt(l, s.thenBranch)
+		if s.thenBranch != nil and s.thenBranch.kind != cppparse.StmtBlock
+		{
+			l.pushScope()
+			lowerStmt(l, s.thenBranch)
+			l.popScopeWithCleanup()
+		}
+		else
+		{
+			lowerStmt(l, s.thenBranch)
+		}
 		l.emitBr(postLbl)
 		l.emitLabel(postLbl)
 		if s.postExpr != nil
 		{
+			l.pushScope()
 			lowerExpr(l, s.postExpr)
+			l.popScopeWithCleanup()
 		}
 		l.emitBr(condLbl)
 		l.emitLabel(endLbl)
@@ -982,6 +1048,142 @@ fn findCopyCtor(st:cppparse.Type) cppparse.FuncSig
 	ret nil
 }
 
+fn findMoveCtor(st:cppparse.Type) cppparse.FuncSig
+{
+	if st == nil or len(st.ctors) == 0 { ret nil }
+	for ct = st.ctors
+	{
+		if !ct.isDeleted and len(ct.paramTypes) == 1 and ct.paramTypes[0].kind == cppparse.TypeRValueRef and cppparse.TypesEqualIgnoringTopConst(ct.paramTypes[0].elem, st)
+		{
+			ret ct
+		}
+	}
+	ret nil
+}
+
+fn emitCopyOrMoveConstruct(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
+{
+	if st == nil or st.size <= 0 or isEmptyStructType(st) { ret }
+	ct:cppparse.FuncSig = nil
+	if isMove
+	{
+		ct = findMoveCtor(st)
+		if ct == nil { ct = findCopyCtor(st) }
+	}
+	else
+	{
+		ct = findCopyCtor(st)
+	}
+	if ct != nil
+	{
+		l.noteCallee(ct.mangledName)
+		cc = new ir.Inst(ir.OpCall)
+		cc.callee = ct.mangledName
+		cc.size = 0
+		append(cc.args, dstAddr)
+		append(cc.argIsFloat, false)
+		append(cc.argSizes, 8)
+		append(cc.args, srcAddr)
+		append(cc.argIsFloat, false)
+		append(cc.argSizes, 8)
+		l.emitCall(cc)
+		ret
+	}
+	if isNonTrivialForCalls(st, 0)
+	{
+		emitMemberwiseConstruct(l, st, dstAddr, srcAddr, isMove)
+		ret
+	}
+	l.emitCopyMem(dstAddr, srcAddr, st.size)
+}
+
+fn emitMemberwiseConstruct(l:lowerer, cls:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
+{
+	if cls == nil or cls.size <= 0 { ret }
+	if cls.isUnion
+	{
+		l.emitCopyMem(dstAddr, srcAddr, cls.size)
+		ret
+	}
+	for bs = cls.bases
+	{
+		if bs.baseType == nil or isEmptyStructType(bs.baseType) { continue }
+		dB = l.emitPtrAddConst(dstAddr, bs.offset)
+		sB = l.emitPtrAddConst(srcAddr, bs.offset)
+		emitCopyOrMoveConstruct(l, bs.baseType, dB, sB, isMove)
+	}
+	if cls.hasVtable
+	{
+		emitStoreVptrs(l, cls, dstAddr)
+	}
+	for fld = cls.fields
+	{
+		if fld.isStatic or fld.type == nil or fld.type.size <= 0 { continue }
+		if fld.type.kind == cppparse.TypeStruct and isEmptyStructType(fld.type) { continue }
+		dF = l.emitPtrAddConst(dstAddr, fld.offset)
+		sF = l.emitPtrAddConst(srcAddr, fld.offset)
+		if fld.type.kind == cppparse.TypeStruct
+		{
+			emitCopyOrMoveConstruct(l, fld.type, dF, sF, isMove)
+		}
+		else
+		{
+			l.emitCopyMem(dF, sF, fld.type.size)
+		}
+	}
+}
+
+fn appendStructCallArg(l:lowerer, call:ir.Inst, pt:cppparse.Type, srcAddr:int64, isLValue:bool, isXValue:bool)
+{
+	// Itanium C++ ABI §3.1.1: non-trivial-for-calls structs are always passed indirectly
+	// by pointer in a single register regardless of size, and the caller owns & destroys the copy.
+	if isNonTrivialForCalls(pt, 0)
+	{
+		passAddr = srcAddr
+		if isLValue or isXValue
+		{
+			tmpSlot = l.defineLocal("", pt, false)
+			tmpAddr = l.emitAddrLocal(tmpSlot)
+			emitCopyOrMoveConstruct(l, pt, tmpAddr, srcAddr, isXValue)
+			l.registerRAII(tmpSlot, pt)
+			passAddr = tmpAddr
+		}
+		append(call.args, passAddr)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+		ret
+	}
+	if pt.size <= 8
+	{
+		sv = l.emitLoadMem(srcAddr, pt.size, true, false)
+		append(call.args, sv)
+		append(call.argIsFloat, false)
+		append(call.argSizes, pt.size)
+		ret
+	}
+	if pt.size <= 16
+	{
+		v1 = l.emitLoadMem(srcAddr, 8, true, false)
+		addr2 = l.emitPtrAddConst(srcAddr, 8)
+		rem = pt.size - 8
+		if rem != 1 and rem != 2 and rem != 4 and rem != 8 { rem = 8 }
+		v2 = l.emitLoadMem(addr2, rem, true, false)
+		append(call.args, v1)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+		append(call.args, v2)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+		ret
+	}
+	tmpSlot = l.defineLocal("", pt, false)
+	tmpAddr = l.emitAddrLocal(tmpSlot)
+	l.emitCopyMem(tmpAddr, srcAddr, pt.size)
+	append(call.args, tmpAddr)
+	append(call.argIsFloat, false)
+	append(call.argSizes, 8)
+}
+
 fn appendRangeArg(l:lowerer, call:ir.Inst, addr:int64, pt:cppparse.Type)
 {
 	if pt == nil or pt.isAnyRef()
@@ -993,39 +1195,7 @@ fn appendRangeArg(l:lowerer, call:ir.Inst, addr:int64, pt:cppparse.Type)
 	}
 	if pt.kind == cppparse.TypeStruct
 	{
-		srcAddr = addr
-		cCtor = findCopyCtor(pt)
-		if cCtor != nil
-		{
-			tmpSlot = l.defineLocal("", pt, false)
-			tmpAddr = l.emitAddrLocal(tmpSlot)
-			l.noteCallee(cCtor.mangledName)
-			cp = new ir.Inst(ir.OpCall)
-			cp.callee = cCtor.mangledName
-			append(cp.args, tmpAddr)
-			append(cp.argIsFloat, false)
-			append(cp.argSizes, 8)
-			append(cp.args, addr)
-			append(cp.argIsFloat, false)
-			append(cp.argSizes, 8)
-			cp.size = 0
-			l.emitCall(cp)
-			l.registerRAII(tmpSlot, pt)
-			srcAddr = tmpAddr
-		}
-		if pt.size <= 8
-		{
-			sv = l.emitLoadMem(srcAddr, pt.size, false, false)
-			append(call.args, sv)
-			append(call.argIsFloat, false)
-			append(call.argSizes, pt.size)
-		}
-		else
-		{
-			append(call.args, srcAddr)
-			append(call.argIsFloat, false)
-			append(call.argSizes, pt.size)
-		}
+		appendStructCallArg(l, call, pt, addr, true, false)
 		ret
 	}
 	append(call.args, addr)

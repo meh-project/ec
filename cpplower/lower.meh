@@ -927,13 +927,10 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	for p = d.params
 	{
 		isRef = p.type.isAnyRef()
-		pSlot = l.defineLocal(p.name, p.type, isRef)
-		if !isRef and p.type.kind == cppparse.TypeStruct and p.type.dtor != nil and !p.type.hasTrivialDtor
-		{
-			l.registerRAII(pSlot, p.type)
-		}
+		isIndirect = !isRef and p.type.kind == cppparse.TypeStruct and isNonTrivialForCalls(p.type, 0)
+		pSlot = l.defineLocal(p.name, p.type, isRef or isIndirect)
 		fnIR.paramCount += 1
-		if isRef
+		if isRef or isIndirect
 		{
 			append(fnIR.paramIsFloat, false)
 			append(fnIR.paramSizes, 8)
@@ -947,8 +944,8 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		}
 	}
 
-	// Constructor member initialiser list
-	if d.isCtor and ownerCls != nil
+	// Constructor member initialiser list (skip for defaulted copy/move ctors, which do memberwise copy/move)
+	if d.isCtor and ownerCls != nil and !(d.isDefaulted and d.body == nil and len(d.params) == 1)
 	{
 		emitCtorMemberInits(l, d, ownerCls)
 	}
@@ -967,19 +964,24 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	}
 	else if d.isDefaulted and ownerCls != nil and !d.isStatic
 	{
-		if (d.isCtor or d.opKind == cppparse.OpAssign) and len(d.params) == 1
+		if d.isCtor and len(d.params) == 1
 		{
-			// Defaulted copy/move ctor or copy/move assignment: bitwise copy from param 0 (`this` is slot 0, param 0 is slot 1)
+			// Defaulted copy/move ctor: memberwise copy/move construct from param 0 (`this` is slot 0, param 0 is slot 1)
+			thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
+			otherV = l.emitLoadLocal(1, 8, true, false)
+			isMove = d.params[0].type != nil and d.params[0].type.kind == cppparse.TypeRValueRef
+			emitMemberwiseConstruct(l, ownerCls, thisV, otherV, isMove)
+		}
+		else if d.opKind == cppparse.OpAssign and len(d.params) == 1
+		{
+			// Defaulted copy/move assignment: bitwise copy from param 0 (`this` is slot 0, param 0 is slot 1)
 			thisV = l.emitLoadLocal(l.thisSlot, 8, true, false)
 			otherV = l.emitLoadLocal(1, 8, true, false)
 			l.emitCopyMem(thisV, otherV, ownerCls.size)
-			if d.opKind == cppparse.OpAssign
-			{
-				ri = new ir.Inst(ir.OpRet)
-				ri.src1 = thisV
-				ri.size = 8
-				fnIR.emit(ri)
-			}
+			ri = new ir.Inst(ir.OpRet)
+			ri.src1 = thisV
+			ri.size = 8
+			fnIR.emit(ri)
 		}
 	}
 
@@ -1585,7 +1587,7 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 	for pt = targetSig.paramTypes
 	{
 		ps = len(fnIR.locals)
-		isR = pt.isAnyRef()
+		isR = pt.isAnyRef() or (pt.kind == cppparse.TypeStruct and isNonTrivialForCalls(pt, 0))
 		psz = pt.size
 		if isR or psz <= 0 { psz = 8 }
 		append(fnIR.locals, new ir.LocalSlot(ps, "", psz, pt.isUnsigned or isR, pt.isFloat() and !isR))
@@ -1608,15 +1610,12 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 	for i = 0; i < len(targetSig.paramTypes); i += 1
 	{
 		pt = targetSig.paramTypes[i]
-		isR = pt.isAnyRef()
+		isR = pt.isAnyRef() or (pt.kind == cppparse.TypeStruct and isNonTrivialForCalls(pt, 0))
 		psz = pt.size
 		if isR or psz <= 0 { psz = 8 }
 		if !isR and pt.kind == cppparse.TypeStruct and psz > 8
 		{
-			pv = l.emitAddrLocal(pSlots[i])
-			append(call.args, pv)
-			append(call.argIsFloat, false)
-			append(call.argSizes, psz)
+			appendStructCallArg(l, call, pt, l.emitAddrLocal(pSlots[i]), false, false)
 		}
 		else
 		{
