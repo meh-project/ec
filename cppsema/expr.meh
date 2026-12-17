@@ -2036,7 +2036,54 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			append(argTypes, at)
 			append(argValCats, exprValCat(a))
 		}
-		typ = resolveType(c, e.targetType, e.span)
+		typ:cppparse.Type = nil
+		if e.targetType != nil and e.targetType.kind == cppparse.TypeNamed and len(e.targetType.templateArgs) == 0 and len(argTypes) > 0
+		{
+			ctEntries, hasCT = lookupClassTemplates(c, e.targetType.qualifiers, e.targetType.name)
+			if hasCT and len(ctEntries) > 0
+			{
+				primE:TemplateEntry = nil
+				for ce = ctEntries
+				{
+					if ce.isSpec { continue }
+					cd = ce.getDecl()
+					if cd != nil and len(cd.methods) > 0 { primE = ce; break }
+					if primE == nil { primE = ce }
+				}
+				if primE != nil and primE.getDecl() != nil
+				{
+					primD = primE.getDecl()
+					for md = primD.methods
+					{
+						if !md.isCtor { continue }
+						allDefTP = true
+						for mtp = md.templateParams
+						{
+							if mtp.defaultType == nil and mtp.defaultExpr == nil { allDefTP = false; break }
+						}
+						if !allDefTP { continue }
+						if len(md.params) < len(argTypes) { continue }
+						dummyD = new cppparse.Decl(cppparse.DeclFunc, md.name, md.span)
+						dummyD.templateParams = primD.templateParams
+						dummyD.params = md.params
+						prevD = c.diags
+						c.diags = new diag.List()
+						_, cArgs, okDed = deduceFuncArgs(c, dummyD, new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+						c.diags = prevD
+						if okDed and len(cArgs) > 0
+						{
+							ctInst, okInst = instantiateClassTemplate(c, e.targetType.qualifiers, e.targetType.name, cArgs, e.span)
+							if okInst and ctInst != nil and ctInst.kind == cppparse.TypeStruct
+							{
+								typ = ctInst
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		if typ == nil { typ = resolveType(c, e.targetType, e.span) }
 		e.targetType = typ
 		if typ.kind == cppparse.TypeStruct
 		{
