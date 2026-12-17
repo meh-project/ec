@@ -51,10 +51,17 @@ fn encodeModulePrefixStr(modName:string) string
 
 fn canonTemplateArgsKeyStr(targs:[]cppparse.TemplateArg) string
 {
-	if len(targs) == 0 { ret "" }
+	ret canonTemplateArgsKeyPackStr(targs, -1)
+}
+
+fn canonTemplateArgsKeyPackStr(targs:[]cppparse.TemplateArg, packStartIdx:int64) string
+{
+	if len(targs) == 0 and packStartIdx < 0 { ret "" }
 	out = "I"
-	for ta = targs
+	for i = 0; i < len(targs); i += 1
 	{
+		if i == packStartIdx { out = out + "J" }
+		ta = targs[i]
 		if ta.isType
 		{
 			out = out + CanonTypeKey(ta.typeArg)
@@ -79,6 +86,11 @@ fn canonTemplateArgsKeyStr(targs:[]cppparse.TemplateArg) string
 				out = out + "L" + tc + uint64(v).str() + "E"
 			}
 		}
+	}
+	if packStartIdx >= 0
+	{
+		if packStartIdx >= len(targs) { out = out + "J" }
+		out = out + "E"
 	}
 	ret out + "E"
 }
@@ -167,7 +179,7 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 	if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
 	{
 		modPfx = encodeModulePrefixStr(t.ownerModule)
-		taKey = canonTemplateArgsKeyStr(t.templateArgs)
+		taKey = canonTemplateArgsKeyPackStr(t.templateArgs, t.packStartIdx)
 		if t.enclosingClass != nil
 		{
 			chain = new([]cppparse.Type)
@@ -186,7 +198,7 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 			for ci = len(chain) - 1; ci >= 0; ci -= 1
 			{
 				ec = chain[ci]
-				out = out + encodeSourceNameStr(ec.name) + canonTemplateArgsKeyStr(ec.templateArgs)
+				out = out + encodeSourceNameStr(ec.name) + canonTemplateArgsKeyPackStr(ec.templateArgs, ec.packStartIdx)
 			}
 			res = out + modPfx + encodeSourceNameStr(t.name) + taKey + "E"
 			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
@@ -287,10 +299,17 @@ class mangler
 
 	fn encodeTemplateArgs(targs:[]cppparse.TemplateArg) string
 	{
-		if len(targs) == 0 { ret "" }
+		ret self.encodeTemplateArgsPack(targs, -1)
+	}
+
+	fn encodeTemplateArgsPack(targs:[]cppparse.TemplateArg, packStartIdx:int64) string
+	{
+		if len(targs) == 0 and packStartIdx < 0 { ret "" }
 		out = "I"
-		for ta = targs
+		for i = 0; i < len(targs); i += 1
 		{
+			if i == packStartIdx { out = out + "J" }
+			ta = targs[i]
 			if ta.isType
 			{
 				out = out + self.encodeType(ta.typeArg)
@@ -315,6 +334,11 @@ class mangler
 					out = out + "L" + tc + uint64(v).str() + "E"
 				}
 			}
+		}
+		if packStartIdx >= 0
+		{
+			if packStartIdx >= len(targs) { out = out + "J" }
+			out = out + "E"
 		}
 		ret out + "E"
 	}
@@ -486,8 +510,8 @@ class mangler
 							out = out + ecName
 							self.addSub(tplKey)
 						}
-						taEnc = self.encodeTemplateArgs(ec.templateArgs)
-						key = tplKey + self.canonTemplateArgsKey(ec.templateArgs)
+						taEnc = self.encodeTemplateArgsPack(ec.templateArgs, ec.packStartIdx)
+						key = tplKey + canonTemplateArgsKeyPackStr(ec.templateArgs, ec.packStartIdx)
 						fullIdx = self.findSub(key + "E")
 						if fullIdx < 0 { fullIdx = self.findSub(key) }
 						if fullIdx >= 0
@@ -517,7 +541,7 @@ class mangler
 					}
 				}
 				leafName = modPfx + self.encodeSourceName(t.name)
-				if len(t.templateArgs) > 0 and t.ownerModule == ""
+				if (len(t.templateArgs) > 0 or t.packStartIdx >= 0) and t.ownerModule == ""
 				{
 					tplKey = key + leafName
 					tplIdx = self.findSub(tplKey)
@@ -531,24 +555,24 @@ class mangler
 						self.addSub(tplKey)
 					}
 				}
-				leaf = leafName + self.encodeTemplateArgs(t.templateArgs)
+				leaf = leafName + self.encodeTemplateArgsPack(t.templateArgs, t.packStartIdx)
 				self.addSub(ck)
 				ret out + leaf + "E"
 			}
 			if len(t.nsPath) == 0
 			{
-				full = modPfx + self.encodeSourceName(t.name) + self.encodeTemplateArgs(t.templateArgs)
+				full = modPfx + self.encodeSourceName(t.name) + self.encodeTemplateArgsPack(t.templateArgs, t.packStartIdx)
 				self.addSub(ck)
 				ret full
 			}
 			if len(t.nsPath) == 1 and t.nsPath[0] == "std" and t.ownerModule == ""
 			{
 				nameSeg = self.encodeSourceName(t.name)
-				if len(t.templateArgs) > 0
+				if len(t.templateArgs) > 0 or t.packStartIdx >= 0
 				{
 					self.addSub("St" + nameSeg)
 				}
-				full = "St" + nameSeg + self.encodeTemplateArgs(t.templateArgs)
+				full = "St" + nameSeg + self.encodeTemplateArgsPack(t.templateArgs, t.packStartIdx)
 				self.addSub(ck)
 				ret full
 			}
@@ -567,6 +591,7 @@ class mangler
 				seg = self.encodeSourceName(t.nsPath[i])
 				key = key + seg
 				idx = self.findSub(key)
+				if idx < 0 { idx = self.findSub(key + "E") }
 				if idx >= 0
 				{
 					out = "N" + self.encodeSubIndex(idx)
@@ -578,7 +603,7 @@ class mangler
 				}
 			}
 			nameSeg = modPfx + self.encodeSourceName(t.name)
-			if len(t.templateArgs) > 0 and t.ownerModule == ""
+			if (len(t.templateArgs) > 0 or t.packStartIdx >= 0) and t.ownerModule == ""
 			{
 				tplKey = key + nameSeg
 				tplIdx = self.findSub(tplKey)
@@ -592,7 +617,7 @@ class mangler
 					self.addSub(tplKey)
 				}
 			}
-			leaf = nameSeg + self.encodeTemplateArgs(t.templateArgs)
+			leaf = nameSeg + self.encodeTemplateArgsPack(t.templateArgs, t.packStartIdx)
 			self.addSub(ck)
 			ret out + leaf + "E"
 		}
@@ -669,12 +694,12 @@ class mangler
 				{
 					ec = chain[ci]
 					ecName = self.encodeSourceName(ec.name)
-					if len(ec.templateArgs) > 0
+					if len(ec.templateArgs) > 0 or ec.packStartIdx >= 0
 					{
 						tplKey = key + ecName
 						self.addSub(tplKey)
-						out = out + ecName + self.encodeTemplateArgs(ec.templateArgs)
-						key = tplKey + self.canonTemplateArgsKey(ec.templateArgs)
+						out = out + ecName + self.encodeTemplateArgsPack(ec.templateArgs, ec.packStartIdx)
+						key = tplKey + canonTemplateArgsKeyPackStr(ec.templateArgs, ec.packStartIdx)
 						self.addSub(key + "E")
 					}
 					else
@@ -685,12 +710,14 @@ class mangler
 					}
 				}
 			}
-			clsTaKey = self.canonTemplateArgsKey(clsTArgs)
-			if len(clsTArgs) > 0 and ownerModule == ""
+			ownerClsPack:int64 = -1
+			if ownerClsType != nil { ownerClsPack = ownerClsType.packStartIdx }
+			clsTaKey = canonTemplateArgsKeyPackStr(clsTArgs, ownerClsPack)
+			if (len(clsTArgs) > 0 or ownerClsPack >= 0) and ownerModule == ""
 			{
 				self.addSub(key + modPfx + self.encodeSourceName(ownerClass))
 			}
-			clsSeg = modPfx + self.encodeSourceName(ownerClass) + self.encodeTemplateArgs(clsTArgs)
+			clsSeg = modPfx + self.encodeSourceName(ownerClass) + self.encodeTemplateArgsPack(clsTArgs, ownerClsPack)
 			clsKey = modPfx + self.encodeSourceName(ownerClass) + clsTaKey
 			if len(nsPath) > 0
 			{
@@ -709,13 +736,12 @@ class mangler
 				out = out + clsSeg
 				self.addSub(clsKey)
 			}
-			if specialTag != ""
+			memberTag = specialTag
+			if memberTag == "" { memberTag = self.encodeSourceName(leafName) }
+			out = out + memberTag
+			if len(fnTArgs) > 0
 			{
-				out = out + specialTag
-			}
-			else
-			{
-				out = out + self.encodeSourceName(leafName)
+				self.addSub(clsKey + "::" + memberTag)
 			}
 			out = out + self.encodeTemplateArgs(fnTArgs)
 		}
