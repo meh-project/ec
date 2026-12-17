@@ -357,7 +357,19 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 		if len(targs) == 1
 		{
 			if t0.isAnyRef() { ret 0, true }
-			if name == "__is_trivially_constructible" and t0.kind == cppparse.TypeStruct and len(t0.ctors) > 0 { ret 0, true }
+			if t0.kind == cppparse.TypeStruct
+			{
+				if name == "__is_trivially_constructible" and len(t0.ctors) > 0 { ret 0, true }
+				if len(t0.ctors) > 0
+				{
+					hasDefCtor = false
+					for ct = t0.ctors
+					{
+						if !ct.isDeleted and ct.minArgs == 0 { hasDefCtor = true; break }
+					}
+					if !hasDefCtor { ret 0, true }
+				}
+			}
 			ret 1, true
 		}
 		if len(targs) == 2 and targs[1].isType
@@ -366,7 +378,54 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 			if t0.kind == cppparse.TypeStruct
 			{
 				if name == "__is_trivially_constructible" and !isTriviallyCopyableType(t0) { ret 0, true }
-				if cppparse.TypesEqual(t0.withConst(false), a0.stripRef().withConst(false)) { ret 1, true }
+				if cppparse.TypesEqual(t0.withConst(false), a0.stripRef().withConst(false))
+				{
+					hasCopy = false
+					copyDel = false
+					hasMove = false
+					moveDel = false
+					for ct = t0.ctors
+					{
+						if ct.minArgs <= 1 and len(ct.paramTypes) >= 1
+						{
+							p0 = ct.paramTypes[0]
+							if p0 != nil and cppparse.TypesEqual(t0.withConst(false), p0.stripRef().withConst(false))
+							{
+								if p0.kind == cppparse.TypeRValueRef
+								{
+									hasMove = true
+									if ct.isDeleted { moveDel = true }
+								}
+								else if p0.kind == cppparse.TypeRef
+								{
+									hasCopy = true
+									if ct.isDeleted { copyDel = true }
+								}
+							}
+						}
+					}
+					if a0.kind == cppparse.TypeRef
+					{
+						if hasCopy
+						{
+							if copyDel { ret 0, true }
+							ret 1, true
+						}
+						if hasMove { ret 0, true }
+						ret 1, true
+					}
+					if hasMove
+					{
+						if moveDel { ret 0, true }
+						ret 1, true
+					}
+					if hasCopy
+					{
+						if copyDel { ret 0, true }
+						ret 1, true
+					}
+					ret 1, true
+				}
 				for ct = t0.ctors
 				{
 					if ct.isDeleted { continue }
