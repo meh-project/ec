@@ -186,14 +186,25 @@ fn emitCallAndReturn(l:lowerer, call:ir.Inst, retT:cppparse.Type, wantAddr:bool)
 
 fn emitOpCall(l:lowerer, sig:cppparse.FuncSig, lhsExpr:cppparse.Expr, rhsExpr:cppparse.Expr, isPostfixInt:bool, wantAddr:bool) int64
 {
-	l.noteCallee(sig.mangledName)
 	call = new ir.Inst(ir.OpCall)
-	call.callee = sig.mangledName
 	opArgs = new([]cppparse.Expr)
 	if sig.ownerClass != ""
 	{
 		// Member operator: `this` is arg 0
 		objAddr = lowerAddr(l, lhsExpr)
+		if sig.isVirtual and sig.vtableSlot >= 0 and objAddr >= 0
+		{
+			vptr = l.emitLoadMem(objAddr, 8, true, false)
+			slotAddr = l.emitPtrAddConst(vptr, sig.vtableSlot * 8)
+			fnPtr = l.emitLoadMem(slotAddr, 8, true, false)
+			call.op = ir.OpCallIndirect
+			call.src1 = fnPtr
+		}
+		else
+		{
+			l.noteCallee(sig.mangledName)
+			call.callee = sig.mangledName
+		}
 		append(call.args, objAddr)
 		append(call.argIsFloat, false)
 		append(call.argSizes, 8)
@@ -212,6 +223,8 @@ fn emitOpCall(l:lowerer, sig:cppparse.FuncSig, lhsExpr:cppparse.Expr, rhsExpr:cp
 	else
 	{
 		// Free operator: lhs and optional rhs
+		l.noteCallee(sig.mangledName)
+		call.callee = sig.mangledName
 		if lhsExpr != nil { append(opArgs, lhsExpr) }
 		if rhsExpr != nil { append(opArgs, rhsExpr) }
 	}
@@ -1627,10 +1640,21 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 	if e.resolvedOp != nil
 	{
 		sig = e.resolvedOp
-		l.noteCallee(sig.mangledName)
 		call = new ir.Inst(ir.OpCall)
-		call.callee = sig.mangledName
 		objAddr = lowerAddr(l, e.left)
+		if sig.isVirtual and sig.vtableSlot >= 0 and objAddr >= 0
+		{
+			vptr = l.emitLoadMem(objAddr, 8, true, false)
+			slotAddr = l.emitPtrAddConst(vptr, sig.vtableSlot * 8)
+			fnPtr = l.emitLoadMem(slotAddr, 8, true, false)
+			call.op = ir.OpCallIndirect
+			call.src1 = fnPtr
+		}
+		else
+		{
+			l.noteCallee(sig.mangledName)
+			call.callee = sig.mangledName
+		}
 		append(call.args, objAddr)
 		append(call.argIsFloat, false)
 		append(call.argSizes, 8)

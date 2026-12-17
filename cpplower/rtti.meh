@@ -79,11 +79,250 @@ fn emitTypeInfo(l:lowerer, t:cppparse.Type) string
 	ret tiSym
 }
 
-// emitDynamicCastHelpers declares the external RTTI helpers provided by libecxx.a.
+// emitDynamicCastHelpers declares (or emits weak definitions for -stdlib=libc++) the RTTI helpers.
 fn emitDynamicCastHelpers(l:lowerer)
 {
+	if l.mod.ehPersonality == "__gxx_personality_v0"
+	{
+		emitWeakDynamicCastIR(l)
+		ret
+	}
 	l.noteCallee("__ecxx_dynamic_cast")
 	l.noteCallee("__ecxx_rtti_find")
+}
+
+fn emitRttiCmp(l:lowerer, op:int64, a:int64, b:int64, sz:int64, isUns:bool) int64
+{
+	ci = new ir.Inst(op)
+	ci.dst = l.fnCur.newVreg()
+	ci.src1 = a
+	ci.src2 = b
+	ci.size = sz
+	ci.isUnsigned = isUns
+	l.fnCur.emit(ci)
+	ret ci.dst
+}
+
+fn emitWeakDynamicCastIR(l:lowerer)
+{
+	_, already = l.emittedFuncs["__ecxx_dynamic_cast"]
+	if already { ret }
+	l.emittedFuncs["__ecxx_dynamic_cast"] = true
+	l.emittedFuncs["__ecxx_rtti_find"] = true
+	l.definedSet["__ecxx_dynamic_cast"] = true
+	l.definedSet["__ecxx_rtti_find"] = true
+	l.noteCallee("strcmp")
+
+	prevFn = l.fnCur
+
+	// 1. Weak __ecxx_rtti_find(cur_ti, cur_ptr, dst_ti) -> void*
+	rf = new ir.Function("__ecxx_rtti_find", false, 8, false)
+	rf.isWeak = true
+	rf.isLinkOnce = true
+	rf.retIsUnsigned = true
+	sCurTi:int64 = 0
+	append(rf.locals, new ir.LocalSlot(sCurTi, "cur_ti", 8, false, false))
+	rf.paramCount += 1; append(rf.paramIsFloat, false); append(rf.paramSizes, 8)
+	sCurPtr:int64 = 1
+	append(rf.locals, new ir.LocalSlot(sCurPtr, "cur_ptr", 8, false, false))
+	rf.paramCount += 1; append(rf.paramIsFloat, false); append(rf.paramSizes, 8)
+	sDstTi:int64 = 2
+	append(rf.locals, new ir.LocalSlot(sDstTi, "dst_ti", 8, false, false))
+	rf.paramCount += 1; append(rf.paramIsFloat, false); append(rf.paramSizes, 8)
+	l.fnCur = rf
+
+	pCurTi = l.emitLoadLocal(sCurTi, 8, true, false)
+	pCurPtr = l.emitLoadLocal(sCurPtr, 8, true, false)
+	pDstTi = l.emitLoadLocal(sDstTi, 8, true, false)
+
+	lblRetNull = rf.newLabel()
+	lblRetCur = rf.newLabel()
+	lblCheckName = rf.newLabel()
+	lblLoopInit = rf.newLabel()
+	lblLoopHdr = rf.newLabel()
+	lblLoopBody = rf.newLabel()
+	lblLoopNext = rf.newLabel()
+	lblOk1 = rf.newLabel()
+	lblOk2 = rf.newLabel()
+	lblOk3 = rf.newLabel()
+
+	z0 = l.emitConst(0, 8)
+	// if !cur_ti || !cur_ptr || !dst_ti -> return 0
+	c1 = emitRttiCmp(l, ir.OpCmpEq, pCurTi, z0, 8, true)
+	l.emitCondBr(c1, lblRetNull, lblOk1)
+	l.emitLabel(lblOk1)
+	c2 = emitRttiCmp(l, ir.OpCmpEq, pCurPtr, z0, 8, true)
+	l.emitCondBr(c2, lblRetNull, lblOk2)
+	l.emitLabel(lblOk2)
+	c3 = emitRttiCmp(l, ir.OpCmpEq, pDstTi, z0, 8, true)
+	l.emitCondBr(c3, lblRetNull, lblOk3)
+	l.emitLabel(lblOk3)
+
+	// if cur_ti == dst_ti -> return cur_ptr
+	eqTi = emitRttiCmp(l, ir.OpCmpEq, pCurTi, pDstTi, 8, true)
+	l.emitCondBr(eqTi, lblRetCur, lblCheckName)
+
+	// strcmp(*(cur_ti+8), *(dst_ti+8)) == 0 -> return cur_ptr
+	l.emitLabel(lblCheckName)
+	n1 = l.emitLoadMem(l.emitPtrAddConst(pCurTi, 8), 8, true, false)
+	n2 = l.emitLoadMem(l.emitPtrAddConst(pDstTi, 8), 8, true, false)
+	sc = new ir.Inst(ir.OpCall)
+	sc.callee = "strcmp"
+	sc.dst = rf.newVreg()
+	sc.size = 4
+	append(sc.args, n1); append(sc.argIsFloat, false); append(sc.argSizes, 8)
+	append(sc.args, n2); append(sc.argIsFloat, false); append(sc.argSizes, 8)
+	rf.emit(sc)
+	eqName = emitRttiCmp(l, ir.OpCmpEq, sc.dst, l.emitConst(0, 4), 4, false)
+	l.emitCondBr(eqName, lblRetCur, lblLoopInit)
+
+	// Walk bases: i = 0..num_bases-1
+	l.emitLabel(lblLoopInit)
+	numBases = l.emitLoadMem(l.emitPtrAddConst(pCurTi, 16), 8, false, false)
+	idxSlot:int64 = 3
+	append(rf.locals, new ir.LocalSlot(idxSlot, "__rtti_i", 8, false, false))
+	l.emitStoreLocal(idxSlot, l.emitConst(0, 8), 8, false)
+	l.emitBr(lblLoopHdr)
+
+	l.emitLabel(lblLoopHdr)
+	curI = l.emitLoadLocal(idxSlot, 8, false, false)
+	ltN = emitRttiCmp(l, ir.OpCmpSLt, curI, numBases, 8, false)
+	l.emitCondBr(ltN, lblLoopBody, lblRetNull)
+
+	l.emitLabel(lblLoopBody)
+	shl = new ir.Inst(ir.OpShl)
+	shl.dst = rf.newVreg()
+	shl.src1 = curI
+	shl.src2 = l.emitConst(4, 8)
+	shl.size = 8
+	rf.emit(shl)
+	entOff = new ir.Inst(ir.OpAdd)
+	entOff.dst = rf.newVreg()
+	entOff.src1 = shl.dst
+	entOff.src2 = l.emitConst(24, 8)
+	entOff.size = 8
+	rf.emit(entOff)
+	entAddr = new ir.Inst(ir.OpAdd)
+	entAddr.dst = rf.newVreg()
+	entAddr.src1 = pCurTi
+	entAddr.src2 = entOff.dst
+	entAddr.size = 8
+	entAddr.isUnsigned = true
+	rf.emit(entAddr)
+	bti = l.emitLoadMem(entAddr.dst, 8, true, false)
+	boff = l.emitLoadMem(l.emitPtrAddConst(entAddr.dst, 8), 8, false, false)
+	bptr = new ir.Inst(ir.OpAdd)
+	bptr.dst = rf.newVreg()
+	bptr.src1 = pCurPtr
+	bptr.src2 = boff
+	bptr.size = 8
+	bptr.isUnsigned = true
+	rf.emit(bptr)
+	recCall = new ir.Inst(ir.OpCall)
+	recCall.callee = "__ecxx_rtti_find"
+	recCall.dst = rf.newVreg()
+	recCall.size = 8
+	recCall.isUnsigned = true
+	append(recCall.args, bti); append(recCall.argIsFloat, false); append(recCall.argSizes, 8)
+	append(recCall.args, bptr.dst); append(recCall.argIsFloat, false); append(recCall.argSizes, 8)
+	append(recCall.args, pDstTi); append(recCall.argIsFloat, false); append(recCall.argSizes, 8)
+	rf.emit(recCall)
+	gotHit = emitRttiCmp(l, ir.OpCmpNe, recCall.dst, l.emitConst(0, 8), 8, true)
+	lblRetRec = rf.newLabel()
+	l.emitCondBr(gotHit, lblRetRec, lblLoopNext)
+
+	l.emitLabel(lblRetRec)
+	rr = new ir.Inst(ir.OpRet)
+	rr.src1 = recCall.dst
+	rr.size = 8
+	rf.emit(rr)
+
+	l.emitLabel(lblLoopNext)
+	nextI = new ir.Inst(ir.OpAdd)
+	nextI.dst = rf.newVreg()
+	nextI.src1 = curI
+	nextI.src2 = l.emitConst(1, 8)
+	nextI.size = 8
+	rf.emit(nextI)
+	l.emitStoreLocal(idxSlot, nextI.dst, 8, false)
+	l.emitBr(lblLoopHdr)
+
+	l.emitLabel(lblRetCur)
+	rc = new ir.Inst(ir.OpRet)
+	rc.src1 = pCurPtr
+	rc.size = 8
+	rf.emit(rc)
+
+	l.emitLabel(lblRetNull)
+	rn = new ir.Inst(ir.OpRet)
+	rn.src1 = l.emitConst(0, 8)
+	rn.size = 8
+	rf.emit(rn)
+
+	append(l.mod.functions, rf)
+
+	// 2. Weak __ecxx_dynamic_cast(ptr, dst_ti) -> void*
+	dc = new ir.Function("__ecxx_dynamic_cast", false, 8, false)
+	dc.isWeak = true
+	dc.isLinkOnce = true
+	dc.retIsUnsigned = true
+	sDPtr:int64 = 0
+	append(dc.locals, new ir.LocalSlot(sDPtr, "ptr", 8, false, false))
+	dc.paramCount += 1; append(dc.paramIsFloat, false); append(dc.paramSizes, 8)
+	sDDstTi:int64 = 1
+	append(dc.locals, new ir.LocalSlot(sDDstTi, "dst_ti", 8, false, false))
+	dc.paramCount += 1; append(dc.paramIsFloat, false); append(dc.paramSizes, 8)
+	l.fnCur = dc
+
+	dPtr = l.emitLoadLocal(sDPtr, 8, true, false)
+	dDstTi = l.emitLoadLocal(sDDstTi, 8, true, false)
+
+	dNull = dc.newLabel()
+	dOk1 = dc.newLabel()
+	dOk2 = dc.newLabel()
+	dOk3 = dc.newLabel()
+	dz = l.emitConst(0, 8)
+	dc1 = emitRttiCmp(l, ir.OpCmpEq, dPtr, dz, 8, true)
+	l.emitCondBr(dc1, dNull, dOk1)
+	l.emitLabel(dOk1)
+	dc2 = emitRttiCmp(l, ir.OpCmpEq, dDstTi, dz, 8, true)
+	l.emitCondBr(dc2, dNull, dOk2)
+	l.emitLabel(dOk2)
+	vptr = l.emitLoadMem(dPtr, 8, true, false)
+	dc3 = emitRttiCmp(l, ir.OpCmpEq, vptr, dz, 8, true)
+	l.emitCondBr(dc3, dNull, dOk3)
+	l.emitLabel(dOk3)
+	offTop = l.emitLoadMem(l.emitPtrAddConst(vptr, -16), 8, false, false)
+	dynTi = l.emitLoadMem(l.emitPtrAddConst(vptr, -8), 8, true, false)
+	compPtr = new ir.Inst(ir.OpAdd)
+	compPtr.dst = dc.newVreg()
+	compPtr.src1 = dPtr
+	compPtr.src2 = offTop
+	compPtr.size = 8
+	compPtr.isUnsigned = true
+	dc.emit(compPtr)
+	fc = new ir.Inst(ir.OpCall)
+	fc.callee = "__ecxx_rtti_find"
+	fc.dst = dc.newVreg()
+	fc.size = 8
+	fc.isUnsigned = true
+	append(fc.args, dynTi); append(fc.argIsFloat, false); append(fc.argSizes, 8)
+	append(fc.args, compPtr.dst); append(fc.argIsFloat, false); append(fc.argSizes, 8)
+	append(fc.args, dDstTi); append(fc.argIsFloat, false); append(fc.argSizes, 8)
+	dc.emit(fc)
+	dr = new ir.Inst(ir.OpRet)
+	dr.src1 = fc.dst
+	dr.size = 8
+	dc.emit(dr)
+
+	l.emitLabel(dNull)
+	dn = new ir.Inst(ir.OpRet)
+	dn.src1 = l.emitConst(0, 8)
+	dn.size = 8
+	dc.emit(dn)
+
+	append(l.mod.functions, dc)
+	l.fnCur = prevFn
 }
 
 // emitThrowStdExc allocates and throws std::bad_cast or std::bad_typeid (or aborts if !enableExceptions).

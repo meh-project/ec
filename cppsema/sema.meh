@@ -131,6 +131,7 @@ class checker
 	instantiatedVars:map[string]VarSym
 	instantiatedDecls:[]cppparse.Decl
 	pendingFuncBodies:[]cppparse.Decl
+	pendingOutOfLineMemTpls:[]cppparse.Decl
 	constexprBodies:map[string]cppparse.Decl
 	funcBMIs:map[string]cppbmi.ModuleInterface
 
@@ -206,6 +207,7 @@ class checker
 		self.instantiatedVars = new(map[string]VarSym)
 		self.instantiatedDecls = new([]cppparse.Decl)
 		self.pendingFuncBodies = new([]cppparse.Decl)
+		self.pendingOutOfLineMemTpls = new([]cppparse.Decl)
 		self.constexprBodies = new(map[string]cppparse.Decl)
 		self.funcBMIs = new(map[string]cppbmi.ModuleInterface)
 		self.exportedTypes = new([]cppparse.Type)
@@ -598,39 +600,10 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 				if attached { ret }
 			}
 			// Out-of-line member function template definition of a non-template class: `template<...> Ret Cls::fn(...) { ... }`
-			mKey1 = qualKey(clsNs, clsName) + "::" + d.name
-			mfList, okMF = c.memberFuncTemplates[mKey1]
-			if !okMF
-			{
-				mKey2 = qualKey(d.qualifiers[:len(d.qualifiers) - 1], clsName) + "::" + d.name
-				mfList, okMF = c.memberFuncTemplates[mKey2]
-			}
-			if okMF and len(mfList) > 0
-			{
-				for me = mfList
-				{
-					md = me.getDecl()
-					if md == nil or md.body != nil or md.hasDeferredBody { continue }
-					if len(md.params) != len(d.params) or md.isConstMethod != d.isConstMethod { continue }
-					if len(md.templateParams) != len(d.templateParams) { continue }
-					md.body = d.body
-					md.hasDeferredBody = d.hasDeferredBody
-					md.bodyStartByte = d.bodyStartByte
-					md.bodyEndByte = d.bodyEndByte
-					md.bodyFile = d.bodyFile
-					md.bodyLine = d.bodyLine
-					md.memInits = d.memInits
-					for ti = 0; ti < len(md.templateParams); ti += 1
-					{
-						if d.templateParams[ti].name != "" { md.templateParams[ti].name = d.templateParams[ti].name }
-					}
-					for pi = 0; pi < len(md.params); pi += 1
-					{
-						if d.params[pi].name != "" { md.params[pi].name = d.params[pi].name }
-					}
-					ret
-				}
-			}
+			// Defer attachment until after pass2ResolveTypes populates c.memberFuncTemplates.
+			d.nsPath = ns
+			append(c.pendingOutOfLineMemTpls, d)
+			ret
 		}
 		list, ok = c.funcTemplates[key]
 		if !ok { list = new([]TemplateEntry) }
@@ -2263,6 +2236,47 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 
 	pass1RegisterTypes(c, unit.decls, false)
 	pass2ResolveTypes(c, unit.decls, false)
+	for ool = c.pendingOutOfLineMemTpls
+	{
+		if len(ool.qualifiers) == 0 { continue }
+		clsNameO = ool.qualifiers[len(ool.qualifiers) - 1]
+		clsNsO = new([]string)
+		for s = ool.nsPath { append(clsNsO, s) }
+		for qi = 0; qi < len(ool.qualifiers) - 1; qi += 1 { append(clsNsO, ool.qualifiers[qi]) }
+		mKey1 = qualKey(clsNsO, clsNameO) + "::" + ool.name
+		mfList, okMF = c.memberFuncTemplates[mKey1]
+		if !okMF
+		{
+			mKey2 = qualKey(ool.qualifiers[:len(ool.qualifiers) - 1], clsNameO) + "::" + ool.name
+			mfList, okMF = c.memberFuncTemplates[mKey2]
+		}
+		if okMF and len(mfList) > 0
+		{
+			for me = mfList
+			{
+				md = me.getDecl()
+				if md == nil or md.body != nil or md.hasDeferredBody { continue }
+				if len(md.params) != len(ool.params) or md.isConstMethod != ool.isConstMethod { continue }
+				if len(md.templateParams) != len(ool.templateParams) { continue }
+				md.body = ool.body
+				md.hasDeferredBody = ool.hasDeferredBody
+				md.bodyStartByte = ool.bodyStartByte
+				md.bodyEndByte = ool.bodyEndByte
+				md.bodyFile = ool.bodyFile
+				md.bodyLine = ool.bodyLine
+				md.memInits = ool.memInits
+				for ti = 0; ti < len(md.templateParams); ti += 1
+				{
+					if ool.templateParams[ti].name != "" { md.templateParams[ti].name = ool.templateParams[ti].name }
+				}
+				for pi = 0; pi < len(md.params); pi += 1
+				{
+					if ool.params[pi].name != "" { md.params[pi].name = ool.params[pi].name }
+				}
+				break
+			}
+		}
+	}
 	// Recompute layout of any template classes instantiated while a recursive enclosing struct was incomplete
 	for iter = 0; iter < 4; iter += 1
 	{
