@@ -129,6 +129,7 @@ class checker
 	instantiatedFuncs:map[string]cppparse.FuncSig
 	instantiatedVars:map[string]VarSym
 	instantiatedDecls:[]cppparse.Decl
+	pendingFuncBodies:[]cppparse.Decl
 	constexprBodies:map[string]cppparse.Decl
 	funcBMIs:map[string]cppbmi.ModuleInterface
 
@@ -153,6 +154,7 @@ class checker
 	layoutDepth:int64
 	templateDepth:int64
 	deduceConvDepth:int64
+	constexprDepth:int64
 	deferredLayouts:[]cppparse.Decl
 	pendingInstClasses:[]cppparse.Decl
 	lazyMethods:map[string]lazyMethodEntry
@@ -197,6 +199,7 @@ class checker
 		self.instantiatedFuncs = new(map[string]cppparse.FuncSig)
 		self.instantiatedVars = new(map[string]VarSym)
 		self.instantiatedDecls = new([]cppparse.Decl)
+		self.pendingFuncBodies = new([]cppparse.Decl)
 		self.constexprBodies = new(map[string]cppparse.Decl)
 		self.funcBMIs = new(map[string]cppbmi.ModuleInterface)
 		self.exportedTypes = new([]cppparse.Type)
@@ -375,11 +378,7 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 			{
 				if bs.baseType != nil and !bs.baseType.isComplete
 				{
-					bKey = qualKey(bs.baseType.nsPath, bs.baseType.name)
-					if len(bs.baseType.templateArgs) > 0
-					{
-						bKey = templateArgsKey(bKey, bs.baseType.templateArgs)
-					}
+					bKey = classKey(bs.baseType)
 					fullB, okB = c.types[bKey]
 					if okB { bs.baseType = fullB }
 				}
@@ -1831,8 +1830,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 			}
 			// Check direct base class initialiser: `: Base(args...)` (including member `using` base aliases)
 			matchedBase = false
-			curKey = qualKey(c.curClass.nsPath, c.curClass.name)
-			if len(c.curClass.templateArgs) > 0 { curKey = templateArgsKey(curKey, c.curClass.templateArgs) }
+			curKey = classKey(c.curClass)
 			miAliasT, hasMiAlias = c.aliases[curKey + "::" + mi.fieldName]
 			if !hasMiAlias
 			{
@@ -1991,11 +1989,36 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	c.inBodyPass = true
 	checkPendingInstClasses(c)
 	pass4CheckBodies(c, unit.decls)
-	for len(c.pendingInstClasses) > 0 or len(c.pendingLazyMethods) > 0
+	for len(c.pendingInstClasses) > 0 or len(c.pendingLazyMethods) > 0 or len(c.pendingFuncBodies) > 0
 	{
 		if len(c.pendingInstClasses) > 0
 		{
 			checkPendingInstClasses(c)
+		}
+		if len(c.pendingFuncBodies) > 0
+		{
+			fBatch = c.pendingFuncBodies
+			c.pendingFuncBodies = new([]cppparse.Decl)
+			for fd = fBatch
+			{
+				prevNsF = c.nsPath
+				prevClsF = c.curClass
+				prevOuterF = c.lambdaOuterClass
+				c.nsPath = fd.nsPath
+				c.curClass = fd.ownerClass
+				if fd.ownerClass != nil
+				{
+					tf, _ = fd.ownerClass.findField("__this")
+					if tf != nil and tf.type != nil and tf.type.kind == cppparse.TypePtr and tf.type.elem != nil
+					{
+						c.lambdaOuterClass = tf.type.elem
+					}
+				}
+				checkFuncBody(c, fd)
+				c.lambdaOuterClass = prevOuterF
+				c.nsPath = prevNsF
+				c.curClass = prevClsF
+			}
 		}
 		if len(c.pendingLazyMethods) > 0
 		{

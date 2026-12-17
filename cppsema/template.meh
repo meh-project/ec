@@ -289,8 +289,7 @@ fn lookupClassTemplates(c:checker, quals:[]string, name:string) []TemplateEntry,
 			{
 				curQ = qStack[len(qStack) - 1]
 				qStack = qStack[:len(qStack) - 1]
-				curQK = qualKey(curQ.nsPath, curQ.name)
-				if len(curQ.templateArgs) > 0 { curQK = templateArgsKey(curQK, curQ.templateArgs) }
+				curQK = classKey(curQ)
 				listQ, okQ = c.classTemplates[curQK + "::" + name]
 				if okQ { ret listQ, true }
 				for bs = curQ.bases
@@ -2121,6 +2120,22 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 
 fn instantiateFuncFromEntry(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type, env:substEnv, concreteArgs:[]cppparse.TemplateArg) cppparse.FuncSig
 {
+	if c.templateDepth >= 64
+	{
+		spD = new diag.Span("", 0, 0)
+		d0 = entry.getDecl()
+		if d0 != nil { spD = d0.span }
+		c.diags.addError(spD, "template instantiation depth exceeded for '" + entry.name + "'")
+		ret nil
+	}
+	c.templateDepth += 1
+	resSig = instantiateFuncFromEntryInner(c, entry, ownerCls, env, concreteArgs)
+	c.templateDepth -= 1
+	ret resSig
+}
+
+fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type, env:substEnv, concreteArgs:[]cppparse.TemplateArg) cppparse.FuncSig
+{
 	fnDecl = entry.getDecl()
 	materializeDeferredBody(c, fnDecl)
 	instDecl = substDeclEx(c, fnDecl, env, false)
@@ -2173,7 +2188,14 @@ fn instantiateFuncFromEntry(c:checker, entry:TemplateEntry, ownerCls:cppparse.Ty
 	c.instantiatedFuncs[sig.mangledName] = sig
 	append(c.instantiatedDecls, instDecl)
 
-	checkFuncBody(c, instDecl)
+	if sig.retType != nil and !containsAuto(sig.retType)
+	{
+		append(c.pendingFuncBodies, instDecl)
+	}
+	else
+	{
+		checkFuncBody(c, instDecl)
+	}
 
 	c.lambdaOuterClass = prevOuter
 	c.curClass = prevCls

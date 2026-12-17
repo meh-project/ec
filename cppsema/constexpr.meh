@@ -792,6 +792,23 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 		}
 		ret true
 	}
+	if s.kind == cppparse.StmtRangeFor and s.expr != nil and s.expr.kind == cppparse.ExprIdent
+	{
+		arr, okA = fr.arrays[s.expr.name]
+		if !okA { arr, okA = fr.ptrArr[s.expr.name] }
+		if !okA { ret false }
+		for rv = arr
+		{
+			fr.steps += 1
+			if fr.steps > 10000 { ret false }
+			if s.varName != "" { fr.locals[s.varName] = rv }
+			if !evalConstStmtInFrame(c, s.thenBranch, fr) { ret false }
+			if fr.hasRet { ret true }
+			if fr.broke { fr.broke = false; break }
+			if fr.continued { fr.continued = false }
+		}
+		ret true
+	}
 	if s.kind == cppparse.StmtWhile
 	{
 		for fr.steps <= 10000
@@ -880,8 +897,7 @@ fn evalConstPtrArg(c:checker, e:cppparse.Expr, fr:cexprFrame) []int64, int64, bo
 		}
 		if c.curClass != nil
 		{
-			clsKey = qualKey(c.curClass.nsPath, c.curClass.name)
-			if len(c.curClass.templateArgs) > 0 { clsKey = templateArgsKey(clsKey, c.curClass.templateArgs) }
+			clsKey = classKey(c.curClass)
 			gv, okG = c.globals[clsKey + "::" + e.name]
 			if okG and gv.hasConstArray { ret gv.constArrayVals, 0, true }
 		}
@@ -894,6 +910,15 @@ fn evalConstPtrArg(c:checker, e:cppparse.Expr, fr:cexprFrame) []int64, int64, bo
 }
 
 fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) int64, bool
+{
+	if c.constexprDepth >= 64 { ret 0, false }
+	c.constexprDepth += 1
+	v, ok = evalConstexprCallWithFrameInner(c, e, callerFr)
+	c.constexprDepth -= 1
+	ret v, ok
+}
+
+fn evalConstexprCallWithFrameInner(c:checker, e:cppparse.Expr, callerFr:cexprFrame) int64, bool
 {
 	if e.left == nil or e.left.kind != cppparse.ExprIdent
 	{
@@ -909,6 +934,28 @@ fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) i
 	argCats = new([]int64)
 	for a = e.args
 	{
+		if a.kind == cppparse.ExprInitList
+		{
+			ilArr = new([]int64)
+			for ia = a.args
+			{
+				iv:int64 = 0
+				okI = false
+				if callerFr != nil { iv, okI = evalConstExprInFrame(c, ia, callerFr) }
+				else { iv, okI = evalConstInt(c, ia) }
+				if !okI { ret 0, false }
+				append(ilArr, iv)
+			}
+			append(argVals, 0)
+			append(argPtrArrs, ilArr)
+			append(argPtrIdxs, 0)
+			append(argIsPtr, true)
+			atIL = a.type
+			if atIL == nil { atIL = cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+			append(argTypes, atIL)
+			append(argCats, cppparse.ValPRValue)
+			continue
+		}
 		pArr, pIdx, okP = evalConstPtrArg(c, a, callerFr)
 		if okP
 		{
@@ -1068,6 +1115,7 @@ fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) i
 			{
 				fr.ptrArr[fnDecl.params[i].name] = argPtrArrs[i]
 				fr.ptrIdx[fnDecl.params[i].name] = argPtrIdxs[i]
+				fr.arrays[fnDecl.params[i].name] = argPtrArrs[i]
 			}
 			else
 			{
