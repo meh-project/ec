@@ -182,8 +182,30 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					raiiTop = len(l.cleanupScopes) - 1
 					raiiBefore:int64 = 0
 					if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
-					srcAddr = lowerAddr(l, s.varInit)
-					if s.varInit.isLValue or s.varInit.valueCat == cppparse.ValXValue
+					directSret = false
+					if !s.varInit.isLValue and s.varInit.valueCat != cppparse.ValXValue and needsSretReturn(vt)
+					{
+						prevSretE = l.sretTargetExpr
+						prevSretA = l.sretTargetAddr
+						prevSretC = l.sretTargetCurSret
+						l.sretTargetExpr = s.varInit
+						l.sretTargetAddr = slotAddr
+						l.sretTargetCurSret = false
+						srcAddr = lowerAddr(l, s.varInit)
+						if l.sretTargetExpr == nil { directSret = true }
+						l.sretTargetExpr = prevSretE
+						l.sretTargetAddr = prevSretA
+						l.sretTargetCurSret = prevSretC
+					}
+					else
+					{
+						srcAddr = lowerAddr(l, s.varInit)
+					}
+					if directSret
+					{
+						// Already constructed directly into slotAddr via sret
+					}
+					else if s.varInit.isLValue or s.varInit.valueCat == cppparse.ValXValue
 					{
 						emitCopyOrMoveConstruct(l, vt, slotAddr, srcAddr, s.varInit.valueCat == cppparse.ValXValue)
 					}
@@ -333,11 +355,22 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				{
 					// Evaluate struct return value before running local dtors
 					srcAddr:int64 = -1
+					useDirectSret = needsSretReturn(rt) and l.curSretSlot >= 0
+					sretDirect = false
 					if s.expr.kind == cppparse.ExprConstruct and s.expr.resolvedFunc != nil
 					{
-						tmpSlot = l.defineLocal("", rt, false)
-						srcAddr = l.emitAddrLocal(tmpSlot)
-						emitCtorCallOnAddr(l, s.expr.resolvedFunc, srcAddr, s.expr.args)
+						if useDirectSret
+						{
+							sretAddr = l.emitLoadLocal(l.curSretSlot, 8, true, false)
+							emitCtorCallOnAddr(l, s.expr.resolvedFunc, sretAddr, s.expr.args)
+							sretDirect = true
+						}
+						else
+						{
+							tmpSlot = l.defineLocal("", rt, false)
+							srcAddr = l.emitAddrLocal(tmpSlot)
+							emitCtorCallOnAddr(l, s.expr.resolvedFunc, srcAddr, s.expr.args)
+						}
 					}
 					else
 					{
@@ -362,9 +395,26 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 						raiiTop = len(l.cleanupScopes) - 1
 						raiiBefore:int64 = 0
 						if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
-						srcAddr = lowerAddr(l, s.expr)
+						if useDirectSret and !s.expr.isLValue and s.expr.valueCat != cppparse.ValXValue
+						{
+							prevSretE = l.sretTargetExpr
+							prevSretA = l.sretTargetAddr
+							prevSretC = l.sretTargetCurSret
+							l.sretTargetExpr = s.expr
+							l.sretTargetAddr = -1
+							l.sretTargetCurSret = true
+							srcAddr = lowerAddr(l, s.expr)
+							if l.sretTargetExpr == nil { sretDirect = true }
+							l.sretTargetExpr = prevSretE
+							l.sretTargetAddr = prevSretA
+							l.sretTargetCurSret = prevSretC
+						}
+						else
+						{
+							srcAddr = lowerAddr(l, s.expr)
+						}
 						// Prvalue return ownership transfer: skip destroying the returned temporary
-						if !s.expr.isLValue and raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+						if !sretDirect and !s.expr.isLValue and raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
 						{
 							topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
 							if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, rt)
@@ -372,21 +422,40 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 								l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
 							}
 						}
-						if skipCleanupSlot < 0 and (s.expr.isLValue or s.expr.valueCat == cppparse.ValXValue)
+						if !sretDirect and (s.expr.isLValue or s.expr.valueCat == cppparse.ValXValue)
 						{
-							// Materialise return value via copy/move construction before running cleanups
-							// (essential for non-trivial <=16 B types like std::unique_ptr returned from a parameter or member).
-							tmpSlot = l.defineLocal("", rt, false)
-							tmpAddr = l.emitAddrLocal(tmpSlot)
-							emitCopyOrMoveConstruct(l, rt, tmpAddr, srcAddr, s.expr.valueCat == cppparse.ValXValue or isLocalOrParam)
-							srcAddr = tmpAddr
+							if useDirectSret
+							{
+								// Construct directly into caller's sret slot (preserves self-referential types like SmallVector/DataLayout)
+								sretAddr = l.emitLoadLocal(l.curSretSlot, 8, true, false)
+								emitCopyOrMoveConstruct(l, rt, sretAddr, srcAddr, s.expr.valueCat == cppparse.ValXValue or isLocalOrParam)
+								skipCleanupSlot = -1
+								sretDirect = true
+							}
+							else if skipCleanupSlot < 0
+							{
+								// Materialise return value via copy/move construction before running cleanups
+								// (essential for non-trivial <=16 B types like std::unique_ptr returned from a parameter or member).
+								tmpSlot = l.defineLocal("", rt, false)
+								tmpAddr = l.emitAddrLocal(tmpSlot)
+								emitCopyOrMoveConstruct(l, rt, tmpAddr, srcAddr, s.expr.valueCat == cppparse.ValXValue or isLocalOrParam)
+								srcAddr = tmpAddr
+							}
 						}
 					}
 
 					if needsSretReturn(rt)
 					{
-						// Hidden sret return: OpRet src1 is the struct address; codegen copies retSize bytes to sret pointer
-						retV = srcAddr
+						if sretDirect
+						{
+							// Constructed directly in caller's sret slot; no copy needed on OpRet
+							retV = -1
+						}
+						else
+						{
+							// Hidden sret return: OpRet src1 is the struct address; codegen copies retSize bytes to sret pointer
+							retV = srcAddr
+						}
 					}
 					else if rt.size > 8
 					{

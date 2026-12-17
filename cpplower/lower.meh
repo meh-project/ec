@@ -56,6 +56,10 @@ class lowerer
 	curClass:cppparse.Type
 	curSig:cppparse.FuncSig
 	thisSlot:int64
+	curSretSlot:int64
+	sretTargetExpr:cppparse.Expr
+	sretTargetAddr:int64
+	sretTargetCurSret:bool
 	scopes:[]map[string]localVar
 	cleanupScopes:[][]raiiEntry
 	cleanupScopeIds:[]int64
@@ -82,6 +86,8 @@ class lowerer
 	{
 		self.mod = new ir.Module(file)
 		self.thisSlot = -1
+		self.curSretSlot = -1
+		self.sretTargetAddr = -1
 		self.scopes = new([]map[string]localVar)
 		self.cleanupScopes = new([][]raiiEntry)
 		self.cleanupScopeIds = new([]int64)
@@ -903,6 +909,10 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	l.curClass = ownerCls
 	l.curSig = sig
 	l.thisSlot = -1
+	l.curSretSlot = -1
+	l.sretTargetExpr = nil
+	l.sretTargetAddr = -1
+	l.sretTargetCurSret = false
 	l.scopes = new([]map[string]localVar)
 	l.cleanupScopes = new([][]raiiEntry)
 	l.cleanupScopeIds = new([]int64)
@@ -954,6 +964,14 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 			if psz <= 0 { psz = 8 }
 			append(fnIR.paramSizes, psz)
 		}
+	}
+
+	if fnIR.retIsSret
+	{
+		sretSlot = l.defineLocal("", cppparse.MakePtrType(cppparse.MakeVoidType()), false)
+		fnIR.locals[sretSlot].isVolatile = true
+		fnIR.sretLocal = sretSlot
+		l.curSretSlot = sretSlot
 	}
 
 	// Constructor member initialiser list (skip for defaulted copy/move ctors, which do memberwise copy/move)
@@ -1831,14 +1849,17 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 	}
 	else if needsSretReturn(retT)
 	{
-		// Hidden sret return (> 16 B or non-trivial for calls): pass local buffer via sretVreg and return its address
+		// Hidden sret return (> 16 B or non-trivial for calls): forward caller's sret pointer directly
 		sretSlot = len(fnIR.locals)
-		append(fnIR.locals, new ir.LocalSlot(sretSlot, "", retSz, false, false))
-		sretAddr = l.emitAddrLocal(sretSlot)
+		sLoc = new ir.LocalSlot(sretSlot, "", 8, true, false)
+		sLoc.isVolatile = true
+		append(fnIR.locals, sLoc)
+		fnIR.sretLocal = sretSlot
+		sretAddr = l.emitLoadLocal(sretSlot, 8, true, false)
 		call.sretVreg = sretAddr
 		call.size = retSz
 		fnIR.emit(call)
-		ri.src1 = sretAddr
+		ri.src1 = -1
 		ri.size = retSz
 	}
 	else if retSz <= 8

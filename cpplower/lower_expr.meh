@@ -115,6 +115,11 @@ fn lowerRefBinding(l:lowerer, e:cppparse.Expr, refType:cppparse.Type) int64
 
 fn emitCallAndReturn(l:lowerer, call:ir.Inst, retT:cppparse.Type, wantAddr:bool) int64
 {
+	ret emitCallAndReturnFor(l, nil, call, retT, wantAddr)
+}
+
+fn emitCallAndReturnFor(l:lowerer, callExpr:cppparse.Expr, call:ir.Inst, retT:cppparse.Type, wantAddr:bool) int64
+{
 	if retT == nil or retT.kind == cppparse.TypeVoid
 	{
 		call.size = 0
@@ -139,7 +144,26 @@ fn emitCallAndReturn(l:lowerer, call:ir.Inst, retT:cppparse.Type, wantAddr:bool)
 	{
 		if needsSretReturn(retT)
 		{
-			// Hidden sret return: allocate temp slot, pass address in call.sretVreg
+			// Hidden sret return: construct directly into caller's target slot when elidable
+			if callExpr != nil and l.sretTargetExpr == callExpr
+			{
+				sretAddr = l.sretTargetAddr
+				if l.sretTargetCurSret and l.curSretSlot >= 0
+				{
+					sretAddr = l.emitLoadLocal(l.curSretSlot, 8, true, false)
+				}
+				l.sretTargetExpr = nil
+				l.sretTargetAddr = -1
+				l.sretTargetCurSret = false
+				if sretAddr >= 0
+				{
+					call.sretVreg = sretAddr
+					call.size = retT.size
+					l.emitCall(call)
+					ret sretAddr
+				}
+			}
+			// Otherwise allocate temp slot, pass address in call.sretVreg
 			slot = l.defineLocal("", retT, false)
 			sretAddr = l.emitAddrLocal(slot)
 			call.sretVreg = sretAddr
@@ -1687,7 +1711,7 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 			if objAddr >= 0 { call.fixedArgCount += 1 }
 		}
 		appendCallArgs(l, call, sig, e.args)
-		ret emitCallAndReturn(l, call, sig.retType, wantAddr)
+		ret emitCallAndReturnFor(l, e, call, sig.retType, wantAddr)
 	}
 
 	sig = e.resolvedFunc
@@ -1880,7 +1904,7 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 						append(call.argSizes, psz)
 					}
 				}
-				ret emitCallAndReturn(l, call, ft.elem, wantAddr)
+				ret emitCallAndReturnFor(l, e, call, ft.elem, wantAddr)
 			}
 		}
 		ret l.emitConst(0, 8)
@@ -1972,7 +1996,7 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 		if objAddr >= 0 { call.fixedArgCount += 1 }
 	}
 	appendCallArgs(l, call, sig, e.args)
-	ret emitCallAndReturn(l, call, sig.retType, wantAddr)
+	ret emitCallAndReturnFor(l, e, call, sig.retType, wantAddr)
 }
 
 fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
