@@ -453,6 +453,7 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 						}
 					}
 				}
+				if isRecursiveCopyCtorMatch(vt, ctor, argTypes) { ctor = nil }
 				if ctor == nil
 				{
 					mSig, okMT = tryInstantiateMemberFuncTemplate(c, vt, vt.name, new([]cppparse.TemplateArg), argTypes, argValCats, s.span)
@@ -541,6 +542,7 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				append(aTypes, it)
 				append(aCats, exprValCat(s.varInit))
 				ctor, ambig = tryResolveOverloadCat(c, vt.ctors, aTypes, aCats, s.span)
+				if isRecursiveCopyCtorMatch(vt, ctor, aTypes) { ctor = nil; ambig = false }
 				if ctor == nil
 				{
 					mSig, okMT = tryInstantiateMemberFuncTemplate(c, vt, vt.name, new([]cppparse.TemplateArg), aTypes, aCats, s.span)
@@ -1334,6 +1336,17 @@ fn validateGotos(c:checker, body:cppparse.Stmt)
 	}
 }
 
+fn isRecursiveCopyCtorMatch(cls:cppparse.Type, ctor:cppparse.FuncSig, argTypes:[]cppparse.Type) bool
+{
+	if cls == nil or ctor == nil or len(argTypes) != 1 or len(ctor.paramTypes) < 1 { ret false }
+	p0 = ctor.paramTypes[0].stripRef()
+	if !cppparse.TypesEqualIgnoringTopConst(p0, cls) { ret false }
+	a0 = argTypes[0].stripRef()
+	if cppparse.TypesEqualIgnoringTopConst(a0, cls) { ret false }
+	if a0.kind == cppparse.TypeStruct and isDerivedFrom(a0, cls) { ret false }
+	ret true
+}
+
 fn resolveStructCtor(c:checker, cls:cppparse.Type, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig
 {
 	if cls == nil or cls.kind != cppparse.TypeStruct { ret nil }
@@ -1342,7 +1355,7 @@ fn resolveStructCtor(c:checker, cls:cppparse.Type, argTypes:[]cppparse.Type, arg
 	if len(cls.ctors) > 0
 	{
 		ctor, amb = tryResolveOverloadCat(c, cls.ctors, argTypes, argCats, sp)
-		if amb { ctor = nil }
+		if amb or isRecursiveCopyCtorMatch(cls, ctor, argTypes) { ctor = nil }
 	}
 	if ctor == nil
 	{
