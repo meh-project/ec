@@ -707,9 +707,45 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		ret lowerExpr(l, e)
 	}
 
-	if e.kind == cppparse.ExprTernary and e.type != nil and e.type.kind == cppparse.TypeStruct
+	if e.kind == cppparse.ExprTernary
 	{
-		ret lowerExpr(l, e)
+		if e.isLValue and e.type != nil and e.type.kind != cppparse.TypeVoid
+		{
+			tLbl = l.fnCur.newLabel()
+			fLbl = l.fnCur.newLabel()
+			endLbl = l.fnCur.newLabel()
+			ptrSlot = l.defineLocal("", cppparse.MakePtrType(e.type), false)
+			cv = lowerCond(l, e.cond)
+			l.emitCondBr(cv, tLbl, fLbl)
+			l.emitLabel(tLbl)
+			l.pushScope()
+			ta = lowerAddr(l, e.left)
+			if e.type.kind == cppparse.TypeStruct and e.left.type != nil and e.left.type.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(e.left.type, e.type)
+			{
+				bOff, ok = findBaseOffsetLower(e.left.type, e.type)
+				if ok and bOff != 0 { ta = l.emitPtrAddConst(ta, bOff) }
+			}
+			l.emitStoreLocal(ptrSlot, ta, 8, false)
+			l.popScopeWithCleanup()
+			l.emitBr(endLbl)
+			l.emitLabel(fLbl)
+			l.pushScope()
+			fa = lowerAddr(l, e.right)
+			if e.type.kind == cppparse.TypeStruct and e.right.type != nil and e.right.type.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(e.right.type, e.type)
+			{
+				bOff, ok = findBaseOffsetLower(e.right.type, e.type)
+				if ok and bOff != 0 { fa = l.emitPtrAddConst(fa, bOff) }
+			}
+			l.emitStoreLocal(ptrSlot, fa, 8, false)
+			l.popScopeWithCleanup()
+			l.emitBr(endLbl)
+			l.emitLabel(endLbl)
+			ret l.emitLoadLocal(ptrSlot, 8, true, false)
+		}
+		if e.type != nil and e.type.kind == cppparse.TypeStruct
+		{
+			ret lowerExpr(l, e)
+		}
 	}
 
 	if e.kind == cppparse.ExprCast and e.resolvedOp != nil
