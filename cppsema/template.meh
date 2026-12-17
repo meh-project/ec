@@ -822,6 +822,12 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 		ret true
 	}
 
+	// Dependent qualified member type (e.g. `typename basic_string<...>::const_iterator`) is a non-deduced context.
+	if pat.kind == cppparse.TypeNamed and pat.elem != nil
+	{
+		ret true
+	}
+
 	// Concrete type comparison
 	prevErrs = c.diags.hasErrors()
 	rt = resolveType(c, pat, sp)
@@ -1331,36 +1337,33 @@ fn drainDeferredLayouts(c:checker)
 {
 	for len(c.deferredLayouts) > 0
 	{
-		batch = c.deferredLayouts
-		c.deferredLayouts = new([]cppparse.Decl)
-		for instDecl = batch
+		instDecl = c.deferredLayouts[0]
+		c.deferredLayouts = c.deferredLayouts[1:]
+		dst = instDecl.resolvedType
+		if dst == nil or dst.isComplete { continue }
+		prevNs = c.nsPath
+		prevCls = c.curClass
+		prevPtr = c.inPtrOrRefDepth
+		c.nsPath = instDecl.nsPath
+		c.curClass = dst
+		c.inPtrOrRefDepth = 0
+		layoutStruct(c, dst, instDecl)
+		append(c.instantiatedDecls, instDecl)
+		if !c.inBodyPass
 		{
-			dst = instDecl.resolvedType
-			if dst == nil or dst.isComplete { continue }
-			prevNs = c.nsPath
-			prevCls = c.curClass
-			prevPtr = c.inPtrOrRefDepth
-			c.nsPath = instDecl.nsPath
-			c.curClass = dst
-			c.inPtrOrRefDepth = 0
-			layoutStruct(c, dst, instDecl)
-			append(c.instantiatedDecls, instDecl)
-			if !c.inBodyPass
-			{
-				append(c.pendingInstClasses, instDecl)
-			}
-			else
-			{
-				checkClassFieldInits(c, dst)
-				for md = instDecl.methods
-				{
-					checkInstClassMethod(c, md)
-				}
-			}
-			c.inPtrOrRefDepth = prevPtr
-			c.curClass = prevCls
-			c.nsPath = prevNs
+			append(c.pendingInstClasses, instDecl)
 		}
+		else
+		{
+			checkClassFieldInits(c, dst)
+			for md = instDecl.methods
+			{
+				checkInstClassMethod(c, md)
+			}
+		}
+		c.inPtrOrRefDepth = prevPtr
+		c.curClass = prevCls
+		c.nsPath = prevNs
 	}
 }
 
