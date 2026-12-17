@@ -1676,31 +1676,69 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	for sd = decl.decls
 	{
 		if sd.kind != cppparse.DeclUsingDecl or len(sd.qualifiers) == 0 { continue }
-		uBase, okUB = lookupType(c, sd.qualifiers[:len(sd.qualifiers) - 1], sd.qualifiers[len(sd.qualifiers) - 1])
-		if okUB and uBase != nil and uBase.kind == cppparse.TypeNamed
+		lastQ = sd.qualifiers[len(sd.qualifiers) - 1]
+		uBase:cppparse.Type = nil
+		okUB = false
+		if sd.type != nil
 		{
-			uBase = resolveType(c, uBase, sd.span)
+			uBase = resolveType(c, sd.type, sd.span)
+			okUB = uBase != nil and uBase.kind == cppparse.TypeStruct
 		}
-		if !okUB or uBase == nil or uBase.kind != cppparse.TypeStruct { continue }
-		if sd.name == uBase.name or sd.name == sd.qualifiers[len(sd.qualifiers) - 1]
+		if !okUB
 		{
-			// Inheriting constructors: copy base constructors into derived class
-			// (templated base constructors are already found with the right targetCls by tryInstantiateMemberFuncTemplate's base walk)
-			for bc = uBase.ctors
+			uBase, okUB = lookupType(c, sd.qualifiers[:len(sd.qualifiers) - 1], lastQ)
+			if okUB and uBase != nil and uBase.kind == cppparse.TypeNamed
 			{
-				append(st.ctors, bc)
+				uBase = resolveType(c, uBase, sd.span)
 			}
 		}
-		else
+		uBases = new([]cppparse.Type)
+		uBaseOffs = new([]int64)
+		if okUB and uBase != nil and uBase.kind == cppparse.TypeStruct
 		{
-			for bm = collectMethodsInHierarchy(uBase, sd.name, false)
+			offFound, okOff = findBaseOffset(st, uBase)
+			if okOff
 			{
-				dupM = false
-				for em = st.methods
+				append(uBases, uBase)
+				append(uBaseOffs, offFound)
+			}
+		}
+		if len(uBases) == 0
+		{
+			for bs = st.bases
+			{
+				if bs.baseType != nil and bs.baseType.kind == cppparse.TypeStruct and bs.baseType.name == lastQ
 				{
-					if em.mangledName != "" and em.mangledName == bm.mangledName { dupM = true; break }
+					append(uBases, bs.baseType)
+					append(uBaseOffs, bs.offset)
 				}
-				if !dupM { append(st.methods, bm) }
+			}
+		}
+		for ubi = 0; ubi < len(uBases); ubi += 1
+		{
+			ub = uBases[ubi]
+			uOff = uBaseOffs[ubi]
+			if sd.name == ub.name or sd.name == lastQ
+			{
+				// Inheriting constructors: copy base constructors into derived class
+				// (templated base constructors are already found with the right targetCls by tryInstantiateMemberFuncTemplate's base walk)
+				for bc = ub.ctors
+				{
+					append(st.ctors, bc)
+				}
+			}
+			else
+			{
+				for bm = collectMethodsInHierarchy(ub, sd.name, false)
+				{
+					bmAdj = cloneFuncSigWithBaseOff(bm, uOff + bm.baseOffset)
+					dupM = false
+					for em = st.methods
+					{
+						if em.mangledName != "" and em.mangledName == bmAdj.mangledName { dupM = true; break }
+					}
+					if !dupM { append(st.methods, bmAdj) }
+				}
 			}
 		}
 	}
