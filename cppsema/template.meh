@@ -1861,6 +1861,20 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 							if impC != nil and !impAmb { canConv = true }
 						}
 					}
+					if !canConv
+					{
+						prevDConv = c.diags
+						prevUnevalConv = c.inUnevaluated
+						c.diags = new diag.List()
+						c.inUnevaluated = true
+						mSigC, okMC = tryInstantiateMemberFuncTemplate(c, rPat, rPat.name, new([]cppparse.TemplateArg), ctArgs, ctCats, sp)
+						c.inUnevaluated = prevUnevalConv
+						c.diags = prevDConv
+						if okMC and mSigC != nil and !mSigC.isExplicit and !mSigC.isDeleted
+						{
+							canConv = true
+						}
+					}
 					c.deduceConvDepth -= 1
 				}
 				if !canConv { ret false }
@@ -2554,17 +2568,43 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 			append(bestArgs, concreteArgs)
 		}
 	}
+	if len(bestEntries) == 0 { ret nil, false }
+	if len(bestEntries) == 1
+	{
+		sig = instantiateFuncFromEntry(c, bestEntries[0], nil, bestEnvs[0], bestArgs[0])
+		if sig != nil { ret sig, true }
+		ret nil, false
+	}
+	prevUnevalF = c.inUnevaluated
+	c.inUnevaluated = true
 	cands = new([]cppparse.FuncSig)
+	candIdxs = new([]int64)
 	for bi = 0; bi < len(bestEntries); bi += 1
 	{
 		sig = instantiateFuncFromEntry(c, bestEntries[bi], nil, bestEnvs[bi], bestArgs[bi])
-		if sig != nil { append(cands, sig) }
+		if sig != nil
+		{
+			append(cands, sig)
+			append(candIdxs, bi)
+		}
 	}
+	c.inUnevaluated = prevUnevalF
 	if len(cands) == 0 { ret nil, false }
-	if len(cands) == 1 { ret cands[0], true }
-	best, _ = tryResolveOverloadCat(c, cands, argTypes, argCats, sp)
-	if best != nil { ret best, true }
-	ret cands[0], true
+	winBi = candIdxs[0]
+	if len(cands) > 1
+	{
+		best, _ = tryResolveOverloadCat(c, cands, argTypes, argCats, sp)
+		if best != nil
+		{
+			for ci = 0; ci < len(cands); ci += 1
+			{
+				if cands[ci] == best { winBi = candIdxs[ci]; break }
+			}
+		}
+	}
+	winSig = instantiateFuncFromEntry(c, bestEntries[winBi], nil, bestEnvs[winBi], bestArgs[winBi])
+	if winSig != nil { ret winSig, true }
+	ret nil, false
 }
 
 fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:string, explicitRaw:[]cppparse.TemplateArg, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
@@ -2632,17 +2672,43 @@ fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:stri
 			append(bestArgs, concreteArgs)
 		}
 	}
+	if len(bestEntries) == 0 { ret nil, false }
+	if len(bestEntries) == 1
+	{
+		sig = instantiateFuncFromEntry(c, bestEntries[0], targetCls, bestEnvs[0], bestArgs[0])
+		if sig != nil { ret sig, true }
+		ret nil, false
+	}
+	prevUnevalM = c.inUnevaluated
+	c.inUnevaluated = true
 	cands = new([]cppparse.FuncSig)
+	candIdxs = new([]int64)
 	for bi = 0; bi < len(bestEntries); bi += 1
 	{
 		sig = instantiateFuncFromEntry(c, bestEntries[bi], targetCls, bestEnvs[bi], bestArgs[bi])
-		if sig != nil { append(cands, sig) }
+		if sig != nil
+		{
+			append(cands, sig)
+			append(candIdxs, bi)
+		}
 	}
+	c.inUnevaluated = prevUnevalM
 	if len(cands) == 0 { ret nil, false }
-	if len(cands) == 1 { ret cands[0], true }
-	best, _ = tryResolveOverloadCat(c, cands, argTypes, argCats, sp)
-	if best != nil { ret best, true }
-	ret cands[0], true
+	winBi = candIdxs[0]
+	if len(cands) > 1
+	{
+		best, _ = tryResolveOverloadCat(c, cands, argTypes, argCats, sp)
+		if best != nil
+		{
+			for ci = 0; ci < len(cands); ci += 1
+			{
+				if cands[ci] == best { winBi = candIdxs[ci]; break }
+			}
+		}
+	}
+	winSig = instantiateFuncFromEntry(c, bestEntries[winBi], targetCls, bestEnvs[winBi], bestArgs[winBi])
+	if winSig != nil { ret winSig, true }
+	ret nil, false
 }
 
 fn tryInstantiateFuncPtrTemplate(c:checker, ownerCls:cppparse.Type, quals:[]string, name:string, explicitRaw:[]cppparse.TemplateArg, sp:diag.Span) cppparse.FuncSig, bool

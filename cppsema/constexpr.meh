@@ -89,6 +89,52 @@ fn canImplicitlyConvert(c:checker, fromT:cppparse.Type, toT:cppparse.Type, sp:di
 	ret false
 }
 
+fn hasNonCopyableBase(cls:cppparse.Type, isMove:bool) bool
+{
+	if cls == nil or cls.kind != cppparse.TypeStruct { ret false }
+	for bs = cls.bases
+	{
+		bt = bs.baseType
+		if bt == nil or bt.kind != cppparse.TypeStruct { continue }
+		hasCopy = false
+		copyDel = false
+		hasMove = false
+		moveDel = false
+		for ct = bt.ctors
+		{
+			if ct.minArgs <= 1 and len(ct.paramTypes) >= 1
+			{
+				p0 = ct.paramTypes[0]
+				if p0 != nil and cppparse.TypesEqual(bt.withConst(false), p0.stripRef().withConst(false))
+				{
+					if p0.kind == cppparse.TypeRValueRef
+					{
+						hasMove = true
+						if ct.isDeleted { moveDel = true }
+					}
+					else if p0.kind == cppparse.TypeRef
+					{
+						hasCopy = true
+						if ct.isDeleted { copyDel = true }
+					}
+				}
+			}
+		}
+		if isMove
+		{
+			if hasMove and moveDel { ret true }
+			if !hasMove and hasCopy and copyDel { ret true }
+		}
+		else
+		{
+			if hasCopy and copyDel { ret true }
+			if !hasCopy and hasMove { ret true }
+		}
+		if hasNonCopyableBase(bt, isMove) { ret true }
+	}
+	ret false
+}
+
 fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, sp:diag.Span) int64, bool
 {
 	if name == "__is_same" and len(targs) == 2 and targs[0].isType and targs[1].isType
@@ -412,6 +458,7 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 							ret 1, true
 						}
 						if hasMove { ret 0, true }
+						if hasNonCopyableBase(t0, false) { ret 0, true }
 						ret 1, true
 					}
 					if hasMove
@@ -424,6 +471,7 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 						if copyDel { ret 0, true }
 						ret 1, true
 					}
+					if hasNonCopyableBase(t0, true) { ret 0, true }
 					ret 1, true
 				}
 				for ct = t0.ctors
@@ -440,8 +488,11 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 					aTs = new([]cppparse.Type); append(aTs, a0.stripRef())
 					aCs = new([]int64); append(aCs, valCatA)
 					prevD = c.diags
+					prevUnevalC = c.inUnevaluated
 					c.diags = new diag.List()
+					c.inUnevaluated = true
 					mSig, okMT = tryInstantiateMemberFuncTemplate(c, t0, t0.name, new([]cppparse.TemplateArg), aTs, aCs, sp)
+					c.inUnevaluated = prevUnevalC
 					c.diags = prevD
 					c.deduceConvDepth -= 1
 					if okMT and mSig != nil and !mSig.isDeleted { ret 1, true }
