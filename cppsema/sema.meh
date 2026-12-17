@@ -94,6 +94,7 @@ class lazyMethodEntry
 	nsPath:[]string
 	ownerClass:cppparse.Type
 	checked:bool
+	wasDefaulted:bool
 
 	fn init(decl:cppparse.Decl, body:cppparse.Stmt, nsPath:[]string, ownerClass:cppparse.Type)
 	{
@@ -580,7 +581,7 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 								nameMatch = md.name == d.name or (md.isCtor and d.name == clsName) or (md.isDtor and d.isDtor)
 								if !nameMatch { continue }
 								if len(md.params) != len(d.params) { continue }
-								if md.isConstMethod != d.isConstMethod { continue }
+								if md.isConstMethod != d.isConstMethod or md.refQual != d.refQual { continue }
 								if strictPass == 0 and !rawParamsMatch(md.params, d.params) { continue }
 								attachOutOfLineBody(md, d)
 								attached = true
@@ -593,6 +594,52 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 					if attached { break }
 				}
 				if attached { ret }
+			}
+			// Nested class out-of-line method of a class template: `template<...> Ret Outer<T...>::Inner::method(...) { ... }`
+			if !okCT and len(d.qualifiers) >= 2
+			{
+				nestedName = d.qualifiers[len(d.qualifiers) - 1]
+				outerName = d.qualifiers[len(d.qualifiers) - 2]
+				outerNs = new([]string)
+				for s = ns { append(outerNs, s) }
+				for qi = 0; qi < len(d.qualifiers) - 2; qi += 1 { append(outerNs, d.qualifiers[qi]) }
+				octList, okOCT = c.classTemplates[qualKey(outerNs, outerName)]
+				if !okOCT
+				{
+					octList, okOCT = c.classTemplates[qualKey(d.qualifiers[:len(d.qualifiers) - 2], outerName)]
+				}
+				if okOCT and len(octList) > 0
+				{
+					attachedN = false
+					for strictPass = 0; strictPass < 2; strictPass += 1
+					{
+						for ce = octList
+						{
+							cd = ce.getDecl()
+							if cd == nil { continue }
+							for sub = cd.decls
+							{
+								if sub.kind != cppparse.DeclClass or sub.name != nestedName { continue }
+								for md = sub.methods
+								{
+									if md.body != nil or md.hasDeferredBody { continue }
+									nameMatch = md.name == d.name or (md.isCtor and d.name == nestedName) or (md.isDtor and d.isDtor)
+									if !nameMatch { continue }
+									if len(md.params) != len(d.params) { continue }
+									if md.isConstMethod != d.isConstMethod or md.refQual != d.refQual { continue }
+									if strictPass == 0 and !rawParamsMatch(md.params, d.params) { continue }
+									attachOutOfLineBody(md, d)
+									attachedN = true
+									break
+								}
+								if attachedN { break }
+							}
+							if attachedN { break }
+						}
+						if attachedN { break }
+					}
+					if attachedN { ret }
+				}
 			}
 			// Out-of-line member function template definition of a non-template class: `template<...> Ret Cls::fn(...) { ... }`
 			// Defer attachment until after pass2ResolveTypes populates c.memberFuncTemplates.
@@ -1360,7 +1407,7 @@ fn attachOutOfLineMethod(cls:cppparse.Type, sig:cppparse.FuncSig)
 			cls.methods[i] = sig
 			ret
 		}
-		if em.name == sig.name and em.isConstMethod == sig.isConstMethod and len(em.paramTypes) == len(sig.paramTypes)
+		if em.name == sig.name and em.isConstMethod == sig.isConstMethod and em.refQual == sig.refQual and len(em.paramTypes) == len(sig.paramTypes)
 		{
 			sameP = true
 			for pi = 0; pi < len(em.paramTypes); pi += 1
@@ -1412,6 +1459,7 @@ fn buildFuncSig(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type) cppparse.Fun
 	sig.isExternC = d.isExternC
 	sig.isNoReturn = d.isNoReturn
 	sig.isConstMethod = d.isConstMethod
+	sig.refQual = d.refQual
 	sig.isCtor = d.isCtor
 	sig.isDtor = d.isDtor
 	sig.isExported = d.isExported
@@ -1787,9 +1835,9 @@ fn funcTemplateDeclMatches(ed:cppparse.Decl, d:cppparse.Decl) bool
 	ret true
 }
 
-fn ensureTypeDefaultCtor(c:checker, t:cppparse.Type)
+fn ensureTypeDefaultCtorRec(c:checker, t:cppparse.Type, depth:int64)
 {
-	if t == nil or t.kind != cppparse.TypeStruct { ret }
+	if t == nil or t.kind != cppparse.TypeStruct or depth > 12 { ret }
 	for ctor = t.ctors
 	{
 		if ctor.minArgs == 0 and !ctor.isDeleted
@@ -1812,28 +1860,40 @@ fn ensureTypeDefaultCtor(c:checker, t:cppparse.Type)
 		}
 		if !found { append(t.ctors, sig) }
 		ensureMethodInstantiated(c, sig)
+		ret
+	}
+	ensureMemberDefaultCtorsRec(c, t, depth + 1)
+}
+
+fn ensureTypeDefaultCtor(c:checker, t:cppparse.Type)
+{
+	ensureTypeDefaultCtorRec(c, t, 0)
+}
+
+fn ensureMemberDefaultCtorsRec(c:checker, cls:cppparse.Type, depth:int64)
+{
+	if cls == nil or cls.kind != cppparse.TypeStruct or cls.isUnion or depth > 12 { ret }
+	for bs = cls.bases
+	{
+		if bs.baseType != nil and bs.baseType.kind == cppparse.TypeStruct
+		{
+			ensureTypeDefaultCtorRec(c, bs.baseType, depth + 1)
+		}
+	}
+	for fld = cls.fields
+	{
+		if fld.isStatic or fld.inUnion or fld.type == nil { continue }
+		ft = fld.type.stripRef()
+		if ft.kind == cppparse.TypeStruct
+		{
+			ensureTypeDefaultCtorRec(c, ft, depth + 1)
+		}
 	}
 }
 
 fn ensureMemberDefaultCtors(c:checker, cls:cppparse.Type)
 {
-	if cls == nil or cls.kind != cppparse.TypeStruct { ret }
-	for bs = cls.bases
-	{
-		if bs.baseType != nil and bs.baseType.kind == cppparse.TypeStruct
-		{
-			ensureTypeDefaultCtor(c, bs.baseType)
-		}
-	}
-	for fld = cls.fields
-	{
-		if fld.isStatic or fld.type == nil { continue }
-		ft = fld.type.stripRef()
-		if ft.kind == cppparse.TypeStruct
-		{
-			ensureTypeDefaultCtor(c, ft)
-		}
-	}
+	ensureMemberDefaultCtorsRec(c, cls, 0)
 }
 
 fn ensureVtableMethods(c:checker, cls:cppparse.Type)
@@ -1883,6 +1943,10 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	{
 		ent.decl.body = ent.body
 	}
+	if ent.wasDefaulted
+	{
+		ent.decl.isDefaulted = true
+	}
 	if ent.decl.isCtor and ent.ownerClass != nil
 	{
 		if ent.decl.isDefaulted and len(ent.decl.params) == 1
@@ -1897,7 +1961,8 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	}
 	else if ent.decl.isDefaulted and ent.decl.opKind == cppparse.OpAssign and len(ent.decl.params) == 1 and ent.ownerClass != nil
 	{
-		ensureAssignOpsInstantiated(c, ent.ownerClass)
+		isMoveA = ent.decl.resolvedSig != nil and len(ent.decl.resolvedSig.paramTypes) == 1 and ent.decl.resolvedSig.paramTypes[0] != nil and ent.decl.resolvedSig.paramTypes[0].kind == cppparse.TypeRValueRef
+		ensureAssignOpsInstantiated(c, ent.ownerClass, isMoveA)
 	}
 	if needsAutoRet
 	{
@@ -1922,7 +1987,7 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 
 fn ensureCopyCtorsInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
 {
-	if t == nil or depth > 6 { ret }
+	if t == nil or depth > 12 { ret }
 	bt = t.stripRef()
 	if bt.kind != cppparse.TypeStruct { ret }
 	needMemberwise = false
@@ -1961,45 +2026,69 @@ fn ensureCopyCtorsInstantiated(c:checker, t:cppparse.Type)
 	ensureCopyCtorsInstantiatedRec(c, t, 0)
 }
 
-fn ensureAssignOpsInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
+fn ensureAssignOpsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool, depth:int64)
 {
-	if t == nil or depth > 6 { ret }
+	if t == nil or depth > 12 { ret }
 	bt = t.stripRef()
 	if bt.kind != cppparse.TypeStruct { ret }
-	needMemberwise = false
-	foundAny = false
+	copyOp:cppparse.FuncSig = nil
+	moveOp:cppparse.FuncSig = nil
 	for m = bt.methods
 	{
 		if m.opKind == cppparse.OpAssign and len(m.paramTypes) == 1 and m.paramTypes[0] != nil and cppparse.TypesEqualIgnoringTopConst(m.paramTypes[0].stripRef(), bt)
 		{
-			foundAny = true
-			if !m.isDeleted
+			if m.paramTypes[0].kind == cppparse.TypeRValueRef
 			{
-				ensureMethodInstantiated(c, m)
-				if m.isDefaulted { needMemberwise = true }
+				if moveOp == nil { moveOp = m }
+			}
+			else
+			{
+				if copyOp == nil { copyOp = m }
 			}
 		}
 	}
-	if !foundAny and !bt.hasTrivialDtor { needMemberwise = true }
+	chosen:cppparse.FuncSig = nil
+	if isMove
+	{
+		if moveOp != nil { chosen = moveOp }
+		else { chosen = copyOp }
+	}
+	else
+	{
+		chosen = copyOp
+	}
+	needMemberwise = false
+	if chosen != nil
+	{
+		if !chosen.isDeleted
+		{
+			ensureMethodInstantiated(c, chosen)
+			if chosen.isDefaulted { needMemberwise = true }
+		}
+	}
+	else if !bt.hasTrivialDtor
+	{
+		needMemberwise = true
+	}
 	if needMemberwise and !bt.isUnion
 	{
 		for bs = bt.bases
 		{
-			if bs.baseType != nil { ensureAssignOpsInstantiatedRec(c, bs.baseType, depth + 1) }
+			if bs.baseType != nil { ensureAssignOpsInstantiatedRec(c, bs.baseType, isMove, depth + 1) }
 		}
 		for fld = bt.fields
 		{
-			if !fld.isStatic and fld.type != nil and fld.type.kind == cppparse.TypeStruct
+			if !fld.isStatic and !fld.inUnion and fld.type != nil and fld.type.kind == cppparse.TypeStruct
 			{
-				ensureAssignOpsInstantiatedRec(c, fld.type, depth + 1)
+				ensureAssignOpsInstantiatedRec(c, fld.type, isMove, depth + 1)
 			}
 		}
 	}
 }
 
-fn ensureAssignOpsInstantiated(c:checker, t:cppparse.Type)
+fn ensureAssignOpsInstantiated(c:checker, t:cppparse.Type, isMove:bool)
 {
-	ensureAssignOpsInstantiatedRec(c, t, 0)
+	ensureAssignOpsInstantiatedRec(c, t, isMove, 0)
 }
 
 fn isTemplateClassContext(cls:cppparse.Type) bool
@@ -2026,11 +2115,13 @@ fn checkInstClassMethod(c:checker, md:cppparse.Decl)
 	// Per C++ [temp.inst], member functions (including virtuals) of a class template
 	// are only instantiated when ODR-used (or when a ctor ODR-uses the vtable).
 	// Defer body checking (and hide md.body from lowering) until ensureMethodInstantiated is called.
-	if (md.body != nil or md.hasDeferredBody) and md.mangledName != "" and !c.usedMethods[md.mangledName] and isTemplateClassContext(c.curClass)
+	if (md.body != nil or md.hasDeferredBody or (md.isDefaulted and !md.isDeleted)) and md.mangledName != "" and !c.usedMethods[md.mangledName] and isTemplateClassContext(c.curClass)
 	{
 		ent = new lazyMethodEntry(md, md.body, c.cloneNsPath(), c.curClass)
+		ent.wasDefaulted = md.isDefaulted
 		c.lazyMethods[md.mangledName] = ent
 		md.body = nil
+		md.isDefaulted = false
 		ret
 	}
 	// Non-template nested class or body-less method: check immediately
@@ -2117,7 +2208,8 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 	}
 	else if d.isDefaulted and d.opKind == cppparse.OpAssign and len(d.params) == 1 and c.curClass != nil
 	{
-		ensureAssignOpsInstantiated(c, c.curClass)
+		isMoveA = d.resolvedSig != nil and len(d.resolvedSig.paramTypes) == 1 and d.resolvedSig.paramTypes[0] != nil and d.resolvedSig.paramTypes[0].kind == cppparse.TypeRValueRef
+		ensureAssignOpsInstantiated(c, c.curClass, isMoveA)
 	}
 	if d.body == nil
 	{
@@ -2243,6 +2335,8 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 			if matchedBase
 			{
 				if mi.resolvedCtor != nil { ensureMethodInstantiated(c, mi.resolvedCtor) }
+				else if len(argTypes) == 1 { ensureCopyCtorsInstantiated(c, mi.baseType) }
+				else if len(argTypes) == 0 { ensureTypeDefaultCtor(c, mi.baseType) }
 				continue
 			}
 
@@ -2307,6 +2401,8 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 				}
 			}
 			if mi.resolvedCtor != nil { ensureMethodInstantiated(c, mi.resolvedCtor) }
+			else if fld.type.kind == cppparse.TypeStruct and len(argTypes) == 1 { ensureCopyCtorsInstantiated(c, fld.type) }
+			else if fld.type.kind == cppparse.TypeStruct and len(argTypes) == 0 { ensureTypeDefaultCtor(c, fld.type) }
 		}
 	}
 
@@ -2419,7 +2515,7 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 				{
 					md = me.getDecl()
 					if md == nil or md.body != nil or md.hasDeferredBody { continue }
-					if len(md.params) != len(ool.params) or md.isConstMethod != ool.isConstMethod { continue }
+					if len(md.params) != len(ool.params) or md.isConstMethod != ool.isConstMethod or md.refQual != ool.refQual { continue }
 					if len(md.templateParams) != len(ool.templateParams) { continue }
 					if strictPass == 0 and !rawParamsMatch(md.params, ool.params) { continue }
 					attachOutOfLineBody(md, ool)

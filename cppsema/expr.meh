@@ -267,6 +267,33 @@ fn wrapImplicitArg(c:checker, a:cppparse.Expr, paramT:cppparse.Type) cppparse.Ex
 	ret a
 }
 
+fn filterMethodsByRefQual(cands:[]cppparse.FuncSig, recvIsRVal:bool) []cppparse.FuncSig
+{
+	hasRefQual = false
+	for m = cands
+	{
+		if m.refQual != 0 { hasRefQual = true; break }
+	}
+	if !hasRefQual { ret cands }
+	rvalCands = new([]cppparse.FuncSig)
+	compatCands = new([]cppparse.FuncSig)
+	for m = cands
+	{
+		if recvIsRVal
+		{
+			if m.refQual == 2 { append(rvalCands, m) }
+			if m.refQual == 0 or m.refQual == 2 or (m.refQual == 1 and m.isConstMethod) { append(compatCands, m) }
+		}
+		else
+		{
+			if m.refQual != 2 { append(compatCands, m) }
+		}
+	}
+	if recvIsRVal and len(rvalCands) > 0 { ret rvalCands }
+	if len(compatCands) > 0 { ret compatCands }
+	ret cands
+}
+
 fn wrapAggregateFieldArgs(c:checker, typ:cppparse.Type, args:[]cppparse.Expr)
 {
 	if typ == nil or typ.kind != cppparse.TypeStruct { ret }
@@ -1364,6 +1391,17 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				}
 			}
 		}
+		else if !e.isArrayNewDel and rt.kind == cppparse.TypeStruct
+		{
+			if len(argTypes) == 0
+			{
+				ensureTypeDefaultCtor(c, rt)
+			}
+			else if len(argTypes) == 1 and cppparse.TypesEqualIgnoringTopConst(argTypes[0].stripRef(), rt)
+			{
+				ensureCopyCtorsInstantiated(c, rt)
+			}
+		}
 		e.type = cppparse.MakePtrType(rt)
 		e.isLValue = false
 		e.valueCat = cppparse.ValPRValue
@@ -1440,14 +1478,18 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			if e.op == cppparse.UnaryPreDec { wantOp = cppparse.OpDec }
 			if e.op == cppparse.UnaryPostDec { wantOp = cppparse.OpDec; isPost = true }
 			cands = new([]cppparse.FuncSig)
-			nonConstCands = new([]cppparse.FuncSig)
 			for m = collectMethodsInHierarchy(lt, opKindToName(wantOp), lt.isConst)
 			{
 				if m.opKind == wantOp
 				{
 					append(cands, m)
-					if !m.isConstMethod { append(nonConstCands, m) }
 				}
+			}
+			cands = filterMethodsByRefQual(cands, exprValCat(e.left) != cppparse.ValLValue)
+			nonConstCands = new([]cppparse.FuncSig)
+			for m = cands
+			{
+				if !m.isConstMethod { append(nonConstCands, m) }
 			}
 			if !lt.isConst and len(nonConstCands) > 0 and len(nonConstCands) < len(cands)
 			{
@@ -1930,7 +1972,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if e.op == cppparse.AssignEq and lt.kind == cppparse.TypeStruct
 		{
-			ensureAssignOpsInstantiated(c, lt)
+			ensureAssignOpsInstantiated(c, lt, exprValCat(e.right) != cppparse.ValLValue)
 		}
 		e.type = lt
 		e.isLValue = true
@@ -1993,6 +2035,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 					append(mcands, m)
 				}
 			}
+			mcands = filterMethodsByRefQual(mcands, exprValCat(e.left) != cppparse.ValLValue)
 			// If non-const object and both const & non-const operator[] exist, prefer non-const
 			if !lt.isConst and len(mcands) > 1
 			{
@@ -2251,6 +2294,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			ret e.type
 		}
 		cands = collectMethodsInHierarchy(base, mem.name, base.isConst)
+		cands = filterMethodsByRefQual(cands, !mem.isArrow and exprValCat(mem.left) != cppparse.ValLValue)
 		nonConstCands = new([]cppparse.FuncSig)
 		for m = cands
 		{
