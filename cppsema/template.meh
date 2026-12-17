@@ -770,6 +770,52 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 	}
 	if (pat.kind == cppparse.TypeNamed or pat.kind == cppparse.TypeStruct) and len(pat.templateArgs) > 0
 	{
+		if pat.kind == cppparse.TypeNamed and concrete.name != pat.name
+		{
+			atEntry, isAliasTpl = lookupAliasTemplate(c, pat.qualifiers, pat.name)
+			if isAliasTpl and atEntry != nil
+			{
+				atDecl = atEntry.getDecl()
+				if atDecl != nil and atDecl.type != nil and len(atDecl.templateParams) > 0 and
+					atDecl.type.kind == cppparse.TypeNamed and len(atDecl.type.qualifiers) == 0 and len(atDecl.type.templateArgs) == 0 and atDecl.type.elem == nil and
+					isTemplateTypeParam(atDecl.templateParams, atDecl.type.name)
+				{
+					expEnv = new substEnv()
+					canExp = true
+					for ai = 0; ai < len(atDecl.templateParams) and ai < len(pat.templateArgs); ai += 1
+					{
+						atp = atDecl.templateParams[ai]
+						if atp.isPack { break }
+						pta = pat.templateArgs[ai]
+						if atp.isType and pta.isType
+						{
+							expEnv.typeParams[atp.name] = pta.typeArg
+						}
+						else if !atp.isType and pta.hasConstVal
+						{
+							expEnv.valParams[atp.name] = pta.constVal
+						}
+						else
+						{
+							canExp = false
+							break
+						}
+					}
+					if canExp
+					{
+						expPat = substType(atDecl.type, expEnv)
+						if !unifyTypePattern(c, expPat, concrete, tparams, env, sp) { ret false }
+						if allTemplateParamsBound(tparams, env)
+						{
+							prevErrsA = c.diags.hasErrors()
+							_ = resolveType(c, substType(pat, env), sp)
+							if !prevErrsA and c.diags.hasErrors() { ret false }
+						}
+						ret true
+					}
+				}
+			}
+		}
 		if concrete.kind != cppparse.TypeStruct { ret false }
 		if len(pat.qualifiers) == 0 and isTemplateTemplateParam(tparams, pat.name)
 		{
@@ -785,8 +831,6 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 		}
 		else if concrete.name != pat.name
 		{
-			_, isAliasTpl = lookupAliasTemplate(c, pat.qualifiers, pat.name)
-			if isAliasTpl { ret true }
 			ret false
 		}
 		pargs = pat.templateArgs
@@ -1093,8 +1137,25 @@ fn checkTemplateConstraints(c:checker, decl:cppparse.Decl, env:substEnv, sp:diag
 	}
 	if decl.requiresClause != nil
 	{
+		prevScope = c.scope
+		if decl.kind == cppparse.DeclFunc and len(decl.params) > 0
+		{
+			reqScope = new Scope(prevScope)
+			for p = decl.params
+			{
+				if p.name != "" and p.type != nil
+				{
+					pt = resolveType(c, substType(p.type, env), sp)
+					vs = new VarSym(p.name, pt)
+					vs.isConst = pt.isConst
+					reqScope.define(vs)
+				}
+			}
+			c.scope = reqScope
+		}
 		reqE = substExpr(decl.requiresClause, env)
 		rv, okR = evalConstInt(c, reqE)
+		c.scope = prevScope
 		if !okR or rv == 0
 		{
 			c.nsPath = prevNs
