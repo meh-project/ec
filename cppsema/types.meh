@@ -560,7 +560,10 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 		// Nested type or member alias template on template instantiation or decltype: `std::remove_reference<T>::type`, `Qret<F>::template fn<T...>`
 		if t.elem != nil
 		{
+			prevPtrQ = c.inPtrOrRefDepth
+			c.inPtrOrRefDepth = 0
 			parentT = resolveType(c, t.elem, sp)
+			c.inPtrOrRefDepth = prevPtrQ
 			if parentT != nil { parentT = parentT.stripRef() }
 			if parentT != nil and parentT.kind == cppparse.TypeStruct
 			{
@@ -812,12 +815,16 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	if t.kind == cppparse.TypePtr
 	{
 		nt = t.clone()
+		c.inPtrOrRefDepth += 1
 		nt.elem = resolveType(c, t.elem, sp)
+		c.inPtrOrRefDepth -= 1
 		ret nt
 	}
 	if t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef
 	{
+		c.inPtrOrRefDepth += 1
 		se = resolveType(c, t.elem, sp)
+		c.inPtrOrRefDepth -= 1
 		ret collapseRefType(t.kind, se)
 	}
 	if t.kind == cppparse.TypeAuto
@@ -973,6 +980,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		pushedEnc = true
 	}
 	c.curClass = st
+	c.layoutDepth += 1
 
 	// Pre-register nested enums and simple non-template member `using` aliases BEFORE static constexpr fields
 	// so static constexpr fields can use member typedefs/enums (e.g. `using openmode = unsigned int; static constexpr openmode in = 1;`)
@@ -1613,6 +1621,11 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	}
 	st.hasTrivialDtor = trivialDtor
 	delete(c.layoutInProgress, stLayoutKey)
+	c.layoutDepth -= 1
+	if c.layoutDepth == 0 and len(c.deferredLayouts) > 0
+	{
+		drainDeferredLayouts(c)
+	}
 }
 
 fn recomputeStructSize(st:cppparse.Type) bool

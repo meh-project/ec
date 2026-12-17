@@ -1122,13 +1122,23 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		}
 	}
 
+	prevPtrEval = c.inPtrOrRefDepth
+	c.inPtrOrRefDepth = 0
 	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, primDecl.templateParams, primary.nsPath, sp)
+	c.inPtrOrRefDepth = prevPtrEval
 	if !okEval { ret nil, false }
 
 	baseKey = qualKey(primary.nsPath, primary.name)
 	cacheKey = templateArgsKey(baseKey, concreteArgs)
 	cached, hit = c.instantiatedClasses[cacheKey]
-	if hit { ret cached, true }
+	if hit
+	{
+		if !cached.isComplete and c.inPtrOrRefDepth == 0 and len(c.deferredLayouts) > 0
+		{
+			ensureDeferredLayout(c, cached)
+		}
+		ret cached, true
+	}
 
 	// Select best matching specialisation: full spec > partial spec > primary
 	chosenEntry = primary
@@ -1238,6 +1248,16 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		}
 	}
 
+	if c.inPtrOrRefDepth > 0 and (c.layoutDepth > 0 or (prevCls != nil and !prevCls.isComplete))
+	{
+		instDecl.nsPath = chosenEntry.nsPath
+		instDecl.ownerModule = chosenEntry.ownerModule
+		append(c.deferredLayouts, instDecl)
+		c.curClass = prevCls
+		c.nsPath = prevNs
+		ret st, true
+	}
+
 	// Resolve member `using` type aliases (`Box<int>::value_type`)
 	layoutStruct(c, st, instDecl)
 	append(c.instantiatedDecls, instDecl)
@@ -1259,7 +1279,79 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 
 	c.curClass = prevCls
 	c.nsPath = prevNs
+	if c.layoutDepth == 0 and (prevCls == nil or prevCls.isComplete) and len(c.deferredLayouts) > 0
+	{
+		drainDeferredLayouts(c)
+	}
 	ret st, true
+}
+
+fn ensureDeferredLayout(c:checker, target:cppparse.Type)
+{
+	for i = 0; i < len(c.deferredLayouts); i += 1
+	{
+		instDecl = c.deferredLayouts[i]
+		if instDecl.resolvedType == target
+		{
+			c.deferredLayouts[i] = new cppparse.Decl(cppparse.DeclClass, "", instDecl.span)
+			if target.isComplete { ret }
+			prevNs = c.nsPath
+			prevCls = c.curClass
+			prevPtr = c.inPtrOrRefDepth
+			c.nsPath = instDecl.nsPath
+			c.curClass = target
+			c.inPtrOrRefDepth = 0
+			layoutStruct(c, target, instDecl)
+			append(c.instantiatedDecls, instDecl)
+			if !c.inBodyPass { append(c.pendingInstClasses, instDecl) }
+			else
+			{
+				checkClassFieldInits(c, target)
+				for md = instDecl.methods { checkInstClassMethod(c, md) }
+			}
+			c.inPtrOrRefDepth = prevPtr
+			c.curClass = prevCls
+			c.nsPath = prevNs
+			ret
+		}
+	}
+}
+
+fn drainDeferredLayouts(c:checker)
+{
+	for len(c.deferredLayouts) > 0
+	{
+		batch = c.deferredLayouts
+		c.deferredLayouts = new([]cppparse.Decl)
+		for instDecl = batch
+		{
+			dst = instDecl.resolvedType
+			if dst == nil or dst.isComplete { continue }
+			prevNs = c.nsPath
+			prevCls = c.curClass
+			prevPtr = c.inPtrOrRefDepth
+			c.nsPath = instDecl.nsPath
+			c.curClass = dst
+			c.inPtrOrRefDepth = 0
+			layoutStruct(c, dst, instDecl)
+			append(c.instantiatedDecls, instDecl)
+			if !c.inBodyPass
+			{
+				append(c.pendingInstClasses, instDecl)
+			}
+			else
+			{
+				checkClassFieldInits(c, dst)
+				for md = instDecl.methods
+				{
+					checkInstClassMethod(c, md)
+				}
+			}
+			c.inPtrOrRefDepth = prevPtr
+			c.curClass = prevCls
+			c.nsPath = prevNs
+		}
+	}
 }
 
 // --- Alias & variable templates, concepts ---
@@ -1291,7 +1383,10 @@ fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse
 	if primary == nil { primary = entries[0] }
 	primDecl = primary.getDecl()
 	if primDecl == nil { ret nil, false }
+	prevPtrEval = c.inPtrOrRefDepth
+	c.inPtrOrRefDepth = 0
 	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, primDecl.templateParams, primary.nsPath, sp)
+	c.inPtrOrRefDepth = prevPtrEval
 	if !okEval { ret nil, false }
 	baseKey = qualKey(primary.nsPath, primary.name)
 	cacheKey = templateArgsKey(baseKey, concreteArgs)
