@@ -789,7 +789,9 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 		}
 		pargs = pat.templateArgs
 		cargs = concrete.templateArgs
-		hasPack = len(pargs) > 0 and pargs[len(pargs) - 1].isType and pargs[len(pargs) - 1].typeArg != nil and pargs[len(pargs) - 1].typeArg.isPack
+		lastPA = pargs[len(pargs) - 1]
+		hasPack = len(pargs) > 0 and ((lastPA.isType and lastPA.typeArg != nil and lastPA.typeArg.isPack) or
+			(!lastPA.isType and lastPA.exprArg != nil and lastPA.exprArg.kind == cppparse.ExprPackExpand and lastPA.exprArg.left != nil and lastPA.exprArg.left.kind == cppparse.ExprIdent))
 		if hasPack
 		{
 			fixedN = len(pargs) - 1
@@ -798,17 +800,44 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 			{
 				if !unifyTemplateArg(c, pargs[i], cargs[i], tparams, env, sp) { ret false }
 			}
-			packPat = pargs[fixedN].typeArg
-			if packPat.kind == cppparse.TypeNamed and isTemplatePackParam(tparams, packPat.name)
+			packName = ""
+			if lastPA.isType and lastPA.typeArg.kind == cppparse.TypeNamed
 			{
-				ptypes = new([]cppparse.Type)
-				for i = fixedN; i < len(cargs); i += 1
+				packName = lastPA.typeArg.name
+			}
+			else if !lastPA.isType and lastPA.exprArg != nil and lastPA.exprArg.left != nil
+			{
+				packName = lastPA.exprArg.left.name
+			}
+			if packName != "" and isTemplatePackParam(tparams, packName)
+			{
+				isTypePack = true
+				for tp = tparams
 				{
-					if !cargs[i].isType { ret false }
-					append(ptypes, cargs[i].typeArg)
+					if tp.name == packName and tp.isPack { isTypePack = tp.isType; break }
 				}
-				env.typePacks[packPat.name] = ptypes
-				ret true
+				if isTypePack
+				{
+					ptypes = new([]cppparse.Type)
+					for i = fixedN; i < len(cargs); i += 1
+					{
+						if !cargs[i].isType { ret false }
+						append(ptypes, cargs[i].typeArg)
+					}
+					env.typePacks[packName] = ptypes
+					ret true
+				}
+				else
+				{
+					cvals = new([]int64)
+					for i = fixedN; i < len(cargs); i += 1
+					{
+						if cargs[i].isType { ret false }
+						append(cvals, cargs[i].constVal)
+					}
+					env.constPacks[packName] = cvals
+					ret true
+				}
 			}
 			ret false
 		}
@@ -880,7 +909,15 @@ fn unifyTemplateArg(c:checker, pat:cppparse.TemplateArg, concrete:cppparse.Templ
 	pv:int64 = 0
 	ok = false
 	if pat.hasConstVal { pv = pat.constVal; ok = true }
-	else if pat.exprArg != nil { pv, ok = evalConstInt(c, pat.exprArg) }
+	else if pat.exprArg != nil
+	{
+		prevD = c.diags
+		probeD = new diag.List()
+		c.diags = probeD
+		pv, ok = evalConstInt(c, substExpr(pat.exprArg, env))
+		c.diags = prevD
+		if probeD.hasErrors() { ok = false }
+	}
 	else if pat.isType and pat.typeArg != nil and pat.typeArg.kind == cppparse.TypeNamed
 	{
 		idE = new cppparse.Expr(cppparse.ExprIdent, sp)
@@ -1320,6 +1357,14 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 				c.globals[cacheKey + "::" + fd.name] = sym
 			}
 		}
+	}
+
+	if instDecl.isForwardDecl
+	{
+		c.curClass = prevCls
+		c.nsPath = prevNs
+		c.templateDepth -= 1
+		ret st, true
 	}
 
 	if c.inPtrOrRefDepth > 0 and (c.layoutDepth > 0 or (prevCls != nil and !prevCls.isComplete))
@@ -1785,6 +1830,7 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 						for k, v = subEnv.typeParams { env.typeParams[k] = v }
 						for k, v = subEnv.valParams { env.valParams[k] = v }
 						for k, v = subEnv.typePacks { env.typePacks[k] = v }
+						for k, v = subEnv.constPacks { env.constPacks[k] = v }
 						ret true
 					}
 				}
@@ -1795,9 +1841,9 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 			}
 			ret false
 		}
-		hasTrailingPack = pat.templateArgs[len(pat.templateArgs) - 1].isType and
-			pat.templateArgs[len(pat.templateArgs) - 1].typeArg != nil and
-			pat.templateArgs[len(pat.templateArgs) - 1].typeArg.isPack
+		lastPatTA = pat.templateArgs[len(pat.templateArgs) - 1]
+		hasTrailingPack = (lastPatTA.isType and lastPatTA.typeArg != nil and lastPatTA.typeArg.isPack) or
+			(!lastPatTA.isType and lastPatTA.exprArg != nil and lastPatTA.exprArg.kind == cppparse.ExprPackExpand and lastPatTA.exprArg.left != nil and lastPatTA.exprArg.left.kind == cppparse.ExprIdent)
 		if hasTrailingPack
 		{
 			fixedN = len(pat.templateArgs) - 1
@@ -1806,17 +1852,44 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 			{
 				if !unifyTemplateArg(c, pat.templateArgs[i], aBase.templateArgs[i], tparams, env, sp) { ret false }
 			}
-			packPat = pat.templateArgs[fixedN].typeArg
-			if packPat.kind == cppparse.TypeNamed and isTemplatePackParam(tparams, packPat.name)
+			packName = ""
+			if lastPatTA.isType and lastPatTA.typeArg.kind == cppparse.TypeNamed
 			{
-				ptypes = new([]cppparse.Type)
-				for i = fixedN; i < len(aBase.templateArgs); i += 1
+				packName = lastPatTA.typeArg.name
+			}
+			else if !lastPatTA.isType and lastPatTA.exprArg != nil and lastPatTA.exprArg.left != nil
+			{
+				packName = lastPatTA.exprArg.left.name
+			}
+			if packName != "" and isTemplatePackParam(tparams, packName)
+			{
+				isTypePack = true
+				for tp = tparams
 				{
-					if !aBase.templateArgs[i].isType { ret false }
-					append(ptypes, aBase.templateArgs[i].typeArg)
+					if tp.name == packName and tp.isPack { isTypePack = tp.isType; break }
 				}
-				env.typePacks[packPat.name] = ptypes
-				ret true
+				if isTypePack
+				{
+					ptypes = new([]cppparse.Type)
+					for i = fixedN; i < len(aBase.templateArgs); i += 1
+					{
+						if !aBase.templateArgs[i].isType { ret false }
+						append(ptypes, aBase.templateArgs[i].typeArg)
+					}
+					env.typePacks[packName] = ptypes
+					ret true
+				}
+				else
+				{
+					cvals = new([]int64)
+					for i = fixedN; i < len(aBase.templateArgs); i += 1
+					{
+						if aBase.templateArgs[i].isType { ret false }
+						append(cvals, aBase.templateArgs[i].constVal)
+					}
+					env.constPacks[packName] = cvals
+					ret true
+				}
 			}
 			ret false
 		}
@@ -1927,11 +2000,26 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 	if hasPackParam
 	{
 		pParam = fnDecl.params[fixedParams]
-		// Find pack template param name in pParam.type
+		// Find pack template param name actually mentioned in pParam.type
 		packName = ""
-		for tp = tparams
+		ptBase = pParam.type
+		for ptBase != nil and (ptBase.kind == cppparse.TypeRef or ptBase.kind == cppparse.TypeRValueRef or ptBase.kind == cppparse.TypePtr)
 		{
-			if tp.isPack { packName = tp.name; break }
+			ptBase = ptBase.elem
+		}
+		if ptBase != nil and ptBase.kind == cppparse.TypeNamed
+		{
+			for tp = tparams
+			{
+				if tp.isPack and tp.isType and tp.name == ptBase.name { packName = tp.name; break }
+			}
+		}
+		if packName == ""
+		{
+			for tp = tparams
+			{
+				if tp.isPack and tp.isType { packName = tp.name }
+			}
 		}
 		if packName != ""
 		{
@@ -1980,17 +2068,36 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 		tp = tparams[idx]
 		if tp.isPack
 		{
-			ptypes, okP = env.typePacks[tp.name]
-			if !okP
+			if tp.isType
 			{
-				ptypes = new([]cppparse.Type)
-				env.typePacks[tp.name] = ptypes
+				ptypes, okP = env.typePacks[tp.name]
+				if !okP
+				{
+					ptypes = new([]cppparse.Type)
+					env.typePacks[tp.name] = ptypes
+				}
+				for pt = ptypes
+				{
+					ta = new cppparse.TemplateArg(true)
+					ta.typeArg = pt
+					append(concreteArgs, ta)
+				}
 			}
-			for pt = ptypes
+			else
 			{
-				ta = new cppparse.TemplateArg(true)
-				ta.typeArg = pt
-				append(concreteArgs, ta)
+				cvals, okCP = env.constPacks[tp.name]
+				if !okCP
+				{
+					cvals = new([]int64)
+					env.constPacks[tp.name] = cvals
+				}
+				for cv = cvals
+				{
+					ta = new cppparse.TemplateArg(false)
+					ta.hasConstVal = true
+					ta.constVal = cv
+					append(concreteArgs, ta)
+				}
 			}
 			continue
 		}

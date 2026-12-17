@@ -585,8 +585,27 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 			for li = 0; li < len(list); li += 1
 			{
 				ed = list[li].getDecl()
-				if ed != nil and ed.body == nil and !ed.hasDeferredBody and len(ed.params) == len(d.params) and len(ed.templateParams) == len(d.templateParams)
+				if ed != nil and ed.body == nil and !ed.hasDeferredBody and funcTemplateDeclMatches(ed, d)
 				{
+					// Inherit default template arguments and default parameter values from forward declaration
+					for ti = 0; ti < len(ed.templateParams); ti += 1
+					{
+						if d.templateParams[ti].defaultType == nil and ed.templateParams[ti].defaultType != nil
+						{
+							d.templateParams[ti].defaultType = ed.templateParams[ti].defaultType
+						}
+						if d.templateParams[ti].defaultExpr == nil and ed.templateParams[ti].defaultExpr != nil
+						{
+							d.templateParams[ti].defaultExpr = ed.templateParams[ti].defaultExpr
+						}
+					}
+					for pi = 0; pi < len(ed.params); pi += 1
+					{
+						if d.params[pi].defaultVal == nil and ed.params[pi].defaultVal != nil
+						{
+							d.params[pi].defaultVal = ed.params[pi].defaultVal
+						}
+					}
 					list[li] = entry
 					replaced = true
 					break
@@ -1579,6 +1598,53 @@ fn canDeferHeaderInline(c:checker, d:cppparse.Decl) bool
 	ret true
 }
 
+fn exprShapeKey(e:cppparse.Expr) string
+{
+	if e == nil { ret "" }
+	k = e.kind.str() + ":" + e.op.str() + ":" + e.name
+	if e.left != nil { k = k + "(" + exprShapeKey(e.left) + ")" }
+	if e.right != nil { k = k + "," + exprShapeKey(e.right) }
+	if e.targetType != nil { k = k + "[" + typeShapeKey(e.targetType) + "]" }
+	ret k
+}
+
+fn typeShapeKey(t:cppparse.Type) string
+{
+	if t == nil { ret "" }
+	k = t.kind.str() + ":" + t.name
+	if t.elem != nil { k = k + "(" + typeShapeKey(t.elem) + ")" }
+	if len(t.templateArgs) > 0
+	{
+		k = k + "<"
+		for i = 0; i < len(t.templateArgs); i += 1
+		{
+			if i > 0 { k = k + "," }
+			ta = t.templateArgs[i]
+			if ta.isType { k = k + typeShapeKey(ta.typeArg) }
+			else { k = k + exprShapeKey(ta.exprArg) }
+		}
+		k = k + ">"
+	}
+	ret k
+}
+
+fn funcTemplateDeclMatches(ed:cppparse.Decl, d:cppparse.Decl) bool
+{
+	if ed == nil or d == nil { ret false }
+	if len(ed.params) != len(d.params) or len(ed.templateParams) != len(d.templateParams) { ret false }
+	for ti = 0; ti < len(ed.templateParams); ti += 1
+	{
+		etp = ed.templateParams[ti]
+		dtp = d.templateParams[ti]
+		if etp.isType != dtp.isType or etp.isPack != dtp.isPack { ret false }
+		if !etp.isType and etp.valueType != nil and dtp.valueType != nil
+		{
+			if typeShapeKey(etp.valueType) != typeShapeKey(dtp.valueType) { ret false }
+		}
+	}
+	ret true
+}
+
 fn ensureTypeDefaultCtor(c:checker, t:cppparse.Type)
 {
 	if t == nil or t.kind != cppparse.TypeStruct { ret }
@@ -1846,13 +1912,33 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 					dCand, dAmb = tryResolveOverloadCat(c, c.curClass.ctors, argTypes, argValCats, mi.span)
 					if dCand == nil { dCand, dAmb = tryMaterialiseInitListArgsSlice(c, mi.args, c.curClass.ctors, argTypes, argValCats, mi.span) }
 					if dCand != nil and !dAmb { mi.resolvedCtor = dCand }
-					else { mi.resolvedCtor = resolveOverloadCat(c, c.curClass.ctors, argTypes, argValCats, mi.span, c.curClass.name) }
+					else
+					{
+						mSigD, okMD = tryInstantiateMemberFuncTemplate(c, c.curClass, c.curClass.name, new([]cppparse.TemplateArg), argTypes, argValCats, mi.span)
+						if okMD and mSigD != nil { mi.resolvedCtor = mSigD }
+						else { mi.resolvedCtor = resolveOverloadCat(c, c.curClass.ctors, argTypes, argValCats, mi.span, c.curClass.name) }
+					}
 				}
+				else
+				{
+					mSigD, okMD = tryInstantiateMemberFuncTemplate(c, c.curClass, c.curClass.name, new([]cppparse.TemplateArg), argTypes, argValCats, mi.span)
+					if okMD and mSigD != nil { mi.resolvedCtor = mSigD }
+				}
+				if mi.resolvedCtor != nil { ensureMethodInstantiated(c, mi.resolvedCtor) }
 				continue
 			}
-			// Check direct base class initialiser: `: Base(args...)` (including member `using` base aliases)
+			// Check direct base class initialiser: `: Base(args...)` (including member `using` base aliases and templated bases)
 			matchedBase = false
 			curKey = classKey(c.curClass)
+			miTargetT:cppparse.Type = nil
+			if mi.baseType != nil
+			{
+				prevDT = c.diags
+				c.diags = new diag.List()
+				miTargetT = resolveType(c, mi.baseType, mi.span)
+				if c.diags.hasErrors() { miTargetT = nil }
+				c.diags = prevDT
+			}
 			miAliasT, hasMiAlias = c.aliases[curKey + "::" + mi.fieldName]
 			if !hasMiAlias
 			{
@@ -1860,7 +1946,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 			}
 			for bs = c.curClass.bases
 			{
-				if bs.baseType != nil and (bs.baseType.name == mi.fieldName or (hasMiAlias and miAliasT != nil and cppparse.TypesEqual(bs.baseType, miAliasT)))
+				if bs.baseType != nil and ((miTargetT != nil and cppparse.TypesEqual(bs.baseType, miTargetT)) or (miTargetT == nil and (bs.baseType.name == mi.fieldName or (hasMiAlias and miAliasT != nil and cppparse.TypesEqual(bs.baseType, miAliasT)))))
 				{
 					mi.isBaseInit = true
 					mi.baseOffset = bs.offset

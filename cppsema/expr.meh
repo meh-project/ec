@@ -179,68 +179,81 @@ fn opKindToName(ok:int64) string
 	ret ""
 }
 
+fn wrapImplicitArg(c:checker, a:cppparse.Expr, paramT:cppparse.Type) cppparse.Expr
+{
+	if a == nil or paramT == nil { ret a }
+	pt = paramT.stripRef()
+	if pt != nil and pt.kind == cppparse.TypeStruct and a.type != nil and !cppparse.TypesEqualIgnoringTopConst(a.type.stripRef(), pt)
+	{
+		if a.type.stripRef().kind != cppparse.TypeStruct or !isDerivedFrom(a.type.stripRef(), pt)
+		{
+			for ctor = pt.ctors
+			{
+				if ctor.isExplicit or ctor.isDeleted { continue }
+				if ctor.minArgs <= 1 and len(ctor.paramTypes) >= 1
+				{
+					ct0 = ctor.paramTypes[0]
+					if ct0 != nil and !cppparse.TypesEqualIgnoringTopConst(ct0.stripRef(), pt)
+					{
+						okConv = false
+						if ct0.stripRef().kind == cppparse.TypeStruct
+						{
+							okConv = cppparse.TypesEqualIgnoringTopConst(a.type.stripRef(), ct0.stripRef())
+						}
+						else
+						{
+							r = conversionRankCat(a.type, ct0, exprValCat(a))
+							okConv = r >= 0 and r <= 2
+						}
+						if okConv
+						{
+							ce = new cppparse.Expr(cppparse.ExprConstruct, a.span)
+							ce.targetType = pt
+							ce.type = pt
+							ce.resolvedFunc = ctor
+							ensureMethodInstantiated(c, ctor)
+							append(ce.args, a)
+							ret ce
+						}
+					}
+				}
+			}
+			cArgTs = new([]cppparse.Type); append(cArgTs, a.type)
+			cArgVCs = new([]int64); append(cArgVCs, exprValCat(a))
+			mCtor, okMC = tryInstantiateMemberFuncTemplate(c, pt, pt.name, new([]cppparse.TemplateArg), cArgTs, cArgVCs, a.span)
+			if okMC and mCtor != nil and !mCtor.isExplicit and !mCtor.isDeleted
+			{
+				ce = new cppparse.Expr(cppparse.ExprConstruct, a.span)
+				ce.targetType = pt
+				ce.type = pt
+				ce.resolvedFunc = mCtor
+				ensureMethodInstantiated(c, mCtor)
+				append(ce.args, a)
+				ret ce
+			}
+		}
+	}
+	ret a
+}
+
 fn applyCallRetType(c:checker, e:cppparse.Expr, sig:cppparse.FuncSig) cppparse.Type
 {
 	ensureMethodInstantiated(c, sig)
 	// Wrap arguments that matched via user-defined implicit converting constructor (e.g. const char* -> std::string)
 	for ai = 0; ai < len(e.args) and ai < len(sig.paramTypes); ai += 1
 	{
-		a = e.args[ai]
-		pt = sig.paramTypes[ai].stripRef()
-		if pt != nil and pt.kind == cppparse.TypeStruct and a.type != nil and !cppparse.TypesEqualIgnoringTopConst(a.type.stripRef(), pt)
+		e.args[ai] = wrapImplicitArg(c, e.args[ai], sig.paramTypes[ai])
+	}
+	if len(e.args) == 0 and e.resolvedOp != nil and e.right != nil
+	{
+		if sig.ownerClass != "" and len(sig.paramTypes) >= 1
 		{
-			if a.type.stripRef().kind != cppparse.TypeStruct or !isDerivedFrom(a.type.stripRef(), pt)
-			{
-				wrapped = false
-				for ctor = pt.ctors
-				{
-					if ctor.isExplicit or ctor.isDeleted { continue }
-					if ctor.minArgs <= 1 and len(ctor.paramTypes) >= 1
-					{
-						ct0 = ctor.paramTypes[0]
-						if ct0 != nil and !cppparse.TypesEqualIgnoringTopConst(ct0.stripRef(), pt)
-						{
-							okConv = false
-							if ct0.stripRef().kind == cppparse.TypeStruct
-							{
-								okConv = cppparse.TypesEqualIgnoringTopConst(a.type.stripRef(), ct0.stripRef())
-							}
-							else
-							{
-								r = conversionRankCat(a.type, ct0, exprValCat(a))
-								okConv = r >= 0 and r <= 2
-							}
-							if okConv
-							{
-								ce = new cppparse.Expr(cppparse.ExprConstruct, a.span)
-								ce.targetType = pt
-								ce.type = pt
-								ce.resolvedFunc = ctor
-								ensureMethodInstantiated(c, ctor)
-								append(ce.args, a)
-								e.args[ai] = ce
-								wrapped = true
-								break
-							}
-						}
-					}
-				}
-				if !wrapped
-				{
-					cArgTs = new([]cppparse.Type); append(cArgTs, a.type)
-					cArgVCs = new([]int64); append(cArgVCs, exprValCat(a))
-					mCtor, okMC = tryInstantiateMemberFuncTemplate(c, pt, pt.name, new([]cppparse.TemplateArg), cArgTs, cArgVCs, a.span)
-					if okMC and mCtor != nil and !mCtor.isExplicit and !mCtor.isDeleted
-					{
-						ce = new cppparse.Expr(cppparse.ExprConstruct, a.span)
-						ce.targetType = pt
-						ce.type = pt
-						ce.resolvedFunc = mCtor
-						append(ce.args, a)
-						e.args[ai] = ce
-					}
-				}
-			}
+			e.right = wrapImplicitArg(c, e.right, sig.paramTypes[0])
+		}
+		else if sig.ownerClass == "" and len(sig.paramTypes) >= 2
+		{
+			if e.left != nil { e.left = wrapImplicitArg(c, e.left, sig.paramTypes[0]) }
+			e.right = wrapImplicitArg(c, e.right, sig.paramTypes[1])
 		}
 	}
 	rt = resolveType(c, sig.retType, e.span)
@@ -3074,7 +3087,25 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 			}
 		}
 		rt = resolveType(c, e.targetType, e.span)
-		ret rt.stripRef().size, true
+		rtS = rt.stripRef()
+		if rtS.kind == cppparse.TypeStruct and !rtS.isComplete
+		{
+			pdKey = classKey(rtS)
+			pDecl, hasPD = c.classDecls[pdKey]
+			if !hasPD { pDecl, hasPD = c.classDecls[qualKey(rtS.nsPath, rtS.name)] }
+			if hasPD and pDecl != nil and !pDecl.isForwardDecl
+			{
+				prevNsS = c.nsPath
+				c.nsPath = rtS.nsPath
+				layoutStruct(c, rtS, pDecl)
+				c.nsPath = prevNsS
+			}
+		}
+		if rtS.kind == cppparse.TypeVoid or (rtS.kind == cppparse.TypeStruct and !rtS.isComplete)
+		{
+			ret 0, false
+		}
+		ret rtS.size, true
 	}
 	if e.kind == cppparse.ExprSizeofExpr
 	{
