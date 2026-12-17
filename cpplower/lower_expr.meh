@@ -1173,7 +1173,18 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			else if rt.kind == cppparse.TypeStruct and len(e.args) == 1
 			{
 				srcAddr = lowerAddr(l, e.args[0])
-				l.emitCopyMem(ptrV, srcAddr, rt.size)
+				if e.args[0].isLValue or e.args[0].valueCat == cppparse.ValXValue
+				{
+					emitCopyOrMoveConstruct(l, rt, ptrV, srcAddr, e.args[0].valueCat == cppparse.ValXValue)
+				}
+				else
+				{
+					l.emitCopyMem(ptrV, srcAddr, rt.size)
+				}
+			}
+			else if rt.kind == cppparse.TypeStruct and len(e.args) == 0
+			{
+				emitDefaultConstruct(l, rt, ptrV)
 			}
 			else if len(e.args) == 1
 			{
@@ -1414,7 +1425,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 				srcAddr = lowerAddr(l, e.right)
 				if !isEmptyStructType(lt)
 				{
-					l.emitCopyMem(addr, srcAddr, lt.size)
+					emitCopyOrMoveAssign(l, lt, addr, srcAddr, !e.right.isLValue)
 				}
 				ret addr
 			}
@@ -1562,50 +1573,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		}
 		else
 		{
-			// Value-initialise storage to zero before applying any explicit aggregate elements
-			rem = e.targetType.size
-			zOff:int64 = 0
-			for rem >= 8
-			{
-				l.emitStoreMem(l.emitPtrAddConst(tmpAddr, zOff), l.emitConst(0, 8), 8, false)
-				zOff += 8
-				rem -= 8
-			}
-			for rem > 0
-			{
-				l.emitStoreMem(l.emitPtrAddConst(tmpAddr, zOff), l.emitConst(0, 1), 1, false)
-				zOff += 1
-				rem -= 1
-			}
-			// Aggregate brace-initialisation: store each argument into non-static fields in declaration order
-			fi:int64 = 0
-			for fld = e.targetType.fields
-			{
-				if fld.isStatic { continue }
-				if fi >= len(e.args) { break }
-				argE = e.args[fi]
-				fi += 1
-				fAddr = l.emitPtrAddConst(tmpAddr, fld.offset)
-				if fld.type.isAnyRef()
-				{
-					refPtr = lowerRefBinding(l, argE, fld.type)
-					l.emitStoreMem(fAddr, refPtr, 8, false)
-				}
-				else if fld.type.kind == cppparse.TypeStruct
-				{
-					srcA = lowerAddr(l, argE)
-					if !isEmptyStructType(fld.type)
-					{
-						l.emitCopyMem(fAddr, srcA, fld.type.size)
-					}
-				}
-				else
-				{
-					fv = lowerExpr(l, argE)
-					fv = emitConvert(l, fv, argE.type, fld.type)
-					l.emitStoreMem(fAddr, fv, fld.type.size, fld.type.isFloat())
-				}
-			}
+			emitAggregateStructInit(l, e.targetType, tmpAddr, e.args)
 		}
 		l.registerRAII(tmpSlot, e.targetType)
 		ret tmpAddr

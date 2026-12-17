@@ -1895,6 +1895,10 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 		}
 		ensureVtableMethods(c, ent.ownerClass)
 	}
+	else if ent.decl.isDefaulted and ent.decl.opKind == cppparse.OpAssign and len(ent.decl.params) == 1 and ent.ownerClass != nil
+	{
+		ensureAssignOpsInstantiated(c, ent.ownerClass)
+	}
 	if needsAutoRet
 	{
 		prevNs = c.nsPath
@@ -1955,6 +1959,47 @@ fn ensureCopyCtorsInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
 fn ensureCopyCtorsInstantiated(c:checker, t:cppparse.Type)
 {
 	ensureCopyCtorsInstantiatedRec(c, t, 0)
+}
+
+fn ensureAssignOpsInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
+{
+	if t == nil or depth > 6 { ret }
+	bt = t.stripRef()
+	if bt.kind != cppparse.TypeStruct { ret }
+	needMemberwise = false
+	foundAny = false
+	for m = bt.methods
+	{
+		if m.opKind == cppparse.OpAssign and len(m.paramTypes) == 1 and m.paramTypes[0] != nil and cppparse.TypesEqualIgnoringTopConst(m.paramTypes[0].stripRef(), bt)
+		{
+			foundAny = true
+			if !m.isDeleted
+			{
+				ensureMethodInstantiated(c, m)
+				if m.isDefaulted { needMemberwise = true }
+			}
+		}
+	}
+	if !foundAny and !bt.hasTrivialDtor { needMemberwise = true }
+	if needMemberwise and !bt.isUnion
+	{
+		for bs = bt.bases
+		{
+			if bs.baseType != nil { ensureAssignOpsInstantiatedRec(c, bs.baseType, depth + 1) }
+		}
+		for fld = bt.fields
+		{
+			if !fld.isStatic and fld.type != nil and fld.type.kind == cppparse.TypeStruct
+			{
+				ensureAssignOpsInstantiatedRec(c, fld.type, depth + 1)
+			}
+		}
+	}
+}
+
+fn ensureAssignOpsInstantiated(c:checker, t:cppparse.Type)
+{
+	ensureAssignOpsInstantiatedRec(c, t, 0)
 }
 
 fn isTemplateClassContext(cls:cppparse.Type) bool
@@ -2069,6 +2114,10 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 			ensureMemberDefaultCtors(c, c.curClass)
 		}
 		ensureVtableMethods(c, c.curClass)
+	}
+	else if d.isDefaulted and d.opKind == cppparse.OpAssign and len(d.params) == 1 and c.curClass != nil
+	{
+		ensureAssignOpsInstantiated(c, c.curClass)
 	}
 	if d.body == nil
 	{

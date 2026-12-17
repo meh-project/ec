@@ -167,20 +167,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				}
 				else
 				{
-					for idx:int64 = 0; idx < len(s.varInitArgs) and idx < len(vt.fields); idx += 1
-					{
-						f = vt.fields[idx]
-						v = lowerExpr(l, s.varInitArgs[idx])
-						v = emitConvert(l, v, s.varInitArgs[idx].type, f.type)
-						off = l.emitConst(f.offset, 8)
-						ai = new ir.Inst(ir.OpAdd)
-						ai.dst = l.fnCur.newVreg()
-						ai.src1 = slotAddr
-						ai.src2 = off
-						ai.size = 8
-						l.fnCur.emit(ai)
-						l.emitStoreMem(ai.dst, v, f.type.size, f.type.isFloat())
-					}
+					emitAggregateStructInit(l, vt, slotAddr, s.varInitArgs)
 				}
 			}
 			else if s.varInit != nil
@@ -196,18 +183,30 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					raiiBefore:int64 = 0
 					if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
 					srcAddr = lowerAddr(l, s.varInit)
-					l.emitCopyMem(slotAddr, srcAddr, vt.size)
-					// Guaranteed copy elision / prvalue ownership transfer: if evaluating a prvalue
-					// registered a temporary struct slot for RAII, transfer ownership to `slot`.
-					if !s.varInit.isLValue and raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+					if s.varInit.isLValue or s.varInit.valueCat == cppparse.ValXValue
 					{
-						topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
-						if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, vt)
+						emitCopyOrMoveConstruct(l, vt, slotAddr, srcAddr, s.varInit.valueCat == cppparse.ValXValue)
+					}
+					else
+					{
+						l.emitCopyMem(slotAddr, srcAddr, vt.size)
+						// Guaranteed copy elision / prvalue ownership transfer: if evaluating a prvalue
+						// registered a temporary struct slot for RAII, transfer ownership to `slot`.
+						if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
 						{
-							l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+							topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+							if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, vt)
+							{
+								l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+							}
 						}
 					}
 				}
+			}
+			else
+			{
+				// Implicit default construction for structs without a resolved constructor
+				emitDefaultConstruct(l, vt, slotAddr)
 			}
 			// Register RAII cleanup after construction succeeds
 			l.registerRAII(slot, vt)
@@ -301,30 +300,11 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 							// Copy into a non-RAII temp slot before running local cleanups
 							tmpSlot = l.defineLocal("", rt, false)
 							tmpAddr = l.emitAddrLocal(tmpSlot)
-							copiedByCtor = false
-							if s.expr.isLValue and len(rt.ctors) > 0
+							if s.expr.isLValue or s.expr.valueCat == cppparse.ValXValue
 							{
-								for ct = rt.ctors
-								{
-									if !ct.isDeleted and len(ct.paramTypes) == 1 and ct.paramTypes[0].kind == cppparse.TypeRef and cppparse.TypesEqualIgnoringTopConst(ct.paramTypes[0].elem, rt)
-									{
-										l.noteCallee(ct.mangledName)
-										cc = new ir.Inst(ir.OpCall)
-										cc.callee = ct.mangledName
-										cc.size = 0
-										append(cc.args, tmpAddr)
-										append(cc.argIsFloat, false)
-										append(cc.argSizes, 8)
-										append(cc.args, srcAddr)
-										append(cc.argIsFloat, false)
-										append(cc.argSizes, 8)
-										l.emitCall(cc)
-										copiedByCtor = true
-										break
-									}
-								}
+								emitCopyOrMoveConstruct(l, rt, tmpAddr, srcAddr, s.expr.valueCat == cppparse.ValXValue)
 							}
-							if !copiedByCtor
+							else
 							{
 								l.emitCopyMem(tmpAddr, srcAddr, rt.size)
 							}
@@ -1035,6 +1015,69 @@ fn lowerCond(l:lowerer, e:cppparse.Expr) int64
 	ret v
 }
 
+fn emitDefaultConstruct(l:lowerer, st:cppparse.Type, objAddr:int64)
+{
+	if st == nil or st.kind != cppparse.TypeStruct or st.size <= 0 or isEmptyStructType(st) { ret }
+	for ct = st.ctors
+	{
+		if ct.minArgs == 0 and !ct.isDeleted
+		{
+			emitCtorCallOnAddr(l, ct, objAddr, new([]cppparse.Expr))
+			ret
+		}
+	}
+	if st.isUnion { ret }
+	for bs = st.bases
+	{
+		if bs.baseType == nil or isEmptyStructType(bs.baseType) { continue }
+		emitDefaultConstruct(l, bs.baseType, l.emitPtrAddConst(objAddr, bs.offset))
+	}
+	if st.hasVtable
+	{
+		emitStoreVptrs(l, st, objAddr)
+	}
+	for fld = st.fields
+	{
+		if fld.isStatic or fld.inUnion or fld.type == nil or fld.type.size <= 0 { continue }
+		fAddr = l.emitPtrAddConst(objAddr, fld.offset)
+		if fld.defaultInit != nil
+		{
+			if fld.type.kind == cppparse.TypeStruct
+			{
+				if fld.defaultInit.kind == cppparse.ExprConstruct and fld.defaultInit.resolvedFunc != nil
+				{
+					emitCtorCallOnAddr(l, fld.defaultInit.resolvedFunc, fAddr, fld.defaultInit.args)
+				}
+				else
+				{
+					srcA = lowerAddr(l, fld.defaultInit)
+					if !isEmptyStructType(fld.type)
+					{
+						if fld.defaultInit.isLValue or fld.defaultInit.valueCat == cppparse.ValXValue
+						{
+							emitCopyOrMoveConstruct(l, fld.type, fAddr, srcA, fld.defaultInit.valueCat == cppparse.ValXValue)
+						}
+						else
+						{
+							l.emitCopyMem(fAddr, srcA, fld.type.size)
+						}
+					}
+				}
+			}
+			else
+			{
+				v = lowerExpr(l, fld.defaultInit)
+				v = emitConvert(l, v, fld.defaultInit.type, fld.type)
+				l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+			}
+		}
+		else if fld.type.kind == cppparse.TypeStruct and !isEmptyStructType(fld.type)
+		{
+			emitDefaultConstruct(l, fld.type, fAddr)
+		}
+	}
+}
+
 fn findCopyCtor(st:cppparse.Type) cppparse.FuncSig
 {
 	if st == nil or len(st.ctors) == 0 { ret nil }
@@ -1125,6 +1168,80 @@ fn emitMemberwiseConstruct(l:lowerer, cls:cppparse.Type, dstAddr:int64, srcAddr:
 		if fld.type.kind == cppparse.TypeStruct
 		{
 			emitCopyOrMoveConstruct(l, fld.type, dF, sF, isMove)
+		}
+		else
+		{
+			l.emitCopyMem(dF, sF, fld.type.size)
+		}
+	}
+}
+
+fn findAssignOp(st:cppparse.Type, isMove:bool) cppparse.FuncSig
+{
+	if st == nil or len(st.methods) == 0 { ret nil }
+	copyOp:cppparse.FuncSig = nil
+	for m = st.methods
+	{
+		if m.opKind != cppparse.OpAssign or m.isDeleted or len(m.paramTypes) != 1 { continue }
+		p0 = m.paramTypes[0]
+		if p0 == nil or !cppparse.TypesEqualIgnoringTopConst(p0.stripRef(), st) { continue }
+		if isMove and p0.kind == cppparse.TypeRValueRef { ret m }
+		if p0.kind == cppparse.TypeRef { copyOp = m }
+	}
+	ret copyOp
+}
+
+fn emitCopyOrMoveAssign(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
+{
+	if st == nil or st.size <= 0 or isEmptyStructType(st) { ret }
+	op = findAssignOp(st, isMove)
+	if op != nil
+	{
+		l.noteCallee(op.mangledName)
+		ac = new ir.Inst(ir.OpCall)
+		ac.callee = op.mangledName
+		ac.size = 0
+		append(ac.args, dstAddr)
+		append(ac.argIsFloat, false)
+		append(ac.argSizes, 8)
+		append(ac.args, srcAddr)
+		append(ac.argIsFloat, false)
+		append(ac.argSizes, 8)
+		l.emitCall(ac)
+		ret
+	}
+	if isNonTrivialForCalls(st, 0)
+	{
+		emitMemberwiseAssign(l, st, dstAddr, srcAddr, isMove)
+		ret
+	}
+	l.emitCopyMem(dstAddr, srcAddr, st.size)
+}
+
+fn emitMemberwiseAssign(l:lowerer, cls:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
+{
+	if cls == nil or cls.size <= 0 { ret }
+	if cls.isUnion
+	{
+		l.emitCopyMem(dstAddr, srcAddr, cls.size)
+		ret
+	}
+	for bs = cls.bases
+	{
+		if bs.baseType == nil or isEmptyStructType(bs.baseType) { continue }
+		dB = l.emitPtrAddConst(dstAddr, bs.offset)
+		sB = l.emitPtrAddConst(srcAddr, bs.offset)
+		emitCopyOrMoveAssign(l, bs.baseType, dB, sB, isMove)
+	}
+	for fld = cls.fields
+	{
+		if fld.isStatic or fld.type == nil or fld.type.size <= 0 { continue }
+		if fld.type.kind == cppparse.TypeStruct and isEmptyStructType(fld.type) { continue }
+		dF = l.emitPtrAddConst(dstAddr, fld.offset)
+		sF = l.emitPtrAddConst(srcAddr, fld.offset)
+		if fld.type.kind == cppparse.TypeStruct
+		{
+			emitCopyOrMoveAssign(l, fld.type, dF, sF, isMove)
 		}
 		else
 		{
