@@ -664,6 +664,7 @@ fn collectDefinedSymbols(l:lowerer, decls:[]cppparse.Decl)
 					l.definedSet[m.mangledName] = true
 				}
 			}
+			collectDefinedSymbols(l, d.decls)
 			continue
 		}
 		if d.kind == cppparse.DeclFunc and d.body != nil and d.mangledName != ""
@@ -738,6 +739,88 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			{
 				emitVtableAndThunks(l, d.resolvedType)
 			}
+			if d.resolvedType != nil
+			{
+				for fld = d.resolvedType.fields
+				{
+					if fld.isStatic and fld.mangledName != ""
+					{
+						varDecl:cppparse.Decl = nil
+						for fd = d.fields
+						{
+							if fd.isStatic and fd.name == fld.name { varDecl = fd; break }
+						}
+						initE = fld.defaultInit
+						if initE == nil and varDecl != nil { initE = varDecl.initExpr }
+						hasCV = varDecl != nil and varDecl.hasConstVal
+						constV:int64 = 0
+						if hasCV { constV = varDecl.constIntVal }
+						else if initE != nil and (initE.hasConstVal or initE.kind == cppparse.ExprIntLit)
+						{
+							hasCV = true
+							constV = int64(initE.intVal)
+							if initE.hasConstVal { constV = initE.constIntVal }
+						}
+						if hasCV or initE != nil
+						{
+							_, alreadyDef = l.definedSet[fld.mangledName]
+							if !alreadyDef
+							{
+								l.definedSet[fld.mangledName] = true
+								fsz = fld.type.size
+								if fsz <= 0 { fsz = 8 }
+								fal = fld.type.align
+								if fal <= 0 { fal = 1 }
+								gv = new ir.GlobalVar(fld.mangledName, fsz, fal, false)
+								gv.isWeak = true
+								gv.isConst = fld.type.isConst
+								if hasCV
+								{
+									gv.hasInit = true
+									buf = bytes(fsz)
+									u = uint64(constV)
+									for b = 0; b < fsz and b < 8; b += 1
+									{
+										buf[b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
+									}
+									gv.initData = buf
+								}
+								else if initE != nil and (initE.kind == cppparse.ExprInitList or initE.kind == cppparse.ExprConstruct) and fld.type.kind == cppparse.TypeStruct
+								{
+									buf = bytes(fsz)
+									hasAny = false
+									ai:int64 = 0
+									for sf = fld.type.fields
+									{
+										if sf.isStatic { continue }
+										if ai >= len(initE.args) { break }
+										arg = initE.args[ai]
+										ai += 1
+										if arg.hasConstVal or arg.kind == cppparse.ExprIntLit
+										{
+											u = arg.intVal
+											if arg.hasConstVal { u = uint64(arg.constIntVal) }
+											ssz = sf.type.size
+											if ssz <= 0 { ssz = 8 }
+											for b = 0; b < ssz and b < 8 and sf.offset + b < fsz; b += 1
+											{
+												buf[sf.offset + b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
+											}
+											hasAny = true
+										}
+									}
+									if hasAny
+									{
+										gv.hasInit = true
+										gv.initData = buf
+									}
+								}
+								append(l.mod.globals, gv)
+							}
+						}
+					}
+				}
+			}
 			for m = d.methods
 			{
 				if len(m.templateParams) > 0 { continue }
@@ -746,6 +829,7 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 					lowerFuncDecl(l, m, d.resolvedType)
 				}
 			}
+			lowerDecls(l, d.decls)
 			continue
 		}
 		if d.kind == cppparse.DeclFunc

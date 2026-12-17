@@ -562,35 +562,74 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 			if okCT and len(ctList) > 0
 			{
 				attached = false
-				for ce = ctList
+				for passSpec = 0; passSpec < 2; passSpec += 1
 				{
-					if ce.isSpec { continue }
-					cd = ce.getDecl()
-					if cd == nil { continue }
-					for md = cd.methods
+					for ce = ctList
 					{
-						if md.body != nil or md.hasDeferredBody { continue }
-						nameMatch = md.name == d.name or (md.isCtor and d.name == clsName) or (md.isDtor and d.isDtor)
-						if !nameMatch { continue }
-						if len(md.params) != len(d.params) { continue }
-						if md.isConstMethod != d.isConstMethod { continue }
-						md.body = d.body
-						md.hasDeferredBody = d.hasDeferredBody
-						md.bodyStartByte = d.bodyStartByte
-						md.bodyEndByte = d.bodyEndByte
-						md.bodyFile = d.bodyFile
-						md.bodyLine = d.bodyLine
-						md.memInits = d.memInits
-						for pi = 0; pi < len(md.params); pi += 1
+						if passSpec == 0 and ce.isSpec { continue }
+						if passSpec == 1 and !ce.isSpec { continue }
+						cd = ce.getDecl()
+						if cd == nil { continue }
+						for md = cd.methods
 						{
-							if d.params[pi].name != "" { md.params[pi].name = d.params[pi].name }
+							if md.body != nil or md.hasDeferredBody { continue }
+							nameMatch = md.name == d.name or (md.isCtor and d.name == clsName) or (md.isDtor and d.isDtor)
+							if !nameMatch { continue }
+							if len(md.params) != len(d.params) { continue }
+							if md.isConstMethod != d.isConstMethod { continue }
+							md.body = d.body
+							md.hasDeferredBody = d.hasDeferredBody
+							md.bodyStartByte = d.bodyStartByte
+							md.bodyEndByte = d.bodyEndByte
+							md.bodyFile = d.bodyFile
+							md.bodyLine = d.bodyLine
+							md.memInits = d.memInits
+							for pi = 0; pi < len(md.params); pi += 1
+							{
+								if d.params[pi].name != "" { md.params[pi].name = d.params[pi].name }
+							}
+							attached = true
+							break
 						}
-						attached = true
-						break
+						if attached { break }
 					}
 					if attached { break }
 				}
 				if attached { ret }
+			}
+			// Out-of-line member function template definition of a non-template class: `template<...> Ret Cls::fn(...) { ... }`
+			mKey1 = qualKey(clsNs, clsName) + "::" + d.name
+			mfList, okMF = c.memberFuncTemplates[mKey1]
+			if !okMF
+			{
+				mKey2 = qualKey(d.qualifiers[:len(d.qualifiers) - 1], clsName) + "::" + d.name
+				mfList, okMF = c.memberFuncTemplates[mKey2]
+			}
+			if okMF and len(mfList) > 0
+			{
+				for me = mfList
+				{
+					md = me.getDecl()
+					if md == nil or md.body != nil or md.hasDeferredBody { continue }
+					if len(md.params) != len(d.params) or md.isConstMethod != d.isConstMethod { continue }
+					if len(md.templateParams) != len(d.templateParams) { continue }
+					md.body = d.body
+					md.hasDeferredBody = d.hasDeferredBody
+					md.bodyStartByte = d.bodyStartByte
+					md.bodyEndByte = d.bodyEndByte
+					md.bodyFile = d.bodyFile
+					md.bodyLine = d.bodyLine
+					md.memInits = d.memInits
+					for ti = 0; ti < len(md.templateParams); ti += 1
+					{
+						if d.templateParams[ti].name != "" { md.templateParams[ti].name = d.templateParams[ti].name }
+					}
+					for pi = 0; pi < len(md.params); pi += 1
+					{
+						if d.params[pi].name != "" { md.params[pi].name = d.params[pi].name }
+					}
+					ret
+				}
 			}
 		}
 		list, ok = c.funcTemplates[key]
@@ -644,6 +683,35 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 	}
 	else if d.kind == cppparse.DeclVar
 	{
+		// Out-of-line static data member definition of a class template: `template<...> T Cls<...>::member = init;`
+		if len(d.qualifiers) > 0 and d.initExpr != nil
+		{
+			clsNameV = d.qualifiers[len(d.qualifiers) - 1]
+			clsNsV = new([]string)
+			for s = ns { append(clsNsV, s) }
+			for qi = 0; qi < len(d.qualifiers) - 1; qi += 1 { append(clsNsV, d.qualifiers[qi]) }
+			ctListV, okCTV = c.classTemplates[qualKey(clsNsV, clsNameV)]
+			if !okCTV
+			{
+				ctListV, okCTV = c.classTemplates[qualKey(d.qualifiers[:len(d.qualifiers) - 1], clsNameV)]
+			}
+			if okCTV and len(ctListV) > 0
+			{
+				for ce = ctListV
+				{
+					cd = ce.getDecl()
+					if cd == nil { continue }
+					for fd = cd.fields
+					{
+						if fd.isStatic and fd.name == d.name and fd.initExpr == nil
+						{
+							fd.initExpr = d.initExpr
+						}
+					}
+				}
+				ret
+			}
+		}
 		vlist, okV = c.varTemplates[key]
 		if !okV { vlist = new([]TemplateEntry) }
 		append(vlist, entry)
@@ -1585,6 +1653,15 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 			c.curClass = prevCls
 			for sd = d.decls
 			{
+				if sd.kind == cppparse.DeclClass and len(sd.templateParams) == 0 and len(sd.specArgs) == 0
+				{
+					if d.resolvedType != nil { append(c.enclosingClasses, d.resolvedType) }
+					nestedList = new([]cppparse.Decl)
+					append(nestedList, sd)
+					pass4CheckBodies(c, nestedList)
+					if d.resolvedType != nil { c.enclosingClasses = c.enclosingClasses[:len(c.enclosingClasses) - 1] }
+					continue
+				}
 				if sd.kind == cppparse.DeclFriend and sd.friendDecl != nil and (sd.friendDecl.body != nil or sd.friendDecl.hasDeferredBody) and len(sd.friendDecl.templateParams) == 0
 				{
 					if canDeferHeaderInline(c, sd.friendDecl)
