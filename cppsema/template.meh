@@ -1084,6 +1084,11 @@ fn bindPrimaryEnv(tparams:[]cppparse.TemplateParam, concreteArgs:[]cppparse.Temp
 
 fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cppparse.TemplateArg, sp:diag.Span) cppparse.Type, bool
 {
+	if c.templateDepth >= 200
+	{
+		c.diags.addError(sp, "template instantiation depth exceeded for '" + name + "'")
+		ret nil, false
+	}
 	entries, found = lookupClassTemplates(c, quals, name)
 	if !found or len(entries) == 0 { ret nil, false }
 
@@ -1122,11 +1127,12 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		}
 	}
 
+	c.templateDepth += 1
 	prevPtrEval = c.inPtrOrRefDepth
 	c.inPtrOrRefDepth = 0
 	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, primDecl.templateParams, primary.nsPath, sp)
 	c.inPtrOrRefDepth = prevPtrEval
-	if !okEval { ret nil, false }
+	if !okEval { c.templateDepth -= 1; ret nil, false }
 
 	baseKey = qualKey(primary.nsPath, primary.name)
 	cacheKey = templateArgsKey(baseKey, concreteArgs)
@@ -1137,6 +1143,7 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		{
 			ensureDeferredLayout(c, cached)
 		}
+		c.templateDepth -= 1
 		ret cached, true
 	}
 
@@ -1171,6 +1178,7 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		if !okB
 		{
 			c.diags.addError(sp, "wrong number or kind of template arguments for '" + baseKey + "'")
+			c.templateDepth -= 1
 			ret nil, false
 		}
 		chosenEnv = env
@@ -1255,6 +1263,7 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		append(c.deferredLayouts, instDecl)
 		c.curClass = prevCls
 		c.nsPath = prevNs
+		c.templateDepth -= 1
 		ret st, true
 	}
 
@@ -1279,6 +1288,7 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 
 	c.curClass = prevCls
 	c.nsPath = prevNs
+	c.templateDepth -= 1
 	if c.layoutDepth == 0 and (prevCls == nil or prevCls.isComplete) and len(c.deferredLayouts) > 0
 	{
 		drainDeferredLayouts(c)
@@ -1358,20 +1368,27 @@ fn drainDeferredLayouts(c:checker)
 
 fn instantiateAliasTemplate(c:checker, entry:TemplateEntry, rawArgs:[]cppparse.TemplateArg, sp:diag.Span) cppparse.Type, bool
 {
+	if c.templateDepth >= 200
+	{
+		c.diags.addError(sp, "template instantiation depth exceeded for '" + entry.name + "'")
+		ret nil, false
+	}
 	d = entry.getDecl()
 	if d == nil { ret nil, false }
+	c.templateDepth += 1
 	prevPtrAlias = c.inPtrOrRefDepth
 	c.inPtrOrRefDepth = 0
 	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, d.templateParams, entry.nsPath, sp)
 	c.inPtrOrRefDepth = prevPtrAlias
-	if !okEval { ret nil, false }
+	if !okEval { c.templateDepth -= 1; ret nil, false }
 	env, okB = bindPrimaryEnv(d.templateParams, concreteArgs)
-	if !okB { ret nil, false }
+	if !okB { c.templateDepth -= 1; ret nil, false }
 	prevNs = c.nsPath
 	c.nsPath = entry.nsPath
 	st = substType(d.type, env)
 	rt = resolveType(c, st, sp)
 	c.nsPath = prevNs
+	c.templateDepth -= 1
 	ret rt, true
 }
 
