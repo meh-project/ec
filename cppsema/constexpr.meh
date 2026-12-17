@@ -1026,6 +1026,59 @@ fn evalConstPtrArg(c:checker, e:cppparse.Expr, fr:cexprFrame) []int64, int64, bo
 	ret nil, 0, false
 }
 
+fn inferConstArgType(c:checker, a:cppparse.Expr, callerFr:cexprFrame) cppparse.Type
+{
+	if a == nil { ret cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+	if a.type != nil { ret a.type }
+	if a.kind == cppparse.ExprIntLit
+	{
+		if a.isChar { ret cppparse.MakeIntType(cppparse.IntChar, 1, false) }
+		if a.isLongLong
+		{
+			if a.isUnsigned { ret cppparse.MakeIntType(cppparse.IntULongLong, 8, true) }
+			ret cppparse.MakeIntType(cppparse.IntLongLong, 8, false)
+		}
+		if a.isLong
+		{
+			lsz = c.opts.longSize
+			if lsz != 4 and lsz != 8 { lsz = 8 }
+			if a.isUnsigned { ret cppparse.MakeIntType(cppparse.IntULong, lsz, true) }
+			ret cppparse.MakeIntType(cppparse.IntLong, lsz, false)
+		}
+		if a.isUnsigned { ret cppparse.MakeIntType(cppparse.IntUInt, 4, true) }
+		ret cppparse.MakeIntType(cppparse.IntInt, 4, false)
+	}
+	if a.kind == cppparse.ExprBoolLit { ret cppparse.MakeBoolType() }
+	if a.kind == cppparse.ExprIdent and callerFr != nil
+	{
+		vt, okVT = callerFr.varTypes[a.name]
+		if okVT and vt != nil { ret vt }
+	}
+	if (a.kind == cppparse.ExprCast or a.kind == cppparse.ExprConstruct) and a.targetType != nil
+	{
+		ret resolveType(c, a.targetType, a.span)
+	}
+	if a.kind == cppparse.ExprBinary
+	{
+		lt = inferConstArgType(c, a.left, callerFr)
+		rt = inferConstArgType(c, a.right, callerFr)
+		if lt != nil and rt != nil
+		{
+			if rt.size > lt.size { ret rt }
+			if lt.size > rt.size { ret lt }
+			if rt.isUnsigned and !lt.isUnsigned { ret rt }
+			ret lt
+		}
+		if lt != nil { ret lt }
+		if rt != nil { ret rt }
+	}
+	if a.kind == cppparse.ExprUnary and a.left != nil
+	{
+		ret inferConstArgType(c, a.left, callerFr)
+	}
+	ret cppparse.MakeIntType(cppparse.IntInt, 4, false)
+}
+
 fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) int64, bool
 {
 	if c.constexprDepth >= 64 { ret 0, false }
@@ -1105,40 +1158,7 @@ fn evalConstexprCallWithFrameInner(c:checker, e:cppparse.Expr, callerFr:cexprFra
 		append(argPtrArrs, nil)
 		append(argPtrIdxs, 0)
 		append(argIsPtr, false)
-		at = a.type
-		if at == nil and a.kind == cppparse.ExprIdent and callerFr != nil
-		{
-			vt, okVT = callerFr.varTypes[a.name]
-			if okVT and vt != nil { at = vt }
-		}
-		if at == nil and (a.kind == cppparse.ExprCast or a.kind == cppparse.ExprConstruct) and a.targetType != nil
-		{
-			at = resolveType(c, a.targetType, a.span)
-		}
-		if at == nil and a.kind == cppparse.ExprBinary and callerFr != nil
-		{
-			if a.left != nil and a.left.kind == cppparse.ExprIdent
-			{
-				vtL, okVTL = callerFr.varTypes[a.left.name]
-				if okVTL and vtL != nil { at = vtL }
-			}
-			if (at == nil or !at.isUnsigned) and a.right != nil and a.right.kind == cppparse.ExprIdent
-			{
-				vtR, okVTR = callerFr.varTypes[a.right.name]
-				if okVTR and vtR != nil and (at == nil or vtR.isUnsigned) { at = vtR }
-			}
-		}
-		if at == nil
-		{
-			if a.kind == cppparse.ExprIntLit and a.isUnsigned
-			{
-				at = cppparse.MakeIntType(cppparse.IntLong, 8, true)
-			}
-			else
-			{
-				at = cppparse.MakeIntType(cppparse.IntInt, 4, false)
-			}
-		}
+		at = inferConstArgType(c, a, callerFr)
 		append(argTypes, at)
 		append(argCats, cppparse.ValPRValue)
 	}
