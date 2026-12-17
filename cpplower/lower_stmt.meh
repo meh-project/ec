@@ -269,12 +269,20 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					{
 						// NRVO / implicit move: if returning a local struct variable directly,
 						// skip destroying it on this return path so ownership transfers cleanly.
+						isLocalOrParam = false
 						if s.expr.kind == cppparse.ExprIdent and len(s.expr.qualifiers) == 0 and !s.expr.resolvedIsGlobal and !s.expr.resolvedFieldIsThis
 						{
 							lv, ok = l.lookupLocal(s.expr.name)
-							if ok and !lv.isRef and lv.staticGlobalName == ""
+							if ok and lv.staticGlobalName == ""
 							{
-								skipCleanupSlot = lv.slotIndex
+								if lv.type == nil or !lv.type.isAnyRef()
+								{
+									isLocalOrParam = true
+								}
+								if !lv.isRef
+								{
+									skipCleanupSlot = lv.slotIndex
+								}
 							}
 						}
 						raiiTop = len(l.cleanupScopes) - 1
@@ -290,26 +298,20 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 								l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
 							}
 						}
+						if skipCleanupSlot < 0 and (s.expr.isLValue or s.expr.valueCat == cppparse.ValXValue)
+						{
+							// Materialise return value via copy/move construction before running cleanups
+							// (essential for non-trivial <=16 B types like std::unique_ptr returned from a parameter or member).
+							tmpSlot = l.defineLocal("", rt, false)
+							tmpAddr = l.emitAddrLocal(tmpSlot)
+							emitCopyOrMoveConstruct(l, rt, tmpAddr, srcAddr, s.expr.valueCat == cppparse.ValXValue or isLocalOrParam)
+							srcAddr = tmpAddr
+						}
 					}
 
 					if needsSretReturn(rt)
 					{
 						// Hidden sret return: OpRet src1 is the struct address; codegen copies retSize bytes to sret pointer
-						if skipCleanupSlot < 0 and s.expr.kind != cppparse.ExprConstruct
-						{
-							// Copy into a non-RAII temp slot before running local cleanups
-							tmpSlot = l.defineLocal("", rt, false)
-							tmpAddr = l.emitAddrLocal(tmpSlot)
-							if s.expr.isLValue or s.expr.valueCat == cppparse.ValXValue
-							{
-								emitCopyOrMoveConstruct(l, rt, tmpAddr, srcAddr, s.expr.valueCat == cppparse.ValXValue)
-							}
-							else
-							{
-								l.emitCopyMem(tmpAddr, srcAddr, rt.size)
-							}
-							srcAddr = tmpAddr
-						}
 						retV = srcAddr
 					}
 					else if rt.size > 8
