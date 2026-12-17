@@ -865,27 +865,49 @@ fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) i
 		ownerT = resolveType(c, id.targetType, e.span)
 		if ownerT != nil and ownerT.kind == cppparse.TypeStruct
 		{
-			for m = ownerT.methods
+			if len(id.templateArgs) == 0
 			{
-				if m.name == id.name and m.isStatic and m.isConstexpr and len(argVals) >= m.minArgs and len(argVals) <= len(m.paramTypes)
+				for m = ownerT.methods
 				{
-					sig = m
-					break
+					if m.name == id.name and m.isStatic and m.isConstexpr and len(argVals) >= m.minArgs and len(argVals) <= len(m.paramTypes)
+					{
+						sig = m
+						break
+					}
+				}
+			}
+			if sig == nil
+			{
+				instM, okIM = tryInstantiateMemberFuncTemplate(c, ownerT, id.name, id.templateArgs, argTypes, argCats, e.span)
+				if okIM and instM != nil and instM.isConstexpr
+				{
+					sig = instM
 				}
 			}
 		}
 	}
-	if sig == nil and len(id.templateArgs) == 0 and len(id.qualifiers) > 0
+	if sig == nil and len(id.qualifiers) > 0
 	{
 		ownerT2, okOT2 = lookupType(c, id.qualifiers[:len(id.qualifiers) - 1], id.qualifiers[len(id.qualifiers) - 1])
 		if okOT2 and ownerT2 != nil and ownerT2.kind == cppparse.TypeStruct
 		{
-			for m = ownerT2.methods
+			if len(id.templateArgs) == 0
 			{
-				if m.name == id.name and m.isStatic and m.isConstexpr and len(argVals) >= m.minArgs and len(argVals) <= len(m.paramTypes)
+				for m = ownerT2.methods
 				{
-					sig = m
-					break
+					if m.name == id.name and m.isStatic and m.isConstexpr and len(argVals) >= m.minArgs and len(argVals) <= len(m.paramTypes)
+					{
+						sig = m
+						break
+					}
+				}
+			}
+			if sig == nil
+			{
+				instM2, okIM2 = tryInstantiateMemberFuncTemplate(c, ownerT2, id.name, id.templateArgs, argTypes, argCats, e.span)
+				if okIM2 and instM2 != nil and instM2.isConstexpr
+				{
+					sig = instM2
 				}
 			}
 		}
@@ -916,6 +938,10 @@ fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) i
 	if sig == nil { ret 0, false }
 
 	fnDecl, hasBody = c.constexprBodies[sig.mangledName]
+	if hasBody and fnDecl != nil and fnDecl.body == nil and fnDecl.hasDeferredBody
+	{
+		materializeDeferredBody(c, fnDecl)
+	}
 	if !hasBody or fnDecl == nil or fnDecl.body == nil
 	{
 		// Lazy decode from imported BMI if available
@@ -964,7 +990,14 @@ fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) i
 			fr.locals[fnDecl.params[i].name] = sig.constDefaultVals[i]
 		}
 	}
-	if !evalConstStmtInFrame(c, fnDecl.body, fr) or !fr.hasRet
+	prevNsC = c.nsPath
+	prevClsC = c.curClass
+	if len(fnDecl.nsPath) > 0 { c.nsPath = fnDecl.nsPath }
+	if fnDecl.ownerClass != nil { c.curClass = fnDecl.ownerClass }
+	okEval = evalConstStmtInFrame(c, fnDecl.body, fr) and fr.hasRet
+	c.nsPath = prevNsC
+	c.curClass = prevClsC
+	if !okEval
 	{
 		ret 0, false
 	}
