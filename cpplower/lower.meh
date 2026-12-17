@@ -1438,6 +1438,71 @@ fn emitGlobalVarInitCtor(l:lowerer)
 				emitDefaultConstruct(l, rt, valAddr)
 			}
 		}
+		else if rt.kind == cppparse.TypeArray and rt.elem != nil
+		{
+			et = rt.elem
+			es:int64 = et.size
+			if es <= 0 { es = 1 }
+			initArgs = new([]cppparse.Expr)
+			if d.initExpr != nil and d.initExpr.kind == cppparse.ExprInitList
+			{
+				initArgs = d.initExpr.args
+			}
+			arrLen = rt.arrayLen
+			if arrLen <= 0 { arrLen = len(initArgs) }
+			for idx:int64 = 0; idx < arrLen; idx += 1
+			{
+				elemAddr = l.emitPtrAddConst(valAddr, idx * es)
+				if idx < len(initArgs)
+				{
+					argE = initArgs[idx]
+					if et.kind == cppparse.TypeStruct
+					{
+						if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc != nil
+						{
+							emitCtorCallOnAddr(l, argE.resolvedFunc, elemAddr, argE.args)
+						}
+						else if (argE.kind == cppparse.ExprConstruct or argE.kind == cppparse.ExprInitList) and argE.resolvedFunc == nil
+						{
+							emitAggregateStructInit(l, et, elemAddr, argE.args)
+						}
+						else
+						{
+							raiiTop = len(l.cleanupScopes) - 1
+							raiiBefore:int64 = 0
+							if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
+							srcAddr = lowerAddr(l, argE)
+							if argE.isLValue or argE.valueCat == cppparse.ValXValue
+							{
+								emitCopyOrMoveConstruct(l, et, elemAddr, srcAddr, argE.valueCat == cppparse.ValXValue)
+							}
+							else
+							{
+								l.emitCopyMem(elemAddr, srcAddr, es)
+								if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+								{
+									topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+									if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, et)
+									{
+										l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+									}
+								}
+							}
+						}
+					}
+					else
+					{
+						v = lowerExpr(l, argE)
+						v = emitConvert(l, v, argE.type, et)
+						l.emitStoreMem(elemAddr, v, es, et.isFloat())
+					}
+				}
+				else if et.kind == cppparse.TypeStruct
+				{
+					emitDefaultConstruct(l, et, elemAddr)
+				}
+			}
+		}
 		else if d.initExpr != nil
 		{
 			v = lowerExpr(l, d.initExpr)
