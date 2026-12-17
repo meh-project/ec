@@ -1472,9 +1472,23 @@ fn collectSecondaryVtableBasesRec(cls:cppparse.Type, baseOff:int64, seenOffs:map
 	}
 }
 
+fn findPrimaryVBaseOffset(st:cppparse.Type) int64, bool
+{
+	if st == nil or st.kind != cppparse.TypeStruct { ret 0, false }
+	for bs = st.bases
+	{
+		if bs.baseType == nil { continue }
+		if bs.isVirtual { ret bs.offset, true }
+		subOff, ok = findPrimaryVBaseOffset(bs.baseType)
+		if ok { ret bs.offset + subOff, true }
+	}
+	ret 0, false
+}
+
 fn emitStoreVptrs(l:lowerer, ownerCls:cppparse.Type, thisV:int64)
 {
 	if ownerCls == nil or !ownerCls.hasVtable or ownerCls.vtableMangled == "" { ret }
+	_, hasVBase = findPrimaryVBaseOffset(ownerCls)
 	l.noteCallee(ownerCls.vtableMangled)
 	vp = l.fnCur.newVreg()
 	ai = new ir.Inst(ir.OpAddrGlobal)
@@ -1482,7 +1496,8 @@ fn emitStoreVptrs(l:lowerer, ownerCls:cppparse.Type, thisV:int64)
 	ai.globalName = ownerCls.vtableMangled
 	ai.size = 8
 	l.fnCur.emit(ai)
-	if l.enableRTTI { vp = l.emitPtrAddConst(vp, 16) }
+	if hasVBase { vp = l.emitPtrAddConst(vp, 24) }
+	else if l.enableRTTI { vp = l.emitPtrAddConst(vp, 16) }
 	l.emitStoreMem(thisV, vp, 8, false)
 
 	secBases = new([]cppparse.Type)
@@ -1679,9 +1694,15 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 
 	nSlots = len(st.vtableSlots)
 	if nSlots == 0 { ret }
+	vbaseOff, hasVBase = findPrimaryVBaseOffset(st)
 	hdrBytes:int64 = 0
 	tiSym = ""
-	if l.enableRTTI
+	if hasVBase
+	{
+		hdrBytes = 24
+		if l.enableRTTI { tiSym = emitTypeInfo(l, st) }
+	}
+	else if l.enableRTTI
 	{
 		hdrBytes = 16
 		tiSym = emitTypeInfo(l, st)
@@ -1692,7 +1713,17 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 	gv.isConst = true
 	gv.hasInit = true
 	gv.initData = bytes(hdrBytes + nSlots * 8)
-	if l.enableRTTI
+	if hasVBase
+	{
+		writeLE64(gv.initData, 0, vbaseOff)
+		writeLE64(gv.initData, 8, 0)
+		if l.enableRTTI
+		{
+			l.noteCallee(tiSym)
+			append(gv.relocs, new ir.GlobalReloc(16, false, 0, tiSym))
+		}
+	}
+	else if l.enableRTTI
 	{
 		writeLE64(gv.initData, 0, 0)
 		l.noteCallee(tiSym)

@@ -564,34 +564,29 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 			if okCT and len(ctList) > 0
 			{
 				attached = false
-				for passSpec = 0; passSpec < 2; passSpec += 1
+				for strictPass = 0; strictPass < 2; strictPass += 1
 				{
-					for ce = ctList
+					for passSpec = 0; passSpec < 2; passSpec += 1
 					{
-						if passSpec == 0 and ce.isSpec { continue }
-						if passSpec == 1 and !ce.isSpec { continue }
-						cd = ce.getDecl()
-						if cd == nil { continue }
-						for md = cd.methods
+						for ce = ctList
 						{
-							if md.body != nil or md.hasDeferredBody { continue }
-							nameMatch = md.name == d.name or (md.isCtor and d.name == clsName) or (md.isDtor and d.isDtor)
-							if !nameMatch { continue }
-							if len(md.params) != len(d.params) { continue }
-							if md.isConstMethod != d.isConstMethod { continue }
-							md.body = d.body
-							md.hasDeferredBody = d.hasDeferredBody
-							md.bodyStartByte = d.bodyStartByte
-							md.bodyEndByte = d.bodyEndByte
-							md.bodyFile = d.bodyFile
-							md.bodyLine = d.bodyLine
-							md.memInits = d.memInits
-							for pi = 0; pi < len(md.params); pi += 1
+							if passSpec == 0 and ce.isSpec { continue }
+							if passSpec == 1 and !ce.isSpec { continue }
+							cd = ce.getDecl()
+							if cd == nil { continue }
+							for md = cd.methods
 							{
-								if d.params[pi].name != "" { md.params[pi].name = d.params[pi].name }
+								if md.body != nil or md.hasDeferredBody { continue }
+								nameMatch = md.name == d.name or (md.isCtor and d.name == clsName) or (md.isDtor and d.isDtor)
+								if !nameMatch { continue }
+								if len(md.params) != len(d.params) { continue }
+								if md.isConstMethod != d.isConstMethod { continue }
+								if strictPass == 0 and !rawParamsMatch(md.params, d.params) { continue }
+								attachOutOfLineBody(md, d)
+								attached = true
+								break
 							}
-							attached = true
-							break
+							if attached { break }
 						}
 						if attached { break }
 					}
@@ -1860,7 +1855,22 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	if sig == nil or sig.mangledName == "" { ret }
 	needsAutoRet = sig.retType != nil and containsAuto(sig.retType)
 	if c.inUnevaluated and !needsAutoRet { ret }
-	if !c.inUnevaluated { c.usedMethods[sig.mangledName] = true }
+	firstUse = false
+	if !c.inUnevaluated
+	{
+		firstUse = !c.usedMethods[sig.mangledName]
+		c.usedMethods[sig.mangledName] = true
+	}
+	if firstUse
+	{
+		for pt = sig.paramTypes
+		{
+			if pt != nil and !pt.isAnyRef() and pt.kind == cppparse.TypeStruct
+			{
+				ensureCopyCtorsInstantiated(c, pt)
+			}
+		}
+	}
 	ent, ok = c.lazyMethods[sig.mangledName]
 	if !ok or ent.checked { ret }
 	ent.checked = true
@@ -1908,7 +1918,7 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 
 fn ensureCopyCtorsInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
 {
-	if t == nil or depth > 8 { ret }
+	if t == nil or depth > 6 { ret }
 	bt = t.stripRef()
 	if bt.kind != cppparse.TypeStruct { ret }
 	needMemberwise = false
@@ -1925,7 +1935,7 @@ fn ensureCopyCtorsInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
 			}
 		}
 	}
-	if !foundAny { needMemberwise = true }
+	if !foundAny and !bt.hasTrivialDtor { needMemberwise = true }
 	if needMemberwise and !bt.isUnion
 	{
 		for bs = bt.bases
@@ -2050,7 +2060,14 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 	}
 	if d.isCtor and c.curClass != nil
 	{
-		ensureMemberDefaultCtors(c, c.curClass)
+		if d.isDefaulted and len(d.params) == 1
+		{
+			ensureCopyCtorsInstantiated(c, c.curClass)
+		}
+		else
+		{
+			ensureMemberDefaultCtors(c, c.curClass)
+		}
 		ensureVtableMethods(c, c.curClass)
 	}
 	if d.body == nil
@@ -2258,6 +2275,66 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 	c.inUnevaluated = prevUnevalB
 }
 
+fn rawParamTypeMatches(a:cppparse.Type, b:cppparse.Type, topLevel:bool) bool
+{
+	if a == nil or b == nil { ret a == b }
+	if a.kind != b.kind { ret false }
+	if !topLevel and a.isConst != b.isConst { ret false }
+	if a.kind == cppparse.TypeInt
+	{
+		ret a.intKind == b.intKind and a.isUnsigned == b.isUnsigned
+	}
+	if a.kind == cppparse.TypeFloat
+	{
+		ret a.size == b.size
+	}
+	if a.kind == cppparse.TypePtr or a.kind == cppparse.TypeRef or a.kind == cppparse.TypeRValueRef
+	{
+		ret rawParamTypeMatches(a.elem, b.elem, false)
+	}
+	if a.kind == cppparse.TypeNamed or a.kind == cppparse.TypeStruct or a.kind == cppparse.TypeEnum
+	{
+		if a.name != b.name { ret false }
+		ret len(a.templateArgs) == len(b.templateArgs)
+	}
+	if a.kind == cppparse.TypeFunc
+	{
+		if len(a.paramTypes) != len(b.paramTypes) { ret false }
+		if !rawParamTypeMatches(a.elem, b.elem, true) { ret false }
+		for i = 0; i < len(a.paramTypes); i += 1
+		{
+			if !rawParamTypeMatches(a.paramTypes[i], b.paramTypes[i], true) { ret false }
+		}
+		ret true
+	}
+	ret true
+}
+
+fn rawParamsMatch(a:[]cppparse.Param, b:[]cppparse.Param) bool
+{
+	if len(a) != len(b) { ret false }
+	for i = 0; i < len(a); i += 1
+	{
+		if !rawParamTypeMatches(a[i].type, b[i].type, true) { ret false }
+	}
+	ret true
+}
+
+fn attachOutOfLineBody(md:cppparse.Decl, d:cppparse.Decl)
+{
+	md.body = d.body
+	md.hasDeferredBody = d.hasDeferredBody
+	md.bodyStartByte = d.bodyStartByte
+	md.bodyEndByte = d.bodyEndByte
+	md.bodyFile = d.bodyFile
+	md.bodyLine = d.bodyLine
+	md.memInits = d.memInits
+	for pi = 0; pi < len(md.params); pi += 1
+	{
+		if d.params[pi].name != "" { md.params[pi].name = d.params[pi].name }
+	}
+}
+
 // Check runs full semantic analysis on a parsed C++ translation unit.
 fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 {
@@ -2286,28 +2363,25 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 		}
 		if okMF and len(mfList) > 0
 		{
-			for me = mfList
+			attachedMF = false
+			for strictPass = 0; strictPass < 2; strictPass += 1
 			{
-				md = me.getDecl()
-				if md == nil or md.body != nil or md.hasDeferredBody { continue }
-				if len(md.params) != len(ool.params) or md.isConstMethod != ool.isConstMethod { continue }
-				if len(md.templateParams) != len(ool.templateParams) { continue }
-				md.body = ool.body
-				md.hasDeferredBody = ool.hasDeferredBody
-				md.bodyStartByte = ool.bodyStartByte
-				md.bodyEndByte = ool.bodyEndByte
-				md.bodyFile = ool.bodyFile
-				md.bodyLine = ool.bodyLine
-				md.memInits = ool.memInits
-				for ti = 0; ti < len(md.templateParams); ti += 1
+				for me = mfList
 				{
-					if ool.templateParams[ti].name != "" { md.templateParams[ti].name = ool.templateParams[ti].name }
+					md = me.getDecl()
+					if md == nil or md.body != nil or md.hasDeferredBody { continue }
+					if len(md.params) != len(ool.params) or md.isConstMethod != ool.isConstMethod { continue }
+					if len(md.templateParams) != len(ool.templateParams) { continue }
+					if strictPass == 0 and !rawParamsMatch(md.params, ool.params) { continue }
+					attachOutOfLineBody(md, ool)
+					for ti = 0; ti < len(md.templateParams); ti += 1
+					{
+						if ool.templateParams[ti].name != "" { md.templateParams[ti].name = ool.templateParams[ti].name }
+					}
+					attachedMF = true
+					break
 				}
-				for pi = 0; pi < len(md.params); pi += 1
-				{
-					if ool.params[pi].name != "" { md.params[pi].name = ool.params[pi].name }
-				}
-				break
+				if attachedMF { break }
 			}
 		}
 	}

@@ -1386,6 +1386,32 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			c.globals[clsBaseKey + "::" + fd.name] = sym
 			continue
 		}
+		if ft.kind == cppparse.TypeStruct and !ft.isComplete
+		{
+			fKey = classKey(ft)
+			fDecl, hasFD = c.classDecls[fKey]
+			if hasFD and fDecl != nil and fDecl != decl
+			{
+				prevNsF = c.nsPath
+				c.nsPath = ft.nsPath
+				layoutStruct(c, ft, fDecl)
+				c.nsPath = prevNsF
+			}
+		}
+		else if ft.kind == cppparse.TypeArray and ft.elem != nil and ft.elem.kind == cppparse.TypeStruct and !ft.elem.isComplete
+		{
+			fKey = classKey(ft.elem)
+			fDecl, hasFD = c.classDecls[fKey]
+			if hasFD and fDecl != nil and fDecl != decl
+			{
+				prevNsF = c.nsPath
+				c.nsPath = ft.elem.nsPath
+				layoutStruct(c, ft.elem, fDecl)
+				c.nsPath = prevNsF
+				ft.size = ft.elem.size * ft.arrayLen
+				ft.align = ft.elem.align
+			}
+		}
 		fAlign = ft.align
 		fAlignOv = evalAlignas(c, fd.alignExpr, fd.alignType, fd.span)
 		if fAlignOv > fAlign { fAlign = fAlignOv }
@@ -1999,10 +2025,10 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 		if f.kind != cppparse.TypeStruct { ret -1 }
 	}
 
-	// Boolean conversion: pointer / nullptr_t -> bool
+	// Boolean conversion: pointer / nullptr_t -> bool (strictly worse than Derived*->Base* and T*->void* per [over.ics.rank]/4.4)
 	if to.kind == cppparse.TypeBool and (f.kind == cppparse.TypePtr or f.kind == cppparse.TypeNullptr)
 	{
-		ret 2
+		ret 4
 	}
 
 	// Arithmetic conversions (int <-> int, int <-> bool, int <-> float, float <-> double, unscoped enum <-> int)
@@ -2037,14 +2063,14 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 					mr = m.retType.stripRef()
 					if cppparse.TypesEqualIgnoringTopConst(mr, to)
 					{
-						ret 4
+						ret 5
 					}
 					if mr.kind != cppparse.TypeStruct and to.kind != cppparse.TypeStruct
 					{
 						subC = conversionRankCat(mr, to, cppparse.ValPRValue)
-						if subC >= 0 and subC <= 2
+						if subC >= 0 and subC <= 4
 						{
-							ret 4
+							ret 5
 						}
 					}
 				}
@@ -2064,16 +2090,16 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 		{
 			if isDerivedFrom(f.templateArgs[0].typeArg, to.templateArgs[0].typeArg)
 			{
-				ret 4
+				ret 5
 			}
 		}
 		// Callable struct / lambda closure -> std::function<Sig> / llvm::function_ref<Sig>
 		if f.kind == cppparse.TypeStruct and (to.name == "function" or to.name == "function_ref")
 		{
-			if f.name == "__not_fn_t" { ret 4 }
+			if f.name == "__not_fn_t" { ret 5 }
 			for m = f.methods
 			{
-				if m.opKind == cppparse.OpCall { ret 4 }
+				if m.opKind == cppparse.OpCall { ret 5 }
 			}
 		}
 		for ctor = to.ctors
@@ -2088,15 +2114,15 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 					{
 						if cppparse.TypesEqualIgnoringTopConst(f, pt0.stripRef()) or (f.kind == cppparse.TypeStruct and isDerivedFrom(f, pt0.stripRef()))
 						{
-							ret 4
+							ret 5
 						}
 					}
 					else
 					{
 						sub = conversionRankCat(f, pt0, fromValCat)
-						if sub >= 0 and sub <= 2
+						if sub >= 0 and sub <= 4
 						{
-							ret 4
+							ret 5
 						}
 					}
 				}
