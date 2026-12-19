@@ -955,10 +955,33 @@ fn mergeDeferredEnv(c:checker, prevId:int64, bodyEnv:substEnv) int64
 		if okO
 		{
 			merged = outer.clone()
-			for k, v = bodyEnv.typeParams { merged.typeParams[k] = v }
-			for k, v = bodyEnv.valParams { merged.valParams[k] = v }
-			for k, v = bodyEnv.typePacks { merged.typePacks[k] = v }
-			for k, v = bodyEnv.valPacks { merged.valPacks[k] = v }
+			for k, v = bodyEnv.typeParams
+			{
+				merged.typeParams[k] = v
+				delete(merged.deferredPacks, k)
+			}
+			for k, v = bodyEnv.valParams
+			{
+				merged.valParams[k] = v
+				delete(merged.deferredPacks, k)
+			}
+			for k, v = bodyEnv.valParamTypes { merged.valParamTypes[k] = v }
+			for k, v = bodyEnv.typePacks
+			{
+				merged.typePacks[k] = v
+				delete(merged.deferredPacks, k)
+			}
+			for k, v = bodyEnv.valPacks
+			{
+				merged.valPacks[k] = v
+				delete(merged.deferredPacks, k)
+			}
+			for k, v = bodyEnv.constPacks
+			{
+				merged.constPacks[k] = v
+				delete(merged.deferredPacks, k)
+			}
+			for k, v = bodyEnv.deferredPacks { merged.deferredPacks[k] = v }
 			eff = merged
 		}
 	}
@@ -966,6 +989,117 @@ fn mergeDeferredEnv(c:checker, prevId:int64, bodyEnv:substEnv) int64
 	c.nextDeferredEnvId += 1
 	c.deferredEnvs[id] = eff
 	ret id
+}
+
+fn substMemInits(memInits:[]cppparse.MemInit, bodyEnv:substEnv) []cppparse.MemInit
+{
+	if len(memInits) == 0 { ret nil }
+	out = new([]cppparse.MemInit)
+	for mi = memInits
+	{
+		if mi.isPack
+		{
+			packLen:int64 = -1
+			if mi.baseType != nil
+			{
+				pName = findPackInType(mi.baseType, bodyEnv)
+				if pName != ""
+				{
+					cp0, okCP0 = bodyEnv.constPacks[pName]
+					if okCP0 { packLen = len(cp0) }
+					else { packLen = len(bodyEnv.typePacks[pName]) }
+				}
+				if packLen < 0
+				{
+					for ta = mi.baseType.templateArgs
+					{
+						if !ta.isType and ta.exprArg != nil
+						{
+							ep, isVP = findPackInExpr(ta.exprArg, bodyEnv)
+							if ep != ""
+							{
+								if isVP { packLen = len(bodyEnv.valPacks[ep]) }
+								else
+								{
+									cp, okCP = bodyEnv.constPacks[ep]
+									if okCP { packLen = len(cp) }
+									else { packLen = len(bodyEnv.typePacks[ep]) }
+								}
+								break
+							}
+						}
+						else if ta.isType and ta.typeArg != nil and ta.typeArg.kind == cppparse.TypeNamed
+						{
+							cp, okCP = bodyEnv.constPacks[ta.typeArg.name]
+							if okCP { packLen = len(cp); break }
+						}
+					}
+				}
+			}
+			if packLen < 0
+			{
+				for a = mi.args
+				{
+					ep, isVP = findPackInExpr(a, bodyEnv)
+					if ep != ""
+					{
+						if isVP { packLen = len(bodyEnv.valPacks[ep]) }
+						else
+						{
+							cp, okCP = bodyEnv.constPacks[ep]
+							if okCP { packLen = len(cp) }
+							else { packLen = len(bodyEnv.typePacks[ep]) }
+						}
+						break
+					}
+				}
+			}
+			if packLen >= 0
+			{
+				for pi = 0; pi < packLen; pi += 1
+				{
+					subEnv = bodyEnv.clone()
+					for tpName, tpList = bodyEnv.typePacks
+					{
+						if pi < len(tpList) { subEnv.typeParams[tpName] = tpList[pi] }
+					}
+					for cpName, cpList = bodyEnv.constPacks
+					{
+						if pi < len(cpList) { subEnv.valParams[cpName] = cpList[pi] }
+					}
+					for vpName, vpList = bodyEnv.valPacks
+					{
+						if pi < len(vpList)
+						{
+							single = new([]string)
+							append(single, vpList[pi])
+							subEnv.valPacks[vpName] = single
+						}
+					}
+					fnName = mi.fieldName
+					bt, isTP = subEnv.typeParams[fnName]
+					if isTP and bt != nil and bt.name != "" { fnName = bt.name }
+					nmi = new cppparse.MemInit(fnName, mi.span)
+					nmi.baseType = substType(mi.baseType, subEnv)
+					nmi.args = substExprList(mi.args, subEnv)
+					append(out, nmi)
+				}
+				continue
+			}
+		}
+		fnName = mi.fieldName
+		bt, isTP = bodyEnv.typeParams[fnName]
+		if isTP and bt != nil and bt.name != ""
+		{
+			fnName = bt.name
+		}
+		nmi = new cppparse.MemInit(fnName, mi.span)
+		nmi.isPack = mi.isPack
+		nmi.baseType = substType(mi.baseType, bodyEnv)
+		nmi.args = substExprList(mi.args, bodyEnv)
+		append(out, nmi)
+	}
+	ret out
 }
 
 fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
@@ -1115,126 +1249,52 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 	nd.params = newParams
 	if !skipBody
 	{
-		if len(d.memInits) > 0
-		{
-			nd.memInits = new([]cppparse.MemInit)
-			for mi = d.memInits
-			{
-				if mi.isPack
-				{
-					packLen:int64 = -1
-					if mi.baseType != nil
-					{
-						pName = findPackInType(mi.baseType, bodyEnv)
-						if pName != ""
-						{
-							cp0, okCP0 = bodyEnv.constPacks[pName]
-							if okCP0 { packLen = len(cp0) }
-							else { packLen = len(bodyEnv.typePacks[pName]) }
-						}
-						if packLen < 0
-						{
-							for ta = mi.baseType.templateArgs
-							{
-								if !ta.isType and ta.exprArg != nil
-								{
-									ep, isVP = findPackInExpr(ta.exprArg, bodyEnv)
-									if ep != ""
-									{
-										if isVP { packLen = len(bodyEnv.valPacks[ep]) }
-										else
-										{
-											cp, okCP = bodyEnv.constPacks[ep]
-											if okCP { packLen = len(cp) }
-											else { packLen = len(bodyEnv.typePacks[ep]) }
-										}
-										break
-									}
-								}
-								else if ta.isType and ta.typeArg != nil and ta.typeArg.kind == cppparse.TypeNamed
-								{
-									cp, okCP = bodyEnv.constPacks[ta.typeArg.name]
-									if okCP { packLen = len(cp); break }
-								}
-							}
-						}
-					}
-					if packLen < 0
-					{
-						for a = mi.args
-						{
-							ep, isVP = findPackInExpr(a, bodyEnv)
-							if ep != ""
-							{
-								if isVP { packLen = len(bodyEnv.valPacks[ep]) }
-								else
-								{
-									cp, okCP = bodyEnv.constPacks[ep]
-									if okCP { packLen = len(cp) }
-									else { packLen = len(bodyEnv.typePacks[ep]) }
-								}
-								break
-							}
-						}
-					}
-					if packLen >= 0
-					{
-						for pi = 0; pi < packLen; pi += 1
-						{
-							subEnv = bodyEnv.clone()
-							for tpName, tpList = bodyEnv.typePacks
-							{
-								if pi < len(tpList) { subEnv.typeParams[tpName] = tpList[pi] }
-							}
-							for cpName, cpList = bodyEnv.constPacks
-							{
-								if pi < len(cpList) { subEnv.valParams[cpName] = cpList[pi] }
-							}
-							for vpName, vpList = bodyEnv.valPacks
-							{
-								if pi < len(vpList)
-								{
-									single = new([]string)
-									append(single, vpList[pi])
-									subEnv.valPacks[vpName] = single
-								}
-							}
-							fnName = mi.fieldName
-							bt, isTP = subEnv.typeParams[fnName]
-							if isTP and bt != nil and bt.name != "" { fnName = bt.name }
-							nmi = new cppparse.MemInit(fnName, mi.span)
-							nmi.baseType = substType(mi.baseType, subEnv)
-							nmi.args = substExprList(mi.args, subEnv)
-							append(nd.memInits, nmi)
-						}
-						continue
-					}
-				}
-				fnName = mi.fieldName
-				bt, isTP = env.typeParams[fnName]
-				if isTP and bt != nil and bt.name != ""
-				{
-					fnName = bt.name
-				}
-				nmi = new cppparse.MemInit(fnName, mi.span)
-				nmi.isPack = mi.isPack
-				nmi.baseType = substType(mi.baseType, bodyEnv)
-				nmi.args = substExprList(mi.args, bodyEnv)
-				append(nd.memInits, nmi)
-			}
-		}
-		if d.hasDeferredBody and d.body == nil and c != nil
+		canDeferBody = c != nil and !c.isModuleInterface and d.kind == cppparse.DeclFunc and !d.isDtor
+		if canDeferBody and (d.body != nil or d.hasDeferredBody)
 		{
 			nd.hasDeferredBody = true
-			nd.bodyStartByte = d.bodyStartByte
-			nd.bodyEndByte = d.bodyEndByte
-			nd.bodyFile = d.bodyFile
-			nd.bodyLine = d.bodyLine
+			if d.body != nil
+			{
+				nd.deferredBodyStmt = d.body
+			}
+			else
+			{
+				nd.bodyStartByte = d.bodyStartByte
+				nd.bodyEndByte = d.bodyEndByte
+				nd.bodyFile = d.bodyFile
+				nd.bodyLine = d.bodyLine
+				nd.deferredBodyStmt = d.deferredBodyStmt
+			}
+			if len(d.deferredMemInits) > 0
+			{
+				nd.deferredMemInits = d.deferredMemInits
+			}
+			else if len(d.memInits) > 0
+			{
+				nd.deferredMemInits = d.memInits
+			}
 			nd.deferredEnvId = mergeDeferredEnv(c, d.deferredEnvId, bodyEnv)
 		}
 		else
 		{
-			nd.body = substStmt(d.body, bodyEnv)
+			if len(d.memInits) > 0
+			{
+				nd.memInits = substMemInits(d.memInits, bodyEnv)
+			}
+			if d.hasDeferredBody and d.body == nil and c != nil
+			{
+				nd.hasDeferredBody = true
+				nd.bodyStartByte = d.bodyStartByte
+				nd.bodyEndByte = d.bodyEndByte
+				nd.bodyFile = d.bodyFile
+				nd.bodyLine = d.bodyLine
+				nd.deferredBodyStmt = d.deferredBodyStmt
+				nd.deferredEnvId = mergeDeferredEnv(c, d.deferredEnvId, bodyEnv)
+			}
+			else
+			{
+				nd.body = substStmt(d.body, bodyEnv)
+			}
 		}
 	}
 
