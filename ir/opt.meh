@@ -232,6 +232,16 @@ fn optMakeUintSlice(n:int64) []uint64
 	ret s
 }
 
+fn optMakeInstSlice(n:int64) []Inst
+{
+	s = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		append(s, nil)
+	}
+	ret s
+}
+
 fn optMaxVreg(f:Function) int64
 {
 	vc = f.vregCount
@@ -642,26 +652,27 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		}
 	}
 
-	isConst = new(map[int64]bool)
-	constVal = new(map[int64]uint64)
-	hasBits = new(map[int64]bool)
-	posBits = new(map[int64]uint64)
-	hasRange = new(map[int64]bool)
-	minS = new(map[int64]int64)
-	maxS = new(map[int64]int64)
+	isConst = optMakeBoolSlice(vc)
+	constVal = optMakeUintSlice(vc)
+	hasBits = optMakeBoolSlice(vc)
+	posBits = optMakeUintSlice(vc)
+	hasRange = optMakeBoolSlice(vc)
+	minS = optMakeIntSlice(vc, 0)
+	maxS = optMakeIntSlice(vc, 0)
 	alias = new(map[int64]int64)
-	zextWidth = new(map[int64]int64)
-	sextWidth = new(map[int64]int64)
-	isBool01 = new(map[int64]bool)
-	hasNot = new(map[int64]bool)
-	notSrc = new(map[int64]int64)
-	hasCmpDef = new(map[int64]bool)
-	cmpDefInst = new(map[int64]Inst)
-	hasAddBase = new(map[int64]bool)
-	addBaseVreg = new(map[int64]int64)
-	addBaseDelta = new(map[int64]uint64)
-	truncSrc = new(map[int64]int64)
-	truncSize = new(map[int64]int64)
+	zextWidth = optMakeIntSlice(vc, 0)
+	sextWidth = optMakeIntSlice(vc, 0)
+	isBool01 = optMakeBoolSlice(vc)
+	hasNot = optMakeBoolSlice(vc)
+	notSrc = optMakeIntSlice(vc, -1)
+	hasCmpDef = optMakeBoolSlice(vc)
+	cmpDefInst = optMakeInstSlice(vc)
+	hasAddBase = optMakeBoolSlice(vc)
+	activeAddBases = new([]int64)
+	addBaseVreg = optMakeIntSlice(vc, -1)
+	addBaseDelta = optMakeUintSlice(vc)
+	truncSrc = optMakeIntSlice(vc, -1)
+	truncSize = optMakeIntSlice(vc, 0)
 	out = new([]Inst)
 
 	for inst = f.insts
@@ -671,13 +682,17 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 
 		if op == OpLabel
 		{
-			if len(hasAddBase) > 0
+			if len(activeAddBases) > 0
 			{
-				hasAddBase = new(map[int64]bool)
+				for ab = activeAddBases
+				{
+					hasAddBase[ab] = false
+				}
+				activeAddBases = new([]int64)
 			}
 		}
 
-		if op == OpConst
+		if op == OpConst and inst.dst >= 0
 		{
 			isConst[inst.dst] = true
 			cv = maskToSize(inst.imm, inst.size)
@@ -767,7 +782,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 
 		if op == OpIsConst and inst.dst >= 0
 		{
-			if isConst[inst.src1]
+			if inst.src1 >= 0 and isConst[inst.src1]
 			{
 				cInst = makeConstInst(inst.dst, 1, 4)
 				isConst[inst.dst] = true
@@ -815,7 +830,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		// This folds !x, !!x, likely(x), and unlikely(x) directly into the branch.
 		if op == OpCondBr and inst.src1 >= 0
 		{
-			for hasNot[inst.src1]
+			for inst.src1 >= 0 and hasNot[inst.src1]
 			{
 				inst.src1 = notSrc[inst.src1]
 				tmp = inst.labelId
@@ -826,7 +841,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		}
 
 		// Fold constant conditional branches into unconditional branches.
-		if op == OpCondBr and isConst[inst.src1]
+		if op == OpCondBr and inst.src1 >= 0 and isConst[inst.src1]
 		{
 			br = new Inst(OpBr)
 			if constVal[inst.src1] != uint64(0)
@@ -841,7 +856,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			changed = true
 			continue
 		}
-		if op == OpSwitch and isConst[inst.src1]
+		if op == OpSwitch and inst.src1 >= 0 and isConst[inst.src1]
 		{
 			cv = constVal[inst.src1]
 			idx:uint64 = 0
@@ -868,7 +883,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		}
 
 		// Fold unary integer operations on constants.
-		if (op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt) and isConst[inst.src1]
+		if (op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt) and inst.dst >= 0 and inst.src1 >= 0 and isConst[inst.src1]
 		{
 			v = constVal[inst.src1]
 			res:uint64 = 0
@@ -934,7 +949,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			{
 				ci = cmpDefInst[inst.src1]
 				invOp = invertIntCmp(ci.op)
-				if invOp >= 0 and defCount[ci.src1] == 1 and defCount[ci.src2] == 1
+				if invOp >= 0 and ci.src1 >= 0 and ci.src2 >= 0 and defCount[ci.src1] == 1 and defCount[ci.src2] == 1
 				{
 					inst.op = invOp
 					inst.src1 = ci.src1
@@ -987,9 +1002,9 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		// Fold binary integer and comparison operations on constants.
 		if op >= OpAdd and op <= OpCmpUGe
 		{
-			lc = isConst[inst.src1]
-			rc = isConst[inst.src2]
-			if lc and rc
+			lc = inst.src1 >= 0 and isConst[inst.src1]
+			rc = inst.src2 >= 0 and isConst[inst.src2]
+			if lc and rc and inst.dst >= 0
 			{
 				folded, ok = foldConstBinOp(op, constVal[inst.src1], constVal[inst.src2], inst.size)
 				if ok
@@ -1051,8 +1066,6 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 							mag = uint64(-sDelta)
 							cc = makeConstInst(cv, mag, 8)
 							cc.line = inst.line
-							isConst[cv] = true
-							constVal[cv] = mag
 							append(out, cc)
 							inst.op = OpSub
 							inst.src1 = rootBase
@@ -1062,8 +1075,6 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						{
 							cc = makeConstInst(cv, combined, 8)
 							cc.line = inst.line
-							isConst[cv] = true
-							constVal[cv] = combined
 							append(out, cc)
 							inst.op = OpAdd
 							inst.src1 = rootBase
@@ -1075,6 +1086,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						isBool01[inst.dst] = false
 						if defCount[inst.dst] == 1
 						{
+							if !hasAddBase[inst.dst] { append(activeAddBases, inst.dst) }
 							hasAddBase[inst.dst] = true
 							addBaseVreg[inst.dst] = rootBase
 							addBaseDelta[inst.dst] = combined
@@ -1085,6 +1097,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 					}
 					if defCount[inst.dst] == 1 and defCount[baseOp] == 1
 					{
+						if !hasAddBase[inst.dst] { append(activeAddBases, inst.dst) }
 						hasAddBase[inst.dst] = true
 						addBaseVreg[inst.dst] = baseOp
 						addBaseDelta[inst.dst] = stepDelta
@@ -1094,7 +1107,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			// Known-bits and value-range folding against a constant operand.
 			if op == OpAnd and inst.dst >= 0
 			{
-				if rc and hasBits[inst.src1] and (posBits[inst.src1] & maskToSize(constVal[inst.src2], inst.size)) == uint64(0)
+				if rc and inst.src1 >= 0 and hasBits[inst.src1] and (posBits[inst.src1] & maskToSize(constVal[inst.src2], inst.size)) == uint64(0)
 				{
 					c = makeConstInst(inst.dst, 0, inst.size)
 					isConst[c.dst] = true
@@ -1108,7 +1121,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 					changed = true
 					continue
 				}
-				if lc and hasBits[inst.src2] and (posBits[inst.src2] & maskToSize(constVal[inst.src1], inst.size)) == uint64(0)
+				if lc and inst.src2 >= 0 and hasBits[inst.src2] and (posBits[inst.src2] & maskToSize(constVal[inst.src1], inst.size)) == uint64(0)
 				{
 					c = makeConstInst(inst.dst, 0, inst.size)
 					isConst[c.dst] = true
@@ -1127,21 +1140,21 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			{
 				cmpFolded = false
 				cmpRes:uint64 = 0
-				if rc and hasBits[inst.src1]
+				if rc and inst.src1 >= 0 and hasBits[inst.src1]
 				{
 					pb = maskToSize(posBits[inst.src1], inst.size)
 					rv = maskToSize(constVal[inst.src2], inst.size)
 					if op == OpCmpUGt and pb <= rv { cmpFolded = true; cmpRes = 0 }
 					else if op == OpCmpULe and pb <= rv { cmpFolded = true; cmpRes = 1 }
 				}
-				else if lc and hasBits[inst.src2]
+				else if lc and inst.src2 >= 0 and hasBits[inst.src2]
 				{
 					pb = maskToSize(posBits[inst.src2], inst.size)
 					lv = maskToSize(constVal[inst.src1], inst.size)
 					if op == OpCmpULt and pb <= lv { cmpFolded = true; cmpRes = 0 }
 					else if op == OpCmpUGe and pb <= lv { cmpFolded = true; cmpRes = 1 }
 				}
-				if !cmpFolded and rc and hasRange[inst.src1]
+				if !cmpFolded and rc and inst.src1 >= 0 and hasRange[inst.src1]
 				{
 					rs = signExtendVal(constVal[inst.src2], inst.size)
 					if op == OpCmpSGt and maxS[inst.src1] <= rs { cmpFolded = true; cmpRes = 0 }
@@ -1149,7 +1162,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 					else if op == OpCmpSLt and minS[inst.src1] >= rs { cmpFolded = true; cmpRes = 0 }
 					else if op == OpCmpSGe and minS[inst.src1] >= rs { cmpFolded = true; cmpRes = 1 }
 				}
-				else if !cmpFolded and lc and hasRange[inst.src2]
+				else if !cmpFolded and lc and inst.src2 >= 0 and hasRange[inst.src2]
 				{
 					ls = signExtendVal(constVal[inst.src1], inst.size)
 					if op == OpCmpSLt and ls >= maxS[inst.src2] { cmpFolded = true; cmpRes = 0 }
@@ -1173,7 +1186,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 				}
 			}
 			// Algebraic identities (only when width matches so no implicit truncation is lost).
-			if rc
+			if rc and inst.dst >= 0
 			{
 				rv = maskToSize(constVal[inst.src2], inst.size)
 				if (op == OpAdd or op == OpSub or op == OpOr or op == OpXor or op == OpShl or op == OpAShr or op == OpLShr) and rv == uint64(0)
@@ -1182,7 +1195,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 					changed = true
 					continue
 				}
-				if op == OpCmpNe and rv == uint64(0) and isBool01[inst.src1]
+				if op == OpCmpNe and rv == uint64(0) and inst.src1 >= 0 and isBool01[inst.src1]
 				{
 					alias[inst.dst] = inst.src1
 					changed = true
@@ -1212,8 +1225,6 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						f.vregCount += 1
 						sc = makeConstInst(sv, uint64(sh), inst.size)
 						sc.line = inst.line
-						isConst[sv] = true
-						constVal[sv] = uint64(sh)
 						append(out, sc)
 						inst.op = OpShl
 						inst.src2 = sv
@@ -1249,8 +1260,6 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						f.vregCount += 1
 						sc = makeConstInst(sv, uint64(sh), inst.size)
 						sc.line = inst.line
-						isConst[sv] = true
-						constVal[sv] = uint64(sh)
 						append(out, sc)
 						inst.op = OpLShr
 						inst.src2 = sv
@@ -1271,8 +1280,6 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						f.vregCount += 1
 						mc = makeConstInst(mv, rv - uint64(1), inst.size)
 						mc.line = inst.line
-						isConst[mv] = true
-						constVal[mv] = rv - uint64(1)
 						append(out, mc)
 						inst.op = OpAnd
 						inst.src2 = mv
@@ -1285,7 +1292,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 					}
 				}
 			}
-			if lc
+			if lc and inst.dst >= 0
 			{
 				lv = maskToSize(constVal[inst.src1], inst.size)
 				if (op == OpAdd or op == OpOr or op == OpXor) and lv == uint64(0)
@@ -1318,8 +1325,6 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						f.vregCount += 1
 						sc = makeConstInst(sv, uint64(sh), inst.size)
 						sc.line = inst.line
-						isConst[sv] = true
-						constVal[sv] = uint64(sh)
 						append(out, sc)
 						inst.op = OpShl
 						inst.src1 = inst.src2
@@ -1522,8 +1527,8 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		}
 		if op == OpStoreMem and !inst.isFloat and inst.size <= 4 and inst.src2 >= 0
 		{
-			ts, hasTS = truncSrc[inst.src2]
-			if hasTS and truncSize[inst.src2] >= inst.size
+			ts = truncSrc[inst.src2]
+			if ts >= 0 and truncSize[inst.src2] >= inst.size
 			{
 				inst.src2 = ts
 				changed = true
