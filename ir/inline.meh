@@ -255,7 +255,14 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 	{
 		ret false
 	}
-	if callee.retSize > 8 or callee.retIsSret
+	if callee.retIsSret
+	{
+		if callee.sretLocal < 0 or callee.sretLocal >= len(callee.locals)
+		{
+			ret false
+		}
+	}
+	else if callee.retSize > 8
 	{
 		ret false
 	}
@@ -269,6 +276,10 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 	for inst = callee.insts
 	{
 		if inst.op == OpCall and inst.callee == callee.name
+		{
+			ret false
+		}
+		if callee.retIsSret and inst.op == OpRet and inst.src1 >= 0 and (callee.retSize <= 0 or callee.retSize > 64)
 		{
 			ret false
 		}
@@ -393,6 +404,18 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 {
 	callCount = new(map[string]int64)
 	fnAddrTaken = new(map[string]bool)
+	aliasToFn = new(map[string]string)
+	for al = mod.aliases
+	{
+		if len(al.target) > 0 and (al.isLinkOnce or al.isStatic)
+		{
+			_, hasT = fnByName[al.target]
+			if hasT
+			{
+				aliasToFn[al.name] = al.target
+			}
+		}
+	}
 	if allowSmallStatic
 	{
 		for f = mod.functions
@@ -401,11 +424,17 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 			{
 				if inst.op == OpCall and len(inst.callee) > 0
 				{
-					callCount[inst.callee] = callCount[inst.callee] + 1
+					cn = inst.callee
+					at, isA = aliasToFn[cn]
+					if isA { cn = at }
+					callCount[cn] = callCount[cn] + 1
 				}
 				else if inst.op == OpAddrGlobal and len(inst.globalName) > 0
 				{
-					fnAddrTaken[inst.globalName] = true
+					gn = inst.globalName
+					at, isA = aliasToFn[gn]
+					if isA { gn = at }
+					fnAddrTaken[gn] = true
 				}
 			}
 		}
@@ -415,7 +444,10 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 			{
 				if !r.isStr and len(r.symName) > 0
 				{
-					fnAddrTaken[r.symName] = true
+					sn = r.symName
+					at, isA = aliasToFn[sn]
+					if isA { sn = at }
+					fnAddrTaken[sn] = true
 				}
 			}
 		}
@@ -445,10 +477,32 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 		for ciIdx = 0; ciIdx < len(caller.insts); ciIdx += 1
 		{
 			inst = caller.insts[ciIdx]
-			if inst.op == OpCall and len(inst.callee) > 0 and inst.callee != caller.name
+			if inst.op == OpCall and len(inst.callee) > 0
 			{
-				callee, ok = fnByName[inst.callee]
-				singleCall = allowSmallStatic and callCount[inst.callee] == 1 and !fnAddrTaken[inst.callee]
+				calleeName = inst.callee
+				atName, isAliasCall = aliasToFn[calleeName]
+				if isAliasCall { calleeName = atName }
+				if calleeName == caller.name
+				{
+					append(newInsts, inst)
+					continue
+				}
+				callee, ok = fnByName[calleeName]
+				if ok and isAliasCall
+				{
+					// Reject if callee calls itself via this alias
+					selfRec = false
+					for ciChk = callee.insts
+					{
+						if ciChk.op == OpCall and ciChk.callee == inst.callee
+						{
+							selfRec = true
+							break
+						}
+					}
+					if selfRec { ok = false }
+				}
+				singleCall = allowSmallStatic and callCount[calleeName] == 1 and !fnAddrTaken[calleeName]
 				inLoop = inLoopInst[ciIdx]
 				hasAddrLocalArg = false
 				if allowSmallStatic and len(addrLocalVregs) > 0
@@ -472,7 +526,8 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 					maxNew = 20000
 				}
 				mustInline = ok and (callee.isAlwaysInline or (callee.isInline and funcHasImmAsmParam(callee)))
-				if ok and len(callee.ehPads) == 0 and inst.sretVreg < 0 and (mustInline or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
+				sretOk = ok and ((!callee.retIsSret and inst.sretVreg < 0) or (callee.retIsSret and callee.sretLocal >= 0 and callee.sretLocal < len(callee.locals) and inst.sretVreg >= 0 and inst.dst < 0 and inst.dst2 < 0))
+				if sretOk and len(callee.ehPads) == 0 and (mustInline or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
@@ -487,11 +542,18 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 					{
 						loc = callee.locals[li]
 						nloc = new LocalSlot(slotBase + li, loc.name, loc.size, loc.isUnsigned, loc.isFloat)
-						nloc.isVolatile = loc.isVolatile
+						if callee.retIsSret and li == callee.sretLocal
+						{
+							nloc.isVolatile = false
+						}
+						else
+						{
+							nloc.isVolatile = loc.isVolatile
+						}
 						append(caller.locals, nloc)
 					}
 					retSlot:int64 = -1
-					if inst.dst >= 0 and callee.retSize > 0
+					if !callee.retIsSret and inst.dst >= 0 and callee.retSize > 0
 					{
 						retSlot = len(caller.locals)
 						append(caller.locals, new LocalSlot(retSlot, "__inl_ret_" + uniqueTag, callee.retSize, callee.retIsUnsigned, callee.retIsFloat))
@@ -508,11 +570,73 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 							append(newInsts, st)
 						}
 					}
+					if callee.retIsSret and inst.sretVreg >= 0
+					{
+						stSret = new Inst(OpStoreLocal)
+						stSret.localIndex = slotBase + callee.sretLocal
+						stSret.src1 = inst.sretVreg
+						stSret.size = 8
+						stSret.isFloat = false
+						append(newInsts, stSret)
+					}
 					for ci = callee.insts
 					{
 						if ci.op == OpRet
 						{
-							if retSlot >= 0 and ci.src1 >= 0
+							if callee.retIsSret and ci.src1 >= 0 and callee.retSize > 0
+							{
+								srcBase = ci.src1 + vregBase
+								dstBase = inst.sretVreg
+								off:int64 = 0
+								for off < callee.retSize
+								{
+									rem = callee.retSize - off
+									chunk:int64 = 1
+									if rem >= 8 { chunk = 8 }
+									else if rem >= 4 { chunk = 4 }
+									else if rem >= 2 { chunk = 2 }
+									srcPtr = srcBase
+									dstPtr = dstBase
+									if off > 0
+									{
+										cOff = new Inst(OpConst)
+										cOff.dst = caller.newVreg()
+										cOff.imm = uint64(off)
+										cOff.size = 8
+										append(newInsts, cOff)
+
+										sp = new Inst(OpAdd)
+										sp.dst = caller.newVreg()
+										sp.src1 = srcBase
+										sp.src2 = cOff.dst
+										sp.size = 8
+										append(newInsts, sp)
+										srcPtr = sp.dst
+
+										dp = new Inst(OpAdd)
+										dp.dst = caller.newVreg()
+										dp.src1 = dstBase
+										dp.src2 = cOff.dst
+										dp.size = 8
+										append(newInsts, dp)
+										dstPtr = dp.dst
+									}
+									ldM = new Inst(OpLoadMem)
+									ldM.dst = caller.newVreg()
+									ldM.src1 = srcPtr
+									ldM.size = chunk
+									ldM.isUnsigned = true
+									append(newInsts, ldM)
+
+									stM = new Inst(OpStoreMem)
+									stM.src1 = dstPtr
+									stM.src2 = ldM.dst
+									stM.size = chunk
+									append(newInsts, stM)
+									off += chunk
+								}
+							}
+							else if retSlot >= 0 and ci.src1 >= 0
 							{
 								stRet = new Inst(OpStoreLocal)
 								stRet.localIndex = retSlot
