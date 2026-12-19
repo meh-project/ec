@@ -5,6 +5,7 @@
 // Itanium C++ ABI name mangling with C++20/26 module attachment (W<len><name>).
 
 mut srcLenCache:[]string = nil
+mut subIndexCache:[]string = nil
 
 fn initSrcLenCache() []string
 {
@@ -18,6 +19,22 @@ fn initSrcLenCache() []string
 		srcLenCache = t
 	}
 	ret srcLenCache
+}
+
+fn initSubIndexCache() []string
+{
+	if subIndexCache == nil
+	{
+		t = new([]string)
+		append(t, "S_")
+		digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+		for i:int64 = 0; i < 36; i += 1
+		{
+			append(t, "S" + strings.Substring(digits, i, 1) + "_")
+		}
+		subIndexCache = t
+	}
+	ret subIndexCache
 }
 
 fn encodeSourceNameStr(name:string) string
@@ -169,15 +186,23 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 	if t.kind == cppparse.TypeFunc
 	{
 		out = "F" + CanonTypeKey(t.elem)
+		cacheable = isCanonCacheableElem(t.elem)
 		if len(t.paramTypes) == 0 { out = out + "v" }
 		else
 		{
-			for pt = t.paramTypes { out = out + CanonTypeKey(pt) }
+			for pt = t.paramTypes
+			{
+				out = out + CanonTypeKey(pt)
+				if cacheable and !isCanonCacheableElem(pt) { cacheable = false }
+			}
 		}
-		ret out + "E"
+		res = out + "E"
+		if cacheable { t.cachedCanonKey = res }
+		ret res
 	}
 	if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
 	{
+		canCacheNamed = (t.kind == cppparse.TypeStruct and len(t.name) > 0) or t.kind == cppparse.TypeEnum
 		modPfx = encodeModulePrefixStr(t.ownerModule)
 		taKey = canonTemplateArgsKeyPackStr(t.templateArgs, t.packStartIdx)
 		if t.enclosingClass != nil
@@ -201,19 +226,19 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 				out = out + encodeSourceNameStr(ec.name) + canonTemplateArgsKeyPackStr(ec.templateArgs, ec.packStartIdx)
 			}
 			res = out + modPfx + encodeSourceNameStr(t.name) + taKey + "E"
-			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+			if canCacheNamed { t.cachedCanonKey = res }
 			ret res
 		}
 		if len(t.nsPath) == 0
 		{
 			res = modPfx + encodeSourceNameStr(t.name) + taKey
-			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+			if canCacheNamed { t.cachedCanonKey = res }
 			ret res
 		}
 		if len(t.nsPath) == 1 and t.nsPath[0] == "std" and t.ownerModule == ""
 		{
 			res = "St" + encodeSourceNameStr(t.name) + taKey
-			if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+			if canCacheNamed { t.cachedCanonKey = res }
 			ret res
 		}
 		out = "N"
@@ -225,7 +250,7 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 		}
 		for i = startIdx; i < len(t.nsPath); i += 1 { out = out + encodeSourceNameStr(t.nsPath[i]) }
 		res = out + modPfx + encodeSourceNameStr(t.name) + taKey + "E"
-		if (t.kind == cppparse.TypeStruct and t.isComplete) or t.kind == cppparse.TypeEnum { t.cachedCanonKey = res }
+		if canCacheNamed { t.cachedCanonKey = res }
 		ret res
 	}
 	ret "v"
@@ -261,17 +286,14 @@ class mangler
 
 	fn encodeSubIndex(idx:int64) string
 	{
-		if idx == 0
+		if idx >= 0 and idx <= 36
 		{
-			ret "S_"
+			tbl = initSubIndexCache()
+			ret tbl[idx]
 		}
 		// Base-36 encoding of (idx - 1)
 		n = idx - 1
 		digits = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
-		if n == 0
-		{
-			ret "S0_"
-		}
 		out = ""
 		for n > 0
 		{
@@ -368,14 +390,17 @@ class mangler
 		if isSubstitutable
 		{
 			ck = self.canonTypeKey(t)
-			idx = self.findSub(ck)
-			if idx < 0 and strings.HasPrefix(ck, "N") and strings.HasSuffix(ck, "E")
+			if len(self.subs) > 0
 			{
-				idx = self.findSub(strings.Substring(ck, 0, len(ck) - 1))
-			}
-			if idx >= 0
-			{
-				ret self.encodeSubIndex(idx)
+				idx = self.findSub(ck)
+				if idx < 0 and len(ck) >= 2 and ck[0] == byte('N') and ck[len(ck) - 1] == byte('E')
+				{
+					idx = self.findSub(strings.Substring(ck, 0, len(ck) - 1))
+				}
+				if idx >= 0
+				{
+					ret self.encodeSubIndex(idx)
+				}
 			}
 		}
 
@@ -398,14 +423,17 @@ class mangler
 		if isSubstitutable
 		{
 			ck = self.canonTypeKeyUnqual(t)
-			idx = self.findSub(ck)
-			if idx < 0 and strings.HasPrefix(ck, "N") and strings.HasSuffix(ck, "E")
+			if len(self.subs) > 0
 			{
-				idx = self.findSub(strings.Substring(ck, 0, len(ck) - 1))
-			}
-			if idx >= 0
-			{
-				ret self.encodeSubIndex(idx)
+				idx = self.findSub(ck)
+				if idx < 0 and len(ck) >= 2 and ck[0] == byte('N') and ck[len(ck) - 1] == byte('E')
+				{
+					idx = self.findSub(strings.Substring(ck, 0, len(ck) - 1))
+				}
+				if idx >= 0
+				{
+					ret self.encodeSubIndex(idx)
+				}
 			}
 		}
 		ret self.encodeTypeBody(t, ck)

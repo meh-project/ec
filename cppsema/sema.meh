@@ -1427,11 +1427,30 @@ fn attachOutOfLineMethod(cls:cppparse.Type, sig:cppparse.FuncSig)
 	{
 		for i = 0; i < len(cls.ctors); i += 1
 		{
-			if cls.ctors[i].mangledName == sig.mangledName
+			ec = cls.ctors[i]
+			if ec.mangledName != "" and ec.mangledName == sig.mangledName
 			{
-				mergeOutOfLineSig(cls.ctors[i], sig)
+				mergeOutOfLineSig(ec, sig)
 				cls.ctors[i] = sig
 				ret
+			}
+			if len(ec.paramTypes) == len(sig.paramTypes)
+			{
+				sameC = true
+				for pi = 0; pi < len(ec.paramTypes); pi += 1
+				{
+					if !cppparse.TypesEqualIgnoringTopConst(ec.paramTypes[pi], sig.paramTypes[pi])
+					{
+						sameC = false
+						break
+					}
+				}
+				if sameC
+				{
+					mergeOutOfLineSig(ec, sig)
+					cls.ctors[i] = sig
+					ret
+				}
 			}
 		}
 		append(cls.ctors, sig)
@@ -1989,9 +2008,54 @@ fn ensureVtableMethods(c:checker, cls:cppparse.Type)
 	}
 }
 
+fn ensureSigMangled(c:checker, sig:cppparse.FuncSig) string
+{
+	if sig == nil { ret "" }
+	if sig.mangledName != "" { ret sig.mangledName }
+	if sig.lazyDecl != nil and sig.lazyDecl.mangledName != ""
+	{
+		sig.mangledName = sig.lazyDecl.mangledName
+		ret sig.mangledName
+	}
+	mn = cppmangle.MangleFunc(sig)
+	sig.mangledName = mn
+	if sig.lazyDecl != nil
+	{
+		d = sig.lazyDecl
+		d.mangledName = mn
+		if d.resolvedSig != nil and d.resolvedSig.mangledName == ""
+		{
+			d.resolvedSig.mangledName = mn
+		}
+		lb = sig.lazyBody
+		if lb == nil and d.resolvedSig != nil { lb = d.resolvedSig.lazyBody }
+		if lb == nil { lb = d.body }
+		wasDef = sig.lazyWasDefaulted or d.isDefaulted or (d.resolvedSig != nil and d.resolvedSig.lazyWasDefaulted)
+		if d.isConstexpr and (lb != nil or d.hasDeferredBody)
+		{
+			c.constexprBodies[mn] = d
+		}
+		if lb != nil or d.hasDeferredBody or wasDef
+		{
+			_, hasLM = c.lazyMethods[mn]
+			if !hasLM
+			{
+				nsP = d.nsPath
+				if sig.ownerClassType != nil { nsP = sig.ownerClassType.nsPath }
+				ent = new lazyMethodEntry(d, lb, nsP, sig.ownerClassType)
+				ent.wasDefaulted = wasDef
+				c.lazyMethods[mn] = ent
+			}
+		}
+	}
+	ret mn
+}
+
 fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 {
-	if sig == nil or sig.mangledName == "" { ret }
+	if sig == nil { ret }
+	ensureSigMangled(c, sig)
+	if sig.mangledName == "" { ret }
 	needsAutoRet = sig.retType != nil and containsAuto(sig.retType)
 	if c.inUnevaluated and !needsAutoRet { ret }
 	firstUse = false
@@ -2194,14 +2258,25 @@ fn checkInstClassMethod(c:checker, md:cppparse.Decl)
 	// Per C++ [temp.inst], member functions (including virtuals) of a class template
 	// are only instantiated when ODR-used (or when a ctor ODR-uses the vtable).
 	// Defer body checking (and hide md.body from lowering) until ensureMethodInstantiated is called.
-	if (md.body != nil or md.hasDeferredBody or (md.isDefaulted and !md.isDeleted)) and md.mangledName != "" and !c.usedMethods[md.mangledName] and isTemplateClassContext(c.curClass)
+	if (md.body != nil or md.hasDeferredBody or (md.isDefaulted and !md.isDeleted)) and isTemplateClassContext(c.curClass)
 	{
-		ent = new lazyMethodEntry(md, md.body, c.cloneNsPath(), c.curClass)
-		ent.wasDefaulted = md.isDefaulted
-		c.lazyMethods[md.mangledName] = ent
-		md.body = nil
-		md.isDefaulted = false
-		ret
+		if md.mangledName == "" and md.resolvedSig != nil and md.resolvedSig.lazyDecl == md
+		{
+			md.resolvedSig.lazyBody = md.body
+			md.resolvedSig.lazyWasDefaulted = md.isDefaulted
+			md.body = nil
+			md.isDefaulted = false
+			ret
+		}
+		if md.mangledName != "" and !c.usedMethods[md.mangledName]
+		{
+			ent = new lazyMethodEntry(md, md.body, c.cloneNsPath(), c.curClass)
+			ent.wasDefaulted = md.isDefaulted
+			c.lazyMethods[md.mangledName] = ent
+			md.body = nil
+			md.isDefaulted = false
+			ret
+		}
 	}
 	// Non-template nested class or body-less method: check immediately
 	saveErrs = len(c.diags.items)
