@@ -5,26 +5,45 @@
 
 fn qualKey(nsPath:[]string, name:string) string
 {
-	if len(nsPath) == 0
+	n = len(nsPath)
+	if n == 0 { ret name }
+	if n == 1 { ret nsPath[0] + "::" + name }
+	if n == 2 { ret nsPath[0] + "::" + nsPath[1] + "::" + name }
+	out = nsPath[0]
+	for i = 1; i < n; i += 1
 	{
-		ret name
+		out = out + "::" + nsPath[i]
 	}
-	out = ""
-	for i = 0; i < len(nsPath); i += 1
+	ret out + "::" + name
+}
+
+fn qualKeyPrefix(nsPath:[]string, depth:int64, name:string) string
+{
+	if depth <= 0 { ret name }
+	if depth == 1 { ret nsPath[0] + "::" + name }
+	if depth == 2 { ret nsPath[0] + "::" + nsPath[1] + "::" + name }
+	out = nsPath[0]
+	for i = 1; i < depth; i += 1
 	{
-		if i > 0 { out = out + "::" }
-		out = out + nsPath[i]
+		out = out + "::" + nsPath[i]
 	}
 	ret out + "::" + name
 }
 
 fn nsKey(nsPath:[]string) string
 {
-	out = ""
-	for i = 0; i < len(nsPath); i += 1
+	ret nsKeyDepth(nsPath, len(nsPath))
+}
+
+fn nsKeyDepth(nsPath:[]string, depth:int64) string
+{
+	if depth <= 0 { ret "" }
+	if depth == 1 { ret nsPath[0] }
+	if depth == 2 { ret nsPath[0] + "::" + nsPath[1] }
+	out = nsPath[0]
+	for i = 1; i < depth; i += 1
 	{
-		if i > 0 { out = out + "::" }
-		out = out + nsPath[i]
+		out = out + "::" + nsPath[i]
 	}
 	ret out
 }
@@ -33,10 +52,9 @@ fn expandInlinePrefixes(c:checker, prefixes:[]string) []string
 {
 	queue = new([]string)
 	for p = prefixes { append(queue, p) }
-	for len(queue) > 0
+	for qi = 0; qi < len(queue); qi += 1
 	{
-		cur = queue[0]
-		queue = queue[1:]
+		cur = queue[qi]
 		kids, ok = c.inlineNsChildren[cur]
 		if !ok { continue }
 		for k = kids
@@ -50,8 +68,13 @@ fn expandInlinePrefixes(c:checker, prefixes:[]string) []string
 
 fn inlineNsPrefixes(c:checker, nsPath:[]string) []string
 {
+	ret inlineNsPrefixesDepth(c, nsPath, len(nsPath))
+}
+
+fn inlineNsPrefixesDepth(c:checker, nsPath:[]string, depth:int64) []string
+{
 	if len(c.inlineNsChildren) == 0 { ret nil }
-	orig = nsKey(nsPath)
+	orig = nsKeyDepth(nsPath, depth)
 	cachedP, hitP = c.inlineNsPrefixCache[orig]
 	if !hitP
 	{
@@ -61,7 +84,7 @@ fn inlineNsPrefixes(c:checker, nsPath:[]string) []string
 		if !hasAny
 		{
 			cur = ""
-			for i = 0; i < len(nsPath); i += 1
+			for i = 0; i < depth; i += 1
 			{
 				if i > 0 { cur = cur + "::" }
 				cur = cur + nsPath[i]
@@ -75,7 +98,7 @@ fn inlineNsPrefixes(c:checker, nsPath:[]string) []string
 			prefixes = new([]string)
 			append(prefixes, "")
 			prefixes = expandInlinePrefixes(c, prefixes)
-			for i = 0; i < len(nsPath); i += 1
+			for i = 0; i < depth; i += 1
 			{
 				seg = nsPath[i]
 				next = new([]string)
@@ -184,10 +207,9 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		{
 			bStack = new([]cppparse.Type)
 			append(bStack, qCls)
-			for len(bStack) > 0
+			for bi = 0; bi < len(bStack); bi += 1
 			{
-				curP = bStack[len(bStack) - 1]
-				bStack = bStack[:len(bStack) - 1]
+				curP = bStack[bi]
 				if curP.name == name { ret curP, true }
 				pKey = classKey(curP)
 				alB, okAlB = c.aliases[pKey + "::" + name]
@@ -232,10 +254,9 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 			append(bStack2, encWalk)
 			encWalk = encWalk.enclosingClass
 		}
-		for len(bStack2) > 0
+		for bi = 0; bi < len(bStack2); bi += 1
 		{
-			curP = bStack2[len(bStack2) - 1]
-			bStack2 = bStack2[:len(bStack2) - 1]
+			curP = bStack2[bi]
 			if curP.name == name { ret curP, true }
 			curKey = classKey(curP)
 			alCur, okCur = c.aliases[curKey + "::" + name]
@@ -254,10 +275,9 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		if ec == nil { continue }
 		ecStack = new([]cppparse.Type)
 		append(ecStack, ec)
-		for len(ecStack) > 0
+		for bi = 0; bi < len(ecStack); bi += 1
 		{
-			curEc = ecStack[len(ecStack) - 1]
-			ecStack = ecStack[:len(ecStack) - 1]
+			curEc = ecStack[bi]
 			if curEc.name == name { ret curEc, true }
 			ecKey = classKey(curEc)
 			alEc, okAlEc = c.aliases[ecKey + "::" + name]
@@ -270,15 +290,19 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 			}
 		}
 	}
+	hasInlineNs = len(c.inlineNsChildren) > 0
 	for depth = len(c.nsPath); depth >= 0; depth -= 1
 	{
-		k = qualKey(c.nsPath[:depth], name)
+		k = qualKeyPrefix(c.nsPath, depth, name)
 		t, ok = lookupTypeOrLazyAlias(c, k)
 		if ok { ret t, true }
-		for ip = inlineNsPrefixes(c, c.nsPath[:depth])
+		if hasInlineNs
 		{
-			ti, oki = lookupTypeOrLazyAlias(c, ip + name)
-			if oki { ret ti, true }
+			for ip = inlineNsPrefixesDepth(c, c.nsPath, depth)
+			{
+				ti, oki = lookupTypeOrLazyAlias(c, ip + name)
+				if oki { ret ti, true }
+			}
 		}
 	}
 	for uns = c.usingNamespaces
@@ -286,10 +310,13 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		k = qualKey(uns, name)
 		t, ok = lookupTypeOrLazyAlias(c, k)
 		if ok { ret t, true }
-		for ip = inlineNsPrefixes(c, uns)
+		if hasInlineNs
 		{
-			ti, oki = lookupTypeOrLazyAlias(c, ip + name)
-			if oki { ret ti, true }
+			for ip = inlineNsPrefixes(c, uns)
+			{
+				ti, oki = lookupTypeOrLazyAlias(c, ip + name)
+				if oki { ret ti, true }
+			}
 		}
 	}
 	ret nil, false
@@ -600,10 +627,9 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 				}
 				bStack = new([]cppparse.Type)
 				append(bStack, parentT)
-				for len(bStack) > 0
+				for bi = 0; bi < len(bStack); bi += 1
 				{
-					curP = bStack[len(bStack) - 1]
-					bStack = bStack[:len(bStack) - 1]
+					curP = bStack[bi]
 					if curP.name == t.name and len(t.templateArgs) == 0 and !t.hasTemplateArgs
 					{
 						if t.isConst and !curP.isConst { ret curP.withConst(true) }
@@ -840,11 +866,18 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	}
 	if t.kind == cppparse.TypePtr
 	{
-		nt = t.clone()
 		deferPtr = t.elem != nil and ((t.elem.kind == cppparse.TypeNamed and t.elem.elem == nil) or t.elem.kind == cppparse.TypeStruct)
 		if deferPtr { c.inPtrOrRefDepth += 1 }
-		nt.elem = resolveType(c, t.elem, sp)
+		se = resolveType(c, t.elem, sp)
 		if deferPtr { c.inPtrOrRefDepth -= 1 }
+		if !t.isVolatile
+		{
+			pt = cppparse.MakePtrType(se)
+			if t.isConst { ret pt.withConst(true) }
+			ret pt
+		}
+		nt = t.clone()
+		nt.elem = se
 		ret nt
 	}
 	if t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef
@@ -971,6 +1004,7 @@ fn isDecltypeOfClassField(t:cppparse.Type, fields:[]cppparse.Decl) bool
 fn classKey(t:cppparse.Type) string
 {
 	if t == nil { ret "" }
+	if len(t.cachedClassKey) > 0 { ret t.cachedClassKey }
 	k = qualKey(t.nsPath, t.name)
 	if t.enclosingClass != nil
 	{
@@ -980,6 +1014,7 @@ fn classKey(t:cppparse.Type) string
 	{
 		k = templateArgsKey(k, t.templateArgs)
 	}
+	if len(t.name) > 0 { t.cachedClassKey = k }
 	ret k
 }
 
