@@ -166,6 +166,8 @@ class engine
 	macroHash:[]byte
 	macroEpoch:int64
 	usedDynamicMacro:bool
+	usedBluePaint:bool
+	ifEval:exprEval
 	seenFiles:map[string]bool
 	strippedCache:map[string]strippedLines
 	trace:bool
@@ -203,6 +205,8 @@ class engine
 		self.strippedCache = new(map[string]strippedLines)
 		self.macroEpoch = 1
 		self.usedDynamicMacro = false
+		self.usedBluePaint = false
+		self.ifEval = new exprEval(diags)
 		self.outBuf = bytes(262144)
 		self.outLen = 0
 		self.curFile = ""
@@ -914,7 +918,7 @@ class engine
 				continue
 			}
 			// C++20 header unit import: `[export] import <header>;` or `[export] import "header";`
-			if self.opts.isCpp and (buf[first] == byte('i') or buf[first] == byte('e'))
+			if self.opts.isCpp and ((buf[first] == byte('i') and first + 7 <= le and buf[first + 1] == byte('m') and buf[first + 2] == byte('p') and buf[first + 3] == byte('o') and buf[first + 4] == byte('r') and buf[first + 5] == byte('t') and buf[first + 6] == byte(' ')) or (buf[first] == byte('e') and first + 14 <= le and buf[first + 1] == byte('x') and buf[first + 2] == byte('p') and buf[first + 3] == byte('o') and buf[first + 4] == byte('r') and buf[first + 5] == byte('t') and buf[first + 6] == byte(' ')))
 			{
 				trimmed = str(buf, first, le - first)
 				if strings.HasPrefix(trimmed, "import ") or strings.HasPrefix(trimmed, "export import ")
@@ -984,7 +988,7 @@ class engine
 			for idx + 1 < numLines
 			{
 				needMore = openDepth > 0
-				if !needMore and self.endsWithFuncMacro(lastLine)
+				if !needMore
 				{
 					peek = idx + 1
 					for peek < numLines
@@ -997,7 +1001,7 @@ class engine
 							peek += 1
 							continue
 						}
-						if buf[pf] == byte('(')
+						if buf[pf] == byte('(') and self.endsWithFuncMacro(lastLine)
 						{
 							needMore = true
 						}
@@ -1057,10 +1061,14 @@ class engine
 				joined = strings.Join(parts, " ")
 			}
 			self.lastExpandedMacro = ""
+			self.usedBluePaint = false
 			expanded = expandLine(self, joined, self.emptyHide)
 			if len(self.lastExpandedMacro) > 0
 			{
-				expanded = stripBluePaint(expanded)
+				if self.usedBluePaint
+				{
+					expanded = stripBluePaint(expanded)
+				}
 				self.diags.setMacroOrigin(file, startLine, self.lastExpandedMacro)
 			}
 			if firstNonSpaceIdx(expanded) == len(expanded)
@@ -1356,7 +1364,7 @@ class engine
 			if parent
 			{
 				evalText = expandIfCondition(self, tail)
-				cond = evalIfExpr(evalText, self.makeSpan(file, lineNo), self.diags) != 0
+				cond = evalIfExprWith(self.ifEval, evalText, self.makeSpan(file, lineNo)) != 0
 			}
 			stack.push(parent, cond)
 			ret
@@ -1377,7 +1385,7 @@ class engine
 			if top.parentActive and !top.branchTaken
 			{
 				evalText = expandIfCondition(self, tail)
-				if evalIfExpr(evalText, self.makeSpan(file, lineNo), self.diags) != 0
+				if evalIfExprWith(self.ifEval, evalText, self.makeSpan(file, lineNo)) != 0
 				{
 					top.active = true
 					top.branchTaken = true

@@ -28,20 +28,6 @@ const exPercent:int64 = 23
 const exBang:int64 = 24
 const exTilde:int64 = 25
 
-class exTok
-{
-	kind:int64
-	val:int64
-	isUnsigned:bool
-
-	fn init(kind:int64, val:int64)
-	{
-		self.kind = kind
-		self.val = val
-		self.isUnsigned = false
-	}
-}
-
 fn isSupportedBuiltin(name:string) bool
 {
 	if name == "__type_pack_element" or name == "__make_integer_seq" { ret true }
@@ -85,9 +71,9 @@ fn isSupportedBuiltin(name:string) bool
 	ret false
 }
 
-fn lexExpr(src:string) []exTok
+fn lexExprInto(kinds:[]int64, vals:[]int64, isU:[]bool, src:string) int64
 {
-	out = new([]exTok)
+	cnt:int64 = 0
 	i:int64 = 0
 	n = len(src)
 	for i < n
@@ -98,14 +84,21 @@ fn lexExpr(src:string) []exTok
 			i += 1
 			continue
 		}
-		if isIdentStartChar(ch)
+		if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
 		{
 			identStart = i
-			for i < n and isIdentChar(int64(src[i]))
+			i += 1
+			for i < n
 			{
-				i += 1
+				c2 = int64(src[i])
+				if (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95
+				{
+					i += 1
+					continue
+				}
+				break
 			}
-			identName = strings.Substring(src, identStart, i - identStart)
+			identName = src[identStart : i]
 			// Consume function-like preprocessor builtins such as __has_feature(...),
 			// __has_builtin(...), __has_attribute(...), etc., evaluating them to 0.
 			j = i
@@ -113,6 +106,7 @@ fn lexExpr(src:string) []exTok
 			{
 				j += 1
 			}
+			bVal:int64 = 0
 			if j < n and src[j] == 40
 			{
 				argStart = j + 1
@@ -131,15 +125,14 @@ fn lexExpr(src:string) []exTok
 					j += 1
 				}
 				i = j
-				bVal:int64 = 0
 				if identName == "__has_builtin" and j - 1 > argStart
 				{
-					bArg = strings.Trim(strings.Substring(src, argStart, (j - 1) - argStart))
+					bArg = strings.Trim(src[argStart : j - 1])
 					if isSupportedBuiltin(bArg) { bVal = 1 }
 				}
 				else if identName == "__has_cpp_attribute" and j - 1 > argStart
 				{
-					aArg = strings.Trim(strings.Substring(src, argStart, (j - 1) - argStart))
+					aArg = strings.Trim(src[argStart : j - 1])
 					if aArg == "no_unique_address" or aArg == "__no_unique_address__" { bVal = 201803 }
 					else if aArg == "noreturn" or aArg == "__noreturn__" { bVal = 200809 }
 					else if aArg == "nodiscard" or aArg == "__nodiscard__" { bVal = 201603 }
@@ -147,18 +140,14 @@ fn lexExpr(src:string) []exTok
 					else if aArg == "fallthrough" or aArg == "__fallthrough__" { bVal = 201603 }
 					else if aArg == "deprecated" or aArg == "__deprecated__" { bVal = 201309 }
 				}
-				append(out, new exTok(exNum, bVal))
-				continue
 			}
-			// C23: 'true' evaluates to 1 in #if expressions; remaining identifiers evaluate to 0.
-			if identName == "true"
+			else if identName == "true"
 			{
-				append(out, new exTok(exNum, 1))
+				bVal = 1
 			}
-			else
-			{
-				append(out, new exTok(exNum, 0))
-			}
+			if cnt < len(kinds) { kinds[cnt] = exNum; vals[cnt] = bVal; isU[cnt] = false }
+			else { append(kinds, exNum); append(vals, bVal); append(isU, false) }
+			cnt += 1
 			continue
 		}
 		if ch >= 48 and ch <= 57
@@ -203,18 +192,18 @@ fn lexExpr(src:string) []exTok
 					i += 1
 				}
 			}
-			isU = false
+			uFlag = false
 			for i < n and (src[i] == 117 or src[i] == 85 or src[i] == 108 or src[i] == 76)
 			{
 				if src[i] == 117 or src[i] == 85
 				{
-					isU = true
+					uFlag = true
 				}
 				i += 1
 			}
-			nt = new exTok(exNum, val)
-			nt.isUnsigned = isU
-			append(out, nt)
+			if cnt < len(kinds) { kinds[cnt] = exNum; vals[cnt] = val; isU[cnt] = uFlag }
+			else { append(kinds, exNum); append(vals, val); append(isU, uFlag) }
+			cnt += 1
 			continue
 		}
 		if ch == 39
@@ -256,7 +245,9 @@ fn lexExpr(src:string) []exTok
 			{
 				i += 1
 			}
-			append(out, new exTok(exNum, val))
+			if cnt < len(kinds) { kinds[cnt] = exNum; vals[cnt] = val; isU[cnt] = false }
+			else { append(kinds, exNum); append(vals, val); append(isU, false) }
+			cnt += 1
 			continue
 		}
 		next:int64 = 0
@@ -264,178 +255,87 @@ fn lexExpr(src:string) []exTok
 		{
 			next = int64(src[i + 1])
 		}
-		if ch == 40
-		{
-			append(out, new exTok(exLParen, 0))
-			i += 1
-		}
-		else if ch == 41
-		{
-			append(out, new exTok(exRParen, 0))
-			i += 1
-		}
-		else if ch == 63
-		{
-			append(out, new exTok(exQuestion, 0))
-			i += 1
-		}
-		else if ch == 58
-		{
-			append(out, new exTok(exColon, 0))
-			i += 1
-		}
-		else if ch == 124 and next == 124
-		{
-			append(out, new exTok(exOrOr, 0))
-			i += 2
-		}
-		else if ch == 38 and next == 38
-		{
-			append(out, new exTok(exAndAnd, 0))
-			i += 2
-		}
-		else if ch == 124
-		{
-			append(out, new exTok(exPipe, 0))
-			i += 1
-		}
-		else if ch == 94
-		{
-			append(out, new exTok(exCaret, 0))
-			i += 1
-		}
-		else if ch == 38
-		{
-			append(out, new exTok(exAmp, 0))
-			i += 1
-		}
-		else if ch == 61 and next == 61
-		{
-			append(out, new exTok(exEq, 0))
-			i += 2
-		}
-		else if ch == 33 and next == 61
-		{
-			append(out, new exTok(exNe, 0))
-			i += 2
-		}
-		else if ch == 60 and next == 60
-		{
-			append(out, new exTok(exShl, 0))
-			i += 2
-		}
-		else if ch == 60 and next == 61
-		{
-			append(out, new exTok(exLe, 0))
-			i += 2
-		}
-		else if ch == 60
-		{
-			append(out, new exTok(exLt, 0))
-			i += 1
-		}
-		else if ch == 62 and next == 62
-		{
-			append(out, new exTok(exShr, 0))
-			i += 2
-		}
-		else if ch == 62 and next == 61
-		{
-			append(out, new exTok(exGe, 0))
-			i += 2
-		}
-		else if ch == 62
-		{
-			append(out, new exTok(exGt, 0))
-			i += 1
-		}
-		else if ch == 43
-		{
-			append(out, new exTok(exPlus, 0))
-			i += 1
-		}
-		else if ch == 45
-		{
-			append(out, new exTok(exMinus, 0))
-			i += 1
-		}
-		else if ch == 42
-		{
-			append(out, new exTok(exStar, 0))
-			i += 1
-		}
-		else if ch == 47
-		{
-			append(out, new exTok(exSlash, 0))
-			i += 1
-		}
-		else if ch == 37
-		{
-			append(out, new exTok(exPercent, 0))
-			i += 1
-		}
-		else if ch == 33
-		{
-			append(out, new exTok(exBang, 0))
-			i += 1
-		}
-		else if ch == 126
-		{
-			append(out, new exTok(exTilde, 0))
-			i += 1
-		}
-		else
-		{
-			i += 1
-		}
+		tk:int64 = -1
+		if ch == 40 { tk = exLParen; i += 1 }
+		else if ch == 41 { tk = exRParen; i += 1 }
+		else if ch == 63 { tk = exQuestion; i += 1 }
+		else if ch == 58 { tk = exColon; i += 1 }
+		else if ch == 124 and next == 124 { tk = exOrOr; i += 2 }
+		else if ch == 38 and next == 38 { tk = exAndAnd; i += 2 }
+		else if ch == 124 { tk = exPipe; i += 1 }
+		else if ch == 94 { tk = exCaret; i += 1 }
+		else if ch == 38 { tk = exAmp; i += 1 }
+		else if ch == 61 and next == 61 { tk = exEq; i += 2 }
+		else if ch == 33 and next == 61 { tk = exNe; i += 2 }
+		else if ch == 60 and next == 60 { tk = exShl; i += 2 }
+		else if ch == 60 and next == 61 { tk = exLe; i += 2 }
+		else if ch == 60 { tk = exLt; i += 1 }
+		else if ch == 62 and next == 62 { tk = exShr; i += 2 }
+		else if ch == 62 and next == 61 { tk = exGe; i += 2 }
+		else if ch == 62 { tk = exGt; i += 1 }
+		else if ch == 43 { tk = exPlus; i += 1 }
+		else if ch == 45 { tk = exMinus; i += 1 }
+		else if ch == 42 { tk = exStar; i += 1 }
+		else if ch == 47 { tk = exSlash; i += 1 }
+		else if ch == 37 { tk = exPercent; i += 1 }
+		else if ch == 33 { tk = exBang; i += 1 }
+		else if ch == 126 { tk = exTilde; i += 1 }
+		else { i += 1; continue }
+		if cnt < len(kinds) { kinds[cnt] = tk; vals[cnt] = 0; isU[cnt] = false }
+		else { append(kinds, tk); append(vals, 0); append(isU, false) }
+		cnt += 1
 	}
-	append(out, new exTok(exEOF, 0))
-	ret out
+	if cnt < len(kinds) { kinds[cnt] = exEOF; vals[cnt] = 0; isU[cnt] = false }
+	else { append(kinds, exEOF); append(vals, 0); append(isU, false) }
+	cnt += 1
+	ret cnt
 }
 
 class exprEval
 {
-	toks:[]exTok
+	kinds:[]int64
+	vals:[]int64
+	isU:[]bool
+	count:int64
 	pos:int64
 	span:diag.Span
 	diags:diag.List
 	suppressErrors:int64
 	lastUnsigned:bool
 
-	fn init(toks:[]exTok, span:diag.Span, diags:diag.List)
+	fn init(diags:diag.List)
 	{
-		self.toks = toks
+		self.kinds = new([]int64)
+		self.vals = new([]int64)
+		self.isU = new([]bool)
+		self.count = 0
 		self.pos = 0
-		self.span = span
+		self.span = nil
 		self.diags = diags
 		self.suppressErrors = 0
 		self.lastUnsigned = false
 	}
 
-	fn peek() exTok
+	fn reset(expr:string, span:diag.Span)
 	{
-		if self.pos >= len(self.toks)
-		{
-			ret self.toks[len(self.toks) - 1]
-		}
-		ret self.toks[self.pos]
+		self.count = lexExprInto(self.kinds, self.vals, self.isU, expr)
+		self.pos = 0
+		self.span = span
+		self.suppressErrors = 0
+		self.lastUnsigned = false
 	}
 
-	fn advance() exTok
+	fn peekKind() int64
 	{
-		t = self.peek()
-		if self.pos < len(self.toks) - 1
-		{
-			self.pos += 1
-		}
-		ret t
+		if self.pos >= self.count { ret exEOF }
+		ret self.kinds[self.pos]
 	}
 
 	fn eat(kind:int64) bool
 	{
-		if self.peek().kind == kind
+		if self.pos < self.count and self.kinds[self.pos] == kind
 		{
-			self.advance()
+			if self.pos < self.count - 1 { self.pos += 1 }
 			ret true
 		}
 		ret false
@@ -848,12 +748,12 @@ class exprEval
 
 	fn parsePrimary() int64
 	{
-		t = self.peek()
-		if t.kind == exNum
+		if self.pos < self.count and self.kinds[self.pos] == exNum
 		{
-			self.advance()
-			self.lastUnsigned = t.isUnsigned
-			ret t.val
+			p = self.pos
+			if self.pos < self.count - 1 { self.pos += 1 }
+			self.lastUnsigned = self.isU[p]
+			ret self.vals[p]
 		}
 		if self.eat(exLParen)
 		{
@@ -887,7 +787,7 @@ fn hexVal(ch:int64) int64
 	ret -1
 }
 
-fn evalIfExpr(expr:string, span:diag.Span, diags:diag.List) int64
+fn evalIfExprWith(ev:exprEval, expr:string, span:diag.Span) int64
 {
 	n = len(expr)
 	s:int64 = 0
@@ -904,7 +804,12 @@ fn evalIfExpr(expr:string, span:diag.Span, diags:diag.List) int64
 		if expr[s + 1] == 48 { ret 1 }
 		if expr[s + 1] == 49 { ret 0 }
 	}
-	toks = lexExpr(expr)
-	ev = new exprEval(toks, span, diags)
+	ev.reset(expr, span)
 	ret ev.parseTernary()
+}
+
+fn evalIfExpr(expr:string, span:diag.Span, diags:diag.List) int64
+{
+	ev = new exprEval(diags)
+	ret evalIfExprWith(ev, expr, span)
 }
