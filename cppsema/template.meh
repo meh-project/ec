@@ -1568,8 +1568,8 @@ fn completeClassTemplateInst(c:checker, st:cppparse.Type, entries:[]TemplateEntr
 
 	// Substitute and instantiate class declaration (deferring uncalled method bodies)
 	instDecl = substDeclEx(c, chosenDecl, chosenEnv, false)
-	instDecl.templateParams = new([]cppparse.TemplateParam)
-	instDecl.specArgs = new([]cppparse.TemplateArg)
+	instDecl.templateParams = nil
+	instDecl.specArgs = nil
 	instDecl.nsPath = chosenEntry.nsPath
 	instDecl.ownerModule = chosenEntry.ownerModule
 	instDecl.isTemplateInst = true
@@ -1641,13 +1641,20 @@ fn completeClassTemplateInst(c:checker, st:cppparse.Type, entries:[]TemplateEntr
 
 	// Resolve member `using` type aliases (`Box<int>::value_type`)
 	layoutStruct(c, st, instDecl)
-	append(c.instantiatedDecls, instDecl)
+	keepForLower = trimInstClassAfterLayout(st, instDecl)
+	if keepForLower
+	{
+		append(c.instantiatedDecls, instDecl)
+	}
 
 	// Type-check concrete method bodies of the instantiated class (defer until Pass 4 if still in Passes 1-3 or inside an incomplete enclosing class)
 	if !c.inBodyPass or (prevCls != nil and !prevCls.isComplete)
 	{
-		instDecl.nsPath = chosenEntry.nsPath
-		append(c.pendingInstClasses, instDecl)
+		if needsPendingClassCheck(st, instDecl)
+		{
+			instDecl.nsPath = chosenEntry.nsPath
+			append(c.pendingInstClasses, instDecl)
+		}
 	}
 	else
 	{
@@ -1661,6 +1668,66 @@ fn completeClassTemplateInst(c:checker, st:cppparse.Type, entries:[]TemplateEntr
 	c.curClass = prevCls
 	c.nsPath = prevNs
 	ret true
+}
+
+fn trimInstClassAfterLayout(st:cppparse.Type, d:cppparse.Decl) bool
+{
+	d.baseTypes = nil
+	d.baseAccesses = nil
+	d.baseIsVirtual = nil
+	d.requiresClause = nil
+	d.templateParams = nil
+	d.specArgs = nil
+	if len(d.fields) > 0
+	{
+		keptF:[]cppparse.Decl = nil
+		for fd = d.fields
+		{
+			if fd.isStatic
+			{
+				if keptF == nil { keptF = new([]cppparse.Decl) }
+				append(keptF, fd)
+			}
+		}
+		d.fields = keptF
+	}
+	if len(d.decls) > 0
+	{
+		keptD:[]cppparse.Decl = nil
+		for sd = d.decls
+		{
+			k = sd.kind
+			if k == cppparse.DeclClass or k == cppparse.DeclVar or k == cppparse.DeclFunc or k == cppparse.DeclNamespace or k == cppparse.DeclExternC or k == cppparse.DeclExportBlock
+			{
+				if len(sd.templateParams) == 0 and len(sd.specArgs) == 0
+				{
+					if keptD == nil { keptD = new([]cppparse.Decl) }
+					append(keptD, sd)
+				}
+			}
+		}
+		d.decls = keptD
+	}
+	hasStaticF = len(d.fields) > 0
+	if !hasStaticF and st != nil
+	{
+		for sf = st.fields
+		{
+			if sf.isStatic and sf.mangledName != "" { hasStaticF = true; break }
+		}
+	}
+	ret (st != nil and st.hasVtable) or len(d.methods) > 0 or hasStaticF or len(d.decls) > 0
+}
+
+fn needsPendingClassCheck(st:cppparse.Type, d:cppparse.Decl) bool
+{
+	if len(d.methods) > 0 { ret true }
+	if st == nil or !st.isComplete { ret true }
+	for sf = st.fields
+	{
+		if sf.defaultInit != nil { ret true }
+	}
+	ret false
 }
 
 fn copyCompletedStruct(dst:cppparse.Type, src:cppparse.Type)
@@ -1791,8 +1858,14 @@ fn ensureDeferredLayout(c:checker, target:cppparse.Type)
 			c.curClass = target
 			c.inPtrOrRefDepth = 0
 			layoutStruct(c, target, instDecl)
-			append(c.instantiatedDecls, instDecl)
-			if !c.inBodyPass { append(c.pendingInstClasses, instDecl) }
+			if trimInstClassAfterLayout(target, instDecl)
+			{
+				append(c.instantiatedDecls, instDecl)
+			}
+			if !c.inBodyPass
+			{
+				if needsPendingClassCheck(target, instDecl) { append(c.pendingInstClasses, instDecl) }
+			}
 			else
 			{
 				checkClassFieldInits(c, target)
@@ -1821,10 +1894,13 @@ fn drainDeferredLayouts(c:checker)
 		c.curClass = dst
 		c.inPtrOrRefDepth = 0
 		layoutStruct(c, dst, instDecl)
-		append(c.instantiatedDecls, instDecl)
+		if trimInstClassAfterLayout(dst, instDecl)
+		{
+			append(c.instantiatedDecls, instDecl)
+		}
 		if !c.inBodyPass
 		{
-			append(c.pendingInstClasses, instDecl)
+			if needsPendingClassCheck(dst, instDecl) { append(c.pendingInstClasses, instDecl) }
 		}
 		else
 		{

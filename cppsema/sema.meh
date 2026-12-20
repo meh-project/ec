@@ -2872,6 +2872,10 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	unit.rawSrc = ""
 	unit.parserTypeNames = new(map[string]bool)
 	c.deferredEnvs = new(map[int64]substEnv)
+	if !unit.isModuleInterface
+	{
+		pruneUnitForLowering(c, unit)
+	}
 
 	res = new Result(unit)
 	if unit.isModuleInterface
@@ -2953,4 +2957,96 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 		println("ECP_SEMA p1=" + (ts1 - ts0).str() + "ms(" + r1.str() + "MB) p2=" + (ts2 - ts1).str() + "ms(" + r2.str() + "MB) ool=" + (ts3 - ts2).str() + "ms p3=" + (ts4 - ts3).str() + "ms(" + r4.str() + "MB) pendInit=" + (ts5 - ts4).str() + "ms(" + r5.str() + "MB) p4=" + (ts6 - ts5).str() + "ms(" + r6.str() + "MB) drain=" + (ts7 - ts6).str() + "ms(" + r7.str() + "MB) instCls=" + len(c.instantiatedClasses).str() + " instFn=" + len(c.instantiatedFuncs).str() + " lazyM=" + len(c.lazyMethods).str() + " usedM=" + len(c.usedMethods).str())
 	}
 	ret res
+}
+
+fn clearTypeLazyCycles(t:cppparse.Type)
+{
+	if t == nil or t.kind != cppparse.TypeStruct { ret }
+	for m = t.methods { m.lazyDecl = nil; m.lazyBody = nil }
+	for ct = t.ctors { ct.lazyDecl = nil; ct.lazyBody = nil }
+	if t.dtor != nil { t.dtor.lazyDecl = nil; t.dtor.lazyBody = nil }
+}
+
+fn filterLowerableDecls(decls:[]cppparse.Decl) []cppparse.Decl
+{
+	if len(decls) == 0 { ret nil }
+	out:[]cppparse.Decl = nil
+	for d = decls
+	{
+		if d == nil { continue }
+		k = d.kind
+		if k == cppparse.DeclNamespace or k == cppparse.DeclExportBlock or k == cppparse.DeclExternC
+		{
+			d.decls = filterLowerableDecls(d.decls)
+			if len(d.decls) > 0
+			{
+				if out == nil { out = new([]cppparse.Decl) }
+				append(out, d)
+			}
+			continue
+		}
+		if len(d.templateParams) > 0 or len(d.specArgs) > 0 { continue }
+		if k == cppparse.DeclVar
+		{
+			if d.isExtern { continue }
+			if out == nil { out = new([]cppparse.Decl) }
+			append(out, d)
+			continue
+		}
+		if k == cppparse.DeclFunc
+		{
+			if d.body != nil or (d.isDefaulted and !d.isDeleted)
+			{
+				if out == nil { out = new([]cppparse.Decl) }
+				append(out, d)
+			}
+			continue
+		}
+		if k == cppparse.DeclClass
+		{
+			d.decls = filterLowerableDecls(d.decls)
+			if len(d.methods) > 0
+			{
+				keptM:[]cppparse.Decl = nil
+				for m = d.methods
+				{
+					if len(m.templateParams) == 0 and (m.body != nil or (m.isDefaulted and !m.isDeleted))
+					{
+						if keptM == nil { keptM = new([]cppparse.Decl) }
+						append(keptM, m)
+					}
+				}
+				d.methods = keptM
+			}
+			hasStaticF = false
+			if d.resolvedType != nil
+			{
+				for sf = d.resolvedType.fields
+				{
+					if sf.isStatic and sf.mangledName != "" { hasStaticF = true; break }
+				}
+			}
+			if (d.resolvedType != nil and d.resolvedType.hasVtable) or len(d.methods) > 0 or len(d.decls) > 0 or hasStaticF
+			{
+				if out == nil { out = new([]cppparse.Decl) }
+				append(out, d)
+			}
+		}
+	}
+	ret out
+}
+
+fn pruneUnitForLowering(c:checker, unit:cppparse.Unit)
+{
+	for _, t = c.types { clearTypeLazyCycles(t) }
+	for _, t = c.instantiatedClasses { clearTypeLazyCycles(t) }
+	for _, ent = c.lazyMethods
+	{
+		if ent.decl != nil and ent.decl.resolvedSig != nil
+		{
+			ent.decl.resolvedSig.lazyDecl = nil
+			ent.decl.resolvedSig.lazyBody = nil
+		}
+	}
+	unit.decls = filterLowerableDecls(unit.decls)
 }
