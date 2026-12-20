@@ -267,4 +267,84 @@ EOF
 "$ECP" -std=c++23 "$OUT_DIR/cpp23_exprs.cpp" -o "$OUT_DIR/cpp23_exprs" && "$OUT_DIR/cpp23_exprs"
 echo "PASS: 1C if consteval, auto(x), uz/z suffixes, parameterless lambdas, static constexpr, [[assume]]"
 
+# --- 1D: C++23 Standard Library (<utility>, <optional>, <expected>, <bit>, <mdspan>, <print>) ---
+cat > "$OUT_DIR/cpp23_stdlib.cpp" << 'EOF'
+#include <utility>
+#include <optional>
+#include <expected>
+#include <bit>
+#include <mdspan>
+#include <print>
+
+enum class Color : unsigned char { Red = 1, Green = 2, Blue = 7 };
+
+int classify(int x) {
+	switch (x) {
+	case 0: return 10;
+	case 1: return 20;
+	default: std::unreachable();
+	}
+}
+
+int main() {
+	// utility: to_underlying, forward_like, unreachable
+	auto raw_c = std::to_underlying(Color::Blue);
+	static_assert(sizeof(raw_c) == 1, "to_underlying preserves uint8_t");
+	if (raw_c != 7) return 1;
+	if (classify(1) != 20) return 2;
+
+	int lv = 5;
+	auto&& fl = std::forward_like<const int&>(lv);
+	if (fl != 5) return 3;
+
+	// optional monadic ops
+	std::optional<int> o1(10);
+	auto o2 = o1.transform([](int x) { return x * 3; })
+	            .and_then([](int x) { return std::optional<int>(x + 12); });
+	if (!o2.has_value() || *o2 != 42) return 4;
+
+	std::optional<int> empty_o;
+	auto o3 = empty_o.or_else([]() { return std::optional<int>(99); });
+	if (!o3.has_value() || *o3 != 99) return 5;
+
+	// expected monadic ops
+	std::expected<int, int> e1(20);
+	auto e2 = e1.transform([](int x) { return x + 1; })
+	            .and_then([](int x) { return std::expected<int, int>(x * 2); });
+	if (!e2.has_value() || *e2 != 42) return 6;
+
+	std::expected<int, int> err1(std::unexpected<int>(5));
+	auto err2 = err1.transform_error([](int e) { return e * 10; });
+	if (err2.has_value() || err2.error() != 50) return 7;
+
+	// <bit>
+	static_assert(std::byteswap(static_cast<uint16_t>(0x1234)) == 0x3412, "byteswap16");
+	static_assert(std::byteswap(static_cast<uint32_t>(0x12345678u)) == 0x78563412u, "byteswap32");
+	static_assert(std::popcount(0b101101u) == 4, "popcount");
+	static_assert(std::countl_zero(static_cast<uint8_t>(0x0Fu)) == 4, "countl_zero");
+	static_assert(std::countr_zero(static_cast<uint8_t>(0x10u)) == 4, "countr_zero");
+	static_assert(std::has_single_bit(64u) && !std::has_single_bit(65u), "has_single_bit");
+	static_assert(std::bit_width(static_cast<uint8_t>(0x0Fu)) == 4, "bit_width");
+	static_assert(std::rotl(static_cast<uint8_t>(0x81u), 1) == 0x03u, "rotl");
+	static_assert(std::rotr(static_cast<uint8_t>(0x81u), 1) == 0xC0u, "rotr");
+	float fv = 1.0f;
+	uint32_t fbits = std::bit_cast<uint32_t>(fv);
+	if (fbits != 0x3F800000u) return 8;
+
+	// <mdspan>
+	int buf[6] = {1, 2, 3, 4, 5, 6};
+	std::mdspan<int, std::dextents<size_t, 2>> ms(buf, 2, 3);
+	ms[1, 1] = 55;
+	if (ms.size() != 6 || ms[1, 1] != 55 || buf[4] != 55) return 9;
+
+	// <print>
+	std::println("cpp23_stdlib ok {}", 42);
+	return 0;
+}
+EOF
+"$ECP" -std=c++23 "$OUT_DIR/cpp23_stdlib.cpp" -o "$OUT_DIR/cpp23_stdlib"
+OUT_1D="$("$OUT_DIR/cpp23_stdlib")"
+[[ "$OUT_1D" == "cpp23_stdlib ok 42" ]]
+echo "PASS: 1D C++23 stdlib (<utility>, <optional>, <expected>, <bit>, <mdspan>, <print>)"
+
 echo "=== All ecp C++23 tests passed ==="

@@ -86,4 +86,13 @@ export namespace std {
 	const auto& get(const tuple<Args...>& t) {
 		return tuple_get<I, tuple<Args...>>::apply_const(t);
 	}
+
+	[[noreturn]] inline void unreachable() {
+		__builtin_unreachable();
+	}
+
+	template<typename Enum>
+	constexpr __underlying_type(Enum) to_underlying(Enum e) noexcept {
+		return static_cast<__underlying_type(Enum)>(e);
+	}
 }
