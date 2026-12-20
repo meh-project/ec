@@ -228,6 +228,38 @@ fn parseUnaryExpr(p:parser) Expr
 	sp = p.curSpan()
 	k = p.peekKind()
 
+	if k == cpplex.TokCaretCaret
+	{
+		p.skip()
+		e = new Expr(ExprReflect, sp)
+		nk = p.peekKind()
+		if p.isBuiltinTypeToken(nk) or nk == cpplex.TokConst or nk == cpplex.TokAuto or nk == cpplex.TokDecltype or nk == cpplex.TokStruct or nk == cpplex.TokClass or nk == cpplex.TokUnion or nk == cpplex.TokEnum or nk == cpplex.TokTypename or nk == cpplex.TokSpliceOpen or (nk == cpplex.TokIdent and (p.peekText() == "volatile" or p.peekText() == "__volatile__" or p.peekText() == "__int128" or p.peekText() == "__int128_t" or p.peekText() == "__uint128_t"))
+		{
+			e.targetType = p.parseType()
+		}
+		else if nk == cpplex.TokIdent or nk == cpplex.TokColonColon
+		{
+			savedPos = p.pos
+			qs, nm = p.parseQualifiedIdent()
+			ak = p.peekKind()
+			if ak == cpplex.TokLT or ak == cpplex.TokStar or ak == cpplex.TokAmp or ak == cpplex.TokAndAnd or ak == cpplex.TokConst or ak == cpplex.TokLBracket
+			{
+				p.pos = savedPos
+				e.targetType = p.parseType()
+			}
+			else
+			{
+				e.qualifiers = qs
+				e.name = nm
+			}
+		}
+		else
+		{
+			p.diags.addError(sp, "expected type or identifier after '^^'")
+		}
+		ret e
+	}
+
 	if k == cpplex.TokMinus
 	{
 		p.skip()
@@ -535,6 +567,18 @@ fn parsePostfixExpr(p:parser) Expr
 		{
 			isArr = p.advance().kind == cpplex.TokArrow
 			_ = p.eat(cpplex.TokTemplate)
+			// C++26 P2996 member splice: `obj.[: expr :]` / `ptr->[: expr :]`
+			if p.eat(cpplex.TokSpliceOpen)
+			{
+				se = parseExpr(p)
+				p.expectKind(cpplex.TokSpliceClose, "':]'")
+				me = new Expr(ExprMemberSplice, sp)
+				me.left = e
+				me.right = se
+				me.isArrow = isArr
+				e = me
+				continue
+			}
 			// Explicit destructor call: `ptr->~T()` or `obj.~T()`
 			if p.eat(cpplex.TokTilde)
 			{
@@ -754,6 +798,16 @@ fn parsePrimaryExpr(p:parser) Expr
 	tok = p.peek()
 	sp = p.tokSpan(tok)
 	k = tok.kind
+
+	if k == cpplex.TokSpliceOpen
+	{
+		p.skip()
+		se = parseExpr(p)
+		p.expectKind(cpplex.TokSpliceClose, "':]'")
+		e = new Expr(ExprSplice, sp)
+		e.left = se
+		ret e
+	}
 
 	if k == cpplex.TokIntLit or k == cpplex.TokCharLit
 	{

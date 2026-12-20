@@ -313,4 +313,106 @@ EOF
 "$OUT_DIR/use_contract_bin"
 echo "PASS: 2C .bmi v5 round-trip for contract-bearing exported template"
 
+# 2D: C++26 Static Reflection (P2996)
+cat > "$OUT_DIR/cpp26_2d.cpp" << 'EOF'
+#include <meta>
+#include <string_view>
+
+static_assert(__cpp_reflection >= 202506L);
+
+// Test P2996 maximal-munch exception: `[::` must lex as `[` then `::`, NOT `[:`!
+constexpr int GlobalIdx = 1;
+
+struct Point {
+	int x;
+	int y;
+	int z;
+};
+
+enum class Color {
+	Red = 1,
+	Green = 2,
+	Blue = 3
+};
+
+static_assert(^^int == ^^int);
+static_assert(^^int != ^^long);
+static_assert(std::meta::is_type(^^Point));
+static_assert(std::meta::is_class_type(^^Point));
+static_assert(!std::meta::is_enum_type(^^Point));
+static_assert(std::meta::is_enum_type(^^Color));
+static_assert(std::meta::is_integral_type(^^int));
+static_assert(std::meta::is_const(^^const int));
+static_assert(std::meta::is_pointer_type(^^int*));
+static_assert(std::meta::size_of(^^Point) == 12);
+static_assert(std::meta::align_of(^^Point) == 4);
+static_assert(std::meta::offset_of(^^Point::x) == 0);
+static_assert(std::meta::offset_of(^^Point::y) == 4);
+static_assert(std::meta::offset_of(^^Point::z) == 8);
+static_assert(std::meta::is_nonstatic_data_member(^^Point::y));
+static_assert(std::meta::type_of(^^Point::x) == ^^int);
+static_assert(std::meta::is_enumerator(^^Color::Green));
+
+template<typename T>
+typename [: ^^T :] splice_id(typename [: ^^T :] v) {
+	return v;
+}
+
+template<typename T>
+int sum_fields(const T& obj) {
+	int total = 0;
+	template for (constexpr auto m : std::meta::nonstatic_data_members_of(^^T)) {
+		typename [: std::meta::type_of(m) :] val = obj.[: m :];
+		total += val;
+	}
+	return total;
+}
+
+template<typename E>
+std::string_view enum_to_string(E val) {
+	template for (constexpr auto e : std::meta::enumerators_of(^^E)) {
+		if (val == [: e :]) {
+			return std::meta::identifier_of(e);
+		}
+	}
+	return "unknown";
+}
+
+int main() {
+	// Maximal-munch `[::` check
+	int arr[3] = {10, 20, 30};
+	if (arr[::GlobalIdx] != 20) return 1;
+
+	// Non-dependent type splice
+	[: ^^int :] a = 7;
+	if (a != 7) return 2;
+
+	// Dependent type splice
+	if (splice_id<int>(42) != 42) return 3;
+
+	// Generic struct member reflection & member splice
+	Point p{10, 20, 30};
+	if (sum_fields(p) != 60) return 4;
+
+	// Direct member splice & field identifier_of
+	if (p.[: ^^Point::y :] != 20) return 5;
+	if (std::meta::identifier_of(^^Point::z) != "z") return 6;
+
+	// Enum-to-string via enumerators_of + template for + [: e :]
+	if (enum_to_string(Color::Red) != "Red") return 7;
+	if (enum_to_string(Color::Green) != "Green") return 8;
+	if (enum_to_string(Color::Blue) != "Blue") return 9;
+
+	// info_range .size() / [i]
+	constexpr auto ms = std::meta::nonstatic_data_members_of(^^Point);
+	static_assert(ms.size() == 3);
+	static_assert(std::meta::offset_of(ms[2]) == 8);
+
+	return 0;
+}
+EOF
+"$ECP" -std=c++26 "$OUT_DIR/cpp26_2d.cpp" -o "$OUT_DIR/c26_2d"
+"$OUT_DIR/c26_2d"
+echo "PASS: 2D C++26 Static Reflection P2996 (^^, [: :], obj.[: :], enumerators_of, nonstatic_data_members_of, [:: trap)"
+
 echo "=== All ecp C++26 tests passed ==="

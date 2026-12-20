@@ -1,0 +1,548 @@
+@mod cppsema
+@inc cppparse
+@inc diag
+
+// C++26 P2996 Static Reflection entity kinds.
+const MetaKindNull:int64 = 0
+const MetaKindType:int64 = 1
+const MetaKindField:int64 = 2
+const MetaKindEnumerator:int64 = 3
+const MetaKindFunc:int64 = 4
+const MetaKindVar:int64 = 5
+const MetaKindBase:int64 = 6
+const MetaKindNamespace:int64 = 7
+
+// MetaInfo represents a single compile-time reflected entity indexed by a 1-based int64 handle.
+class MetaInfo
+{
+	kind:int64
+	name:string
+	displayName:string
+	refType:cppparse.Type
+	ownerType:cppparse.Type
+	field:cppparse.Field
+	enumVal:int64
+	funcSig:cppparse.FuncSig
+	varSym:VarSym
+	offset:int64
+
+	fn init(kind:int64, name:string)
+	{
+		self.kind = kind
+		self.name = name
+		self.displayName = name
+	}
+}
+
+fn ensureMetaInit(c:checker)
+{
+	if !c.hasMetaInit
+	{
+		c.metaInfos = new([]MetaInfo)
+		append(c.metaInfos, new MetaInfo(MetaKindNull, ""))
+		c.metaRanges = new([][]int64)
+		append(c.metaRanges, new([]int64))
+		c.hasMetaInit = true
+	}
+}
+
+fn formatTypeDisplayName(t:cppparse.Type) string
+{
+	if t == nil { ret "" }
+	prefix = ""
+	if t.isConst { prefix = "const " }
+	if t.kind == cppparse.TypeVoid { ret prefix + "void" }
+	if t.kind == cppparse.TypeBool { ret prefix + "bool" }
+	if t.kind == cppparse.TypeNullptr { ret prefix + "std::nullptr_t" }
+	if t.kind == cppparse.TypeMetaInfo { ret prefix + "std::meta::info" }
+	if t.kind == cppparse.TypeInt
+	{
+		u = ""
+		if t.isUnsigned { u = "unsigned " }
+		if t.intKind == cppparse.IntChar { ret prefix + u + "char" }
+		if t.intKind == cppparse.IntShort { ret prefix + u + "short" }
+		if t.intKind == cppparse.IntInt { ret prefix + u + "int" }
+		if t.intKind == cppparse.IntLong { ret prefix + u + "long" }
+		if t.intKind == cppparse.IntLongLong { ret prefix + u + "long long" }
+		if t.size == 16 { ret prefix + u + "__int128" }
+		ret prefix + u + "int"
+	}
+	if t.kind == cppparse.TypeFloat
+	{
+		if t.size == 4 { ret prefix + "float" }
+		ret prefix + "double"
+	}
+	if t.kind == cppparse.TypePtr { ret formatTypeDisplayName(t.elem) + "*" }
+	if t.kind == cppparse.TypeRef { ret formatTypeDisplayName(t.elem) + "&" }
+	if t.kind == cppparse.TypeRValueRef { ret formatTypeDisplayName(t.elem) + "&&" }
+	if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum
+	{
+		ret prefix + t.name
+	}
+	ret prefix + t.name
+}
+
+fn internMetaType(c:checker, t:cppparse.Type) int64
+{
+	ensureMetaInit(c)
+	if t == nil { ret 0 }
+	for i:int64 = 1; i < len(c.metaInfos); i += 1
+	{
+		mi = c.metaInfos[i]
+		if mi.kind == MetaKindType and mi.refType != nil and cppparse.TypesEqual(mi.refType, t)
+		{
+			ret i
+		}
+	}
+	nm = t.name
+	if nm == "" { nm = formatTypeDisplayName(t) }
+	mi = new MetaInfo(MetaKindType, nm)
+	mi.displayName = formatTypeDisplayName(t)
+	mi.refType = t
+	h = len(c.metaInfos)
+	append(c.metaInfos, mi)
+	ret h
+}
+
+fn internMetaField(c:checker, owner:cppparse.Type, f:cppparse.Field) int64
+{
+	ensureMetaInit(c)
+	if owner == nil or f == nil { ret 0 }
+	for i:int64 = 1; i < len(c.metaInfos); i += 1
+	{
+		mi = c.metaInfos[i]
+		if mi.kind == MetaKindField and mi.name == f.name and mi.ownerType != nil and cppparse.TypesEqualIgnoringTopConst(mi.ownerType, owner)
+		{
+			ret i
+		}
+	}
+	mi = new MetaInfo(MetaKindField, f.name)
+	mi.displayName = owner.name + "::" + f.name
+	mi.ownerType = owner
+	mi.refType = f.type
+	mi.field = f
+	mi.offset = f.offset
+	h = len(c.metaInfos)
+	append(c.metaInfos, mi)
+	ret h
+}
+
+fn internMetaEnumerator(c:checker, owner:cppparse.Type, e:cppparse.Enumerator) int64
+{
+	ensureMetaInit(c)
+	if owner == nil or e == nil { ret 0 }
+	for i:int64 = 1; i < len(c.metaInfos); i += 1
+	{
+		mi = c.metaInfos[i]
+		if mi.kind == MetaKindEnumerator and mi.name == e.name and mi.ownerType != nil and cppparse.TypesEqualIgnoringTopConst(mi.ownerType, owner)
+		{
+			ret i
+		}
+	}
+	mi = new MetaInfo(MetaKindEnumerator, e.name)
+	mi.displayName = owner.name + "::" + e.name
+	mi.ownerType = owner
+	mi.refType = owner
+	mi.enumVal = e.value
+	h = len(c.metaInfos)
+	append(c.metaInfos, mi)
+	ret h
+}
+
+fn internMetaBase(c:checker, owner:cppparse.Type, b:cppparse.BaseSpec) int64
+{
+	ensureMetaInit(c)
+	if owner == nil or b == nil or b.baseType == nil { ret 0 }
+	for i:int64 = 1; i < len(c.metaInfos); i += 1
+	{
+		mi = c.metaInfos[i]
+		if mi.kind == MetaKindBase and mi.ownerType != nil and mi.refType != nil and cppparse.TypesEqualIgnoringTopConst(mi.ownerType, owner) and cppparse.TypesEqualIgnoringTopConst(mi.refType, b.baseType)
+		{
+			ret i
+		}
+	}
+	mi = new MetaInfo(MetaKindBase, b.baseType.name)
+	mi.displayName = b.baseType.name
+	mi.ownerType = owner
+	mi.refType = b.baseType
+	mi.offset = b.offset
+	h = len(c.metaInfos)
+	append(c.metaInfos, mi)
+	ret h
+}
+
+fn internMetaFunc(c:checker, sig:cppparse.FuncSig) int64
+{
+	ensureMetaInit(c)
+	if sig == nil { ret 0 }
+	for i:int64 = 1; i < len(c.metaInfos); i += 1
+	{
+		mi = c.metaInfos[i]
+		if mi.kind == MetaKindFunc and mi.funcSig == sig
+		{
+			ret i
+		}
+	}
+	mi = new MetaInfo(MetaKindFunc, sig.name)
+	mi.displayName = sig.name
+	if sig.ownerClass != "" { mi.displayName = sig.ownerClass + "::" + sig.name }
+	mi.funcSig = sig
+	mi.refType = sig.retType
+	h = len(c.metaInfos)
+	append(c.metaInfos, mi)
+	ret h
+}
+
+fn internMetaVar(c:checker, vs:VarSym) int64
+{
+	ensureMetaInit(c)
+	if vs == nil { ret 0 }
+	for i:int64 = 1; i < len(c.metaInfos); i += 1
+	{
+		mi = c.metaInfos[i]
+		if mi.kind == MetaKindVar and mi.varSym == vs
+		{
+			ret i
+		}
+	}
+	mi = new MetaInfo(MetaKindVar, vs.name)
+	mi.displayName = vs.name
+	mi.varSym = vs
+	mi.refType = vs.type
+	h = len(c.metaInfos)
+	append(c.metaInfos, mi)
+	ret h
+}
+
+fn getMetaInfo(c:checker, handle:int64) MetaInfo
+{
+	ensureMetaInit(c)
+	if handle <= 0 or handle >= len(c.metaInfos) { ret nil }
+	ret c.metaInfos[handle]
+}
+
+fn registerMetaRange(c:checker, handles:[]int64) int64
+{
+	ensureMetaInit(c)
+	rh = len(c.metaRanges)
+	append(c.metaRanges, handles)
+	ret rh
+}
+
+fn getMetaRange(c:checker, rangeHandle:int64) []int64
+{
+	ensureMetaInit(c)
+	if rangeHandle <= 0 or rangeHandle >= len(c.metaRanges) { ret new([]int64) }
+	ret c.metaRanges[rangeHandle]
+}
+
+// evalMetaExprReflect resolves `^^T` or `^^id` into a 1-based MetaInfo handle.
+fn evalMetaExprReflect(c:checker, e:cppparse.Expr) int64
+{
+	ensureMetaInit(c)
+	if e.targetType != nil
+	{
+		rt = resolveType(c, e.targetType, e.span)
+		if rt != nil and rt.kind == cppparse.TypeStruct and !rt.isComplete
+		{
+			ensureClassComplete(c, rt)
+		}
+		ret internMetaType(c, rt)
+	}
+	// Check type lookup first
+	t, okT = lookupType(c, e.qualifiers, e.name)
+	if okT and t != nil
+	{
+		if t.kind == cppparse.TypeStruct and !t.isComplete
+		{
+			ensureClassComplete(c, t)
+		}
+		ret internMetaType(c, t)
+	}
+	// Qualified struct field or enumerator: `^^S::x` or `^^Color::Red`
+	if len(e.qualifiers) > 0
+	{
+		ownerQs = e.qualifiers[:len(e.qualifiers) - 1]
+		ownerNm = e.qualifiers[len(e.qualifiers) - 1]
+		ot, okOT = lookupType(c, ownerQs, ownerNm)
+		if okOT and ot != nil
+		{
+			if ot.kind == cppparse.TypeStruct
+			{
+				if !ot.isComplete { ensureClassComplete(c, ot) }
+				for fld = ot.fields
+				{
+					if fld.name == e.name { ret internMetaField(c, ot, fld) }
+				}
+				for m = ot.methods
+				{
+					if m.name == e.name { ret internMetaFunc(c, m) }
+				}
+			}
+			else if ot.kind == cppparse.TypeEnum
+			{
+				for en = ot.enumerators
+				{
+					if en.name == e.name { ret internMetaEnumerator(c, ot, en) }
+				}
+			}
+		}
+	}
+	// Variable lookup
+	if len(e.qualifiers) == 0
+	{
+		vs, okV = c.scope.lookup(e.name)
+		if okV and vs != nil { ret internMetaVar(c, vs) }
+	}
+	// Global variable lookup
+	gKey = e.name
+	if len(e.qualifiers) > 0
+	{
+		gKey = ""
+		for qi = 0; qi < len(e.qualifiers); qi += 1
+		{
+			if qi > 0 { gKey = gKey + "::" }
+			gKey = gKey + e.qualifiers[qi]
+		}
+		gKey = gKey + "::" + e.name
+	}
+	gv, okGV = c.globals[gKey]
+	if okGV and gv != nil { ret internMetaVar(c, gv) }
+	// Function lookup
+	fcands, okF = c.funcs[gKey]
+	if okF and len(fcands) > 0 { ret internMetaFunc(c, fcands[0]) }
+	c.diags.addError(e.span, "cannot reflect unknown entity '" + e.name + "'")
+	ret 0
+}
+
+fn isMetaBuiltinName(name:string) bool
+{
+	if len(name) < 15 { ret false }
+	ret name[:15] == "__builtin_meta_"
+}
+
+// evalMetaBuiltinStr evaluates string-returning reflection builtins (`identifier_of`, `display_string_of`).
+fn evalMetaBuiltinStr(c:checker, name:string, handle:int64) string, bool
+{
+	mi = getMetaInfo(c, handle)
+	if mi == nil { ret "", false }
+	if name == "__builtin_meta_identifier_of" or name == "identifier_of"
+	{
+		ret mi.name, true
+	}
+	if name == "__builtin_meta_display_string_of" or name == "display_string_of"
+	{
+		ret mi.displayName, true
+	}
+	ret "", false
+}
+
+// evalMetaBuiltinInt evaluates integer/bool/handle/range-returning `__builtin_meta_*` intrinsics.
+fn evalMetaBuiltinInt(c:checker, name:string, args:[]int64) int64, bool
+{
+	ensureMetaInit(c)
+	if name == "__builtin_meta_range_size"
+	{
+		if len(args) < 1 { ret 0, false }
+		ret len(getMetaRange(c, args[0])), true
+	}
+	if name == "__builtin_meta_range_get"
+	{
+		if len(args) < 2 { ret 0, false }
+		rng = getMetaRange(c, args[0])
+		idx = args[1]
+		if idx < 0 or idx >= len(rng) { ret 0, false }
+		ret rng[idx], true
+	}
+	if len(args) < 1 { ret 0, false }
+	mi = getMetaInfo(c, args[0])
+	if mi == nil { ret 0, false }
+	if name == "__builtin_meta_size_of"
+	{
+		if mi.refType != nil
+		{
+			if mi.refType.kind == cppparse.TypeStruct and !mi.refType.isComplete { ensureClassComplete(c, mi.refType) }
+			ret mi.refType.size, true
+		}
+		ret 0, true
+	}
+	if name == "__builtin_meta_align_of"
+	{
+		if mi.refType != nil
+		{
+			if mi.refType.kind == cppparse.TypeStruct and !mi.refType.isComplete { ensureClassComplete(c, mi.refType) }
+			ret mi.refType.align, true
+		}
+		ret 1, true
+	}
+	if name == "__builtin_meta_offset_of"
+	{
+		ret mi.offset, true
+	}
+	if name == "__builtin_meta_type_of"
+	{
+		if mi.refType != nil { ret internMetaType(c, mi.refType), true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_dealias"
+	{
+		if mi.kind == MetaKindType and mi.refType != nil { ret internMetaType(c, mi.refType), true }
+		ret args[0], true
+	}
+	if name == "__builtin_meta_is_type"
+	{
+		if mi.kind == MetaKindType { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_is_class_type"
+	{
+		if mi.kind == MetaKindType and mi.refType != nil and mi.refType.kind == cppparse.TypeStruct { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_is_enum_type"
+	{
+		if mi.kind == MetaKindType and mi.refType != nil and mi.refType.kind == cppparse.TypeEnum { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_is_integral_type"
+	{
+		if mi.kind == MetaKindType and mi.refType != nil and (mi.refType.kind == cppparse.TypeInt or mi.refType.kind == cppparse.TypeBool) { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_is_const"
+	{
+		if mi.refType != nil and mi.refType.isConst { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_is_pointer_type"
+	{
+		if mi.kind == MetaKindType and mi.refType != nil and mi.refType.kind == cppparse.TypePtr { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_is_nonstatic_data_member"
+	{
+		if mi.kind == MetaKindField { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_is_enumerator"
+	{
+		if mi.kind == MetaKindEnumerator { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_is_function"
+	{
+		if mi.kind == MetaKindFunc { ret 1, true }
+		ret 0, true
+	}
+	if name == "__builtin_meta_nonstatic_data_members_of"
+	{
+		handles = new([]int64)
+		if mi.kind == MetaKindType and mi.refType != nil and mi.refType.kind == cppparse.TypeStruct
+		{
+			if !mi.refType.isComplete { ensureClassComplete(c, mi.refType) }
+			for fld = mi.refType.fields
+			{
+				if fld.isStatic { continue }
+				append(handles, internMetaField(c, mi.refType, fld))
+			}
+		}
+		ret registerMetaRange(c, handles), true
+	}
+	if name == "__builtin_meta_enumerators_of"
+	{
+		handles = new([]int64)
+		if mi.kind == MetaKindType and mi.refType != nil and mi.refType.kind == cppparse.TypeEnum
+		{
+			for en = mi.refType.enumerators
+			{
+				append(handles, internMetaEnumerator(c, mi.refType, en))
+			}
+		}
+		ret registerMetaRange(c, handles), true
+	}
+	if name == "__builtin_meta_bases_of"
+	{
+		handles = new([]int64)
+		if mi.kind == MetaKindType and mi.refType != nil and mi.refType.kind == cppparse.TypeStruct
+		{
+			if !mi.refType.isComplete { ensureClassComplete(c, mi.refType) }
+			for bs = mi.refType.bases
+			{
+				append(handles, internMetaBase(c, mi.refType, bs))
+			}
+		}
+		ret registerMetaRange(c, handles), true
+	}
+	if name == "__builtin_meta_members_of"
+	{
+		handles = new([]int64)
+		if mi.kind == MetaKindType and mi.refType != nil and mi.refType.kind == cppparse.TypeStruct
+		{
+			if !mi.refType.isComplete { ensureClassComplete(c, mi.refType) }
+			for fld = mi.refType.fields
+			{
+				if fld.isStatic { continue }
+				append(handles, internMetaField(c, mi.refType, fld))
+			}
+			for m = mi.refType.methods
+			{
+				if m.isCtor or m.isDtor { continue }
+				append(handles, internMetaFunc(c, m))
+			}
+		}
+		else if mi.kind == MetaKindType and mi.refType != nil and mi.refType.kind == cppparse.TypeEnum
+		{
+			for en = mi.refType.enumerators
+			{
+				append(handles, internMetaEnumerator(c, mi.refType, en))
+			}
+		}
+		ret registerMetaRange(c, handles), true
+	}
+	ret 0, false
+}
+
+// evalMetaRangeHandle returns the 1-based range handle for an `info_range` expression.
+fn evalMetaRangeHandle(c:checker, e:cppparse.Expr) int64, bool
+{
+	if e == nil { ret 0, false }
+	if e.kind == cppparse.ExprCall and e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.args) == 1
+	{
+		fnName = e.left.name
+		bName = ""
+		if fnName == "nonstatic_data_members_of" or fnName == "__builtin_meta_nonstatic_data_members_of" { bName = "__builtin_meta_nonstatic_data_members_of" }
+		else if fnName == "enumerators_of" or fnName == "__builtin_meta_enumerators_of" { bName = "__builtin_meta_enumerators_of" }
+		else if fnName == "bases_of" or fnName == "__builtin_meta_bases_of" { bName = "__builtin_meta_bases_of" }
+		else if fnName == "members_of" or fnName == "__builtin_meta_members_of" { bName = "__builtin_meta_members_of" }
+		if bName != ""
+		{
+			av, okA = evalConstInt(c, e.args[0])
+			if okA
+			{
+				aVals = new([]int64)
+				append(aVals, av)
+				ret evalMetaBuiltinInt(c, bName, aVals)
+			}
+		}
+	}
+	if e.kind == cppparse.ExprIdent and len(e.qualifiers) == 0
+	{
+		vs, okV = c.scope.lookup(e.name)
+		if okV and vs != nil and vs.hasConstVal and vs.type != nil and vs.type.stripRef().name == "info_range"
+		{
+			ret vs.constIntVal, true
+		}
+	}
+	ret 0, false
+}
+
+// evalMetaRange extracts the reflection handle list for `template for (constexpr auto m : range)`.
+fn evalMetaRange(c:checker, e:cppparse.Expr) []int64, bool
+{
+	rh, okRH = evalMetaRangeHandle(c, e)
+	if okRH and rh > 0
+	{
+		ret getMetaRange(c, rh), true
+	}
+	ret nil, false
+}

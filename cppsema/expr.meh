@@ -635,9 +635,102 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		ret cppparse.MakeVoidType()
 	}
 
+	if e.kind == cppparse.ExprReflect
+	{
+		h = evalMetaExprReflect(c, e)
+		e.kind = cppparse.ExprIntLit
+		e.intVal = uint64(h)
+		e.hasConstVal = true
+		e.constIntVal = h
+		e.type = cppparse.MakeMetaInfoType()
+		e.isLValue = false
+		e.valueCat = cppparse.ValPRValue
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprSplice
+	{
+		h, okH = evalConstInt(c, e.left)
+		if !okH
+		{
+			c.diags.addError(e.span, "splice expression is not a constant reflection")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+		mi = getMetaInfo(c, h)
+		if mi == nil
+		{
+			c.diags.addError(e.span, "invalid reflection handle in splice")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+		if mi.kind == MetaKindEnumerator
+		{
+			e.kind = cppparse.ExprIntLit
+			e.intVal = uint64(mi.enumVal)
+			e.hasConstVal = true
+			e.constIntVal = mi.enumVal
+			e.left = nil
+			if mi.ownerType != nil { e.type = mi.ownerType } else { e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+			e.isLValue = false
+			e.valueCat = cppparse.ValPRValue
+			ret e.type
+		}
+		if mi.kind == MetaKindVar
+		{
+			e.kind = cppparse.ExprIdent
+			e.name = mi.name
+			e.qualifiers = new([]string)
+			e.left = nil
+			ret checkExprInner(c, e)
+		}
+		if mi.kind == MetaKindFunc and mi.funcSig != nil
+		{
+			e.kind = cppparse.ExprIdent
+			e.name = mi.name
+			e.qualifiers = new([]string)
+			e.left = nil
+			e.resolvedFunc = mi.funcSig
+			if mi.funcSig.retType != nil { e.type = mi.funcSig.retType } else { e.type = cppparse.MakeVoidType() }
+			e.isLValue = false
+			ret e.type
+		}
+		c.diags.addError(e.span, "cannot splice this reflection as an expression")
+		e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+		ret e.type
+	}
+
+	if e.kind == cppparse.ExprMemberSplice
+	{
+		h, okH = evalConstInt(c, e.right)
+		if !okH
+		{
+			c.diags.addError(e.span, "member splice expression is not a constant reflection")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+		mi = getMetaInfo(c, h)
+		if mi == nil or (mi.kind != MetaKindField and mi.kind != MetaKindFunc)
+		{
+			c.diags.addError(e.span, "member splice does not reflect a class member")
+			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			ret e.type
+		}
+		e.kind = cppparse.ExprMember
+		e.name = mi.name
+		e.right = nil
+		ret checkExprInner(c, e)
+	}
+
 	if e.kind == cppparse.ExprIntLit
 	{
 		e.isLValue = false
+		if e.type != nil and e.type.kind == cppparse.TypeMetaInfo
+		{
+			e.hasConstVal = true
+			e.constIntVal = int64(e.intVal)
+			ret e.type
+		}
 		if e.isChar
 		{
 			e.type = cppparse.MakeIntType(cppparse.IntChar, 1, false)
@@ -2823,6 +2916,113 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			e.isLValue = false
 			ret e.type
 		}
+		if len(id.qualifiers) == 0 and isMetaBuiltinName(id.name)
+		{
+			for a = e.args { checkExpr(c, a) }
+			if id.name == "__builtin_meta_identifier_of" or id.name == "__builtin_meta_display_string_of"
+			{
+				if len(e.args) == 1
+				{
+					av, okA = evalConstInt(c, e.args[0])
+					if okA
+					{
+						sv, okS = evalMetaBuiltinStr(c, id.name, av)
+						if okS
+						{
+							e.kind = cppparse.ExprStringLit
+							e.strVal = sv
+							e.left = nil
+							e.args = new([]cppparse.Expr)
+							e.type = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false).withConst(true))
+							e.isLValue = false
+							ret e.type
+						}
+					}
+				}
+				e.type = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false).withConst(true))
+				e.isLValue = false
+				ret e.type
+			}
+			resT = cppparse.MakeIntType(cppparse.IntLong, 8, false)
+			if id.name == "__builtin_meta_type_of" or id.name == "__builtin_meta_dealias" or id.name == "__builtin_meta_range_get"
+			{
+				resT = cppparse.MakeMetaInfoType()
+			}
+			else if len(id.name) > 18 and id.name[:18] == "__builtin_meta_is_"
+			{
+				resT = cppparse.MakeBoolType()
+			}
+			else if id.name == "__builtin_meta_size_of" or id.name == "__builtin_meta_align_of" or id.name == "__builtin_meta_offset_of" or id.name == "__builtin_meta_range_size"
+			{
+				resT = cppparse.MakeIntType(cppparse.IntLong, 8, true)
+			}
+			aVals = new([]int64)
+			allOkM = true
+			for a = e.args
+			{
+				av, okA = evalConstInt(c, a)
+				if !okA { allOkM = false; break }
+				append(aVals, av)
+			}
+			if allOkM
+			{
+				mv, okM = evalMetaBuiltinInt(c, id.name, aVals)
+				if okM
+				{
+					e.kind = cppparse.ExprIntLit
+					e.intVal = uint64(mv)
+					e.hasConstVal = true
+					e.constIntVal = mv
+					e.left = nil
+					e.args = new([]cppparse.Expr)
+					e.type = resT
+					e.isLValue = false
+					ret e.type
+				}
+			}
+			e.type = resT
+			e.isLValue = false
+			ret e.type
+		}
+		if (id.name == "identifier_of" or id.name == "display_string_of") and len(e.args) == 1 and (len(id.qualifiers) == 0 or id.qualifiers[len(id.qualifiers) - 1] == "meta")
+		{
+			at0 = checkExpr(c, e.args[0])
+			if at0 != nil and at0.stripRef().kind == cppparse.TypeMetaInfo
+			{
+				av, okA = evalConstInt(c, e.args[0])
+				if okA
+				{
+					sv, okS = evalMetaBuiltinStr(c, id.name, av)
+					if okS
+					{
+						svQs = new([]string)
+						append(svQs, "std")
+						svT, okSV = lookupType(c, svQs, "string_view")
+						litE = new cppparse.Expr(cppparse.ExprStringLit, e.span)
+						litE.strVal = sv
+						if okSV and svT != nil
+						{
+							lenE = new cppparse.Expr(cppparse.ExprIntLit, e.span)
+							lenE.intVal = uint64(len(sv))
+							e.kind = cppparse.ExprConstruct
+							e.targetType = svT
+							e.left = nil
+							e.args = new([]cppparse.Expr)
+							append(e.args, litE)
+							append(e.args, lenE)
+							ret checkExprInner(c, e)
+						}
+						e.kind = cppparse.ExprStringLit
+						e.strVal = sv
+						e.left = nil
+						e.args = new([]cppparse.Expr)
+						e.type = cppparse.MakePtrType(cppparse.MakeIntType(cppparse.IntChar, 1, false).withConst(true))
+						e.isLValue = false
+						ret e.type
+					}
+				}
+			}
+		}
 		if len(id.qualifiers) == 0 and id.name == "__builtin_is_constant_evaluated"
 		{
 			e.kind = cppparse.ExprBoolLit
@@ -3919,6 +4119,21 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 {
 	if e == nil { ret 0, false }
 
+	if e.kind == cppparse.ExprReflect
+	{
+		h = evalMetaExprReflect(c, e)
+		if h > 0 { ret h, true }
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprSplice
+	{
+		h, okH = evalConstInt(c, e.left)
+		if !okH { ret 0, false }
+		mi = getMetaInfo(c, h)
+		if mi != nil and mi.kind == MetaKindEnumerator { ret mi.enumVal, true }
+		if mi != nil and mi.kind == MetaKindVar and mi.varSym != nil and mi.varSym.hasConstVal { ret mi.varSym.constIntVal, true }
+		ret 0, false
+	}
 	if e.kind == cppparse.ExprIntLit
 	{
 		ret int64(e.intVal), true
@@ -4184,8 +4399,50 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		if neRes { ret 1, true }
 		ret 0, true
 	}
+	if e.kind == cppparse.ExprIndex
+	{
+		rhI, okRHI = evalMetaRangeHandle(c, e.left)
+		if okRHI and rhI > 0
+		{
+			idxV, okIdx = evalConstInt(c, e.right)
+			if okIdx
+			{
+				rng = getMetaRange(c, rhI)
+				if idxV >= 0 and idxV < len(rng) { ret rng[idxV], true }
+			}
+		}
+	}
 	if e.kind == cppparse.ExprCall
 	{
+		rhC, okRHC = evalMetaRangeHandle(c, e)
+		if okRHC and rhC > 0 { ret rhC, true }
+		if e.left != nil and e.left.kind == cppparse.ExprMember and len(e.args) == 0 and (e.left.name == "size" or e.left.name == "empty")
+		{
+			rhM, okRHM = evalMetaRangeHandle(c, e.left.left)
+			if okRHM and rhM > 0
+			{
+				nRng = len(getMetaRange(c, rhM))
+				if e.left.name == "size" { ret nRng, true }
+				if nRng == 0 { ret 1, true }
+				ret 0, true
+			}
+		}
+		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.qualifiers) == 0 and isMetaBuiltinName(e.left.name)
+		{
+			aVals = new([]int64)
+			allOkM = true
+			for a = e.args
+			{
+				av, okA = evalConstInt(c, a)
+				if !okA { allOkM = false; break }
+				append(aVals, av)
+			}
+			if allOkM
+			{
+				ret evalMetaBuiltinInt(c, e.left.name, aVals)
+			}
+			ret 0, false
+		}
 		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.qualifiers) == 0 and e.left.name == "__builtin_is_constant_evaluated"
 		{
 			ret 1, true
