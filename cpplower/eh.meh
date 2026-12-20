@@ -120,13 +120,11 @@ fn attachLandingPad(l:lowerer, inst:ir.Inst)
 	}
 
 	key = ehSnapKey(l)
-	for dp = l.deferredPads
+	existingLbl, hasPad = l.deferredPadMap[key]
+	if hasPad
 	{
-		if dp.snapKey == key
-		{
-			inst.landingPad = dp.labelId
-			ret
-		}
+		inst.landingPad = existingLbl
+		ret
 	}
 
 	lbl = l.fnCur.newLabel()
@@ -182,6 +180,7 @@ fn attachLandingPad(l:lowerer, inst:ir.Inst)
 	dp.ehPad = ehPad
 	append(l.fnCur.ehPads, ehPad)
 	append(l.deferredPads, dp)
+	l.deferredPadMap[key] = lbl
 	inst.landingPad = lbl
 }
 
@@ -213,6 +212,89 @@ fn emitSnapshotCleanups(l:lowerer, snap:[][]raiiEntry, fromDepth:int64, toDepth:
 	}
 }
 
+fn emitOneCleanupEntry(l:lowerer, ent:raiiEntry)
+{
+	if ent.isEndCatch
+	{
+		l.noteCallee("__cxa_end_catch")
+		ec = new ir.Inst(ir.OpCall)
+		ec.callee = "__cxa_end_catch"
+		ec.dst = -1
+		ec.size = 0
+		l.fnCur.emit(ec)
+	}
+	else if ent.structType != nil and ent.structType.dtor != nil
+	{
+		addr = l.emitAddrLocal(ent.slotIndex)
+		l.emitCallDtor(ent.structType.dtor.mangledName, addr)
+	}
+}
+
+fn ehEntryKey(ent:raiiEntry) string
+{
+	if ent.isEndCatch { ret "E;" }
+	dt = ""
+	if ent.structType != nil and ent.structType.dtor != nil
+	{
+		dt = ent.structType.dtor.mangledName
+	}
+	ret ent.slotIndex.str() + ":" + dt + ";"
+}
+
+fn emitChainedCleanupTail(l:lowerer, flat:[]raiiEntry, isNoexcept:bool, tailLabels:map[string]int64, resumeLbl:int64, abortLbl:int64)
+{
+	termLbl = resumeLbl
+	termPfx = "R|"
+	if isNoexcept
+	{
+		termLbl = abortLbl
+		termPfx = "N|"
+	}
+	n = len(flat)
+	if n == 0
+	{
+		l.emitBr(termLbl)
+		ret
+	}
+	// Precompute cumulative prefix keys: pfx[i] = key for flat[0..i-1]
+	pfx = new([]string)
+	cur = termPfx
+	append(pfx, cur)
+	for i = 0; i < n; i += 1
+	{
+		cur = cur + ehEntryKey(flat[i])
+		append(pfx, cur)
+	}
+	fullLbl, hasFull = tailLabels[pfx[n]]
+	if hasFull
+	{
+		l.emitBr(fullLbl)
+		ret
+	}
+	// Emit a fall-through label for the full chain so later pads with this prefix can jump here
+	chainLbl = l.fnCur.newLabel()
+	l.emitLabel(chainLbl)
+	tailLabels[pfx[n]] = chainLbl
+	for i = n - 1; i >= 0; i -= 1
+	{
+		emitOneCleanupEntry(l, flat[i])
+		if i == 0
+		{
+			l.emitBr(termLbl)
+			ret
+		}
+		prevLbl, hasPrev = tailLabels[pfx[i]]
+		if hasPrev
+		{
+			l.emitBr(prevLbl)
+			ret
+		}
+		nextLbl = l.fnCur.newLabel()
+		l.emitLabel(nextLbl)
+		tailLabels[pfx[i]] = nextLbl
+	}
+}
+
 // emitDeferredPads emits all landing pad blocks collected during function lowering.
 fn emitDeferredPads(l:lowerer)
 {
@@ -222,6 +304,19 @@ fn emitDeferredPads(l:lowerer)
 	append(l.fnCur.locals, new ir.LocalSlot(excSlot, "", 8, true, false))
 	selSlot = len(l.fnCur.locals)
 	append(l.fnCur.locals, new ir.LocalSlot(selSlot, "", 8, false, false))
+
+	needResume = false
+	needAbort = false
+	for dp = l.deferredPads
+	{
+		if dp.isNoexceptTerm or dp.isNoexcept { needAbort = true }
+		else { needResume = true }
+	}
+	resumeLbl:int64 = -1
+	abortLbl:int64 = -1
+	if needResume { resumeLbl = l.fnCur.newLabel() }
+	if needAbort { abortLbl = l.fnCur.newLabel() }
+	tailLabels = new(map[string]int64)
 
 	for dp = l.deferredPads
 	{
@@ -236,15 +331,7 @@ fn emitDeferredPads(l:lowerer)
 
 		if dp.isNoexceptTerm
 		{
-			l.noteCallee("abort")
-			ab = new ir.Inst(ir.OpCall)
-			ab.callee = "abort"
-			ab.dst = -1
-			ab.size = 0
-			l.fnCur.emit(ab)
-			r = new ir.Inst(ir.OpRet)
-			r.size = 0
-			l.fnCur.emit(r)
+			l.emitBr(abortLbl)
 			continue
 		}
 
@@ -277,23 +364,41 @@ fn emitDeferredPads(l:lowerer)
 			}
 		}
 
+		// Chain remaining cleanups (0..curDepth) through shared tail blocks
+		flat = new([]raiiEntry)
 		if curDepth >= 0
 		{
-			emitSnapshotCleanups(l, dp.cleanupSnap, curDepth, 0)
+			if curDepth >= len(dp.cleanupSnap) { curDepth = len(dp.cleanupSnap) - 1 }
+			for d = 0; d <= curDepth; d += 1
+			{
+				for ent = dp.cleanupSnap[d]
+				{
+					if ent.isEndCatch or (ent.structType != nil and ent.structType.dtor != nil)
+					{
+						append(flat, ent)
+					}
+				}
+			}
 		}
-		if dp.isNoexcept
-		{
-			l.noteCallee("abort")
-			abN = new ir.Inst(ir.OpCall)
-			abN.callee = "abort"
-			abN.dst = -1
-			abN.size = 0
-			l.fnCur.emit(abN)
-			rN = new ir.Inst(ir.OpRet)
-			rN.size = 0
-			l.fnCur.emit(rN)
-			continue
-		}
+		emitChainedCleanupTail(l, flat, dp.isNoexcept, tailLabels, resumeLbl, abortLbl)
+	}
+
+	if needAbort
+	{
+		l.emitLabel(abortLbl)
+		l.noteCallee("abort")
+		ab = new ir.Inst(ir.OpCall)
+		ab.callee = "abort"
+		ab.dst = -1
+		ab.size = 0
+		l.fnCur.emit(ab)
+		rA = new ir.Inst(ir.OpRet)
+		rA.size = 0
+		l.fnCur.emit(rA)
+	}
+	if needResume
+	{
+		l.emitLabel(resumeLbl)
 		l.noteCallee("_Unwind_Resume")
 		ur = new ir.Inst(ir.OpCall)
 		ur.callee = "_Unwind_Resume"
@@ -303,12 +408,13 @@ fn emitDeferredPads(l:lowerer)
 		append(ur.argIsFloat, false)
 		append(ur.argSizes, 8)
 		l.fnCur.emit(ur)
-		r = new ir.Inst(ir.OpRet)
-		r.size = 0
-		l.fnCur.emit(r)
+		rR = new ir.Inst(ir.OpRet)
+		rR.size = 0
+		l.fnCur.emit(rR)
 	}
 	l.inLandingPad = false
 	l.deferredPads = new([]deferredPad)
+	l.deferredPadMap = new(map[string]int64)
 }
 
 // lowerTryStmt lowers `try { ... } catch (...) { ... }`.
