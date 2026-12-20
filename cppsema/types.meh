@@ -339,18 +339,19 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 		{
 			ret c.curClass, true
 		}
-		if c.curClass.enclosingClass == nil and len(c.curClass.bases) == 0
-		{
-			curKey0 = classKey(c.curClass) + "::" + name
-			alCur0, okCur0 = c.aliases[curKey0]
-			if okCur0 { ret alCur0, true }
-			tpCur0, okTpCur0 = c.types[curKey0]
-			if okTpCur0 { ret tpCur0, true }
-		}
-		else
+		curKey0 = classKey(c.curClass) + "::" + name
+		alCur0, okCur0 = c.aliases[curKey0]
+		if okCur0 { ret alCur0, true }
+		tpCur0, okTpCur0 = c.types[curKey0]
+		if okTpCur0 { ret tpCur0, true }
+		if c.curClass.enclosingClass != nil or len(c.curClass.bases) > 0
 		{
 			bStack2 = new([]cppparse.Type)
-			encWalk = c.curClass
+			for bs = c.curClass.bases
+			{
+				if bs.baseType != nil { append(bStack2, bs.baseType) }
+			}
+			encWalk = c.curClass.enclosingClass
 			for encWalk != nil
 			{
 				append(bStack2, encWalk)
@@ -732,20 +733,31 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 				{
 					ensureClassComplete(c, parentT)
 				}
-				bStack = new([]cppparse.Type)
-				append(bStack, parentT)
-				for bi = 0; bi < len(bStack); bi += 1
+				bStack:[]cppparse.Type = nil
+				bi:int64 = -1
+				for
 				{
-					curP = bStack[bi]
+					curP:cppparse.Type = nil
+					if bi < 0
+					{
+						curP = parentT
+					}
+					else
+					{
+						if bStack == nil or bi >= len(bStack) { break }
+						curP = bStack[bi]
+					}
+					bi += 1
 					if curP.name == t.name and len(t.templateArgs) == 0 and !t.hasTemplateArgs
 					{
 						if t.isConst and !curP.isConst { ret curP.withConst(true) }
 						ret curP
 					}
 					pKey = classKey(curP)
+					memKey = pKey + "::" + t.name
 					if len(t.templateArgs) > 0 or t.hasTemplateArgs
 					{
-						atM, okAtM = c.aliasTemplates[pKey + "::" + t.name]
+						atM, okAtM = c.aliasTemplates[memKey]
 						if okAtM
 						{
 							atResM, okResM = instantiateAliasTemplate(c, atM, t.templateArgs, sp)
@@ -755,7 +767,7 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 								ret atResM
 							}
 						}
-						_, okCtM = c.classTemplates[pKey + "::" + t.name]
+						_, okCtM = c.classTemplates[memKey]
 						if okCtM
 						{
 							qM = new([]string)
@@ -768,7 +780,7 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 							}
 						}
 					}
-					al, okAl = c.aliases[pKey + "::" + t.name]
+					al, okAl = c.aliases[memKey]
 					if okAl
 					{
 						if al.kind == cppparse.TypeNamed
@@ -780,20 +792,24 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 							al = resolveType(c, al, sp)
 							c.nsPath = prevNsA
 							c.curClass = prevClsA
-							c.aliases[pKey + "::" + t.name] = al
+							c.aliases[memKey] = al
 						}
 						if t.isConst and !al.isConst and !al.isAnyRef() { ret al.withConst(true) }
 						ret al
 					}
-					tpN, okTpN = c.types[pKey + "::" + t.name]
+					tpN, okTpN = c.types[memKey]
 					if okTpN
 					{
 						if t.isConst and !tpN.isConst and !tpN.isAnyRef() { ret tpN.withConst(true) }
 						ret tpN
 					}
-					for bs = curP.bases
+					if len(curP.bases) > 0
 					{
-						if bs.baseType != nil { append(bStack, bs.baseType) }
+						if bStack == nil { bStack = new([]cppparse.Type) }
+						for bs = curP.bases
+						{
+							if bs.baseType != nil { append(bStack, bs.baseType) }
+						}
 					}
 				}
 			}

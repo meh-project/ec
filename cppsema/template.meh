@@ -1265,6 +1265,49 @@ fn checkTemplateConstraints(c:checker, decl:cppparse.Decl, env:substEnv, sp:diag
 
 fn matchSpecialisation(c:checker, specDecl:cppparse.Decl, primDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
 {
+	// Fast zero-alloc pre-filter before allocating diag.List / substEnv.
+	sargs = specDecl.specArgs
+	ns = len(sargs)
+	nc = len(concreteArgs)
+	hasTrailingPack = ns > 0 and sargs[ns - 1].isType and sargs[ns - 1].typeArg != nil and sargs[ns - 1].typeArg.isPack
+	checkN = ns
+	if hasTrailingPack
+	{
+		checkN = ns - 1
+		if nc < checkN { ret nil, false }
+	}
+	else
+	{
+		if ns > nc { ret nil, false }
+	}
+	for i = 0; i < checkN; i += 1
+	{
+		sa = sargs[i]
+		ca = concreteArgs[i]
+		if !sa.isType
+		{
+			if ca.isType { ret nil, false }
+			if sa.hasConstVal and ca.hasConstVal and sa.constVal != ca.constVal { ret nil, false }
+			continue
+		}
+		if sa.typeArg != nil and ca.isType and ca.typeArg != nil
+		{
+			pt = sa.typeArg
+			at = ca.typeArg
+			pk = pt.kind
+			ak = at.kind
+			if pk <= cppparse.TypeFloat
+			{
+				if pk != ak or pt.isConst != at.isConst { ret nil, false }
+				if pk == cppparse.TypeInt and pt.intKind != at.intKind { ret nil, false }
+				if pk == cppparse.TypeFloat and pt.size != at.size { ret nil, false }
+			}
+			else if pk == cppparse.TypePtr or pk == cppparse.TypeRef or pk == cppparse.TypeRValueRef or pk == cppparse.TypeArray or pk == cppparse.TypeFunc or pk == cppparse.TypeNullptr
+			{
+				if pk != ak { ret nil, false }
+			}
+		}
+	}
 	prevDiags = c.diags
 	c.diags = new diag.List()
 	env, matched = matchSpecialisationInner(c, specDecl, primDecl, concreteArgs, sp)
@@ -1274,7 +1317,6 @@ fn matchSpecialisation(c:checker, specDecl:cppparse.Decl, primDecl:cppparse.Decl
 
 fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, primDecl:cppparse.Decl, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) substEnv, bool
 {
-	env = new substEnv()
 	sargs = specDecl.specArgs
 	tparams = specDecl.templateParams
 
@@ -1284,13 +1326,15 @@ fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, primDecl:cppparse
 	{
 		fixedN = len(sargs) - 1
 		if len(concreteArgs) < fixedN { ret nil, false }
-		deferred = new([]int64)
+		env = new substEnv()
+		deferred:[]int64 = nil
 		for i = 0; i < fixedN; i += 1
 		{
 			if !unifyTemplateArg(c, sargs[i], concreteArgs[i], tparams, env, sp)
 			{
 				if sargs[i].isType and sargs[i].typeArg != nil and concreteArgs[i].isType and concreteArgs[i].typeArg != nil
 				{
+					if deferred == nil { deferred = new([]int64) }
 					append(deferred, i)
 				}
 				else
@@ -1309,15 +1353,18 @@ fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, primDecl:cppparse
 				append(ptypes, concreteArgs[i].typeArg)
 			}
 			env.setTypePack(packPat.name, ptypes)
-			if len(deferred) > 0 and !allTemplateParamsBound(tparams, env) { ret nil, false }
-			for di = deferred
+			if deferred != nil
 			{
-				subT = substType(sargs[di].typeArg, env)
-				c.diags = new diag.List()
-				rt = resolveType(c, subT, sp)
-				if c.diags.hasErrors() or !cppparse.TypesEqual(rt, concreteArgs[di].typeArg)
+				if !allTemplateParamsBound(tparams, env) { ret nil, false }
+				for di = deferred
 				{
-					ret nil, false
+					subT = substType(sargs[di].typeArg, env)
+					c.diags = new diag.List()
+					rt = resolveType(c, subT, sp)
+					if c.diags.hasErrors() or !cppparse.TypesEqual(rt, concreteArgs[di].typeArg)
+					{
+						ret nil, false
+					}
 				}
 			}
 			if !checkTemplateConstraints(c, specDecl, env, sp) { ret nil, false }
@@ -1337,13 +1384,15 @@ fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, primDecl:cppparse
 			if ptp.defaultType == nil and ptp.defaultExpr == nil { ret nil, false }
 		}
 	}
-	deferred2 = new([]int64)
+	env = new substEnv()
+	deferred2:[]int64 = nil
 	for i = 0; i < len(sargs); i += 1
 	{
 		if !unifyTemplateArg(c, sargs[i], concreteArgs[i], tparams, env, sp)
 		{
 			if sargs[i].isType and sargs[i].typeArg != nil and concreteArgs[i].isType and concreteArgs[i].typeArg != nil
 			{
+				if deferred2 == nil { deferred2 = new([]int64) }
 				append(deferred2, i)
 			}
 			else
@@ -1352,15 +1401,18 @@ fn matchSpecialisationInner(c:checker, specDecl:cppparse.Decl, primDecl:cppparse
 			}
 		}
 	}
-	if len(deferred2) > 0 and !allTemplateParamsBound(tparams, env) { ret nil, false }
-	for di = deferred2
+	if deferred2 != nil
 	{
-		subT = substType(sargs[di].typeArg, env)
-		c.diags = new diag.List()
-		rt = resolveType(c, subT, sp)
-		if c.diags.hasErrors() or !cppparse.TypesEqual(rt, concreteArgs[di].typeArg)
+		if !allTemplateParamsBound(tparams, env) { ret nil, false }
+		for di = deferred2
 		{
-			ret nil, false
+			subT = substType(sargs[di].typeArg, env)
+			c.diags = new diag.List()
+			rt = resolveType(c, subT, sp)
+			if c.diags.hasErrors() or !cppparse.TypesEqual(rt, concreteArgs[di].typeArg)
+			{
+				ret nil, false
+			}
 		}
 	}
 	if !checkTemplateConstraints(c, specDecl, env, sp) { ret nil, false }
