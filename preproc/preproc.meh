@@ -57,12 +57,16 @@ class macro
 	variadicName:string
 	params:[]string
 	body:string
+	cachedExp:string
+	cachedEpoch:int64
 
 	fn init(name:string, body:string)
 	{
 		self.name = name
 		self.body = body
 		self.params = new([]string)
+		self.cachedExp = ""
+		self.cachedEpoch = -1
 	}
 }
 
@@ -156,11 +160,29 @@ class engine
 	counter:int64
 	emptyHide:map[string]bool
 	macroHash:[]byte
+	macroEpoch:int64
+	usedDynamicMacro:bool
+	seenFiles:map[string]bool
+	strippedCache:map[string]strippedLines
+	trace:bool
+	tStrip:int64
+	tIO:int64
+	tDir:int64
+	tScan:int64
+	tExpand:int64
+	nFiles:int64
+	nLines:int64
+	nInactive:int64
+	nPass:int64
+	nExpand:int64
+	nDir:int64
 
 	fn init(opts:Options, diags:diag.List)
 	{
 		self.opts = opts
 		self.diags = diags
+		trEnv, trOk = os.Getenv("ECP_TRACE_PREPROC")
+		self.trace = trOk and trEnv != ""
 		self.macros = new(map[string]macro)
 		self.macroHash = bytes(65536)
 		self.markMacroHash("__FILE__")
@@ -171,6 +193,10 @@ class engine
 		self.sysIncludeCache = new(map[string]string)
 		self.sysIncludeIsSys = new(map[string]bool)
 		self.canonCache = new(map[string]string)
+		self.seenFiles = new(map[string]bool)
+		self.strippedCache = new(map[string]strippedLines)
+		self.macroEpoch = 1
+		self.usedDynamicMacro = false
 		self.outBuf = bytes(262144)
 		self.outLen = 0
 		self.curFile = ""
@@ -384,6 +410,7 @@ class engine
 	{
 		self.macros[name] = new macro(name, val)
 		self.markMacroHash(name)
+		self.macroEpoch += 1
 	}
 
 	fn initPredefined()
@@ -730,6 +757,15 @@ class engine
 
 	fn processSource(file:string, raw:string, isSystem:bool)
 	{
+		ts0:int64 = 0
+		if self.trace { ts0 = clock(); self.nFiles += 1 }
+		sl = stripToBuf(raw)
+		if self.trace { self.tStrip += clock() - ts0; self.nLines += sl.count }
+		self.processStripped(file, sl, isSystem)
+	}
+
+	fn processStripped(file:string, sl:strippedLines, isSystem:bool)
+	{
 		if self.depth > maxIncludeDepth
 		{
 			self.diags.addError(new diag.Span(file, 1, 1), "#include nested too deeply")
@@ -751,7 +787,6 @@ class engine
 		}
 		self.depth += 1
 
-		sl = stripToBuf(raw)
 		buf = sl.buf
 		starts = sl.starts
 		ends = sl.ends
@@ -774,6 +809,26 @@ class engine
 			if first < le and buf[first] == byte('#')
 			{
 				dirStart = firstNonSpaceBuf(buf, first + 1, le)
+				if !stack.isActive()
+				{
+					// In inactive #if branches, only conditional directives (#if/#ifdef/#ifndef/#elif/#else/#endif) matter.
+					if dirStart + 1 >= le
+					{
+						if self.trace { self.nInactive += 1 }
+						pendingBlanks += 1
+						idx += 1
+						continue
+					}
+					d0 = buf[dirStart]
+					d1 = buf[dirStart + 1]
+					if !((d0 == byte('i') and d1 == byte('f')) or (d0 == byte('e') and (d1 == byte('l') or d1 == byte('n'))))
+					{
+						if self.trace { self.nInactive += 1 }
+						pendingBlanks += 1
+						idx += 1
+						continue
+					}
+				}
 				rest = str(buf, dirStart, le - dirStart)
 				preDepth = stack.depth
 				if guardValid
@@ -823,7 +878,10 @@ class engine
 					}
 				}
 				prevOutLen = self.outLen
+				td0:int64 = 0
+				if self.trace { td0 = clock(); self.nDir += 1 }
 				self.handleDirective(file, self.curLine, rest, stack)
+				if self.trace { self.tDir += clock() - td0 }
 				if guardValid and guardState == 1 and stack.depth == 0
 				{
 					guardState = 2
@@ -841,6 +899,7 @@ class engine
 			}
 			if !stack.isActive() or first == le
 			{
+				if self.trace { self.nInactive += 1 }
 				pendingBlanks += 1
 				idx += 1
 				continue
@@ -882,8 +941,13 @@ class engine
 			startLine = self.curLine
 			// Fast passthrough: if no identifier on this line hashes to any defined macro,
 			// copy bytes straight from stripped buffer to outBuf with zero string allocations.
-			if !self.bufHasMacroCandidate(buf, first, le)
+			tsc0:int64 = 0
+			if self.trace { tsc0 = clock() }
+			hasCand = self.bufHasMacroCandidate(buf, first, le)
+			if self.trace { self.tScan += clock() - tsc0 }
+			if !hasCand
 			{
+				if self.trace { self.nPass += 1 }
 				if pendingBlanks > 4 and !self.opts.noLineMarkers and !hasLineDir
 				{
 					self.emitLineMarker(startLine, file, 0, isSystem)
@@ -897,6 +961,8 @@ class engine
 				idx += 1
 				continue
 			}
+			tex0:int64 = 0
+			if self.trace { tex0 = clock(); self.nExpand += 1 }
 			line = str(buf, ls, le - ls)
 			extraLines:int64 = 0
 			openDepth:int64 = 0
@@ -1006,6 +1072,7 @@ class engine
 				self.emitLine(expanded)
 				pendingBlanks += extraLines
 			}
+			if self.trace { self.tExpand += clock() - tex0 }
 			idx += 1
 		}
 
@@ -1339,7 +1406,12 @@ class engine
 			ident, _ = splitIdentWord(tail)
 			if len(ident) > 0
 			{
-				delete(self.macros, ident)
+				_, hadM = self.macros[ident]
+				if hadM
+				{
+					delete(self.macros, ident)
+					self.macroEpoch += 1
+				}
 			}
 			ret
 		}
@@ -1525,8 +1597,13 @@ class engine
 		{
 			m.body = strings.Trim(strings.Substring(s, i, len(s) - i))
 		}
+		oldM, hadOld = self.macros[name]
 		self.macros[name] = m
 		self.markMacroHash(name)
+		if !(hadOld and !m.isFunc and !oldM.isFunc and m.body == oldM.body)
+		{
+			self.macroEpoch += 1
+		}
 	}
 
 	fn handleInclude(curFile:string, sp:diag.Span, tail:string, isNext:bool)
@@ -1616,14 +1693,42 @@ class engine
 				ret
 			}
 		}
+		childSys = fromSys or self.inSystemHeader
+		cachedSL, hasCachedSL = self.strippedCache[canon]
+		if hasCachedSL
+		{
+			tRec0:int64 = 0
+			if self.trace { tRec0 = clock(); self.nFiles += 1; self.nLines += cachedSL.count }
+			self.processStripped(resolved, cachedSL, childSys)
+			if self.trace { self.tDir -= clock() - tRec0 }
+			self.emitLineMarker(sp.line + 1, curFile, 2, self.inSystemHeader)
+			ret
+		}
+		tio0:int64 = 0
+		if self.trace { tio0 = clock() }
 		src, readErr = os.Readfile(resolved)
+		if self.trace { self.tIO += clock() - tio0 }
 		if readErr != nil
 		{
 			self.diags.addError(sp, "cannot read '" + resolved + "': " + readErr.str())
 			ret
 		}
-		childSys = fromSys or self.inSystemHeader
-		self.processSource(resolved, src, childSys)
+		tRec0:int64 = 0
+		if self.trace { tRec0 = clock() }
+		ts0:int64 = 0
+		if self.trace { ts0 = clock(); self.nFiles += 1 }
+		sl = stripToBuf(src)
+		if self.trace { self.tStrip += clock() - ts0; self.nLines += sl.count }
+		if self.seenFiles[canon]
+		{
+			self.strippedCache[canon] = sl
+		}
+		else
+		{
+			self.seenFiles[canon] = true
+		}
+		self.processStripped(resolved, sl, childSys)
+		if self.trace { self.tDir -= clock() - tRec0 }
 		self.emitLineMarker(sp.line + 1, curFile, 2, self.inSystemHeader)
 	}
 
@@ -1848,6 +1953,10 @@ fn Run(file:string, src:string, opts:Options, diags:diag.List) string
 	}
 	eng = new engine(opts, diags)
 	eng.processSource(file, src, false)
+	if eng.trace
+	{
+		println("ECP_PREPROC files=" + eng.nFiles.str() + " lines=" + eng.nLines.str() + " inact=" + eng.nInactive.str() + " dir=" + eng.nDir.str() + " pass=" + eng.nPass.str() + " exp=" + eng.nExpand.str() + " stripMs=" + eng.tStrip.str() + " ioMs=" + eng.tIO.str() + " dirMs=" + eng.tDir.str() + " scanMs=" + eng.tScan.str() + " expMs=" + eng.tExpand.str())
+	}
 	if opts.dumpMacros
 	{
 		lines = new([]string)

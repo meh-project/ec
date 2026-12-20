@@ -1,6 +1,6 @@
 # ec — Ennui C
 
-`ec` is a C compiler written in Meh, targeting Ennui (Cortex-A76 / AArch64) as well as macOS, FreeBSD, Linux, and Windows. It reuses Meh's standard library for object formats (`object/pooka`, `formats/iff`, Mach-O, ELF, COFF/PE, ENCL/ENBU), instruction encoding (`asm/arm64`, `asm/arm64obj`, `asm/amd64`, `asm/amd64obj`), assembly (`asm/nativeasm`), and linking (`link/macholink`, `object/elfobj`, `link/pelink`, `object/pooka`), while allowing external assembler and linker overrides.
+`ec` (C) and `ecp` (C++20/26) are compilers written in Meh, targeting Ennui (Cortex-A76 / AArch64) as well as macOS, FreeBSD, Linux, and Windows. They reuse Meh's standard library for object formats (`object/pooka`, `formats/iff`, Mach-O, ELF, COFF/PE, ENCL/ENBU), instruction encoding (`asm/arm64`, `asm/arm64obj`, `asm/amd64`, `asm/amd64obj`), assembly (`asm/nativeasm`), and linking (`link/macholink`, `object/elfobj`, `link/pelink`, `object/pooka`), while allowing external assembler and linker overrides. Both are designed for a low memory footprint (under half of `clang++` RSS on heavy C++ headers), making them well-suited for memory-constrained CI/CD runners.
 
 In addition to its own unit tests, `ec` is validated against a suite of unmodified real-world C codebases — including zlib, libpng, libwebp, SQLite, Lua, LuaJIT, QuickJS, Redis, CPython, musl, libsodium, PostgreSQL, FFmpeg, Git, QEMU, and Linux 6.12 LTS (`ARCH=arm64`, which boots cleanly to `/sbin/init` on `ec`-compiled `qemu-system-aarch64`).
 
