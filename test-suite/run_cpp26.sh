@@ -124,4 +124,85 @@ fi
 grep -q "custom-sa-reason" "$OUT_DIR/bad_sa.err"
 echo "PASS: 2A emits user-generated static_assert message"
 
+# --- 2B: Pack indexing T...[I] / pack...[I], template for, std::inplace_vector ---
+cat > "$OUT_DIR/cpp26_2b.cpp" << 'EOF'
+#include <utility>
+#include <inplace_vector>
+
+template<size_t I, typename... Ts>
+using NthType = Ts...[I];
+
+template<size_t I, typename... Ts>
+auto nth_arg(Ts... args) -> Ts...[I] {
+	return args...[I];
+}
+
+template<typename... Ts>
+auto last_arg(Ts... args) -> Ts...[sizeof...(Ts) - 1] {
+	return args...[sizeof...(Ts) - 1];
+}
+
+struct Point { int x; int y; int z; };
+
+int main() {
+	static_assert(__cpp_pack_indexing >= 202311L, "pack indexing macro");
+	static_assert(__cpp_expansion_statements >= 202502L, "expansion statements macro");
+
+	// Pack indexing: types & values
+	static_assert(sizeof(NthType<0, char, int, double>) == 1, "NthType 0");
+	static_assert(sizeof(NthType<1, char, int, double>) == 4, "NthType 1");
+	static_assert(sizeof(NthType<2, char, int, double>) == 8, "NthType 2");
+	if (nth_arg<0>(10, 20, 30) != 10) return 1;
+	if (nth_arg<1>(10, 20, 30) != 20) return 2;
+	if (last_arg(1, 2, 99) != 99) return 3;
+
+	// template for over braced-init-list (heterogeneous!)
+	int sum_braced = 0;
+	template for (auto v : {10, 20, 12}) {
+		sum_braced += v;
+	}
+	if (sum_braced != 42) return 4;
+
+	// template for over fixed array
+	int arr[4] = {1, 2, 3, 4};
+	int sum_arr = 0;
+	template for (auto x : arr) {
+		sum_arr += x;
+	}
+	if (sum_arr != 10) return 5;
+
+	// template for over std::tuple (heterogeneous types!)
+	std::tuple<int, long, short> tup(5, 100L, static_cast<short>(7));
+	long sum_tup = 0;
+	template for (auto x : tup) {
+		sum_tup += static_cast<long>(x);
+	}
+	if (sum_tup != 112) return 6;
+
+	// template for over struct fields
+	Point pt{3, 4, 5};
+	int sum_pt = 0;
+	template for (auto f : pt) {
+		sum_pt += f;
+	}
+	if (sum_pt != 12) return 7;
+
+	// std::inplace_vector<int, 4>
+	std::inplace_vector<int, 4> iv;
+	if (!iv.empty() || iv.capacity() != 4) return 8;
+	iv.push_back(10);
+	iv.push_back(20);
+	iv.emplace_back(30);
+	if (iv.try_push_back(40) == nullptr) return 9;
+	if (iv.try_push_back(50) != nullptr) return 10; // full!
+	if (iv.size() != 4 || iv[0] != 10 || iv.back() != 40) return 11;
+	iv.pop_back();
+	if (iv.size() != 3 || iv.back() != 30) return 12;
+
+	return 0;
+}
+EOF
+"$ECP" -std=c++26 "$OUT_DIR/cpp26_2b.cpp" -o "$OUT_DIR/cpp26_2b" && "$OUT_DIR/cpp26_2b"
+echo "PASS: 2B pack indexing (T...[I], pack...[I]), template for, std::inplace_vector"
+
 echo "=== All ecp C++26 tests passed ==="

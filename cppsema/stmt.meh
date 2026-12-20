@@ -960,6 +960,100 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 		ret
 	}
 
+	if s.kind == cppparse.StmtTemplateFor
+	{
+		s.stmts = new([]cppparse.Stmt)
+		elemExprs = new([]cppparse.Expr)
+		if s.expr != nil and s.expr.kind == cppparse.ExprInitList
+		{
+			for a = s.expr.args { append(elemExprs, a) }
+		}
+		else if s.expr != nil
+		{
+			rt = checkExpr(c, s.expr).stripRef()
+			if rt.kind == cppparse.TypeArray and rt.arrayLen >= 0
+			{
+				for ai:int64 = 0; ai < rt.arrayLen; ai += 1
+				{
+					ie = new cppparse.Expr(cppparse.ExprIndex, s.span)
+					ie.left = s.expr
+					idxLit = new cppparse.Expr(cppparse.ExprIntLit, s.span)
+					idxLit.intVal = uint64(ai)
+					ie.right = idxLit
+					append(elemExprs, ie)
+				}
+			}
+			else if rt.kind == cppparse.TypeStruct
+			{
+				if !rt.isComplete { ensureClassComplete(c, rt) }
+				if rt.name == "pair"
+				{
+					m0 = new cppparse.Expr(cppparse.ExprMember, s.span)
+					m0.left = s.expr
+					m0.name = "first"
+					m1 = new cppparse.Expr(cppparse.ExprMember, s.span)
+					m1.left = s.expr
+					m1.name = "second"
+					append(elemExprs, m0)
+					append(elemExprs, m1)
+				}
+				else if rt.name == "tuple"
+				{
+					// Unroll tuple via nested `.head` / `.tail` fields
+					curObj = s.expr
+					curT = rt
+					for step = 0; step < 64 and curT != nil and curT.kind == cppparse.TypeStruct and curT.name == "tuple"; step += 1
+					{
+						hasHead = false
+						varNextT:cppparse.Type = nil
+						for fld = curT.fields
+						{
+							if fld.name == "head" { hasHead = true }
+							else if fld.name == "tail" { varNextT = fld.type }
+						}
+						if !hasHead { break }
+						mh = new cppparse.Expr(cppparse.ExprMember, s.span)
+						mh.left = curObj
+						mh.name = "head"
+						append(elemExprs, mh)
+						mt = new cppparse.Expr(cppparse.ExprMember, s.span)
+						mt.left = curObj
+						mt.name = "tail"
+						curObj = mt
+						curT = varNextT
+					}
+				}
+				else
+				{
+					for fld = rt.fields
+					{
+						if fld.isStatic { continue }
+						mf = new cppparse.Expr(cppparse.ExprMember, s.span)
+						mf.left = s.expr
+						mf.name = fld.name
+						append(elemExprs, mf)
+					}
+				}
+			}
+		}
+		emptyEnv = new substEnv()
+		for el = elemExprs
+		{
+			iterBlk = new cppparse.Stmt(cppparse.StmtBlock, s.span)
+			vdecl = new cppparse.Stmt(cppparse.StmtVarDecl, s.span)
+			vdecl.varName = s.varName
+			vdecl.varType = s.varType
+			vdecl.varInit = el
+			vdecl.isConstexpr = s.isConstexpr
+			append(iterBlk.stmts, vdecl)
+			clonedBody = substStmt(s.thenBranch, emptyEnv)
+			if clonedBody != nil { append(iterBlk.stmts, clonedBody) }
+			append(s.stmts, iterBlk)
+			checkStmt(c, iterBlk)
+		}
+		ret
+	}
+
 	if s.kind == cppparse.StmtRangeFor
 	{
 		rt = checkExpr(c, s.expr)

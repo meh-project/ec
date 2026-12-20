@@ -419,10 +419,61 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 	ret out
 }
 
+fn evalSubstConstIdx(e:cppparse.Expr) int64, bool
+{
+	if e == nil { ret 0, false }
+	if e.kind == cppparse.ExprIntLit { ret int64(e.intVal), true }
+	if e.kind == cppparse.ExprBoolLit
+	{
+		if e.boolVal { ret 1, true }
+		ret 0, true
+	}
+	if e.kind == cppparse.ExprUnary
+	{
+		v, ok = evalSubstConstIdx(e.left)
+		if !ok { ret 0, false }
+		if e.op == cppparse.UnaryNeg { ret -v, true }
+		if e.op == cppparse.UnaryPlus { ret v, true }
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprBinary
+	{
+		lv, okL = evalSubstConstIdx(e.left)
+		rv, okR = evalSubstConstIdx(e.right)
+		if !okL or !okR { ret 0, false }
+		if e.op == cppparse.BinAdd { ret lv + rv, true }
+		if e.op == cppparse.BinSub { ret lv - rv, true }
+		if e.op == cppparse.BinMul { ret lv * rv, true }
+		if e.op == cppparse.BinDiv and rv != 0 { ret lv / rv, true }
+		if e.op == cppparse.BinMod and rv != 0 { ret lv % rv, true }
+		ret 0, false
+	}
+	ret 0, false
+}
+
 fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 {
 	if t == nil { ret nil }
 	k = t.kind
+	if k == cppparse.TypePackIndex and t.elem != nil
+	{
+		idxE = substExpr(t.packIndexExpr, env)
+		idxVal, okIdx = evalSubstConstIdx(idxE)
+		if okIdx and t.elem.kind == cppparse.TypeNamed and env.hasTypePacks
+		{
+			tpPack, okTP = env.typePacks[t.elem.name]
+			if okTP and idxVal >= 0 and idxVal < len(tpPack)
+			{
+				chosen = tpPack[idxVal]
+				if t.isConst { chosen = chosen.withConst(true) }
+				ret chosen
+			}
+		}
+		ntPI = t.clone()
+		ntPI.elem = substType(t.elem, env)
+		ntPI.packIndexExpr = idxE
+		ret ntPI
+	}
 	if k == cppparse.TypeVoid or k == cppparse.TypeBool or k == cppparse.TypeInt or k == cppparse.TypeFloat or k == cppparse.TypeNullptr or k == cppparse.TypeAuto or k == cppparse.TypeEnum or k == cppparse.TypeStruct
 	{
 		ret t
@@ -700,6 +751,39 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 		ne.isFloat32 = e.isFloat32
 		ne.strVal = e.strVal
 		ret ne
+	}
+
+	if ek == cppparse.ExprPackIndex
+	{
+		idxE = substExpr(e.right, env)
+		idxVal, okIdx = evalSubstConstIdx(idxE)
+		if okIdx and e.left != nil and e.left.kind == cppparse.ExprIdent
+		{
+			if env.hasValPacks
+			{
+				vp, okVP = env.valPacks[e.left.name]
+				if okVP and idxVal >= 0 and idxVal < len(vp)
+				{
+					idE = new cppparse.Expr(cppparse.ExprIdent, e.span)
+					idE.name = vp[idxVal]
+					ret idE
+				}
+			}
+			if env.hasConstPacks
+			{
+				cp, okCP = env.constPacks[e.left.name]
+				if okCP and idxVal >= 0 and idxVal < len(cp)
+				{
+					ilE = new cppparse.Expr(cppparse.ExprIntLit, e.span)
+					ilE.intVal = uint64(cp[idxVal])
+					ret ilE
+				}
+			}
+		}
+		nePI = new cppparse.Expr(cppparse.ExprPackIndex, e.span)
+		nePI.left = substExpr(e.left, env)
+		nePI.right = idxE
+		ret nePI
 	}
 
 	// C++17 fold expressions: (init op ... op E), (E op ... op init), (E op ...), (... op E)
