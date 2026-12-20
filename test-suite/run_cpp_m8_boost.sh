@@ -19,7 +19,7 @@ if [ -z "$BOOST_INC" ]; then
 fi
 
 if [ ! -x "$ECP" ]; then
-	(cd "$ROOT" && mehc build -o ecp ./cmd/ecp)
+	(cd "$ROOT" && mehc build -o ec main.meh && ln -sf ec ecp)
 fi
 
 TMPDIR_M8="$(mktemp -d /tmp/ecp_m8_boost.XXXXXX)"

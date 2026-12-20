@@ -29,11 +29,29 @@ TARGETS=(
 )
 
 echo "Packaging ec v${VERSION} into ${DIST_DIR}/"
+STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ec-package.XXXXXX")"
+trap 'rm -rf "$STAGE_ROOT"' EXIT
+
 for entry in "${TARGETS[@]}"; do
 	IFS='|' read -r target label fmt <<< "$entry"
 	out="${DIST_DIR}/ec-${VERSION}-${label}.${fmt}"
 	echo "==> ${label} (${target}) -> $(basename "$out")"
 	mehc package --static -T "$target" --format "$fmt" -F -o "$out" .
+
+	stage="${STAGE_ROOT}/${label}"
+	rm -rf "$stage"
+	mkdir -p "$stage"
+	if [ "$fmt" = "zip" ]; then
+		mkdir -p "$stage/ec/bin"
+		cp "$ROOT/scripts/win/ecp.cmd" "$stage/ec/bin/ecp.cmd"
+		cp "$ROOT/scripts/win/ecup.cmd" "$stage/ec/bin/ecup.cmd"
+		(cd "$stage" && zip -q "$out" ec/bin/ecp.cmd ec/bin/ecup.cmd)
+	else
+		tar -xzf "$out" -C "$stage"
+		ln -sf ec "$stage/ec/bin/ecp"
+		ln -sf ec "$stage/ec/bin/ecup"
+		COPYFILE_DISABLE=1 tar -czf "$out" -C "$stage" ec
+	fi
 done
 
 # Clean up any cross-built binaries left in the working tree.

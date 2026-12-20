@@ -8,7 +8,11 @@ In addition to its own unit tests, `ec` is validated against a suite of unmodifi
 
 ```sh
 mehc build
+ln -sf ec ecp
+ln -sf ec ecup
 ```
+
+`ec` is a single multi-call binary providing `ec` (C), `ecp` (C++), and `ecup` (sysroot manager) via symlinks on Unix-like systems (`ec --ecp ...` / `ec --ecup ...` also select the mode explicitly, and Windows packages include `ecp.cmd` and `ecup.cmd` wrappers).
 
 ## Usage
 
