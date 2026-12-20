@@ -316,38 +316,54 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			}
 			continue
 		}
-		if isIdentStartChar(ch)
+		if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
 		{
 			start = i
-			for i < n and isIdentChar(int64(text[i]))
+			i += 1
+			for i < n
 			{
-				i += 1
+				c2 = int64(text[i])
+				if (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95
+				{
+					i += 1
+					continue
+				}
+				break
 			}
-			word = strings.Substring(text, start, i - start)
-			if word == "__FILE__"
+			b1:int64 = 0
+			if i - start > 1 { b1 = int64(text[start + 1]) }
+			if pp.macroPrefix2[(ch << 8) | b1] == byte(0)
 			{
-				if chunks == nil { chunks = new([]string) }
-				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
-				append(chunks, "\"" + escapeString(pp.curFile) + "\"")
-				verbatimStart = i
 				continue
 			}
-			if word == "__LINE__"
+			word = text[start : i]
+			if ch == 95 and b1 == 95
 			{
-				if chunks == nil { chunks = new([]string) }
-				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
-				append(chunks, pp.curLine.str())
-				verbatimStart = i
-				continue
-			}
-			if word == "__COUNTER__"
-			{
-				if chunks == nil { chunks = new([]string) }
-				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
-				append(chunks, pp.counter.str())
-				pp.counter += 1
-				verbatimStart = i
-				continue
+				if word == "__FILE__"
+				{
+					if chunks == nil { chunks = new([]string) }
+					if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
+					append(chunks, "\"" + escapeString(pp.curFile) + "\"")
+					verbatimStart = i
+					continue
+				}
+				if word == "__LINE__"
+				{
+					if chunks == nil { chunks = new([]string) }
+					if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
+					append(chunks, pp.curLine.str())
+					verbatimStart = i
+					continue
+				}
+				if word == "__COUNTER__"
+				{
+					if chunks == nil { chunks = new([]string) }
+					if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
+					append(chunks, pp.counter.str())
+					pp.counter += 1
+					verbatimStart = i
+					continue
+				}
 			}
 			m, found = pp.macros[word]
 			if !found
@@ -772,6 +788,9 @@ fn stripAndSplitLines(src:string) []string
 {
 	lines = new([]string)
 	cur = new([]byte)
+	curLen:int64 = 0
+	hasCur = false
+	segStart:int64 = 0
 	n = len(src)
 	i:int64 = 0
 	pendingNewlines:int64 = 0
@@ -787,12 +806,38 @@ fn stripAndSplitLines(src:string) []string
 		{
 			if i + 1 < n and src[i + 1] == 10
 			{
+				if !inLineComment and !inBlockComment
+				{
+					if !hasCur
+					{
+						for si = segStart; si < i; si += 1
+						{
+							if curLen < len(cur) { cur[curLen] = src[si] }
+							else { append(cur, src[si]) }
+							curLen += 1
+						}
+						hasCur = true
+					}
+				}
 				pendingNewlines += 1
 				i += 2
 				continue
 			}
 			if i + 2 < n and src[i + 1] == 13 and src[i + 2] == 10
 			{
+				if !inLineComment and !inBlockComment
+				{
+					if !hasCur
+					{
+						for si = segStart; si < i; si += 1
+						{
+							if curLen < len(cur) { cur[curLen] = src[si] }
+							else { append(cur, src[si]) }
+							curLen += 1
+						}
+						hasCur = true
+					}
+				}
 				pendingNewlines += 1
 				i += 3
 				continue
@@ -804,24 +849,20 @@ fn stripAndSplitLines(src:string) []string
 			if ch == 10
 			{
 				inLineComment = false
-				if len(cur) > 0 and cur[len(cur) - 1] == 13
+				if hasCur
 				{
-					cur = cur[:len(cur) - 1]
-				}
-				if len(cur) == 0
-				{
-					append(lines, "")
-				}
-				else
-				{
-					append(lines, str(cur))
-					cur = cur[:0]
+					if curLen > 0 and cur[curLen - 1] == 13 { curLen -= 1 }
+					if curLen == 0 { append(lines, "") }
+					else { append(lines, str(cur, 0, curLen)) }
+					curLen = 0
+					hasCur = false
 				}
 				for pendingNewlines > 0
 				{
 					append(lines, "")
 					pendingNewlines -= 1
 				}
+				segStart = i + 1
 			}
 			i += 1
 			continue
@@ -848,25 +889,43 @@ fn stripAndSplitLines(src:string) []string
 			if ch == 10
 			{
 				inQuote = 0
-				if len(cur) > 0 and cur[len(cur) - 1] == 13
+				if hasCur
 				{
-					cur = cur[:len(cur) - 1]
+					if curLen > 0 and cur[curLen - 1] == 13 { curLen -= 1 }
+					append(lines, str(cur, 0, curLen))
+					curLen = 0
+					hasCur = false
 				}
-				append(lines, str(cur))
-				cur = cur[:0]
+				else
+				{
+					end = i
+					if end > segStart and src[end - 1] == 13 { end -= 1 }
+					append(lines, src[segStart : end])
+				}
 				for pendingNewlines > 0
 				{
 					append(lines, "")
 					pendingNewlines -= 1
 				}
+				segStart = i + 1
 				i += 1
 				continue
 			}
-			append(cur, ch)
+			if hasCur
+			{
+				if curLen < len(cur) { cur[curLen] = ch }
+				else { append(cur, ch) }
+				curLen += 1
+			}
 			if ch == 92 and i + 1 < n
 			{
 				i += 1
-				append(cur, src[i])
+				if hasCur
+				{
+					if curLen < len(cur) { cur[curLen] = src[i] }
+					else { append(cur, src[i]) }
+					curLen += 1
+				}
 				i += 1
 				continue
 			}
@@ -880,24 +939,27 @@ fn stripAndSplitLines(src:string) []string
 
 		if ch == 10
 		{
-			if len(cur) > 0 and cur[len(cur) - 1] == 13
+			if hasCur
 			{
-				cur = cur[:len(cur) - 1]
-			}
-			if len(cur) == 0
-			{
-				append(lines, "")
+				if curLen > 0 and cur[curLen - 1] == 13 { curLen -= 1 }
+				if curLen == 0 { append(lines, "") }
+				else { append(lines, str(cur, 0, curLen)) }
+				curLen = 0
+				hasCur = false
 			}
 			else
 			{
-				append(lines, str(cur))
-				cur = cur[:0]
+				end = i
+				if end > segStart and src[end - 1] == 13 { end -= 1 }
+				if end == segStart { append(lines, "") }
+				else { append(lines, src[segStart : end]) }
 			}
 			for pendingNewlines > 0
 			{
 				append(lines, "")
 				pendingNewlines -= 1
 			}
+			segStart = i + 1
 			i += 1
 			continue
 		}
@@ -907,11 +969,23 @@ fn stripAndSplitLines(src:string) []string
 			rawEnd = scanRawStringEnd(src, i)
 			if rawEnd > i
 			{
+				if !hasCur
+				{
+					for si = segStart; si < i; si += 1
+					{
+						if curLen < len(cur) { cur[curLen] = src[si] }
+						else { append(cur, src[si]) }
+						curLen += 1
+					}
+					hasCur = true
+				}
 				for ri = i; ri < rawEnd; ri += 1
 				{
 					rb = src[ri]
 					if rb == 10 { pendingNewlines += 1 }
-					append(cur, rb)
+					if curLen < len(cur) { cur[curLen] = rb }
+					else { append(cur, rb) }
+					curLen += 1
 				}
 				i = rawEnd
 				continue
@@ -921,7 +995,12 @@ fn stripAndSplitLines(src:string) []string
 		if ch == 34 or ch == 39
 		{
 			inQuote = int64(ch)
-			append(cur, ch)
+			if hasCur
+			{
+				if curLen < len(cur) { cur[curLen] = ch }
+				else { append(cur, ch) }
+				curLen += 1
+			}
 			i += 1
 			continue
 		}
@@ -931,30 +1010,63 @@ fn stripAndSplitLines(src:string) []string
 			nxt = src[i + 1]
 			if nxt == 47
 			{
+				if !hasCur
+				{
+					end = i
+					if end > segStart and src[end - 1] == 13 { end -= 1 }
+					if end == segStart { append(lines, "") }
+					else { append(lines, src[segStart : end]) }
+				}
 				inLineComment = true
 				i += 2
 				continue
 			}
 			if nxt == 42
 			{
+				if !hasCur
+				{
+					for si = segStart; si < i; si += 1
+					{
+						if curLen < len(cur) { cur[curLen] = src[si] }
+						else { append(cur, src[si]) }
+						curLen += 1
+					}
+					hasCur = true
+				}
 				inBlockComment = true
-				append(cur, byte(32))
+				if curLen < len(cur) { cur[curLen] = byte(32) }
+				else { append(cur, byte(32)) }
+				curLen += 1
 				i += 2
 				continue
 			}
 		}
 
-		append(cur, ch)
+		if hasCur
+		{
+			if curLen < len(cur) { cur[curLen] = ch }
+			else { append(cur, ch) }
+			curLen += 1
+		}
 		i += 1
 	}
 
-	if len(cur) > 0
+	if hasCur
 	{
-		if cur[len(cur) - 1] == 13
+		if curLen > 0
 		{
-			cur = cur[:len(cur) - 1]
+			if cur[curLen - 1] == 13 { curLen -= 1 }
+			append(lines, str(cur, 0, curLen))
 		}
-		append(lines, str(cur))
+	}
+	else if !inLineComment and segStart < n
+	{
+		end = n
+		if end > segStart and src[end - 1] == 13 { end -= 1 }
+		if end > segStart
+		{
+			append(lines, src[segStart : end])
+		}
 	}
 	for pendingNewlines > 0
 	{

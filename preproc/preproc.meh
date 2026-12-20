@@ -142,12 +142,15 @@ class engine
 	lastExpandedMacro:string
 	counter:int64
 	emptyHide:map[string]bool
+	macroPrefix2:[]byte
 
 	fn init(opts:Options, diags:diag.List)
 	{
 		self.opts = opts
 		self.diags = diags
 		self.macros = new(map[string]macro)
+		self.macroPrefix2 = bytes(65536)
+		self.macroPrefix2[(95 << 8) | 95] = byte(1)
 		self.onceFiles = new(map[string]bool)
 		self.includeGuards = new(map[string]string)
 		self.sysIncludeCache = new(map[string]string)
@@ -182,9 +185,20 @@ class engine
 		append(self.outLines, marker)
 	}
 
+	fn markMacroPrefix(name:string)
+	{
+		n = len(name)
+		if n == 0 { ret }
+		b0 = int64(name[0])
+		b1:int64 = 0
+		if n > 1 { b1 = int64(name[1]) }
+		self.macroPrefix2[(b0 << 8) | b1] = byte(1)
+	}
+
 	fn defineObject(name:string, val:string)
 	{
 		self.macros[name] = new macro(name, val)
+		self.markMacroPrefix(name)
 	}
 
 	fn initPredefined()
@@ -1283,6 +1297,7 @@ class engine
 			m.body = strings.Trim(strings.Substring(s, i, len(s) - i))
 		}
 		self.macros[name] = m
+		self.markMacroPrefix(name)
 	}
 
 	fn handleInclude(curFile:string, sp:diag.Span, tail:string, isNext:bool)
@@ -1592,16 +1607,8 @@ fn extractIncludeGuard(rest:string) string
 
 fn joinLines(lines:[]string) string
 {
-	buf = new([]byte)
-	for line = lines
-	{
-		for i = 0; i < len(line); i += 1
-		{
-			append(buf, line[i])
-		}
-		append(buf, byte(10))
-	}
-	ret str(buf)
+	if len(lines) == 0 { ret "" }
+	ret strings.Join(lines, "\n") + "\n"
 }
 
 fn Run(file:string, src:string, opts:Options, diags:diag.List) string
