@@ -133,7 +133,7 @@ class scanner
 	curFileId:int32
 	kwMap:map[string]int64
 	idCacheStr:[]string
-	idCacheKind:[]int32
+	rawIdCacheKind:uint64
 	skipIdentIntern:bool
 	hasIdentCache:bool
 	hasFileCache:bool
@@ -153,21 +153,35 @@ class scanner
 		self.curFileId = int32(0)
 		self.kwMap = getCppKeywordMap()
 		self.idCacheStr = nil
-		self.idCacheKind = nil
+		self.rawIdCacheKind = 0
 		self.skipIdentIntern = false
 		self.hasIdentCache = false
 		self.hasFileCache = false
+	}
+
+	fn deinit()
+	{
+		unsafe
+		{
+			if self.rawIdCacheKind != 0 { rawFree(self.rawIdCacheKind); self.rawIdCacheKind = 0 }
+		}
 	}
 
 	fn initIdCache()
 	{
 		if self.idCacheStr != nil { ret }
 		self.idCacheStr = new([]string)
-		self.idCacheKind = new([]int32)
+		unsafe
+		{
+			self.rawIdCacheKind = rawAlloc(4096 * 4)
+			for zi:int64 = 0; zi < 4096 * 4; zi += 8
+			{
+				rawStore64(self.rawIdCacheKind, zi, 0)
+			}
+		}
 		for ci = 0; ci < 4096; ci += 1
 		{
 			append(self.idCacheStr, "")
-			append(self.idCacheKind, int32(0))
 		}
 	}
 
@@ -1203,21 +1217,21 @@ class scanner
 			if ok
 			{
 				self.idCacheStr[slot] = raw
-				self.idCacheKind[slot] = int32(kw)
+				unsafe { rawStore32(self.rawIdCacheKind, slot << 2, kw) }
 				st.pushSimple(kw, bo, tl, tc, fid)
 				ret kw
 			}
 			if raw == "__inline__" or raw == "__inline"
 			{
 				self.idCacheStr[slot] = raw
-				self.idCacheKind[slot] = int32(TokInline)
+				unsafe { rawStore32(self.rawIdCacheKind, slot << 2, TokInline) }
 				st.pushSimple(TokInline, bo, tl, tc, fid)
 				ret TokInline
 			}
 		}
 		text = self.internIdent(raw)
 		self.idCacheStr[slot] = text
-		self.idCacheKind[slot] = int32(TokIdent)
+		unsafe { rawStore32(self.rawIdCacheKind, slot << 2, TokIdent) }
 		st.pushText(TokIdent, text, bo, tl, tc, fid)
 		ret TokIdent
 	}
@@ -1377,7 +1391,8 @@ class scanner
 					}
 					if same
 					{
-						ck = int64(self.idCacheKind[slot])
+						ck:int64 = 0
+						unsafe { ck = rawLoad32(self.rawIdCacheKind, slot << 2) }
 						if ck == TokIdent
 						{
 							st.pushText(TokIdent, cached, bo, tl, tc, fid)
