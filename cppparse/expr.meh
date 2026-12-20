@@ -37,7 +37,8 @@ fn parseAssignExpr(p:parser) Expr
 {
 	if p.peekKind() == cpplex.TokThrow
 	{
-		sp = p.tokSpan(p.advance())
+		sp = p.curSpan()
+		p.skip()
 		e = new Expr(ExprThrow, sp)
 		nk = p.peekKind()
 		if nk != cpplex.TokSemi and nk != cpplex.TokRParen and nk != cpplex.TokComma and nk != cpplex.TokRBrace and nk != cpplex.TokColon and nk != cpplex.TokRBracket and nk != cpplex.TokEOF
@@ -47,16 +48,21 @@ fn parseAssignExpr(p:parser) Expr
 		ret e
 	}
 	lhs = parseTernaryExpr(p)
-	aop = mapAssignOp(p.peekKind())
-	if aop != 0
+	k = p.peekKind()
+	if k >= cpplex.TokAssign and k <= cpplex.TokRShiftAssign
 	{
-		sp = p.tokSpan(p.advance())
-		rhs = parseAssignExpr(p)
-		e = new Expr(ExprAssign, sp)
-		e.op = aop
-		e.left = lhs
-		e.right = rhs
-		lhs = e
+		aop = mapAssignOp(k)
+		if aop != 0
+		{
+			sp = p.curSpan()
+			p.skip()
+			rhs = parseAssignExpr(p)
+			e = new Expr(ExprAssign, sp)
+			e.op = aop
+			e.left = lhs
+			e.right = rhs
+			lhs = e
+		}
 	}
 	if p.eat(cpplex.TokEllipsis)
 	{
@@ -84,178 +90,41 @@ fn parseTernaryExpr(p:parser) Expr
 	ret c
 }
 
-fn parseLogOrExpr(p:parser) Expr
+fn binOpPrec(k:int64, inTArgs:bool) int64, int64
 {
-	lhs = parseLogAndExpr(p)
-	for p.eat(cpplex.TokOrOr)
-	{
-		rhs = parseLogAndExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = BinLogOr
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
+	if k == cpplex.TokOrOr { ret 1, BinLogOr }
+	if k == cpplex.TokAndAnd { ret 2, BinLogAnd }
+	if k == cpplex.TokPipe { ret 3, BinBitOr }
+	if k == cpplex.TokCaret { ret 4, BinBitXor }
+	if k == cpplex.TokAmp { ret 5, BinBitAnd }
+	if k == cpplex.TokEQ { ret 6, BinEq }
+	if k == cpplex.TokNE { ret 6, BinNe }
+	if k == cpplex.TokLT { ret 7, BinLt }
+	if k == cpplex.TokLE { ret 7, BinLe }
+	if k == cpplex.TokGE { ret 7, BinGe }
+	if k == cpplex.TokGT { if !inTArgs { ret 7, BinGt }; ret 0, 0 }
+	if k == cpplex.TokSpaceship { ret 8, BinSpaceship }
+	if k == cpplex.TokLShift { ret 9, BinShl }
+	if k == cpplex.TokRShift { if !inTArgs { ret 9, BinShr }; ret 0, 0 }
+	if k == cpplex.TokPlus { ret 10, BinAdd }
+	if k == cpplex.TokMinus { ret 10, BinSub }
+	if k == cpplex.TokStar { ret 11, BinMul }
+	if k == cpplex.TokSlash { ret 11, BinDiv }
+	if k == cpplex.TokPercent { ret 11, BinMod }
+	ret 0, 0
 }
 
-fn parseLogAndExpr(p:parser) Expr
-{
-	lhs = parseBitOrExpr(p)
-	for p.eat(cpplex.TokAndAnd)
-	{
-		rhs = parseBitOrExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = BinLogAnd
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseBitOrExpr(p:parser) Expr
-{
-	lhs = parseBitXorExpr(p)
-	for p.eat(cpplex.TokPipe)
-	{
-		rhs = parseBitXorExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = BinBitOr
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseBitXorExpr(p:parser) Expr
-{
-	lhs = parseBitAndExpr(p)
-	for p.eat(cpplex.TokCaret)
-	{
-		rhs = parseBitAndExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = BinBitXor
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseBitAndExpr(p:parser) Expr
-{
-	lhs = parseEqExpr(p)
-	for p.eat(cpplex.TokAmp)
-	{
-		rhs = parseEqExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = BinBitAnd
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseEqExpr(p:parser) Expr
-{
-	lhs = parseRelExpr(p)
-	for p.peekKind() == cpplex.TokEQ or p.peekKind() == cpplex.TokNE
-	{
-		op = BinEq
-		if p.advance().kind == cpplex.TokNE { op = BinNe }
-		rhs = parseRelExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = op
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseSpaceshipExpr(p:parser) Expr
-{
-	lhs = parseShiftExpr(p)
-	for p.peekKind() == cpplex.TokSpaceship
-	{
-		p.skip()
-		rhs = parseShiftExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = BinSpaceship
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseRelExpr(p:parser) Expr
-{
-	lhs = parseSpaceshipExpr(p)
-	for p.peekKind() == cpplex.TokLT or p.peekKind() == cpplex.TokLE or (!p.inTemplateArgs and p.peekKind() == cpplex.TokGT) or p.peekKind() == cpplex.TokGE
-	{
-		k = p.advance().kind
-		op = BinLt
-		if k == cpplex.TokLE { op = BinLe }
-		else if k == cpplex.TokGT { op = BinGt }
-		else if k == cpplex.TokGE { op = BinGe }
-		rhs = parseSpaceshipExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = op
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseShiftExpr(p:parser) Expr
-{
-	lhs = parseAddExpr(p)
-	for p.peekKind() == cpplex.TokLShift or (!p.inTemplateArgs and p.peekKind() == cpplex.TokRShift)
-	{
-		op = BinShl
-		if p.advance().kind == cpplex.TokRShift { op = BinShr }
-		rhs = parseAddExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = op
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseAddExpr(p:parser) Expr
-{
-	lhs = parseMulExpr(p)
-	for p.peekKind() == cpplex.TokPlus or p.peekKind() == cpplex.TokMinus
-	{
-		op = BinAdd
-		if p.advance().kind == cpplex.TokMinus { op = BinSub }
-		rhs = parseMulExpr(p)
-		b = new Expr(ExprBinary, lhs.span)
-		b.op = op
-		b.left = lhs
-		b.right = rhs
-		lhs = b
-	}
-	ret lhs
-}
-
-fn parseMulExpr(p:parser) Expr
+fn parseBinaryExpr(p:parser, minPrec:int64) Expr
 {
 	lhs = parseUnaryExpr(p)
-	for p.peekKind() == cpplex.TokStar or p.peekKind() == cpplex.TokSlash or p.peekKind() == cpplex.TokPercent
+	for
 	{
-		k = p.advance().kind
-		op = BinMul
-		if k == cpplex.TokSlash { op = BinDiv }
-		else if k == cpplex.TokPercent { op = BinMod }
-		rhs = parseUnaryExpr(p)
+		k = p.peekKind()
+		if (k < cpplex.TokPlus or k > cpplex.TokOrOr) and k != cpplex.TokSpaceship { break }
+		prec, op = binOpPrec(k, p.inTemplateArgs)
+		if prec < minPrec { break }
+		p.skip()
+		rhs = parseBinaryExpr(p, prec + 1)
 		b = new Expr(ExprBinary, lhs.span)
 		b.op = op
 		b.left = lhs
@@ -263,6 +132,11 @@ fn parseMulExpr(p:parser) Expr
 		lhs = b
 	}
 	ret lhs
+}
+
+fn parseLogOrExpr(p:parser) Expr
+{
+	ret parseBinaryExpr(p, 1)
 }
 
 fn looksLikeTypeInParens(p:parser) bool
