@@ -10,6 +10,11 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		l.fnCur.curLine = s.span.line
 	}
 
+	if s.kind == cppparse.StmtContractAssert
+	{
+		emitContractCheck(l, s.cond, s.span, "assert", "contract_assert")
+		ret
+	}
 	if s.kind == cppparse.StmtStaticAssert
 	{
 		ret
@@ -487,6 +492,29 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		else if s.expr != nil
 		{
 			lowerExpr(l, s.expr)
+		}
+
+		// Evaluate C++26 postconditions before unwinding and returning
+		if len(l.curContracts) > 0 and l.contractsMode != "ignore"
+		{
+			postRetT:cppparse.Type = nil
+			if l.curSig != nil { postRetT = l.curSig.retType }
+			for ca = l.curContracts
+			{
+				if !ca.isPost { continue }
+				if ca.retName != "" and retV >= 0 and postRetT != nil and postRetT.kind != cppparse.TypeStruct
+				{
+					l.pushScope()
+					rSlot = l.defineLocal(ca.retName, postRetT, false)
+					l.emitStoreLocal(rSlot, retV, retSz, retIsF)
+					emitContractCheck(l, ca.pred, ca.span, "post", ca.predText)
+					l.popScopeNoCleanup()
+				}
+				else
+				{
+					emitContractCheck(l, ca.pred, ca.span, "post", ca.predText)
+				}
+			}
 		}
 
 		// Deterministic RAII: unwind ALL enclosing scopes before returning

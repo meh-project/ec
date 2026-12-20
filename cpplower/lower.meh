@@ -75,6 +75,8 @@ class lowerer
 	emittedFuncs:map[string]bool
 	enableRTTI:bool
 	enableExceptions:bool
+	contractsMode:string
+	curContracts:[]cppparse.ContractAssertion
 	tryStack:[]tryFrame
 	deferredPads:[]deferredPad
 	deferredPadMap:map[string]int64
@@ -1070,6 +1072,18 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	}
 
 	// Lower body (or synthesise `= default` special member body)
+	prevContracts = l.curContracts
+	l.curContracts = d.contracts
+	if len(d.contracts) > 0
+	{
+		for ca = d.contracts
+		{
+			if !ca.isPost
+			{
+				emitContractCheck(l, ca.pred, ca.span, "pre", ca.predText)
+			}
+		}
+	}
 	if d.body != nil
 	{
 		lowerStmt(l, d.body)
@@ -1125,6 +1139,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 
 	// Pop function scope with any remaining cleanups
 	l.popScopeWithCleanup()
+	l.curContracts = prevContracts
 
 	// Ensure function ends with an OpRet
 	needRet = true
@@ -1669,12 +1684,69 @@ fn emitGlobalVarInitCtor(l:lowerer)
 	l.thisSlot = prevThis
 }
 
+fn emitStringAddr(l:lowerer, text:string) int64
+{
+	raw = bytes(len(text))
+	for i = 0; i < len(text); i += 1
+	{
+		raw[i] = text[i]
+	}
+	idx = l.mod.addString(raw)
+	v = l.fnCur.newVreg()
+	inst = new ir.Inst(ir.OpAddrString)
+	inst.dst = v
+	inst.strIndex = idx
+	inst.size = 8
+	l.fnCur.emit(inst)
+	ret v
+}
+
+fn emitContractCheck(l:lowerer, pred:cppparse.Expr, sp:diag.Span, kindStr:string, commentStr:string)
+{
+	if pred == nil or l.contractsMode == "ignore" { ret }
+	cv = lowerCond(l, pred)
+	okLbl = l.fnCur.newLabel()
+	failLbl = l.fnCur.newLabel()
+	l.emitCondBr(cv, okLbl, failLbl)
+	l.emitLabel(failLbl)
+	if l.contractsMode == "quick_enforce"
+	{
+		l.noteCallee("abort")
+		ac = new ir.Inst(ir.OpCall)
+		ac.callee = "abort"
+		l.fnCur.emit(ac)
+	}
+	else
+	{
+		l.noteCallee("__ecxx_contract_violation")
+		vc = new ir.Inst(ir.OpCall)
+		vc.callee = "__ecxx_contract_violation"
+		fPtr = emitStringAddr(l, sp.file)
+		lNum = l.emitConst(sp.line, 8)
+		kPtr = emitStringAddr(l, kindStr)
+		cPtr = emitStringAddr(l, commentStr)
+		enfVal:int64 = 1
+		if l.contractsMode == "observe" { enfVal = 0 }
+		eConst = l.emitConst(enfVal, 4)
+		append(vc.args, fPtr); append(vc.argIsFloat, false); append(vc.argSizes, 8)
+		append(vc.args, lNum); append(vc.argIsFloat, false); append(vc.argSizes, 8)
+		append(vc.args, kPtr); append(vc.argIsFloat, false); append(vc.argSizes, 8)
+		append(vc.args, cPtr); append(vc.argIsFloat, false); append(vc.argSizes, 8)
+		append(vc.args, eConst); append(vc.argIsFloat, false); append(vc.argSizes, 4)
+		l.fnCur.emit(vc)
+	}
+	l.emitBr(okLbl)
+	l.emitLabel(okLbl)
+}
+
 fn Lower(unit:cppparse.Unit) ir.Module
 {
 	l = new lowerer(unit.file)
 	l.mod.keepLinkOnce = unit.isModuleInterface
 	l.enableRTTI = unit.enableRTTI
 	l.enableExceptions = unit.enableExceptions
+	if unit.contractsMode != "" { l.contractsMode = unit.contractsMode }
+	else { l.contractsMode = "enforce" }
 	l.mod.enableEH = unit.enableExceptions
 	l.mod.ehPersonality = unit.ehPersonality
 	if unit.enableExceptions

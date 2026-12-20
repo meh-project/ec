@@ -205,4 +205,112 @@ EOF
 "$ECP" -std=c++26 "$OUT_DIR/cpp26_2b.cpp" -o "$OUT_DIR/cpp26_2b" && "$OUT_DIR/cpp26_2b"
 echo "PASS: 2B pack indexing (T...[I], pack...[I]), template for, std::inplace_vector"
 
+# --- 2C: C++26 Contracts (P2900: pre, post, contract_assert, -fcontracts=*) ---
+cat > "$OUT_DIR/cpp26_2c.cpp" << 'EOF'
+#include <contracts>
+
+static int g_violations = 0;
+static int g_eval_count = 0;
+
+void my_handler(const char*, long, const char*, const char*) {
+	g_violations += 1;
+}
+
+int side_val(int v) {
+	g_eval_count += 1;
+	return v;
+}
+
+int multi_return(int x)
+	post (r : r > 0)
+{
+	if (x == 1) return side_val(10);
+	if (x == 2) return side_val(-5);
+	return side_val(20);
+}
+
+int safe_div(int a, int b)
+	pre (b != 0)
+	post (r : r * b <= a)
+{
+	contract_assert (a >= 0);
+	return a / b;
+}
+
+int broken_post(int x)
+	post (r : r > 0)
+{
+	return -x;
+}
+
+int main() {
+	static_assert(__cpp_contracts >= 202502L, "contracts macro");
+	if (safe_div(20, 4) != 5) return 1;
+	if (multi_return(1) != 10 || g_eval_count != 1) return 3;
+	if (multi_return(3) != 20 || g_eval_count != 2) return 4;
+
+#ifdef TEST_OBSERVE
+	std::contracts::set_violation_handler(my_handler);
+	int v1 = safe_div(-10, 2); // violates contract_assert (a >= 0)
+	int v2 = broken_post(5);   // violates post (r : r > 0)
+	int v3 = multi_return(2);  // early return violates post (r : r > 0), evaluated once!
+	(void)v1; (void)v2; (void)v3;
+	if (g_violations != 3) return 2;
+	if (g_eval_count != 3) return 5;
+#elif defined(TEST_IGNORE)
+	int v1 = safe_div(-10, 2);
+	int v2 = broken_post(5);
+	(void)v1; (void)v2;
+#elif defined(TEST_VIOLATE)
+	int v1 = broken_post(5);
+	(void)v1;
+#endif
+	return 0;
+}
+EOF
+"$ECP" -std=c++26 -fcontracts=enforce "$OUT_DIR/cpp26_2c.cpp" -o "$OUT_DIR/c26_ok" && "$OUT_DIR/c26_ok"
+"$ECP" -std=c++26 -fcontracts=ignore -DTEST_IGNORE "$OUT_DIR/cpp26_2c.cpp" -o "$OUT_DIR/c26_ign" && "$OUT_DIR/c26_ign"
+"$ECP" -std=c++26 -fcontracts=observe -DTEST_OBSERVE "$OUT_DIR/cpp26_2c.cpp" -o "$OUT_DIR/c26_obs" && "$OUT_DIR/c26_obs"
+"$ECP" -std=c++26 -fcontracts=enforce -DTEST_VIOLATE "$OUT_DIR/cpp26_2c.cpp" -o "$OUT_DIR/c26_enf"
+if "$OUT_DIR/c26_enf" 2>"$OUT_DIR/c26_enf.err"; then
+	echo "FAIL: -fcontracts=enforce should abort on violated postcondition" >&2
+	exit 1
+fi
+grep -q "contract violation (post)" "$OUT_DIR/c26_enf.err"
+"$ECP" -std=c++26 -fcontracts=quick_enforce -DTEST_VIOLATE "$OUT_DIR/cpp26_2c.cpp" -o "$OUT_DIR/c26_qenf"
+if "$OUT_DIR/c26_qenf" 2>/dev/null; then
+	echo "FAIL: -fcontracts=quick_enforce should abort on violated postcondition" >&2
+	exit 1
+fi
+echo "PASS: 2C C++26 Contracts (pre, post(r : ...), contract_assert, ignore/observe/enforce/quick_enforce)"
+
+# Negative test: mutating parameter inside contract predicate must fail
+cat > "$OUT_DIR/bad_const_pre.cpp" << 'EOF'
+int f(int x) pre (++x > 0) { return x; }
+int main() { return f(1); }
+EOF
+if "$ECP" -std=c++26 "$OUT_DIR/bad_const_pre.cpp" -o "$OUT_DIR/bad_cp" 2>/dev/null; then
+	echo "FAIL: mutating parameter in pre() should fail to compile" >&2
+	exit 1
+fi
+echo "PASS: 2C enforces const parameters inside contract predicates"
+
+# BMI v5 round-trip for contract-bearing module interface
+cat > "$OUT_DIR/m_contract.cppm" << 'EOF'
+export module m_contract;
+export template<typename T>
+T checked_inc(T x) pre (x >= 0) post (r : r > x) {
+	return x + 1;
+}
+EOF
+cat > "$OUT_DIR/use_contract.cpp" << 'EOF'
+import m_contract;
+int main() {
+	return checked_inc(41) == 42 ? 0 : 1;
+}
+EOF
+"$ECP" -std=c++26 -fcontracts=enforce -fmodules-cache-path="$OUT_DIR/bmi_c" "$OUT_DIR/m_contract.cppm" "$OUT_DIR/use_contract.cpp" -o "$OUT_DIR/use_contract_bin"
+"$OUT_DIR/use_contract_bin"
+echo "PASS: 2C .bmi v5 round-trip for contract-bearing exported template"
+
 echo "=== All ecp C++26 tests passed ==="
