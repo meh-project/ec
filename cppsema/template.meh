@@ -1387,7 +1387,7 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	c.templateDepth += 1
 	prevPtrEval = c.inPtrOrRefDepth
 	c.inPtrOrRefDepth = 0
-	concreteArgs, okEval = evalTemplateArgs(c, rawArgs, primDecl.templateParams, primary.nsPath, sp)
+	concreteArgs, okEval = evalTemplateArgsEx(c, rawArgs, primDecl.templateParams, primary.nsPath, sp, prevPtrEval > 0)
 	c.inPtrOrRefDepth = prevPtrEval
 	if !okEval { c.templateDepth -= 1; ret nil, false }
 
@@ -1400,13 +1400,53 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	cached, hit = c.instantiatedClasses[cacheKey]
 	if hit
 	{
-		if !cached.isComplete and c.inPtrOrRefDepth == 0 and len(c.deferredLayouts) > 0
+		if !cached.isComplete and c.inPtrOrRefDepth == 0
 		{
-			ensureDeferredLayout(c, cached)
+			ensureClassComplete(c, cached)
 		}
 		c.templateDepth -= 1
 		ret cached, true
 	}
+
+	st = new cppparse.Type(cppparse.TypeStruct)
+	st.name = primary.name
+	st.nsPath = primary.nsPath
+	st.ownerModule = primary.ownerModule
+	st.enclosingClass = primary.enclosingClass
+	st.templateArgs = concreteArgs
+	for pi = 0; pi < len(primDecl.templateParams); pi += 1
+	{
+		if primDecl.templateParams[pi].isPack
+		{
+			st.packStartIdx = pi
+			break
+		}
+	}
+	st.isClass = primDecl.isClass
+	st.isUnion = primDecl.isUnion
+	st.isComplete = false
+
+	// Register in cache BEFORE laying out fields to allow self-referential pointers (`Node<T>*`)
+	c.instantiatedClasses[cacheKey] = st
+
+	// Defer class-template instantiation when referenced only through pointer/reference/using/signature
+	if c.inPtrOrRefDepth > 0
+	{
+		c.lazyClassInsts[cacheKey] = new lazyClassInst(entries, primary, concreteArgs, cacheKey, sp)
+		c.templateDepth -= 1
+		ret st, true
+	}
+
+	okComp = completeClassTemplateInst(c, st, entries, primary, concreteArgs, cacheKey, sp)
+	c.templateDepth -= 1
+	if !okComp { ret nil, false }
+	ret st, true
+}
+
+fn completeClassTemplateInst(c:checker, st:cppparse.Type, entries:[]TemplateEntry, primary:TemplateEntry, concreteArgs:[]cppparse.TemplateArg, cacheKey:string, sp:diag.Span) bool
+{
+	primDecl = primary.getDecl()
+	if primDecl == nil { ret false }
 
 	// Select best matching specialisation: full spec > partial spec > primary
 	chosenEntry = primary
@@ -1438,9 +1478,8 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		env, okB = bindPrimaryEnv(primDecl.templateParams, concreteArgs)
 		if !okB
 		{
-			c.diags.addError(sp, "wrong number or kind of template arguments for '" + baseKey + "'")
-			c.templateDepth -= 1
-			ret nil, false
+			c.diags.addError(sp, "wrong number or kind of template arguments for '" + cacheKey + "'")
+			ret false
 		}
 		chosenEnv = env
 	}
@@ -1453,27 +1492,13 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	instDecl.ownerModule = chosenEntry.ownerModule
 	instDecl.isTemplateInst = true
 
-	st = new cppparse.Type(cppparse.TypeStruct)
 	st.name = chosenEntry.name
 	st.nsPath = chosenEntry.nsPath
 	st.ownerModule = chosenEntry.ownerModule
 	st.enclosingClass = chosenEntry.enclosingClass
-	st.templateArgs = concreteArgs
-	for pi = 0; pi < len(primDecl.templateParams); pi += 1
-	{
-		if primDecl.templateParams[pi].isPack
-		{
-			st.packStartIdx = pi
-			break
-		}
-	}
 	st.isClass = instDecl.isClass
 	st.isUnion = instDecl.isUnion
-	st.isComplete = false
 	instDecl.resolvedType = st
-
-	// Register in cache BEFORE laying out fields to allow self-referential pointers (`Node<T>*`)
-	c.instantiatedClasses[cacheKey] = st
 
 	// Save & switch namespace context to template's defining namespace
 	prevNs = c.nsPath
@@ -1529,19 +1554,7 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 	{
 		c.curClass = prevCls
 		c.nsPath = prevNs
-		c.templateDepth -= 1
-		ret st, true
-	}
-
-	if c.inPtrOrRefDepth > 0 and (c.layoutDepth > 0 or (prevCls != nil and !prevCls.isComplete))
-	{
-		instDecl.nsPath = chosenEntry.nsPath
-		instDecl.ownerModule = chosenEntry.ownerModule
-		append(c.deferredLayouts, instDecl)
-		c.curClass = prevCls
-		c.nsPath = prevNs
-		c.templateDepth -= 1
-		ret st, true
+		ret true
 	}
 
 	// Resolve member `using` type aliases (`Box<int>::value_type`)
@@ -1565,12 +1578,119 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 
 	c.curClass = prevCls
 	c.nsPath = prevNs
-	c.templateDepth -= 1
-	if c.layoutDepth == 0 and (prevCls == nil or prevCls.isComplete) and len(c.deferredLayouts) > 0
+	ret true
+}
+
+fn copyCompletedStruct(dst:cppparse.Type, src:cppparse.Type)
+{
+	if dst == nil or src == nil or dst == src { ret }
+	dst.size = src.size
+	dst.align = src.align
+	dst.isComplete = src.isComplete
+	dst.alignOverride = src.alignOverride
+	dst.bases = src.bases
+	dst.isFinal = src.isFinal
+	dst.isAbstract = src.isAbstract
+	dst.hasVtable = src.hasVtable
+	dst.vtableSlots = src.vtableSlots
+	dst.vtableMangled = src.vtableMangled
+	dst.cachedCanonKey = src.cachedCanonKey
+	dst.cachedClassKey = src.cachedClassKey
+	dst.friendClasses = src.friendClasses
+	dst.friendFuncs = src.friendFuncs
+	dst.fields = src.fields
+	dst.methods = src.methods
+	dst.ctors = src.ctors
+	dst.dtor = src.dtor
+	dst.hasTrivialDtor = src.hasTrivialDtor
+}
+
+fn ensureLazyClassComplete(c:checker, st:cppparse.Type)
+{
+	if st == nil or st.kind != cppparse.TypeStruct or st.isComplete { ret }
+	ck = classKey(st)
+	canon = st
+	if canon.isConst { canon = canon.withConst(false) }
+	instC, hasInstC = c.instantiatedClasses[ck]
+	if hasInstC and instC != nil { canon = instC }
+	if !canon.isComplete
 	{
-		drainDeferredLayouts(c)
+		li, hasLI = c.lazyClassInsts[ck]
+		if hasLI
+		{
+			delete(c.lazyClassInsts, ck)
+			if c.templateDepth < 200
+			{
+				c.templateDepth += 1
+				prevPtr = c.inPtrOrRefDepth
+				c.inPtrOrRefDepth = 0
+				_ = completeClassTemplateInst(c, canon, li.entries, li.primary, li.concreteArgs, li.cacheKey, li.sp)
+				c.inPtrOrRefDepth = prevPtr
+				c.templateDepth -= 1
+			}
+		}
+		if !canon.isComplete and len(c.deferredLayouts) > 0
+		{
+			ensureDeferredLayout(c, canon)
+		}
 	}
-	ret st, true
+	if canon.isComplete
+	{
+		canon.syncCachedConst()
+		if st != canon and !st.isComplete
+		{
+			copyCompletedStruct(st, canon)
+		}
+	}
+}
+
+fn ensureClassComplete(c:checker, st:cppparse.Type)
+{
+	if st == nil or st.kind != cppparse.TypeStruct or st.isComplete { ret }
+	ensureLazyClassComplete(c, st)
+	if st.isComplete { ret }
+	ck = classKey(st)
+	canon = st
+	if canon.isConst { canon = canon.withConst(false) }
+	pDecl, hasPD = c.classDecls[ck]
+	if !hasPD { pDecl, hasPD = c.classDecls[qualKey(canon.nsPath, canon.name)] }
+	if hasPD and pDecl != nil and !pDecl.isForwardDecl
+	{
+		prevNs = c.nsPath
+		prevPtr = c.inPtrOrRefDepth
+		c.nsPath = canon.nsPath
+		c.inPtrOrRefDepth = 0
+		layoutStruct(c, canon, pDecl)
+		c.inPtrOrRefDepth = prevPtr
+		c.nsPath = prevNs
+	}
+	if canon.isComplete
+	{
+		canon.syncCachedConst()
+		if st != canon and !st.isComplete
+		{
+			copyCompletedStruct(st, canon)
+		}
+	}
+}
+
+fn ensureCompleteForConv(c:checker, from:cppparse.Type, to:cppparse.Type)
+{
+	if from == nil or to == nil { ret }
+	f = from.stripRef()
+	t = to.stripRef()
+	if f == nil or t == nil { ret }
+	if cppparse.TypesEqualIgnoringTopConst(f, t) { ret }
+	if f.kind == cppparse.TypeStruct and !f.isComplete { ensureLazyClassComplete(c, f) }
+	if t.kind == cppparse.TypeStruct and !t.isComplete { ensureLazyClassComplete(c, t) }
+	if f.kind == cppparse.TypePtr and t.kind == cppparse.TypePtr and f.elem != nil and t.elem != nil
+	{
+		if !cppparse.TypesEqualIgnoringTopConst(f.elem, t.elem)
+		{
+			if f.elem.kind == cppparse.TypeStruct and !f.elem.isComplete { ensureLazyClassComplete(c, f.elem) }
+			if t.elem.kind == cppparse.TypeStruct and !t.elem.isComplete { ensureLazyClassComplete(c, t.elem) }
+		}
+	}
 }
 
 fn ensureDeferredLayout(c:checker, target:cppparse.Type)

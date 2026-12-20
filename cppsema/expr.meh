@@ -390,10 +390,10 @@ fn applyCallRetType(c:checker, e:cppparse.Expr, sig:cppparse.FuncSig) cppparse.T
 	}
 	for pt = sig.paramTypes
 	{
-		if pt != nil and !pt.isAnyRef() and pt.kind == cppparse.TypeStruct { ensureCopyCtorsInstantiated(c, pt) }
+		if pt != nil and !pt.isAnyRef() and pt.kind == cppparse.TypeStruct { ensureClassComplete(c, pt); ensureCopyCtorsInstantiated(c, pt) }
 	}
 	rt = resolveType(c, sig.retType, e.span)
-	if rt != nil and rt.kind == cppparse.TypeStruct { ensureCopyCtorsInstantiated(c, rt) }
+	if rt != nil and rt.kind == cppparse.TypeStruct { ensureClassComplete(c, rt); ensureCopyCtorsInstantiated(c, rt) }
 	e.type = rt.stripRef()
 	if rt.kind == cppparse.TypeRef
 	{
@@ -1627,6 +1627,11 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 		}
 		lt = checkExpr(c, e.left)
+		if lt.kind == cppparse.TypeStruct and !lt.isComplete { ensureClassComplete(c, lt) }
+		if lt.kind == cppparse.TypePtr and lt.elem != nil and lt.elem.kind == cppparse.TypeStruct and !lt.elem.isComplete and (e.op == cppparse.UnaryDeref or e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostDec)
+		{
+			ensureClassComplete(c, lt.elem)
+		}
 		// Overloaded unary operators on struct types: `*x`, `++x`, `x++`, `--x`, `x--`
 		if lt.kind == cppparse.TypeStruct and (e.op == cppparse.UnaryDeref or e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostDec)
 		{
@@ -1752,6 +1757,13 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		lt = checkExpr(c, e.left)
 		rt = checkExpr(c, e.right)
 		e.isLValue = false
+		if lt.kind == cppparse.TypeStruct and !lt.isComplete { ensureClassComplete(c, lt) }
+		if rt.kind == cppparse.TypeStruct and !rt.isComplete { ensureClassComplete(c, rt) }
+		if (e.op == cppparse.BinAdd or e.op == cppparse.BinSub)
+		{
+			if lt.kind == cppparse.TypePtr and lt.elem != nil and lt.elem.kind == cppparse.TypeStruct and !lt.elem.isComplete { ensureClassComplete(c, lt.elem) }
+			if rt.kind == cppparse.TypePtr and rt.elem != nil and rt.elem.kind == cppparse.TypeStruct and !rt.elem.isComplete { ensureClassComplete(c, rt.elem) }
+		}
 
 		// Overloaded binary operators (member or free + ADL) when either operand is a struct/enum
 		opK = binOpToOpKind(e.op)
@@ -2232,6 +2244,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		rt = checkExpr(c, e.right)
 		if lt.kind == cppparse.TypeStruct
 		{
+			if !lt.isComplete { ensureClassComplete(c, lt) }
 			mcands = new([]cppparse.FuncSig)
 			for m = collectMethodsInHierarchy(lt, "operator[]", lt.isConst)
 			{
@@ -2265,6 +2278,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if (lt.kind == cppparse.TypePtr or lt.kind == cppparse.TypeArray) and lt.elem != nil
 		{
+			if lt.elem.kind == cppparse.TypeStruct and !lt.elem.isComplete { ensureClassComplete(c, lt.elem) }
 			e.type = lt.elem
 			e.isLValue = true
 			ret e.type
@@ -2282,6 +2296,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			for arrowStep = 0; arrowStep < 8 and lt.kind == cppparse.TypeStruct; arrowStep += 1
 			{
+				if !lt.isComplete { ensureClassComplete(c, lt) }
 				// Overloaded operator-> on smart pointer / iterator (walk base hierarchy, prefer non-const on non-const object)
 				arrowBest:cppparse.FuncSig = nil
 				for m = collectMethodsInHierarchy(lt, "operator->", lt.isConst)
@@ -2406,6 +2421,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 		}
 		if typ == nil { typ = resolveType(c, e.targetType, e.span) }
+		if typ != nil and typ.kind == cppparse.TypeStruct and !typ.isComplete { ensureClassComplete(c, typ) }
 		e.targetType = typ
 		if typ.kind == cppparse.TypeStruct
 		{
@@ -2500,6 +2516,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			for arrowStep2 = 0; arrowStep2 < 8 and lt.kind == cppparse.TypeStruct; arrowStep2 += 1
 			{
+				if !lt.isComplete { ensureClassComplete(c, lt) }
 				arrowBest2:cppparse.FuncSig = nil
 				for m = collectMethodsInHierarchy(lt, "operator->", lt.isConst)
 				{
@@ -2929,6 +2946,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 			if isCls and clsT != nil and clsT.kind == cppparse.TypeStruct
 			{
+				if !clsT.isComplete { ensureClassComplete(c, clsT) }
 				ownScands = new([]cppparse.FuncSig)
 				for m = clsT.methods
 				{
@@ -3077,6 +3095,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if isTyp and typ.kind == cppparse.TypeStruct
 		{
+			if !typ.isComplete { ensureClassComplete(c, typ) }
 			if len(e.args) == 1 and argTypes[0] != nil and argTypes[0].stripRef().kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(argTypes[0].stripRef(), typ)
 			{
 				srcT = argTypes[0].stripRef()
@@ -3321,6 +3340,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				}
 				if ft.kind == cppparse.TypeStruct
 				{
+					if !ft.isComplete { ensureClassComplete(c, ft) }
 					ocands = collectMethodsInHierarchy(ft, "operator()", ft.isConst)
 					if len(ocands) > 0
 					{
@@ -3362,6 +3382,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					}
 					if ftC.kind == cppparse.TypeStruct
 					{
+						if !ftC.isComplete { ensureClassComplete(c, ftC) }
 						ocands = collectMethodsInHierarchy(ftC, "operator()", ftC.isConst)
 						if len(ocands) > 0
 						{
@@ -3790,16 +3811,7 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		rtS = rt.stripRef()
 		if rtS.kind == cppparse.TypeStruct and !rtS.isComplete
 		{
-			pdKey = classKey(rtS)
-			pDecl, hasPD = c.classDecls[pdKey]
-			if !hasPD { pDecl, hasPD = c.classDecls[qualKey(rtS.nsPath, rtS.name)] }
-			if hasPD and pDecl != nil and !pDecl.isForwardDecl
-			{
-				prevNsS = c.nsPath
-				c.nsPath = rtS.nsPath
-				layoutStruct(c, rtS, pDecl)
-				c.nsPath = prevNsS
-			}
+			ensureClassComplete(c, rtS)
 		}
 		if rtS.kind == cppparse.TypeVoid or (rtS.kind == cppparse.TypeStruct and !rtS.isComplete)
 		{

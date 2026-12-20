@@ -478,6 +478,7 @@ fn lookupNestedTypeInStruct(c:checker, ownerT:cppparse.Type, name:string, sp:dia
 	{
 		curP = bStack[len(bStack) - 1]
 		bStack = bStack[:len(bStack) - 1]
+		if !curP.isComplete { ensureClassComplete(c, curP) }
 		pKey = classKey(curP)
 		al, okAl = c.aliases[pKey + "::" + name]
 		if okAl
@@ -486,9 +487,12 @@ fn lookupNestedTypeInStruct(c:checker, ownerT:cppparse.Type, name:string, sp:dia
 			{
 				prevNsA = c.nsPath
 				prevClsA = c.curClass
+				prevPtrA = c.inPtrOrRefDepth
 				c.nsPath = curP.nsPath
 				c.curClass = curP
+				c.inPtrOrRefDepth = 0
 				al = resolveType(c, al, sp)
+				c.inPtrOrRefDepth = prevPtrA
 				c.nsPath = prevNsA
 				c.curClass = prevClsA
 				c.aliases[pKey + "::" + name] = al
@@ -518,8 +522,11 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	{
 		if t.decltypeExpr == nil { ret cppparse.MakeVoidType() }
 		prevUneval = c.inUnevaluated
+		prevPtrDT = c.inPtrOrRefDepth
 		c.inUnevaluated = true
+		c.inPtrOrRefDepth = 0
 		dt = checkExpr(c, t.decltypeExpr)
+		c.inPtrOrRefDepth = prevPtrDT
 		c.inUnevaluated = prevUneval
 		if t.decltypeExpr.kind != cppparse.ExprIdent and t.decltypeExpr.kind != cppparse.ExprMember and dt != nil and !dt.isAnyRef() and dt.kind != cppparse.TypeVoid
 		{
@@ -608,22 +615,9 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 			if parentT != nil { parentT = parentT.stripRef() }
 			if parentT != nil and parentT.kind == cppparse.TypeStruct
 			{
-				if !parentT.isComplete and len(c.deferredLayouts) > 0
-				{
-					ensureDeferredLayout(c, parentT)
-				}
 				if !parentT.isComplete
 				{
-					pDeclKey = classKey(parentT)
-					pDecl, hasPD = c.classDecls[pDeclKey]
-					if !hasPD { pDecl, hasPD = c.classDecls[qualKey(parentT.nsPath, parentT.name)] }
-					if hasPD and pDecl != nil
-					{
-						prevNsP = c.nsPath
-						c.nsPath = parentT.nsPath
-						layoutStruct(c, parentT, pDecl)
-						c.nsPath = prevNsP
-					}
+					ensureClassComplete(c, parentT)
 				}
 				bStack = new([]cppparse.Type)
 				append(bStack, parentT)
@@ -780,21 +774,14 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 			}
 			if okQO and qOwnerT != nil
 			{
+				prevPtrQO = c.inPtrOrRefDepth
+				c.inPtrOrRefDepth = 0
 				if qOwnerT.kind == cppparse.TypeNamed { qOwnerT = resolveType(c, qOwnerT, sp) }
 				if qOwnerT != nil and qOwnerT.kind == cppparse.TypeStruct
 				{
 					if !qOwnerT.isComplete
 					{
-						qDeclKey = classKey(qOwnerT)
-						qDecl, hasQD = c.classDecls[qDeclKey]
-						if !hasQD { qDecl, hasQD = c.classDecls[qualKey(qOwnerT.nsPath, qOwnerT.name)] }
-						if hasQD and qDecl != nil
-						{
-							prevNsQ = c.nsPath
-							c.nsPath = qOwnerT.nsPath
-							layoutStruct(c, qOwnerT, qDecl)
-							c.nsPath = prevNsQ
-						}
+						ensureClassComplete(c, qOwnerT)
 					}
 					ntFound, okNT = lookupNestedTypeInStruct(c, qOwnerT, t.name, sp)
 					if okNT and ntFound != nil
@@ -803,6 +790,7 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 						ok = true
 					}
 				}
+				c.inPtrOrRefDepth = prevPtrQO
 			}
 		}
 		if !ok and len(t.templateArgs) == 0 and !t.isElaborated
@@ -854,9 +842,9 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 			c.diags.addError(sp, "unknown type '" + qualKey(t.qualifiers, t.name) + "'")
 			ret cppparse.MakeIntType(cppparse.IntInt, 4, false)
 		}
-		if found.kind == cppparse.TypeStruct and !found.isComplete and c.inPtrOrRefDepth == 0 and len(c.deferredLayouts) > 0
+		if found.kind == cppparse.TypeStruct and !found.isComplete and c.inPtrOrRefDepth == 0
 		{
-			ensureDeferredLayout(c, found)
+			ensureLazyClassComplete(c, found)
 		}
 		if t.isConst and !found.isConst
 		{
@@ -921,6 +909,10 @@ fn resolveType(c:checker, t:cppparse.Type, sp:diag.Span) cppparse.Type
 	}
 	if t.kind == cppparse.TypeStruct or t.kind == cppparse.TypeEnum
 	{
+		if t.kind == cppparse.TypeStruct and !t.isComplete and c.inPtrOrRefDepth == 0
+		{
+			ensureLazyClassComplete(c, t)
+		}
 		if !t.isComplete and len(t.templateArgs) > 0
 		{
 			ctRes, okCT = instantiateClassTemplate(c, t.nsPath, t.name, t.templateArgs, sp)
@@ -1446,29 +1438,13 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 		if ft.kind == cppparse.TypeStruct and !ft.isComplete
 		{
-			fKey = classKey(ft)
-			fDecl, hasFD = c.classDecls[fKey]
-			if hasFD and fDecl != nil and fDecl != decl
-			{
-				prevNsF = c.nsPath
-				c.nsPath = ft.nsPath
-				layoutStruct(c, ft, fDecl)
-				c.nsPath = prevNsF
-			}
+			ensureClassComplete(c, ft)
 		}
 		else if ft.kind == cppparse.TypeArray and ft.elem != nil and ft.elem.kind == cppparse.TypeStruct and !ft.elem.isComplete
 		{
-			fKey = classKey(ft.elem)
-			fDecl, hasFD = c.classDecls[fKey]
-			if hasFD and fDecl != nil and fDecl != decl
-			{
-				prevNsF = c.nsPath
-				c.nsPath = ft.elem.nsPath
-				layoutStruct(c, ft.elem, fDecl)
-				c.nsPath = prevNsF
-				ft.size = ft.elem.size * ft.arrayLen
-				ft.align = ft.elem.align
-			}
+			ensureClassComplete(c, ft.elem)
+			ft.size = ft.elem.size * ft.arrayLen
+			ft.align = ft.elem.align
 		}
 		fAlign = ft.align
 		fAlignOv = evalAlignas(c, fd.alignExpr, fd.alignType, fd.span)
@@ -2274,6 +2250,7 @@ fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cpppars
 		for i = 0; i < nCheck; i += 1
 		{
 			pt = resolveType(c, cand.paramTypes[i], sp)
+			ensureCompleteForConv(c, argTypes[i], pt)
 			r = conversionRankCat(argTypes[i], pt, argValCats[i])
 			if r >= 4 and cand.isCtor and pt.stripRef() != nil and cand.ownerClass == pt.stripRef().name
 			{
@@ -2377,6 +2354,8 @@ fn moreDerivedCandidate(c:checker, a:cppparse.FuncSig, b:cppparse.FuncSig, nChec
 			{
 				if !cppparse.TypesEqualIgnoringTopConst(ea, eb)
 				{
+					if !ea.isComplete { ensureClassComplete(c, ea) }
+					if !eb.isComplete { ensureClassComplete(c, eb) }
 					if isDerivedFrom(ea, eb) { aBetter = true }
 					else if isDerivedFrom(eb, ea) { bBetter = true }
 				}

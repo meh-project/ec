@@ -3,6 +3,7 @@
 @inc cppmangle
 @inc cppbmi
 @inc diag
+@inc os
 
 // CheckOptions configures target layout and imported binary module interfaces.
 class CheckOptions
@@ -84,6 +85,24 @@ class Result
 	{
 		self.unit = unit
 		self.globals = new([]VarSym)
+	}
+}
+
+class lazyClassInst
+{
+	entries:[]TemplateEntry
+	primary:TemplateEntry
+	concreteArgs:[]cppparse.TemplateArg
+	cacheKey:string
+	sp:diag.Span
+
+	fn init(entries:[]TemplateEntry, primary:TemplateEntry, concreteArgs:[]cppparse.TemplateArg, cacheKey:string, sp:diag.Span)
+	{
+		self.entries = entries
+		self.primary = primary
+		self.concreteArgs = concreteArgs
+		self.cacheKey = cacheKey
+		self.sp = sp
 	}
 }
 
@@ -169,6 +188,7 @@ class checker
 	deduceConvDepth:int64
 	constexprDepth:int64
 	deferredLayouts:[]cppparse.Decl
+	lazyClassInsts:map[string]lazyClassInst
 	pendingInstClasses:[]cppparse.Decl
 	lazyMethods:map[string]lazyMethodEntry
 	pendingLazyMethods:[]lazyMethodEntry
@@ -237,6 +257,7 @@ class checker
 		self.conceptCache = new(map[string]int64)
 		self.aliasInstCache = new(map[string]cppparse.Type)
 		self.deferredLayouts = new([]cppparse.Decl)
+		self.lazyClassInsts = new(map[string]lazyClassInst)
 		self.pendingInstClasses = new([]cppparse.Decl)
 		self.lazyMethods = new(map[string]lazyMethodEntry)
 		self.pendingLazyMethods = new([]lazyMethodEntry)
@@ -1000,7 +1021,9 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			rt, already = c.aliases[key]
 			if !already
 			{
+				c.inPtrOrRefDepth += 1
 				rt = resolveType(c, d.type, d.span)
+				c.inPtrOrRefDepth -= 1
 				c.aliases[key] = rt
 			}
 			d.nsPath = ns
@@ -1567,7 +1590,9 @@ fn buildFuncSigEx(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type, skipMangle
 	}
 	for p = d.params
 	{
+		c.inPtrOrRefDepth += 1
 		pt = resolveType(c, p.type, p.span)
+		c.inPtrOrRefDepth -= 1
 		if pt.kind == cppparse.TypeArray and pt.elem != nil
 		{
 			pt = cppparse.MakePtrType(pt.elem)
@@ -1641,7 +1666,9 @@ fn buildFuncSigEx(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type, skipMangle
 			}
 			c.scope = pScope
 		}
+		c.inPtrOrRefDepth += 1
 		sig.retType = resolveType(c, d.type, d.span)
+		c.inPtrOrRefDepth -= 1
 		c.scope = prevScopeB
 	}
 	if d.isNoexcept and d.noexceptExpr != nil
@@ -2406,9 +2433,17 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 	c.pushScope()
 
 	// Bind parameters into function scope
+	if d.resolvedSig != nil and d.resolvedSig.retType != nil and d.resolvedSig.retType.kind == cppparse.TypeStruct
+	{
+		ensureClassComplete(c, d.resolvedSig.retType)
+	}
 	for i = 0; i < len(d.params); i += 1
 	{
 		p = d.params[i]
+		if p.type != nil and p.type.kind == cppparse.TypeStruct
+		{
+			ensureClassComplete(c, p.type)
+		}
 		if p.name != ""
 		{
 			sym = new VarSym(p.name, p.type)
@@ -2684,8 +2719,13 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 		importBMI(c, bmi)
 	}
 
+	tpS, tpSOk = os.Getenv("ECP_TRACE_PHASES")
+	traceSema = tpSOk and tpS != ""
+	ts0 = clock()
 	pass1RegisterTypes(c, unit.decls, false)
+	ts1 = clock()
 	pass2ResolveTypes(c, unit.decls, false)
+	ts2 = clock()
 	for ool = c.pendingOutOfLineMemTpls
 	{
 		if len(ool.qualifiers) == 0 { continue }
@@ -2737,10 +2777,14 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 		}
 		if !anyChanged { break }
 	}
+	ts3 = clock()
 	pass3RegisterDecls(c, unit.decls, false, false)
+	ts4 = clock()
 	c.inBodyPass = true
 	checkPendingInstClasses(c)
+	ts5 = clock()
 	pass4CheckBodies(c, unit.decls)
+	ts6 = clock()
 	for len(c.pendingInstClasses) > 0 or len(c.pendingLazyMethods) > 0 or len(c.pendingFuncBodies) > 0
 	{
 		if len(c.pendingInstClasses) > 0
@@ -2879,6 +2923,11 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 			}
 		}
 		res.bmi = bmi
+	}
+	if traceSema
+	{
+		ts7 = clock()
+		println("ECP_SEMA p1=" + (ts1 - ts0).str() + "ms p2=" + (ts2 - ts1).str() + "ms ool=" + (ts3 - ts2).str() + "ms p3=" + (ts4 - ts3).str() + "ms pendInit=" + (ts5 - ts4).str() + "ms p4=" + (ts6 - ts5).str() + "ms drain=" + (ts7 - ts6).str() + "ms instCls=" + len(c.instantiatedClasses).str() + " instFn=" + len(c.instantiatedFuncs).str() + " lazyM=" + len(c.lazyMethods).str() + " usedM=" + len(c.usedMethods).str())
 	}
 	ret res
 }
