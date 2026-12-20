@@ -54,8 +54,11 @@ fn prefixMatchesOwner(prefix:string, owner:string) bool
 }
 
 // TemplateEntry stores a template declaration either parsed locally or lazily in an imported .bmi.
+mut nextTemplateEntryId:int64 = 0
+
 class TemplateEntry
 {
+	id:int64
 	name:string
 	nsPath:[]string
 	ownerModule:string
@@ -68,6 +71,8 @@ class TemplateEntry
 
 	fn init(name:string, nsPath:[]string, ownerModule:string, declKind:int64)
 	{
+		nextTemplateEntryId += 1
+		self.id = nextTemplateEntryId
 		self.name = name
 		self.nsPath = nsPath
 		self.ownerModule = ownerModule
@@ -2785,12 +2790,29 @@ fn instantiateFuncFromEntry(c:checker, entry:TemplateEntry, ownerCls:cppparse.Ty
 	ret resSig
 }
 
+fn funcInstArgsKey(entry:TemplateEntry, ownerCls:cppparse.Type, concreteArgs:[]cppparse.TemplateArg) string
+{
+	base = entry.id.str()
+	if ownerCls != nil
+	{
+		if ownerCls.isConst { base = base + "|C" + classKey(ownerCls) }
+		else { base = base + "|" + classKey(ownerCls) }
+	}
+	ret templateArgsKey(base, concreteArgs)
+}
+
 fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type, env:substEnv, concreteArgs:[]cppparse.TemplateArg) cppparse.FuncSig
 {
 	fnDecl = entry.getDecl()
 	if ownerCls != nil and ownerCls.isConst and fnDecl != nil and !fnDecl.isConstMethod
 	{
 		ownerCls = ownerCls.withConst(false)
+	}
+	argCacheKey = funcInstArgsKey(entry, ownerCls, concreteArgs)
+	cachedByArgs, hitByArgs = c.funcInstByArgsCache[argCacheKey]
+	if hitByArgs
+	{
+		ret cachedByArgs
 	}
 	materializeDeferredBody(c, fnDecl)
 	instDecl = substDeclEx(c, fnDecl, env, false)
@@ -2820,6 +2842,7 @@ fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cpppar
 	cached, hit = c.instantiatedFuncs[sig.mangledName]
 	if hit
 	{
+		c.funcInstByArgsCache[argCacheKey] = cached
 		c.lambdaOuterClass = prevOuter
 		c.curClass = prevCls
 		c.nsPath = prevNs
@@ -2841,6 +2864,7 @@ fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cpppar
 	}
 
 	c.instantiatedFuncs[sig.mangledName] = sig
+	c.funcInstByArgsCache[argCacheKey] = sig
 	append(c.instantiatedDecls, instDecl)
 
 	if sig.retType != nil and !containsAuto(sig.retType)
@@ -2890,15 +2914,24 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 	env, concreteArgs, ok = deduceFuncArgs(c, fnDecl, explicitRaw, argTypes, argCats, sp)
 	if ok and !probe.hasErrors()
 	{
-		// SFINAE signature probe: verify substituted return type and parameter types resolve cleanly
-		instDecl = substDeclEx(nil, fnDecl, env, true)
-		instDecl.templateParams = new([]cppparse.TemplateParam)
-		instDecl.nsPath = entry.nsPath
-		instDecl.ownerModule = entry.ownerModule
-		instDecl.ownerClass = ownerCls
-		c.nsPath = entry.nsPath
-		c.curClass = ownerCls
-		probeSig = buildFuncSigEx(c, instDecl, ownerCls, true)
+		probeOwner = ownerCls
+		if probeOwner != nil and probeOwner.isConst and !fnDecl.isConstMethod
+		{
+			probeOwner = probeOwner.withConst(false)
+		}
+		probeSig, hitProbe = c.funcInstByArgsCache[funcInstArgsKey(entry, probeOwner, concreteArgs)]
+		if !hitProbe
+		{
+			// SFINAE signature probe: verify substituted return type and parameter types resolve cleanly
+			instDecl = substDeclEx(nil, fnDecl, env, true)
+			instDecl.templateParams = new([]cppparse.TemplateParam)
+			instDecl.nsPath = entry.nsPath
+			instDecl.ownerModule = entry.ownerModule
+			instDecl.ownerClass = ownerCls
+			c.nsPath = entry.nsPath
+			c.curClass = ownerCls
+			probeSig = buildFuncSigEx(c, instDecl, ownerCls, true)
+		}
 		if probeSig != nil and probeSig.isCtor and !probe.hasErrors()
 		{
 			if len(argTypes) < probeSig.minArgs or (!probeSig.isVariadic and len(argTypes) > len(probeSig.paramTypes))
@@ -2960,8 +2993,6 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 	{
 		fnDecl = entry.getDecl()
 		if fnDecl == nil { continue }
-		env, concreteArgs, ok = probeFuncTemplateSubst(c, entry, nil, fnDecl, explicitRaw, argTypes, argCats, sp)
-		if !ok { continue }
 		hasPack = false
 		for tp = fnDecl.templateParams
 		{
@@ -2980,6 +3011,9 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 			}
 		}
 		if !fnDecl.isForwardDecl { score += 1 }
+		if score < bestScore { continue }
+		env, concreteArgs, ok = probeFuncTemplateSubst(c, entry, nil, fnDecl, explicitRaw, argTypes, argCats, sp)
+		if !ok { continue }
 		if score > bestScore
 		{
 			bestScore = score
@@ -3038,29 +3072,39 @@ fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:stri
 	if ownerCls == nil { ret nil, false }
 	// Walk ownerCls and its base classes (for inherited / `using Base::fn;` / `using Base::Base;` member templates)
 	isCtorLookup = name == ownerCls.name
-	stack = new([]cppparse.Type)
-	append(stack, ownerCls)
-	entries = new([]TemplateEntry)
+	entries:[]TemplateEntry = nil
 	targetCls = ownerCls
-	for len(stack) > 0
+	directList, okDirect = c.memberFuncTemplates[classKey(ownerCls) + "::" + name]
+	if okDirect and len(directList) > 0
 	{
-		cur = stack[len(stack) - 1]
-		stack = stack[:len(stack) - 1]
-		clsKey = classKey(cur)
-		lookupName = name
-		if isCtorLookup { lookupName = cur.name }
-		foundList, okF = c.memberFuncTemplates[clsKey + "::" + lookupName]
-		if okF and len(foundList) > 0
-		{
-			for fe = foundList { append(entries, fe) }
-			targetCls = cur
-			if ownerCls.isConst and !isCtorLookup { targetCls = targetCls.withConst(true) }
-			break
-		}
-		if name == "operator=" { break }
-		for bs = cur.bases
+		entries = directList
+	}
+	else if name != "operator=" and len(ownerCls.bases) > 0
+	{
+		stack = new([]cppparse.Type)
+		for bs = ownerCls.bases
 		{
 			if bs.baseType != nil { append(stack, bs.baseType) }
+		}
+		for len(stack) > 0
+		{
+			cur = stack[len(stack) - 1]
+			stack = stack[:len(stack) - 1]
+			clsKey = classKey(cur)
+			lookupName = name
+			if isCtorLookup { lookupName = cur.name }
+			foundList, okF = c.memberFuncTemplates[clsKey + "::" + lookupName]
+			if okF and len(foundList) > 0
+			{
+				entries = foundList
+				targetCls = cur
+				if ownerCls.isConst and !isCtorLookup { targetCls = targetCls.withConst(true) }
+				break
+			}
+			for bs = cur.bases
+			{
+				if bs.baseType != nil { append(stack, bs.baseType) }
+			}
 		}
 	}
 	if len(entries) == 0 { ret nil, false }
@@ -3077,14 +3121,15 @@ fn tryInstantiateMemberFuncTemplate(c:checker, ownerCls:cppparse.Type, name:stri
 		fnDecl = entry.getDecl()
 		if fnDecl == nil { continue }
 		if targetCls.isConst and !fnDecl.isConstMethod and !fnDecl.isStatic and !fnDecl.isCtor { continue }
-		env, concreteArgs, okD = probeFuncTemplateSubst(c, entry, targetCls, fnDecl, explicitRaw, argTypes, argCats, sp)
-		if !okD { continue }
 		tpCount:int64 = 0
 		for tp = fnDecl.templateParams
 		{
 			if tp.defaultType == nil and tp.defaultExpr == nil { tpCount += 1 }
 		}
 		if fnDecl.isVariadic { tpCount += 1000 }
+		if tpCount > bestTPCount { continue }
+		env, concreteArgs, okD = probeFuncTemplateSubst(c, entry, targetCls, fnDecl, explicitRaw, argTypes, argCats, sp)
+		if !okD { continue }
 		if tpCount < bestTPCount
 		{
 			bestTPCount = tpCount
