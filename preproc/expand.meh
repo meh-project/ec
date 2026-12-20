@@ -939,16 +939,37 @@ fn parseMacroArgs(text:string, start:int64) []string, int64, bool
 class strippedLines
 {
 	buf:[]byte
-	starts:[]int32
-	ends:[]int32
+	rawRanges:uint64
 	count:int64
 
-	fn init(buf:[]byte, starts:[]int32, ends:[]int32)
+	fn init(buf:[]byte, rawRanges:uint64, count:int64)
 	{
 		self.buf = buf
-		self.starts = starts
-		self.ends = ends
-		self.count = len(starts)
+		self.rawRanges = rawRanges
+		self.count = count
+	}
+
+	fn deinit()
+	{
+		unsafe
+		{
+			if self.rawRanges != 0 { rawFree(self.rawRanges); self.rawRanges = 0 }
+		}
+	}
+}
+
+fn growRawU64(ptr:uint64, oldCap:int64, newCap:int64) uint64
+{
+	unsafe
+	{
+		np = rawAlloc(uint64(newCap << 3))
+		bytes = oldCap << 3
+		for off:int64 = 0; off < bytes; off += 8
+		{
+			rawStore64(np, off, rawLoad64(ptr, off))
+		}
+		rawFree(ptr)
+		ret np
 	}
 }
 
@@ -962,8 +983,10 @@ fn stripToBuf(src:string) strippedLines
 	buf = bytes(bufCap)
 	bufLen:int64 = 0
 	lineStart:int64 = 0
-	starts = new([]int32)
-	ends = new([]int32)
+	lineCap = (n >> 4) + 16
+	rawRanges:uint64 = 0
+	unsafe { rawRanges = rawAlloc(uint64(lineCap << 3)) }
+	lineCount:int64 = 0
 	i:int64 = 0
 	pendingNewlines:int64 = 0
 	inBlockComment = false
@@ -1011,13 +1034,25 @@ fn stripToBuf(src:string) strippedLines
 			{
 				inLineComment = false
 				if bufLen > lineStart and buf[bufLen - 1] == 13 { bufLen -= 1 }
-				append(starts, int32(lineStart))
-				append(ends, int32(bufLen))
-				for pendingNewlines > 0
+				need = lineCount + 1 + pendingNewlines
+				if need > lineCap
 				{
-					append(starts, int32(bufLen))
-					append(ends, int32(bufLen))
-					pendingNewlines -= 1
+					nc = lineCap * 2
+					for nc < need { nc = nc * 2 }
+					rawRanges = growRawU64(rawRanges, lineCap, nc)
+					lineCap = nc
+				}
+				unsafe
+				{
+					rawStore64(rawRanges, lineCount << 3, lineStart | (bufLen << 32))
+					lineCount += 1
+					emptyPacked = bufLen | (bufLen << 32)
+					for pendingNewlines > 0
+					{
+						rawStore64(rawRanges, lineCount << 3, emptyPacked)
+						lineCount += 1
+						pendingNewlines -= 1
+					}
 				}
 				lineStart = bufLen
 			}
@@ -1047,13 +1082,25 @@ fn stripToBuf(src:string) strippedLines
 			{
 				inQuote = 0
 				if bufLen > lineStart and buf[bufLen - 1] == 13 { bufLen -= 1 }
-				append(starts, int32(lineStart))
-				append(ends, int32(bufLen))
-				for pendingNewlines > 0
+				need = lineCount + 1 + pendingNewlines
+				if need > lineCap
 				{
-					append(starts, int32(bufLen))
-					append(ends, int32(bufLen))
-					pendingNewlines -= 1
+					nc = lineCap * 2
+					for nc < need { nc = nc * 2 }
+					rawRanges = growRawU64(rawRanges, lineCap, nc)
+					lineCap = nc
+				}
+				unsafe
+				{
+					rawStore64(rawRanges, lineCount << 3, lineStart | (bufLen << 32))
+					lineCount += 1
+					emptyPacked = bufLen | (bufLen << 32)
+					for pendingNewlines > 0
+					{
+						rawStore64(rawRanges, lineCount << 3, emptyPacked)
+						lineCount += 1
+						pendingNewlines -= 1
+					}
 				}
 				lineStart = bufLen
 				i += 1
@@ -1080,13 +1127,25 @@ fn stripToBuf(src:string) strippedLines
 		if ch == 10
 		{
 			if bufLen > lineStart and buf[bufLen - 1] == 13 { bufLen -= 1 }
-			append(starts, int32(lineStart))
-			append(ends, int32(bufLen))
-			for pendingNewlines > 0
+			need = lineCount + 1 + pendingNewlines
+			if need > lineCap
 			{
-				append(starts, int32(bufLen))
-				append(ends, int32(bufLen))
-				pendingNewlines -= 1
+				nc = lineCap * 2
+				for nc < need { nc = nc * 2 }
+				rawRanges = growRawU64(rawRanges, lineCap, nc)
+				lineCap = nc
+			}
+			unsafe
+			{
+				rawStore64(rawRanges, lineCount << 3, lineStart | (bufLen << 32))
+				lineCount += 1
+				emptyPacked = bufLen | (bufLen << 32)
+				for pendingNewlines > 0
+				{
+					rawStore64(rawRanges, lineCount << 3, emptyPacked)
+					lineCount += 1
+					pendingNewlines -= 1
+				}
 			}
 			lineStart = bufLen
 			i += 1
@@ -1148,17 +1207,41 @@ fn stripToBuf(src:string) strippedLines
 		if buf[bufLen - 1] == 13 { bufLen -= 1 }
 		if bufLen > lineStart
 		{
-			append(starts, int32(lineStart))
-			append(ends, int32(bufLen))
+			if lineCount + 1 > lineCap
+			{
+				nc = lineCap * 2
+				rawRanges = growRawU64(rawRanges, lineCap, nc)
+				lineCap = nc
+			}
+			unsafe
+			{
+				rawStore64(rawRanges, lineCount << 3, lineStart | (bufLen << 32))
+				lineCount += 1
+			}
 		}
 	}
-	for pendingNewlines > 0
+	if pendingNewlines > 0
 	{
-		append(starts, int32(bufLen))
-		append(ends, int32(bufLen))
-		pendingNewlines -= 1
+		need = lineCount + pendingNewlines
+		if need > lineCap
+		{
+			nc = lineCap * 2
+			for nc < need { nc = nc * 2 }
+			rawRanges = growRawU64(rawRanges, lineCap, nc)
+			lineCap = nc
+		}
+		unsafe
+		{
+			emptyPacked = bufLen | (bufLen << 32)
+			for pendingNewlines > 0
+			{
+				rawStore64(rawRanges, lineCount << 3, emptyPacked)
+				lineCount += 1
+				pendingNewlines -= 1
+			}
+		}
 	}
-	ret new strippedLines(buf, starts, ends)
+	ret new strippedLines(buf, rawRanges, lineCount)
 }
 
 fn scanRawStringEndBuf(buf:[]byte, start:int64, endLim:int64) int64
