@@ -51,6 +51,13 @@ for entry in "${TARGETS[@]}"; do
 		ln -sf ec "$stage/ec/bin/ecp"
 		ln -sf ec "$stage/ec/bin/ecup"
 		COPYFILE_DISABLE=1 tar -czf "$out" -C "$stage" ec
+		if [ "$(uname -s)" = "Darwin" ] && [[ "$target" == darwin/* ]]; then
+			pkg_arch="${target#darwin/}"
+			pkg_out="${DIST_DIR}/ec-${VERSION}-${label}.pkg"
+			rm -f "$pkg_out"
+			echo "==> ${label} installer (${pkg_arch}) -> $(basename "$pkg_out")"
+			"$ROOT/scripts/installer/package.sh" build "v${VERSION}" "$pkg_arch" "$out" "$pkg_out"
+		fi
 	fi
 done
 
