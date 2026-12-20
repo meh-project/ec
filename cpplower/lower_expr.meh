@@ -208,6 +208,52 @@ fn emitCallAndReturnFor(l:lowerer, callExpr:cppparse.Expr, call:ir.Inst, retT:cp
 	ret dst
 }
 
+fn emitIndexOpCall(l:lowerer, sig:cppparse.FuncSig, e:cppparse.Expr, wantAddr:bool) int64
+{
+	call = new ir.Inst(ir.OpCall)
+	idxArgs = new([]cppparse.Expr)
+	if sig.hasExplicitThis
+	{
+		append(idxArgs, e.left)
+	}
+	if e.args != nil
+	{
+		for a = e.args { append(idxArgs, a) }
+	}
+	else if e.right != nil
+	{
+		append(idxArgs, e.right)
+	}
+	if sig.isStatic or sig.hasExplicitThis
+	{
+		l.noteCallee(sig.mangledName)
+		call.callee = sig.mangledName
+	}
+	else
+	{
+		objAddr = lowerAddr(l, e.left)
+		if sig.baseOffset != 0 { objAddr = l.emitPtrAddConst(objAddr, sig.baseOffset) }
+		if sig.isVirtual and sig.vtableSlot >= 0 and objAddr >= 0
+		{
+			vptr = l.emitLoadMem(objAddr, 8, true, false)
+			slotAddr = l.emitPtrAddConst(vptr, sig.vtableSlot * 8)
+			fnPtr = l.emitLoadMem(slotAddr, 8, true, false)
+			call.op = ir.OpCallIndirect
+			call.src1 = fnPtr
+		}
+		else
+		{
+			l.noteCallee(sig.mangledName)
+			call.callee = sig.mangledName
+		}
+		append(call.args, objAddr)
+		append(call.argIsFloat, false)
+		append(call.argSizes, 8)
+	}
+	appendCallArgs(l, call, sig, idxArgs)
+	ret emitCallAndReturn(l, call, sig.retType, wantAddr)
+}
+
 fn emitOpCall(l:lowerer, sig:cppparse.FuncSig, lhsExpr:cppparse.Expr, rhsExpr:cppparse.Expr, isPostfixInt:bool, wantAddr:bool) int64
 {
 	call = new ir.Inst(ir.OpCall)
@@ -901,7 +947,7 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 	{
 		if e.resolvedOp != nil
 		{
-			ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, true)
+			ret emitIndexOpCall(l, e.resolvedOp, e, true)
 		}
 		basePtr:int64 = -1
 		elemSz:int64 = 1
@@ -1544,7 +1590,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 	{
 		if e.resolvedOp != nil
 		{
-			ret emitOpCall(l, e.resolvedOp, e.left, e.right, false, false)
+			ret emitIndexOpCall(l, e.resolvedOp, e, false)
 		}
 		addr = lowerAddr(l, e)
 		if e.resolvedField != nil and e.resolvedField.isBitfield
@@ -1783,6 +1829,33 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 	{
 		sig = e.resolvedOp
 		call = new ir.Inst(ir.OpCall)
+		if sig.isStatic
+		{
+			l.noteCallee(sig.mangledName)
+			call.callee = sig.mangledName
+			if sig.isVariadic
+			{
+				call.isVariadic = true
+				call.fixedArgCount = len(sig.paramTypes)
+			}
+			appendCallArgs(l, call, sig, e.args)
+			ret emitCallAndReturnFor(l, e, call, sig.retType, wantAddr)
+		}
+		if sig.hasExplicitThis
+		{
+			l.noteCallee(sig.mangledName)
+			call.callee = sig.mangledName
+			fullArgs = new([]cppparse.Expr)
+			append(fullArgs, e.left)
+			for a = e.args { append(fullArgs, a) }
+			if sig.isVariadic
+			{
+				call.isVariadic = true
+				call.fixedArgCount = len(sig.paramTypes)
+			}
+			appendCallArgs(l, call, sig, fullArgs)
+			ret emitCallAndReturnFor(l, e, call, sig.retType, wantAddr)
+		}
 		objAddr = lowerAddr(l, e.left)
 		if sig.isVirtual and sig.vtableSlot >= 0 and objAddr >= 0
 		{
@@ -2010,7 +2083,7 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 	objAddr:int64 = -1
 
 	// Non-static method call: compute `this` pointer (with baseOffset adjustment)
-	if !sig.isStatic
+	if !sig.isStatic and !sig.hasExplicitThis
 	{
 		if e.left != nil and e.left.kind == cppparse.ExprMember
 		{
@@ -2091,7 +2164,32 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 		call.fixedArgCount = len(sig.paramTypes)
 		if objAddr >= 0 { call.fixedArgCount += 1 }
 	}
-	appendCallArgs(l, call, sig, e.args)
+	if sig.hasExplicitThis and e.left != nil and e.left.kind == cppparse.ExprMember
+	{
+		fullArgs = new([]cppparse.Expr)
+		if e.left.isArrow
+		{
+			derefE = new cppparse.Expr(cppparse.ExprUnary, e.left.span)
+			derefE.op = cppparse.UnaryDeref
+			derefE.left = e.left.left
+			if e.left.left != nil and e.left.left.type != nil and e.left.left.type.stripRef().elem != nil
+			{
+				derefE.type = e.left.left.type.stripRef().elem
+			}
+			derefE.isLValue = true
+			append(fullArgs, derefE)
+		}
+		else
+		{
+			append(fullArgs, e.left.left)
+		}
+		for a = e.args { append(fullArgs, a) }
+		appendCallArgs(l, call, sig, fullArgs)
+	}
+	else
+	{
+		appendCallArgs(l, call, sig, e.args)
+	}
 	ret emitCallAndReturnFor(l, e, call, sig.retType, wantAddr)
 }
 

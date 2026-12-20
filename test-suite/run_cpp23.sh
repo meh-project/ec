@@ -108,4 +108,85 @@ if "$ECP" -std=c++23 "$OUT_DIR/bad_local_constinit.cpp" -o "$OUT_DIR/bad_lci" 2>
 fi
 echo "PASS: 1A rejects non-static local constinit"
 
+# --- 1B: Multidimensional operator[], static operator()/operator[], Deducing this ---
+cat > "$OUT_DIR/cpp23_ops.cpp" << 'EOF'
+struct Matrix {
+	int data[6];
+	int& operator[](int r, int c) { return data[r * 3 + c]; }
+	int operator[](int r, int c) const { return data[r * 3 + c]; }
+	int operator[]() const { return data[0] + data[5]; }
+};
+
+struct StaticOps {
+	static int operator()(int a, int b) { return a * 10 + b; }
+	static int operator[](int a, int b) { return a + b * 100; }
+};
+
+struct BaseCounter {
+	int base_val;
+	template<typename Self>
+	int doubled(this Self&& self) {
+		return self.value() * 2;
+	}
+	int get_base(this const BaseCounter& self) { return self.base_val; }
+};
+
+struct DerivedCounter : BaseCounter {
+	int extra;
+	int value() const { return base_val + extra; }
+};
+
+struct Box {
+	int v;
+	auto& ref(this auto&& self) { return self.v; }
+};
+
+int main() {
+	static_assert(__cpp_multidimensional_subscript >= 202110L, "multi subscript macro");
+	static_assert(__cpp_static_call_operator >= 202207L, "static call macro");
+
+	Matrix m{{1, 2, 3, 4, 5, 6}};
+	m[1, 2] = 99;
+	const Matrix& cm = m;
+	if (cm[1, 2] != 99) return 1;
+	if (cm[] != 100) return 2;
+
+	StaticOps s;
+	if (s(3, 4) != 34) return 3;
+	if (s[2, 5] != 502) return 4;
+
+	DerivedCounter dc;
+	dc.base_val = 10;
+	dc.extra = 11;
+	if (dc.doubled() != 42) return 5;
+	if (dc.get_base() != 10) return 6;
+
+	Box b{7};
+	b.ref() = 13;
+	const Box& cb = b;
+	if (cb.ref() != 13) return 7;
+
+	auto fact = [](this auto&& self, int n) -> int {
+		if (n <= 1) return 1;
+		return n * self(n - 1);
+	};
+	if (fact(5) != 120) return 8;
+
+	return 0;
+}
+EOF
+"$ECP" -std=c++23 "$OUT_DIR/cpp23_ops.cpp" -o "$OUT_DIR/cpp23_ops" && "$OUT_DIR/cpp23_ops"
+echo "PASS: 1B multidimensional operator[], static operator()/operator[], deducing this & recursive lambda"
+
+# Negative test: explicit object parameter cannot be combined with const/static/virtual
+cat > "$OUT_DIR/bad_this.cpp" << 'EOF'
+struct Bad { int f(this Bad& self) const { return 0; } };
+int main() { return 0; }
+EOF
+if "$ECP" -std=c++23 "$OUT_DIR/bad_this.cpp" -o "$OUT_DIR/bad_this" 2>/dev/null; then
+	echo "FAIL: explicit this + const should fail to compile" >&2
+	exit 1
+fi
+echo "PASS: 1B rejects explicit object parameter combined with const"
+
 echo "=== All ecp C++23 tests passed ==="
