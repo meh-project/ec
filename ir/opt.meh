@@ -1,6 +1,63 @@
 @mod ir
 @inc os
 
+// FuncPass is the interface satisfied by each per-function IR optimisation pass.
+interface FuncPass
+{
+	fn Name() string
+	fn Run(f:Function) bool
+}
+
+// fnPass adapts a plain pass function to the FuncPass interface.
+class fnPass
+{
+	passName:string
+	runFn:fn(Function) bool
+
+	fn init(name:string, runFn:fn(Function) bool)
+	{
+		self.passName = name
+		self.runFn = runFn
+	}
+
+	fn Name() string { ret self.passName }
+	fn Run(f:Function) bool { ret self.runFn(f) }
+}
+
+fn runPassTimed(p:FuncPass, f:Function, traceOpt:bool, passMs:[]int64, slot:int64) bool
+{
+	t0:int64 = 0
+	if traceOpt { t0 = clock() }
+	changed = p.Run(f)
+	if traceOpt and slot >= 0 and slot < len(passMs)
+	{
+		passMs[slot] += clock() - t0
+	}
+	ret changed
+}
+
+// makeSlice allocates a slice of length n filled with initVal.
+fn makeSlice[T](n:int64, initVal:T) []T
+{
+	s = new([]T)
+	for i = 0; i < n; i += 1
+	{
+		append(s, initVal)
+	}
+	ret s
+}
+
+// cloneMap returns a shallow copy of map m.
+fn cloneMap[K, V](m:map[K]V) map[K]V
+{
+	out = new(map[K]V)
+	for k, v = m
+	{
+		out[k] = v
+	}
+	ret out
+}
+
 // Optimize runs mid-end IR optimisation passes according to optLevel (0 = none, 1+ = fold/promote/DCE/compact).
 fn Optimize(mod:Module, optLevel:int64)
 {
@@ -23,11 +80,7 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	traceOptEnv, traceOptOk = os.Getenv("ECP_TRACE_OPT")
 	traceOpt = traceOptOk and len(traceOptEnv) > 0 and traceOptEnv != "0"
 	tInline:int64 = 0
-	tLoop:int64 = 0
-	tPost:int64 = 0
-	tCompact:int64 = 0
-	passMs = new([]int64)
-	for pi = 0; pi < 16; pi += 1 { append(passMs, 0) }
+	passMs = makeSlice[int64](16, 0)
 	if optLevel >= 2 and !noInline
 	{
 		t0 = clock()
@@ -77,6 +130,24 @@ fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, o
 
 fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64)
 {
+	corePasses:[]FuncPass = [
+		new fnPass("fold", fn(fnObj:Function) bool { ret foldAndSimplify(fnObj, mod, constGlobals) }),
+		new fnPass("addr", foldAddrLocalMem),
+		new fnPass("sroa", sroaSmallStructs),
+		new fnPass("prom", promoteLocals),
+		new fnPass("zero", pruneDeadZeroBranches),
+		new fnPass("thr", fn(fnObj:Function) bool {
+			c1 = threadBranches(fnObj)
+			c2 = threadConditionalJumps(fnObj)
+			ret c1 or c2
+		}),
+		new fnPass("unreach", fn(fnObj:Function) bool {
+			c1 = eliminateUnreachable(fnObj)
+			c2 = len(fnObj.ehPads) > 0 and pruneUnusedEHPads(fnObj)
+			ret c1 or c2
+		}),
+		new fnPass("dce", eliminateDeadCode),
+	]
 	rounds:int64 = 2
 	if optLevel >= 2
 	{
@@ -85,56 +156,13 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 	for r = 0; r < rounds; r += 1
 	{
 		changed = false
-		t0:int64 = 0
-		if traceOpt { t0 = clock() }
-		if foldAndSimplify(f, mod, constGlobals)
+		for pi, p = corePasses
 		{
-			changed = true
+			if runPassTimed(p, f, traceOpt, passMs, pi)
+			{
+				changed = true
+			}
 		}
-		if traceOpt { t1 = clock(); passMs[0] += t1 - t0; t0 = t1 }
-		if foldAddrLocalMem(f)
-		{
-			changed = true
-		}
-		if traceOpt { t1 = clock(); passMs[1] += t1 - t0; t0 = t1 }
-		if sroaSmallStructs(f)
-		{
-			changed = true
-		}
-		if traceOpt { t1 = clock(); passMs[2] += t1 - t0; t0 = t1 }
-		if promoteLocals(f)
-		{
-			changed = true
-		}
-		if traceOpt { t1 = clock(); passMs[3] += t1 - t0; t0 = t1 }
-		if pruneDeadZeroBranches(f)
-		{
-			changed = true
-		}
-		if traceOpt { t1 = clock(); passMs[4] += t1 - t0; t0 = t1 }
-		if threadBranches(f)
-		{
-			changed = true
-		}
-		if threadConditionalJumps(f)
-		{
-			changed = true
-		}
-		if traceOpt { t1 = clock(); passMs[5] += t1 - t0; t0 = t1 }
-		if eliminateUnreachable(f)
-		{
-			changed = true
-		}
-		if len(f.ehPads) > 0 and pruneUnusedEHPads(f)
-		{
-			changed = true
-		}
-		if traceOpt { t1 = clock(); passMs[6] += t1 - t0; t0 = t1 }
-		if eliminateDeadCode(f)
-		{
-			changed = true
-		}
-		if traceOpt { t1 = clock(); passMs[7] += t1 - t0; t0 = t1 }
 		if !changed
 		{
 			break
@@ -256,42 +284,22 @@ fn resolveVreg(v:int64, alias:map[int64]int64) int64
 
 fn optMakeBoolSlice(n:int64) []bool
 {
-	s = new([]bool)
-	for i = 0; i < n; i += 1
-	{
-		append(s, false)
-	}
-	ret s
+	ret makeSlice[bool](n, false)
 }
 
 fn optMakeIntSlice(n:int64, initVal:int64) []int64
 {
-	s = new([]int64)
-	for i = 0; i < n; i += 1
-	{
-		append(s, initVal)
-	}
-	ret s
+	ret makeSlice[int64](n, initVal)
 }
 
 fn optMakeUintSlice(n:int64) []uint64
 {
-	s = new([]uint64)
-	for i = 0; i < n; i += 1
-	{
-		append(s, uint64(0))
-	}
-	ret s
+	ret makeSlice[uint64](n, uint64(0))
 }
 
 fn optMakeInstSlice(n:int64) []Inst
 {
-	s = new([]Inst)
-	for i = 0; i < n; i += 1
-	{
-		append(s, nil)
-	}
-	ret s
+	ret makeSlice[Inst](n, nil)
 }
 
 fn optMaxVreg(f:Function) int64
@@ -419,17 +427,20 @@ fn pow2Shift(val:uint64, size:int64) int64
 
 fn invertIntCmp(op:int64) int64
 {
-	if op == OpCmpEq { ret OpCmpNe }
-	if op == OpCmpNe { ret OpCmpEq }
-	if op == OpCmpSLt { ret OpCmpSGe }
-	if op == OpCmpSGe { ret OpCmpSLt }
-	if op == OpCmpSLe { ret OpCmpSGt }
-	if op == OpCmpSGt { ret OpCmpSLe }
-	if op == OpCmpULt { ret OpCmpUGe }
-	if op == OpCmpUGe { ret OpCmpULt }
-	if op == OpCmpULe { ret OpCmpUGt }
-	if op == OpCmpUGt { ret OpCmpULe }
-	ret -1
+	ret match op
+	{
+		OpCmpEq: OpCmpNe
+		OpCmpNe: OpCmpEq
+		OpCmpSLt: OpCmpSGe
+		OpCmpSGe: OpCmpSLt
+		OpCmpSLe: OpCmpSGt
+		OpCmpSGt: OpCmpSLe
+		OpCmpULt: OpCmpUGe
+		OpCmpUGe: OpCmpULt
+		OpCmpULe: OpCmpUGt
+		OpCmpUGt: OpCmpULe
+		?: -1
+	}
 }
 
 fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bool
@@ -1598,70 +1609,67 @@ fn foldConstBinOp(op:int64, lv:uint64, rv:uint64, size:int64) uint64, bool
 	ls = signExtendVal(lv, size)
 	rs = signExtendVal(rv, size)
 
-	if op == OpAdd { ret lu + ru, true }
-	if op == OpSub { ret lu - ru, true }
-	if op == OpMul { ret lu * ru, true }
-	if op == OpSDiv
+	match op
 	{
-		if rs == 0 or (ls == (-9223372036854775807 - 1) and rs == -1) or (size == 4 and ls == -2147483648 and rs == -1)
+		case OpAdd: ret lu + ru, true
+		case OpSub: ret lu - ru, true
+		case OpMul: ret lu * ru, true
+		case OpSDiv:
 		{
-			ret 0, false
+			if rs == 0 or (ls == (-9223372036854775807 - 1) and rs == -1) or (size == 4 and ls == -2147483648 and rs == -1)
+			{
+				ret 0, false
+			}
+			ret uint64(ls / rs), true
 		}
-		ret uint64(ls / rs), true
-	}
-	if op == OpUDiv
-	{
-		if ru == uint64(0)
+		case OpUDiv:
 		{
-			ret 0, false
+			if ru == uint64(0) { ret 0, false }
+			ret lu / ru, true
 		}
-		ret lu / ru, true
-	}
-	if op == OpSRem
-	{
-		if rs == 0 or (ls == (-9223372036854775807 - 1) and rs == -1) or (size == 4 and ls == -2147483648 and rs == -1)
+		case OpSRem:
 		{
-			ret 0, false
+			if rs == 0 or (ls == (-9223372036854775807 - 1) and rs == -1) or (size == 4 and ls == -2147483648 and rs == -1)
+			{
+				ret 0, false
+			}
+			ret uint64(ls % rs), true
 		}
-		ret uint64(ls % rs), true
-	}
-	if op == OpURem
-	{
-		if ru == uint64(0)
+		case OpURem:
 		{
-			ret 0, false
+			if ru == uint64(0) { ret 0, false }
+			ret lu % ru, true
 		}
-		ret lu % ru, true
+		case OpAnd: ret lu & ru, true
+		case OpOr: ret lu | ru, true
+		case OpXor: ret lu ^ ru, true
+		case OpShl:
+		{
+			sh = ru & uint64(size * 8 - 1)
+			ret lu << sh, true
+		}
+		case OpLShr:
+		{
+			sh = ru & uint64(size * 8 - 1)
+			ret lu >> sh, true
+		}
+		case OpAShr:
+		{
+			sh = int64(ru & uint64(size * 8 - 1))
+			ret uint64(ls >> sh), true
+		}
+		case OpCmpEq: { if lu == ru { ret 1, true }; ret 0, true }
+		case OpCmpNe: { if lu != ru { ret 1, true }; ret 0, true }
+		case OpCmpSLt: { if ls < rs { ret 1, true }; ret 0, true }
+		case OpCmpSLe: { if ls <= rs { ret 1, true }; ret 0, true }
+		case OpCmpSGt: { if ls > rs { ret 1, true }; ret 0, true }
+		case OpCmpSGe: { if ls >= rs { ret 1, true }; ret 0, true }
+		case OpCmpULt: { if lu < ru { ret 1, true }; ret 0, true }
+		case OpCmpULe: { if lu <= ru { ret 1, true }; ret 0, true }
+		case OpCmpUGt: { if lu > ru { ret 1, true }; ret 0, true }
+		case OpCmpUGe: { if lu >= ru { ret 1, true }; ret 0, true }
+		default: ret 0, false
 	}
-	if op == OpAnd { ret lu & ru, true }
-	if op == OpOr { ret lu | ru, true }
-	if op == OpXor { ret lu ^ ru, true }
-	if op == OpShl
-	{
-		sh = ru & uint64(size * 8 - 1)
-		ret lu << sh, true
-	}
-	if op == OpLShr
-	{
-		sh = ru & uint64(size * 8 - 1)
-		ret lu >> sh, true
-	}
-	if op == OpAShr
-	{
-		sh = int64(ru & uint64(size * 8 - 1))
-		ret uint64(ls >> sh), true
-	}
-	if op == OpCmpEq { if lu == ru { ret 1, true } ret 0, true }
-	if op == OpCmpNe { if lu != ru { ret 1, true } ret 0, true }
-	if op == OpCmpSLt { if ls < rs { ret 1, true } ret 0, true }
-	if op == OpCmpSLe { if ls <= rs { ret 1, true } ret 0, true }
-	if op == OpCmpSGt { if ls > rs { ret 1, true } ret 0, true }
-	if op == OpCmpSGe { if ls >= rs { ret 1, true } ret 0, true }
-	if op == OpCmpULt { if lu < ru { ret 1, true } ret 0, true }
-	if op == OpCmpULe { if lu <= ru { ret 1, true } ret 0, true }
-	if op == OpCmpUGt { if lu > ru { ret 1, true } ret 0, true }
-	if op == OpCmpUGe { if lu >= ru { ret 1, true } ret 0, true }
-	ret 0, false
 }
 
 // promoteLocals performs intra-block scalar local forwarding (mem2reg-style) for
@@ -3363,15 +3371,15 @@ fn eliminateUnreachable(f:Function) bool
 
 fn isSideEffectFree(op:int64) bool
 {
-	if op == OpStoreLocal or op == OpStoreMem or op == OpCopyMem or op == OpLoadMem
+	ret match op
 	{
-		ret false
+		OpStoreLocal | OpStoreMem | OpCopyMem | OpLoadMem |
+		OpCall | OpCallIndirect | OpLabel | OpBr | OpCondBr | OpRet |
+		OpIndirectBr | OpSwitch | OpAlloca | OpHwCrypto | OpAtomicFence |
+		OpAtomicLoad | OpAtomicStore | OpAtomicRMW | OpAtomicCAS |
+		OpInlineAsm | OpVaStart | OpLandingPad: false
+		?: true
 	}
-	if op == OpCall or op == OpCallIndirect or op == OpLabel or op == OpBr or op == OpCondBr or op == OpRet or op == OpIndirectBr or op == OpSwitch or op == OpAlloca or op == OpHwCrypto or op == OpAtomicFence or op == OpAtomicLoad or op == OpAtomicStore or op == OpAtomicRMW or op == OpAtomicCAS or op == OpInlineAsm or op == OpVaStart or op == OpLandingPad
-	{
-		ret false
-	}
-	ret true
 }
 
 // eliminateDeadCode removes unused pure instructions and dead stores to never-read locals.
@@ -4483,26 +4491,16 @@ class cseState
 fn cloneCseState(bbConst:map[int64]uint64, bbAddrBase:map[int64]int64, bbAddrOff:map[int64]int64, bbZext32:map[int64]bool, bbSext32:map[int64]bool, availLoad:map[string]int64, availLoadBase:map[string]int64, availLoadOff:map[string]int64, availLoadSz:map[string]int64, availPure:map[string]int64) cseState
 {
 	st = new cseState
-	st.bbConst = new(map[int64]uint64)
-	for k, v = bbConst { st.bbConst[k] = v }
-	st.bbAddrBase = new(map[int64]int64)
-	for k, v = bbAddrBase { st.bbAddrBase[k] = v }
-	st.bbAddrOff = new(map[int64]int64)
-	for k, v = bbAddrOff { st.bbAddrOff[k] = v }
-	st.bbZext32 = new(map[int64]bool)
-	for k, v = bbZext32 { st.bbZext32[k] = v }
-	st.bbSext32 = new(map[int64]bool)
-	for k, v = bbSext32 { st.bbSext32[k] = v }
-	st.availLoad = new(map[string]int64)
-	for k, v = availLoad { st.availLoad[k] = v }
-	st.availLoadBase = new(map[string]int64)
-	for k, v = availLoadBase { st.availLoadBase[k] = v }
-	st.availLoadOff = new(map[string]int64)
-	for k, v = availLoadOff { st.availLoadOff[k] = v }
-	st.availLoadSz = new(map[string]int64)
-	for k, v = availLoadSz { st.availLoadSz[k] = v }
-	st.availPure = new(map[string]int64)
-	for k, v = availPure { st.availPure[k] = v }
+	st.bbConst = cloneMap(bbConst)
+	st.bbAddrBase = cloneMap(bbAddrBase)
+	st.bbAddrOff = cloneMap(bbAddrOff)
+	st.bbZext32 = cloneMap(bbZext32)
+	st.bbSext32 = cloneMap(bbSext32)
+	st.availLoad = cloneMap(availLoad)
+	st.availLoadBase = cloneMap(availLoadBase)
+	st.availLoadOff = cloneMap(availLoadOff)
+	st.availLoadSz = cloneMap(availLoadSz)
+	st.availPure = cloneMap(availPure)
 	ret st
 }
 
