@@ -21,22 +21,32 @@ fn appendSubBytes(buf:[]byte, s:string, start:int64, end:int64)
 fn expandIfCondition(pp:engine, expr:string) string
 {
 	// First resolve defined(NAME) and defined NAME before normal macro expansion.
-	out = new([]byte)
+	out:[]byte = nil
+	verbatimStart:int64 = 0
 	i:int64 = 0
 	n = len(expr)
 	for i < n
 	{
 		ch = int64(expr[i])
-		if isIdentStartChar(ch)
+		if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
 		{
 			start = i
-			for i < n and isIdentChar(int64(expr[i]))
+			i += 1
+			for i < n
 			{
-				i += 1
+				c2 = int64(expr[i])
+				if (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95
+				{
+					i += 1
+					continue
+				}
+				break
 			}
-			word = expr[start : i]
-			if word == "defined"
+			wlen = i - start
+			if wlen == 7 and ch == 100 and expr[start + 1] == 101 and expr[start + 2] == 102 and expr[start + 3] == 105 and expr[start + 4] == 110 and expr[start + 5] == 101 and expr[start + 6] == 100
 			{
+				if out == nil { out = new([]byte) }
+				if start > verbatimStart { appendSubBytes(out, expr, verbatimStart, start) }
 				for i < n and (expr[i] == 32 or expr[i] == 9)
 				{
 					i += 1
@@ -69,7 +79,14 @@ fn expandIfCondition(pp:engine, expr:string) string
 					}
 				}
 				_, exists = pp.macros[mName]
-				if exists or mName == "__LINE__" or mName == "__FILE__" or mName == "__COUNTER__" or mName == "__has_include" or mName == "__has_include_next" or mName == "__has_attribute" or mName == "__has_builtin"
+				if !exists and len(mName) >= 8 and mName[0] == 95 and mName[1] == 95
+				{
+					if mName == "__LINE__" or mName == "__FILE__" or mName == "__COUNTER__" or mName == "__has_include" or mName == "__has_include_next" or mName == "__has_attribute" or mName == "__has_builtin"
+					{
+						exists = true
+					}
+				}
+				if exists
 				{
 					append(out, byte(49))
 				}
@@ -77,81 +94,104 @@ fn expandIfCondition(pp:engine, expr:string) string
 				{
 					append(out, byte(48))
 				}
+				verbatimStart = i
 				continue
 			}
-			if word == "__has_attribute"
+			if ch == 95 and wlen >= 13 and expr[start + 1] == 95
 			{
-				val = evalHasAttribute(expr, i)
-				i = advancePastParen(expr, i)
-				appendStrBytes(out, val)
-				continue
-			}
-			if word == "__has_include" or word == "__has_include_next"
-			{
-				isNextInc = word == "__has_include_next"
-				for i < n and (expr[i] == 32 or expr[i] == 9)
+				word = expr[start : i]
+				if word == "__has_attribute"
 				{
-					i += 1
+					if out == nil { out = new([]byte) }
+					if start > verbatimStart { appendSubBytes(out, expr, verbatimStart, start) }
+					val = evalHasAttribute(expr, i)
+					i = advancePastParen(expr, i)
+					appendStrBytes(out, val)
+					verbatimStart = i
+					continue
 				}
-				found = false
-				if i < n and expr[i] == 40
+				if word == "__has_include" or word == "__has_include_next"
 				{
-					i += 1
+					if out == nil { out = new([]byte) }
+					if start > verbatimStart { appendSubBytes(out, expr, verbatimStart, start) }
+					isNextInc = word == "__has_include_next"
 					for i < n and (expr[i] == 32 or expr[i] == 9)
 					{
 						i += 1
 					}
-					if i < n and (expr[i] == 60 or expr[i] == 34)
+					found = false
+					if i < n and expr[i] == 40
 					{
-						isAngle = expr[i] == 60
-						endCh:byte = 34
-						if isAngle
-						{
-							endCh = 62
-						}
 						i += 1
-						hStart = i
-						for i < n and expr[i] != endCh
+						for i < n and (expr[i] == 32 or expr[i] == 9)
 						{
 							i += 1
 						}
-						hName = expr[hStart : i]
-						if i < n and expr[i] == endCh
+						if i < n and (expr[i] == 60 or expr[i] == 34)
+						{
+							isAngle = expr[i] == 60
+							endCh:byte = 34
+							if isAngle
+							{
+								endCh = 62
+							}
+							i += 1
+							hStart = i
+							for i < n and expr[i] != endCh
+							{
+								i += 1
+							}
+							hName = expr[hStart : i]
+							if i < n and expr[i] == endCh
+							{
+								i += 1
+							}
+							_, ok, _ = pp.resolveHeader(pp.curFile, hName, isAngle, isNextInc)
+							found = ok
+						}
+						for i < n and expr[i] != 41
 						{
 							i += 1
 						}
-						_, ok, _ = pp.resolveHeader(pp.curFile, hName, isAngle, isNextInc)
-						found = ok
+						if i < n and expr[i] == 41
+						{
+							i += 1
+						}
 					}
-					for i < n and expr[i] != 41
+					if found
 					{
-						i += 1
+						append(out, byte(49))
 					}
-					if i < n and expr[i] == 41
+					else
 					{
-						i += 1
+						append(out, byte(48))
 					}
+					verbatimStart = i
+					continue
 				}
-				if found
-				{
-					append(out, byte(49))
-				}
-				else
-				{
-					append(out, byte(48))
-				}
-				continue
 			}
-			appendStrBytes(out, word)
 			continue
 		}
-		append(out, byte(ch))
 		i += 1
 	}
-	expanded = stripBluePaint(expandLine(pp, str(out), pp.emptyHide))
-	if strings.Contains(expanded, "__has_include") or strings.Contains(expanded, "__has_attribute")
+	pre = expr
+	if out != nil
 	{
-		ret resolveHasIncludePass(pp, expanded)
+		if verbatimStart < n { appendSubBytes(out, expr, verbatimStart, n) }
+		pre = str(out)
+	}
+	pp.usedBluePaint = false
+	expanded = expandLine(pp, pre, pp.emptyHide)
+	if pp.usedBluePaint
+	{
+		expanded = stripBluePaint(expanded)
+	}
+	if strings.Contains(expanded, "__has_")
+	{
+		if strings.Contains(expanded, "__has_include") or strings.Contains(expanded, "__has_attribute")
+		{
+			ret resolveHasIncludePass(pp, expanded)
+		}
 	}
 	ret expanded
 }
@@ -930,6 +970,21 @@ fn stripToBuf(src:string) strippedLines
 
 	for i < n
 	{
+		if !inLineComment and !inBlockComment and inQuote == 0
+		{
+			for i < n
+			{
+				c0 = src[i]
+				if c0 == 10 or c0 == 92 or c0 == 47 or c0 == 34 or c0 == 39 or c0 == 82
+				{
+					break
+				}
+				buf[bufLen] = c0
+				bufLen += 1
+				i += 1
+			}
+			if i >= n { break }
+		}
 		ch = src[i]
 		// Backslash-newline splicing applies everywhere (normal, quotes, comments).
 		if ch == 92
