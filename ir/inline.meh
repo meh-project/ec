@@ -1448,3 +1448,285 @@ fn inlineSmallStaticsAtO2(mod:Module, optSize:bool)
 		}
 	}
 }
+
+fn isEmptyVoidFunc(f:Function) bool
+{
+	if f.retSize > 0 or f.retIsSret or len(f.ehPads) > 0
+	{
+		ret false
+	}
+	hasRet = false
+	for inst = f.insts
+	{
+		if inst.op == OpLabel
+		{
+			continue
+		}
+		if inst.op == OpRet and inst.src1 < 0
+		{
+			hasRet = true
+			continue
+		}
+		ret false
+	}
+	ret hasRet
+}
+
+fn isDirectLeafTiny(f:Function) bool
+{
+	n = len(f.insts)
+	if n == 0 or n > 10 or len(f.ehPads) > 0 or f.retIsSret or f.retSize > 8
+	{
+		ret false
+	}
+	if f.insts[n - 1].op != OpRet
+	{
+		ret false
+	}
+	for ps = f.paramSizes
+	{
+		if ps > 8 { ret false }
+	}
+	for i = 0; i < n - 1; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpLabel
+		{
+			continue
+		}
+		if op == OpCall or op == OpCallIndirect or op == OpInlineAsm or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet or op == OpStoreLocal or op == OpAddrLocal or op == OpAlloca or op == OpVaStart or op == OpAddrLabel or op == OpIndirectBr or op == OpLandingPad or op == OpAtomicCAS or op == OpAtomicRMW or op == OpHwCrypto or op == OpCopyMem or len(inst.args) > 0
+		{
+			ret false
+		}
+		if op == OpLoadLocal
+		{
+			if inst.localIndex < 0 or inst.localIndex >= f.paramCount or inst.localIndex >= len(f.locals)
+			{
+				ret false
+			}
+			loc = f.locals[inst.localIndex]
+			if loc.isVolatile or inst.size != loc.size or inst.isFloat != loc.isFloat
+			{
+				ret false
+			}
+		}
+	}
+	ret true
+}
+
+fn remapDirectVreg(v:int64, vmap:[]int64) int64
+{
+	if v >= 0 and v < len(vmap) and vmap[v] >= 0
+	{
+		ret vmap[v]
+	}
+	ret v
+}
+
+fn cloneDirectLeafInst(src:Inst, vmap:[]int64, dstVreg:int64) Inst
+{
+	ni = new Inst(src.op)
+	ni.dst = dstVreg
+	ni.dst2 = src.dst2
+	ni.src1 = remapDirectVreg(src.src1, vmap)
+	ni.src2 = remapDirectVreg(src.src2, vmap)
+	ni.imm = src.imm
+	ni.size = src.size
+	ni.fromSize = src.fromSize
+	ni.isUnsigned = src.isUnsigned
+	ni.isFloat = src.isFloat
+	ni.isVolatile = src.isVolatile
+	ni.strIndex = src.strIndex
+	ni.localIndex = src.localIndex
+	ni.globalName = src.globalName
+	ni.line = src.line
+	ret ni
+}
+
+fn inlinePostOptTiny(mod:Module, constGlobals:map[string]GlobalVar)
+{
+	if mod == nil or len(mod.functions) == 0
+	{
+		ret
+	}
+	fnByName = new(map[string]Function)
+	for f = mod.functions
+	{
+		fnByName[f.name] = f
+	}
+	aliasToFn = new(map[string]string)
+	for al = mod.aliases
+	{
+		if len(al.target) > 0 and (al.isLinkOnce or al.isStatic)
+		{
+			_, hasT = fnByName[al.target]
+			if hasT
+			{
+				aliasToFn[al.name] = al.target
+			}
+		}
+	}
+	for round = 0; round < 2; round += 1
+	{
+		tinyCallee = new(map[string]Function)
+		emptyVoid = new(map[string]bool)
+		for f = mod.functions
+		{
+			if !(f.isLinkOnce or f.isStatic) or f.isNoInline or f.isConstructor or f.isDestructor
+			{
+				continue
+			}
+			if isEmptyVoidFunc(f)
+			{
+				tinyCallee[f.name] = f
+				emptyVoid[f.name] = true
+				continue
+			}
+			if isDirectLeafTiny(f)
+			{
+				tinyCallee[f.name] = f
+			}
+		}
+		if len(tinyCallee) == 0
+		{
+			break
+		}
+		anyChanged = false
+		for caller = mod.functions
+		{
+			hasTinyCall = false
+			for ci0 = caller.insts
+			{
+				if ci0.op == OpCall and len(ci0.callee) > 0
+				{
+					cn0 = ci0.callee
+					at0, isA0 = aliasToFn[cn0]
+					if isA0 { cn0 = at0 }
+					if cn0 != caller.name
+					{
+						_, ok0 = tinyCallee[cn0]
+						if ok0 { hasTinyCall = true; break }
+					}
+				}
+			}
+			if !hasTinyCall { continue }
+			callerChanged = false
+			newInsts = new([]Inst)
+			for inst = caller.insts
+			{
+				if inst.op == OpCall and len(inst.callee) > 0 and inst.sretVreg < 0 and inst.dst2 < 0
+				{
+					cn = inst.callee
+					at, isA = aliasToFn[cn]
+					if isA { cn = at }
+					if cn != caller.name
+					{
+						callee, ok = tinyCallee[cn]
+						if ok and len(inst.args) >= callee.paramCount
+						{
+							if emptyVoid[cn]
+							{
+								callerChanged = true
+								anyChanged = true
+								continue
+							}
+							nCal = len(callee.insts)
+							retInst = callee.insts[nCal - 1]
+							// Check if callee returns a parameter unchanged and caller wants result:
+							// if so, emit a single-op copy (or skip if void/unused).
+							vmap = new([]int64)
+							for vi = 0; vi < callee.vregCount; vi += 1
+							{
+								append(vmap, -1)
+							}
+							emittedCount:int64 = 0
+							lastEmittedIdx:int64 = -1
+							retSrcCallee = retInst.src1
+							for ciIdx = 0; ciIdx < nCal - 1; ciIdx += 1
+							{
+								ci = callee.insts[ciIdx]
+								if ci.op == OpLabel
+								{
+									continue
+								}
+								if ci.op == OpLoadLocal
+								{
+									if ci.dst >= 0 and ci.dst < len(vmap)
+									{
+										vmap[ci.dst] = inst.args[ci.localIndex]
+									}
+									continue
+								}
+								dstV:int64 = -1
+								if ci.dst >= 0
+								{
+									if inst.dst >= 0 and ci.dst == retSrcCallee and ciIdx == nCal - 2
+									{
+										dstV = inst.dst
+									}
+									else
+									{
+										dstV = caller.newVreg()
+									}
+									if ci.dst < len(vmap)
+									{
+										vmap[ci.dst] = dstV
+									}
+								}
+								ni = cloneDirectLeafInst(ci, vmap, dstV)
+								append(newInsts, ni)
+								lastEmittedIdx = len(newInsts) - 1
+								emittedCount += 1
+							}
+							if inst.dst >= 0 and retSrcCallee >= 0
+							{
+								mappedRet = remapDirectVreg(retSrcCallee, vmap)
+								if mappedRet != inst.dst
+								{
+									if callee.retIsFloat
+									{
+										mv = new Inst(OpFloatToFloat)
+										mv.dst = inst.dst
+										mv.src1 = mappedRet
+										mv.size = callee.retSize
+										mv.fromSize = callee.retSize
+										mv.isFloat = true
+										append(newInsts, mv)
+									}
+									else
+									{
+										mv = new Inst(OpZeroExt)
+										mv.dst = inst.dst
+										mv.src1 = mappedRet
+										mv.size = callee.retSize
+										mv.fromSize = callee.retSize
+										mv.isUnsigned = callee.retIsUnsigned
+										append(newInsts, mv)
+									}
+								}
+							}
+							callerChanged = true
+							anyChanged = true
+							continue
+						}
+					}
+				}
+				append(newInsts, inst)
+			}
+			if callerChanged
+			{
+				caller.insts = newInsts
+				if round == 0 and (caller.isLinkOnce or caller.isStatic) and len(caller.insts) <= 40
+				{
+					foldAndSimplify(caller, mod, constGlobals)
+					eliminateDeadCode(caller)
+				}
+			}
+		}
+		if !anyChanged
+		{
+			break
+		}
+	}
+}
