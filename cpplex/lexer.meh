@@ -980,85 +980,174 @@ class scanner
 		ret new Token(TokEOF, "", tf, tl, tc)
 	}
 
-	// scanInto scans the next C++ token directly into st's flat SoA arrays,
-	// avoiding heap Token allocation for punctuation, keywords, and identifiers.
-	fn scanInto(st:Stream) int64
+	fn scanIdentSlow(st:Stream, start:int64, p:int64, slot:int64, ch:int64, bo:int32, tl:int32, tc:int32, fid:int32) int64
 	{
-		for
+		raw = self.src[start : p]
+		if raw == "_Pragma"
 		{
 			self.skipWhitespaceAndComments()
-			self.lastTokStart = self.pos
-			bo = int32(self.pos)
-			fid = self.curFileId
-			tl = int32(self.line)
-			tc = int32(self.col)
-			if self.atEnd()
+			if !self.atEnd() and self.peek() == '('
 			{
-				st.pushSimple(TokEOF, bo, tl, tc, fid)
-				ret TokEOF
+				self.advance()
+				depth:int64 = 1
+				for !self.atEnd() and depth > 0
+				{
+					c2 = self.advance()
+					if c2 == '"'
+					{
+						for !self.atEnd()
+						{
+							sc = self.advance()
+							if sc == '\\' and !self.atEnd() { self.advance() }
+							else if sc == '"' { break }
+						}
+					}
+					else if c2 == '(' { depth += 1 }
+					else if c2 == ')' { depth -= 1 }
+				}
+				ret -2
 			}
-			ch = self.peek()
-			if ch == 'R' and self.peekAt(1) == '"'
+		}
+		if !(ch >= 'A' and ch <= 'Z')
+		{
+			kw, ok = self.kwMap[raw]
+			if ok
 			{
+				self.idCacheStr[slot] = raw
+				self.idCacheKind[slot] = int32(kw)
+				st.pushSimple(kw, bo, tl, tc, fid)
+				ret kw
+			}
+			if raw == "__inline__" or raw == "__inline"
+			{
+				self.idCacheStr[slot] = raw
+				self.idCacheKind[slot] = int32(TokInline)
+				st.pushSimple(TokInline, bo, tl, tc, fid)
+				ret TokInline
+			}
+		}
+		text = self.internIdent(raw)
+		self.idCacheStr[slot] = text
+		self.idCacheKind[slot] = int32(TokIdent)
+		st.pushText(TokIdent, text, bo, tl, tc, fid)
+		ret TokIdent
+	}
+
+	fn scanLitSlow(st:Stream, ch:int64, bo:int32, tl:int32, tc:int32, fid:int32) int64
+	{
+		if ch == 'R' and self.peekAt(1) == '"'
+		{
+			t = self.scanRawString(self.file, int64(tl), int64(tc))
+			st.pushText(t.kind, t.text, bo, tl, tc, fid)
+			ret t.kind
+		}
+		if ch == 'L' or ch == 'u' or ch == 'U'
+		{
+			n1c = self.peekAt(1)
+			if n1c == '\''
+			{
+				self.advance()
+				t = self.scanChar(self.file, int64(tl), int64(tc))
+				st.pushLit(t, bo, tl, tc, fid)
+				ret t.kind
+			}
+			if n1c == '"'
+			{
+				self.advance()
+				t = self.scanString(self.file, int64(tl), int64(tc))
+				st.pushText(t.kind, t.text, bo, tl, tc, fid)
+				ret t.kind
+			}
+			if n1c == 'R' and self.peekAt(2) == '"'
+			{
+				self.advance()
 				t = self.scanRawString(self.file, int64(tl), int64(tc))
 				st.pushText(t.kind, t.text, bo, tl, tc, fid)
 				ret t.kind
 			}
-			if ch == 'L' or ch == 'u' or ch == 'U'
+			if ch == 'u' and n1c == '8'
 			{
-				n1c = self.peekAt(1)
-				if n1c == '\''
+				n2c = self.peekAt(2)
+				if n2c == '\''
 				{
-					self.advance()
+					self.advance(); self.advance()
 					t = self.scanChar(self.file, int64(tl), int64(tc))
 					st.pushLit(t, bo, tl, tc, fid)
 					ret t.kind
 				}
-				if n1c == '"'
+				if n2c == '"'
 				{
-					self.advance()
+					self.advance(); self.advance()
 					t = self.scanString(self.file, int64(tl), int64(tc))
 					st.pushText(t.kind, t.text, bo, tl, tc, fid)
 					ret t.kind
 				}
-				if n1c == 'R' and self.peekAt(2) == '"'
+				if n2c == 'R' and self.peekAt(3) == '"'
 				{
-					self.advance()
+					self.advance(); self.advance()
 					t = self.scanRawString(self.file, int64(tl), int64(tc))
 					st.pushText(t.kind, t.text, bo, tl, tc, fid)
 					ret t.kind
 				}
-				if ch == 'u' and n1c == '8'
-				{
-					n2c = self.peekAt(2)
-					if n2c == '\''
-					{
-						self.advance(); self.advance()
-						t = self.scanChar(self.file, int64(tl), int64(tc))
-						st.pushLit(t, bo, tl, tc, fid)
-						ret t.kind
-					}
-					if n2c == '"'
-					{
-						self.advance(); self.advance()
-						t = self.scanString(self.file, int64(tl), int64(tc))
-						st.pushText(t.kind, t.text, bo, tl, tc, fid)
-						ret t.kind
-					}
-					if n2c == 'R' and self.peekAt(3) == '"'
-					{
-						self.advance(); self.advance()
-						t = self.scanRawString(self.file, int64(tl), int64(tc))
-						st.pushText(t.kind, t.text, bo, tl, tc, fid)
-						ret t.kind
-					}
-				}
+			}
+			ret -1
+		}
+		if (ch >= '0' and ch <= '9') or ch == '.'
+		{
+			t = self.scanNumber(self.file, int64(tl), int64(tc))
+			st.pushLit(t, bo, tl, tc, fid)
+			ret t.kind
+		}
+		if ch == '"'
+		{
+			t = self.scanString(self.file, int64(tl), int64(tc))
+			st.pushText(t.kind, t.text, bo, tl, tc, fid)
+			ret t.kind
+		}
+		if ch == '\''
+		{
+			t = self.scanChar(self.file, int64(tl), int64(tc))
+			st.pushLit(t, bo, tl, tc, fid)
+			ret t.kind
+		}
+		self.pos += 1
+		self.col += 1
+		self.diags.addError(new diag.Span(self.file, int64(tl), int64(tc)), "unexpected character in C++ source")
+		st.pushSimple(TokEOF, bo, tl, tc, fid)
+		ret TokEOF
+	}
+
+	// scanInto scans the next C++ token directly into st's flat SoA arrays,
+	// avoiding heap Token allocation and keeping cold managed locals out of the hot frame.
+	fn scanInto(st:Stream) int64
+	{
+		src = self.src
+		endPos = self.endPos
+		for
+		{
+			self.skipWhitespaceAndComments()
+			pos = self.pos
+			self.lastTokStart = pos
+			bo = int32(pos)
+			fid = self.curFileId
+			tl = int32(self.line)
+			tc = int32(self.col)
+			if pos >= endPos
+			{
+				st.pushSimple(TokEOF, bo, tl, tc, fid)
+				ret TokEOF
+			}
+			ch = int64(src[pos])
+			n1:int64 = -1
+			if pos + 1 < endPos { n1 = int64(src[pos + 1]) }
+			if (ch == 'R' and n1 == '"') or ((ch == 'L' or ch == 'u' or ch == 'U') and (n1 == '\'' or n1 == '"' or n1 == 'R' or n1 == '8'))
+			{
+				rk = self.scanLitSlow(st, ch, bo, tl, tc, fid)
+				if rk >= 0 { ret rk }
 			}
 			if (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_'
 			{
-				src = self.src
-				endPos = self.endPos
-				start = self.pos
+				start = pos
 				h:int64 = (2166136261 ^ ch) * 16777619
 				p = start + 1
 				for p < endPos
@@ -1109,81 +1198,16 @@ class scanner
 						ret ck
 					}
 				}
-				raw = src[start : p]
-				if raw == "_Pragma"
-				{
-					self.skipWhitespaceAndComments()
-					if !self.atEnd() and self.peek() == '('
-					{
-						self.advance()
-						depth:int64 = 1
-						for !self.atEnd() and depth > 0
-						{
-							c2 = self.advance()
-							if c2 == '"'
-							{
-								for !self.atEnd()
-								{
-									sc = self.advance()
-									if sc == '\\' and !self.atEnd() { self.advance() }
-									else if sc == '"' { break }
-								}
-							}
-							else if c2 == '(' { depth += 1 }
-							else if c2 == ')' { depth -= 1 }
-						}
-						continue
-					}
-				}
-				if !(ch >= 'A' and ch <= 'Z')
-				{
-					kw, ok = self.kwMap[raw]
-					if ok
-					{
-						self.idCacheStr[slot] = raw
-						self.idCacheKind[slot] = int32(kw)
-						st.pushSimple(kw, bo, tl, tc, fid)
-						ret kw
-					}
-					if raw == "__inline__" or raw == "__inline"
-					{
-						self.idCacheStr[slot] = raw
-						self.idCacheKind[slot] = int32(TokInline)
-						st.pushSimple(TokInline, bo, tl, tc, fid)
-						ret TokInline
-					}
-				}
-				text = self.internIdent(raw)
-				self.idCacheStr[slot] = text
-				self.idCacheKind[slot] = int32(TokIdent)
-				st.pushText(TokIdent, text, bo, tl, tc, fid)
-				ret TokIdent
+				sk = self.scanIdentSlow(st, start, p, slot, ch, bo, tl, tc, fid)
+				if sk == -2 { continue }
+				ret sk
 			}
-			if isDigit(ch) or (ch == '.' and isDigit(self.peekAt(1)))
+			if (ch >= '0' and ch <= '9') or (ch == '.' and n1 >= '0' and n1 <= '9') or ch == '"' or ch == '\''
 			{
-				t = self.scanNumber(self.file, int64(tl), int64(tc))
-				st.pushLit(t, bo, tl, tc, fid)
-				ret t.kind
-			}
-			if ch == '"'
-			{
-				t = self.scanString(self.file, int64(tl), int64(tc))
-				st.pushText(t.kind, t.text, bo, tl, tc, fid)
-				ret t.kind
-			}
-			if ch == '\''
-			{
-				t = self.scanChar(self.file, int64(tl), int64(tc))
-				st.pushLit(t, bo, tl, tc, fid)
-				ret t.kind
+				ret self.scanLitSlow(st, ch, bo, tl, tc, fid)
 			}
 
-			src = self.src
-			pos = self.pos
-			endPos = self.endPos
-			n1:int64 = -1
 			n2:int64 = -1
-			if pos + 1 < endPos { n1 = int64(src[pos + 1]) }
 			if pos + 2 < endPos { n2 = int64(src[pos + 2]) }
 			kind:int64 = -1
 			adv:int64 = 1
@@ -1277,11 +1301,7 @@ class scanner
 			else if ch == '~' { kind = TokTilde }
 			else
 			{
-				self.pos = pos + 1
-				self.col += 1
-				self.diags.addError(new diag.Span(self.file, int64(tl), int64(tc)), "unexpected character in C++ source")
-				st.pushSimple(TokEOF, bo, tl, tc, fid)
-				ret TokEOF
+				ret self.scanLitSlow(st, ch, bo, tl, tc, fid)
 			}
 			self.pos = pos + adv
 			self.col += adv
@@ -1504,7 +1524,7 @@ class Stream
 		{
 			ret
 		}
-		target = absIdx + 64
+		target = absIdx + 256
 		for !self.eofReached and (self.basePos + self.count <= target or (self.count > 0 and self.kinds[self.count - 1] == int32(TokStringLit)))
 		{
 			k = self.sc.scanInto(self)
@@ -1597,7 +1617,7 @@ class Stream
 	{
 		if keepFrom <= self.basePos { ret }
 		drop = keepFrom - self.basePos
-		if drop < 128 { ret }
+		if drop < 512 { ret }
 		rem = self.count - drop
 		if rem < 0 { rem = 0 }
 		hasLit = false

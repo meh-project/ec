@@ -64,7 +64,7 @@ class macro
 	{
 		self.name = name
 		self.body = body
-		self.params = new([]string)
+		self.params = nil
 		self.cachedExp = ""
 		self.cachedEpoch = -1
 	}
@@ -118,14 +118,17 @@ class condStack
 
 	fn push(parentActive:bool, cond:bool)
 	{
-		f = new condFrame(parentActive, cond)
 		if self.depth < len(self.frames)
 		{
-			self.frames[self.depth] = f
+			f = self.frames[self.depth]
+			f.parentActive = parentActive
+			f.active = parentActive and cond
+			f.branchTaken = cond
+			f.seenElse = false
 		}
 		else
 		{
-			append(self.frames, f)
+			append(self.frames, new condFrame(parentActive, cond))
 		}
 		self.depth += 1
 	}
@@ -135,7 +138,6 @@ class condStack
 		if self.depth > 0
 		{
 			self.depth -= 1
-			self.frames[self.depth] = nil
 		}
 	}
 }
@@ -149,6 +151,8 @@ class engine
 	includeGuards:map[string]string
 	sysIncludeCache:map[string]string
 	sysIncludeIsSys:map[string]bool
+	relIncludeCache:map[string]string
+	relIncludeIsSys:map[string]bool
 	canonCache:map[string]string
 	outBuf:[]byte
 	outLen:int64
@@ -192,6 +196,8 @@ class engine
 		self.includeGuards = new(map[string]string)
 		self.sysIncludeCache = new(map[string]string)
 		self.sysIncludeIsSys = new(map[string]bool)
+		self.relIncludeCache = new(map[string]string)
+		self.relIncludeIsSys = new(map[string]bool)
 		self.canonCache = new(map[string]string)
 		self.seenFiles = new(map[string]bool)
 		self.strippedCache = new(map[string]strippedLines)
@@ -214,13 +220,16 @@ class engine
 		need = self.outLen + extra
 		curCap = len(self.outBuf)
 		if need <= curCap { ret }
-		newCap = curCap * 2
-		if newCap < 262144 { newCap = 262144 }
+		newCap = curCap * 4
+		if curCap >= 2097152 { newCap = curCap * 2 }
+		if newCap < 1048576 { newCap = 1048576 }
 		for newCap < need { newCap = newCap * 2 }
 		nb = bytes(newCap)
-		for i = 0; i < self.outLen; i += 1
+		oldBuf = self.outBuf
+		outLen = self.outLen
+		for i = 0; i < outLen; i += 1
 		{
-			nb[i] = self.outBuf[i]
+			nb[i] = oldBuf[i]
 		}
 		self.outBuf = nb
 	}
@@ -1586,33 +1595,39 @@ class engine
 
 	fn handleDefine(sp:diag.Span, tail:string)
 	{
-		s = trimLeftSpaces(tail)
-		if len(s) == 0 or !isIdentStartChar(int64(s[0]))
+		n = len(tail)
+		s0:int64 = 0
+		for s0 < n and (tail[s0] == 32 or tail[s0] == 9) { s0 += 1 }
+		if s0 >= n or !isIdentStartChar(int64(tail[s0]))
 		{
 			self.diags.addError(sp, "expected macro name after #define")
 			ret
 		}
-		i:int64 = 0
-		for i < len(s) and isIdentChar(int64(s[i]))
+		i = s0 + 1
+		for i < n and isIdentChar(int64(tail[i]))
 		{
 			i += 1
 		}
-		name = strings.Substring(s, 0, i)
+		name = tail[s0 : i]
 		m = new macro(name, "")
-		if i < len(s) and s[i] == 40
+		if i < n and tail[i] == 40
 		{
 			// Function-like macro: no whitespace between name and '('
 			m.isFunc = true
+			m.params = new([]string)
 			i += 1
-			closeIdx = strings.IndexOf(strings.Substring(s, i, len(s) - i), ")")
+			closeIdx:int64 = -1
+			for ci = i; ci < n; ci += 1
+			{
+				if tail[ci] == 41 { closeIdx = ci; break }
+			}
 			if closeIdx < 0
 			{
 				self.diags.addError(sp, "unterminated macro parameter list")
 				ret
 			}
-			paramStr = strings.Substring(s, i, closeIdx)
-			i = i + closeIdx + 1
-			trimmedParams = strings.Trim(paramStr)
+			trimmedParams = strings.Trim(tail[i : closeIdx])
+			i = closeIdx + 1
 			if len(trimmedParams) > 0
 			{
 				parts = strings.Split(trimmedParams, ",")
@@ -1634,12 +1649,12 @@ class engine
 					}
 				}
 			}
-			m.body = strings.Trim(strings.Substring(s, i, len(s) - i))
 		}
-		else
-		{
-			m.body = strings.Trim(strings.Substring(s, i, len(s) - i))
-		}
+		bs = i
+		for bs < n and (tail[bs] == 32 or tail[bs] == 9 or tail[bs] == 13 or tail[bs] == 10) { bs += 1 }
+		be = n
+		for be > bs and (tail[be - 1] == 32 or tail[be - 1] == 9 or tail[be - 1] == 13 or tail[be - 1] == 10) { be -= 1 }
+		if be > bs { m.body = tail[bs : be] }
 		oldM, hadOld = self.macros[name]
 		self.macros[name] = m
 		self.markMacroHash(name)
@@ -1698,6 +1713,7 @@ class engine
 		resolved = ""
 		found = false
 		fromSys = false
+		relKey = ""
 		if isSystem and !isNext
 		{
 			cached, ok = self.sysIncludeCache[header]
@@ -1706,6 +1722,18 @@ class engine
 				resolved = cached
 				found = true
 				fromSys = self.sysIncludeIsSys[header]
+			}
+		}
+		else
+		{
+			if isNext { relKey = "N:" + curFile + ":" + header }
+			else { relKey = "Q:" + curFile + ":" + header }
+			cachedR, okR = self.relIncludeCache[relKey]
+			if okR
+			{
+				resolved = cachedR
+				found = true
+				fromSys = self.relIncludeIsSys[relKey]
 			}
 		}
 		if !found
@@ -1720,6 +1748,11 @@ class engine
 			{
 				self.sysIncludeCache[header] = resolved
 				self.sysIncludeIsSys[header] = fromSys
+			}
+			else if len(relKey) > 0
+			{
+				self.relIncludeCache[relKey] = resolved
+				self.relIncludeIsSys[relKey] = fromSys
 			}
 		}
 		canon = self.canonPath(resolved)
