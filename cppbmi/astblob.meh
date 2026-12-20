@@ -99,6 +99,8 @@ fn writeBlobType(w:writer, t:cppparse.Type)
 	if t.isConst { cF = cF | 1 }
 	if t.isUnion { cF = cF | 2 }
 	if t.isPack { cF = cF | 4 }
+	if t.packIndexExpr != nil { cF = cF | 8 }
+	if t.spliceExpr != nil { cF = cF | 16 }
 	w.u8(cF)
 	w.i64(t.size)
 	w.i64(t.align)
@@ -110,6 +112,8 @@ fn writeBlobType(w:writer, t:cppparse.Type)
 	w.i64(t.arrayLen)
 	writeBlobExpr(w, t.arrayLenExpr)
 	writeBlobExpr(w, t.decltypeExpr)
+	if t.packIndexExpr != nil { writeBlobExpr(w, t.packIndexExpr) }
+	if t.spliceExpr != nil { writeBlobExpr(w, t.spliceExpr) }
 	writeInlineStr(w, t.name)
 	writeInlineStrList(w, t.qualifiers)
 	writeInlineStr(w, t.ownerModule)
@@ -145,6 +149,8 @@ fn readBlobType(r:reader) cppparse.Type
 	t.arrayLen = r.i64()
 	t.arrayLenExpr = readBlobExpr(r)
 	t.decltypeExpr = readBlobExpr(r)
+	if (cF & 8) != 0 { t.packIndexExpr = readBlobExpr(r) }
+	if (cF & 16) != 0 { t.spliceExpr = readBlobExpr(r) }
 	t.name = readInlineStr(r)
 	t.qualifiers = readInlineStrList(r)
 	t.ownerModule = readInlineStr(r)
@@ -266,8 +272,21 @@ fn writeBlobExpr(w:writer, e:cppparse.Expr)
 		}
 		w.u32(len(e.lambdaParams))
 		for lp = e.lambdaParams { writeBlobParam(w, lp) }
+		w.u32(len(e.lambdaTemplateParams))
+		for ltp = e.lambdaTemplateParams { writeBlobTemplateParam(w, ltp) }
 		writeBlobType(w, e.lambdaRetType)
 		writeBlobStmt(w, e.lambdaBody)
+	}
+	if e.kind == cppparse.ExprRequires
+	{
+		w.u32(len(e.reqParams))
+		for rp = e.reqParams { writeBlobParam(w, rp) }
+		w.u32(len(e.reqExprs))
+		for re = e.reqExprs { writeBlobExpr(w, re) }
+		w.u32(len(e.reqTypes))
+		for rt = e.reqTypes { writeBlobType(w, rt) }
+		w.u32(len(e.reqCheckExprs))
+		for rc = e.reqCheckExprs { writeBlobExpr(w, rc) }
 	}
 }
 
@@ -327,8 +346,46 @@ fn readBlobExpr(r:reader) cppparse.Expr
 			if r.hasErr() { break }
 			append(e.lambdaParams, readBlobParam(r))
 		}
+		nLTP = r.u32()
+		if nLTP > 0 { e.lambdaTemplateParams = new([]cppparse.TemplateParam) }
+		for i = 0; i < nLTP; i += 1
+		{
+			if r.hasErr() { break }
+			append(e.lambdaTemplateParams, readBlobTemplateParam(r))
+		}
 		e.lambdaRetType = readBlobType(r)
 		e.lambdaBody = readBlobStmt(r)
+	}
+	if k == cppparse.ExprRequires
+	{
+		nRP = r.u32()
+		if nRP > 0 { e.reqParams = new([]cppparse.Param) }
+		for i = 0; i < nRP; i += 1
+		{
+			if r.hasErr() { break }
+			append(e.reqParams, readBlobParam(r))
+		}
+		nRE = r.u32()
+		if nRE > 0 { e.reqExprs = new([]cppparse.Expr) }
+		for i = 0; i < nRE; i += 1
+		{
+			if r.hasErr() { break }
+			append(e.reqExprs, readBlobExpr(r))
+		}
+		nRT = r.u32()
+		if nRT > 0 { e.reqTypes = new([]cppparse.Type) }
+		for i = 0; i < nRT; i += 1
+		{
+			if r.hasErr() { break }
+			append(e.reqTypes, readBlobType(r))
+		}
+		nRC = r.u32()
+		if nRC > 0 { e.reqCheckExprs = new([]cppparse.Expr) }
+		for i = 0; i < nRC; i += 1
+		{
+			if r.hasErr() { break }
+			append(e.reqCheckExprs, readBlobExpr(r))
+		}
 	}
 	ret e
 }
@@ -347,6 +404,10 @@ fn writeBlobStmt(w:writer, s:cppparse.Stmt)
 	if s.isConstexprIf { flags = flags | 4 }
 	if s.isConstevalIf { flags = flags | 8 }
 	if s.isNegatedConstevalIf { flags = flags | 16 }
+	if s.isStatic { flags = flags | 32 }
+	if s.isConstinit { flags = flags | 64 }
+	hasExt = s.assertMsgExpr != nil or s.localDecl != nil or len(s.catchClauses) > 0
+	if hasExt { flags = flags | 128 }
 	w.u8(flags)
 	writeInlineStr(w, s.varName)
 	writeBlobType(w, s.varType)
@@ -365,6 +426,18 @@ fn writeBlobStmt(w:writer, s:cppparse.Stmt)
 	w.u32(len(s.stmts))
 	for st = s.stmts { writeBlobStmt(w, st) }
 	writeInlineStr(w, s.assertMsg)
+	if hasExt
+	{
+		writeBlobExpr(w, s.assertMsgExpr)
+		writeBlobDecl(w, s.localDecl)
+		w.u32(len(s.catchClauses))
+		for cc = s.catchClauses
+		{
+			writeInlineStr(w, cc.paramName)
+			writeBlobType(w, cc.paramType)
+			writeBlobStmt(w, cc.body)
+		}
+	}
 }
 
 fn readBlobStmt(r:reader) cppparse.Stmt
@@ -378,6 +451,8 @@ fn readBlobStmt(r:reader) cppparse.Stmt
 	s.isConstexprIf = (flags & 4) != 0
 	s.isConstevalIf = (flags & 8) != 0
 	s.isNegatedConstevalIf = (flags & 16) != 0
+	s.isStatic = (flags & 32) != 0
+	s.isConstinit = (flags & 64) != 0
 	s.varName = readInlineStr(r)
 	s.varType = readBlobType(r)
 	s.alignExpr = readBlobExpr(r)
@@ -404,6 +479,21 @@ fn readBlobStmt(r:reader) cppparse.Stmt
 		append(s.stmts, readBlobStmt(r))
 	}
 	s.assertMsg = readInlineStr(r)
+	if (flags & 128) != 0
+	{
+		s.assertMsgExpr = readBlobExpr(r)
+		s.localDecl = readBlobDecl(r)
+		nCC = r.u32()
+		if nCC > 0 { s.catchClauses = new([]cppparse.CatchClause) }
+		for i = 0; i < nCC; i += 1
+		{
+			if r.hasErr() { break }
+			cn = readInlineStr(r)
+			ct = readBlobType(r)
+			cb = readBlobStmt(r)
+			append(s.catchClauses, new cppparse.CatchClause(cn, ct, cb, new diag.Span("<bmi>", 0, 0)))
+		}
+	}
 	ret s
 }
 

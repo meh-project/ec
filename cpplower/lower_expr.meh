@@ -2034,6 +2034,17 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 				isClz = e.left.name == "__builtin_clzg" or e.left.name == "__builtin_clz" or e.left.name == "__builtin_clzl" or e.left.name == "__builtin_clzll"
 				ret lowerCppBitCount(l, e.args, isClz)
 			}
+			if (e.left.name == "__builtin_popcountg" or e.left.name == "__builtin_popcount" or e.left.name == "__builtin_popcountl" or e.left.name == "__builtin_popcountll") and len(e.args) >= 1
+			{
+				ret lowerCppPopcount(l, e.args[0])
+			}
+			if (e.left.name == "__builtin_bswap16" or e.left.name == "__builtin_bswap32" or e.left.name == "__builtin_bswap64") and len(e.args) >= 1
+			{
+				bsSz:int64 = 8
+				if e.left.name == "__builtin_bswap16" { bsSz = 2 }
+				else if e.left.name == "__builtin_bswap32" { bsSz = 4 }
+				ret lowerCppBswap(l, e.args[0], bsSz)
+			}
 		}
 		// Indirect call through function pointer (`fnPtr(args...)`)
 		if e.left != nil and e.left.type != nil
@@ -2566,4 +2577,101 @@ fn lowerCppBitCount(l:lowerer, args:[]cppparse.Expr, isClz:bool) int64
 	ldRes.size = 4
 	l.fnCur.emit(ldRes)
 	ret ldRes.dst
+}
+
+fn lowerCppPopcount(l:lowerer, arg:cppparse.Expr) int64
+{
+	v = lowerExpr(l, arg)
+	sz:int64 = 4
+	if arg.type != nil
+	{
+		at = arg.type.stripRef()
+		if at.size > 0 and at.size <= 8 { sz = at.size }
+	}
+	valLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new ir.LocalSlot(valLoc, "__pc_v", 8, true, false))
+	cntLoc = len(l.fnCur.locals)
+	append(l.fnCur.locals, new ir.LocalSlot(cntLoc, "__pc_c", 4, false, false))
+
+	stV = new ir.Inst(ir.OpStoreLocal)
+	stV.localIndex = valLoc
+	stV.src1 = v
+	stV.size = sz
+	l.fnCur.emit(stV)
+
+	stC = new ir.Inst(ir.OpStoreLocal)
+	stC.localIndex = cntLoc
+	stC.src1 = l.emitConst(0, 4)
+	stC.size = 4
+	l.fnCur.emit(stC)
+
+	lblLoop = l.fnCur.newLabel()
+	lblStep = l.fnCur.newLabel()
+	lblDone = l.fnCur.newLabel()
+	l.emitBr(lblLoop)
+
+	l.emitLabel(lblLoop)
+	ldV = new ir.Inst(ir.OpLoadLocal)
+	ldV.dst = l.fnCur.newVreg()
+	ldV.localIndex = valLoc
+	ldV.size = sz
+	ldV.isUnsigned = true
+	l.fnCur.emit(ldV)
+	isNZ = emitBinInst(l, ir.OpCmpNe, ldV.dst, l.emitConst(0, sz), sz, true)
+	l.emitCondBr(isNZ, lblStep, lblDone)
+
+	l.emitLabel(lblStep)
+	// Kernighan's trick: v = v & (v - 1); c += 1
+	vm1 = emitBinInst(l, ir.OpSub, ldV.dst, l.emitConst(1, sz), sz, true)
+	nextV = emitBinInst(l, ir.OpAnd, ldV.dst, vm1, sz, true)
+	stV2 = new ir.Inst(ir.OpStoreLocal)
+	stV2.localIndex = valLoc
+	stV2.src1 = nextV
+	stV2.size = sz
+	l.fnCur.emit(stV2)
+
+	ldC = new ir.Inst(ir.OpLoadLocal)
+	ldC.dst = l.fnCur.newVreg()
+	ldC.localIndex = cntLoc
+	ldC.size = 4
+	l.fnCur.emit(ldC)
+	nextC = emitBinInst(l, ir.OpAdd, ldC.dst, l.emitConst(1, 4), 4, false)
+	stC2 = new ir.Inst(ir.OpStoreLocal)
+	stC2.localIndex = cntLoc
+	stC2.src1 = nextC
+	stC2.size = 4
+	l.fnCur.emit(stC2)
+	l.emitBr(lblLoop)
+
+	l.emitLabel(lblDone)
+	ldRes = new ir.Inst(ir.OpLoadLocal)
+	ldRes.dst = l.fnCur.newVreg()
+	ldRes.localIndex = cntLoc
+	ldRes.size = 4
+	l.fnCur.emit(ldRes)
+	ret ldRes.dst
+}
+
+fn lowerCppBswap(l:lowerer, arg:cppparse.Expr, sz:int64) int64
+{
+	v = lowerExpr(l, arg)
+	acc = l.emitConst(0, sz)
+	mask = l.emitConst(255, sz)
+	for i:int64 = 0; i < sz; i += 1
+	{
+		srcShift = i * 8
+		dstShift = (sz - 1 - i) * 8
+		b = v
+		if srcShift > 0
+		{
+			b = emitBinInst(l, ir.OpLShr, b, l.emitConst(srcShift, sz), sz, true)
+		}
+		b = emitBinInst(l, ir.OpAnd, b, mask, sz, true)
+		if dstShift > 0
+		{
+			b = emitBinInst(l, ir.OpShl, b, l.emitConst(dstShift, sz), sz, true)
+		}
+		acc = emitBinInst(l, ir.OpOr, acc, b, sz, true)
+	}
+	ret acc
 }
