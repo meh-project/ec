@@ -3,6 +3,23 @@
 @inc diag
 @inc strings
 
+fn evalStaticAssertMsg(c:checker, e:cppparse.Expr) string
+{
+	if e == nil { ret "" }
+	if e.kind == cppparse.ExprStringLit { ret e.strVal }
+	if (e.kind == cppparse.ExprConstruct or e.kind == cppparse.ExprCall or e.kind == cppparse.ExprInitList) and len(e.args) > 0
+	{
+		if e.args[0] != nil and e.args[0].kind == cppparse.ExprStringLit { ret e.args[0].strVal }
+	}
+	ret ""
+}
+
+fn deletedFuncMsg(base:string, sig:cppparse.FuncSig) string
+{
+	if sig != nil and sig.deleteReason != "" { ret base + ": " + sig.deleteReason }
+	ret base
+}
+
 fn checkStmt(c:checker, s:cppparse.Stmt)
 {
 	if s == nil { ret }
@@ -147,6 +164,11 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 		{
 			msg = "static_assert failed"
 			if s.assertMsg != "" { msg = "static_assert failed: " + s.assertMsg }
+			else if s.assertMsgExpr != nil
+			{
+				mTxt = evalStaticAssertMsg(c, s.assertMsgExpr)
+				if mTxt != "" { msg = "static_assert failed: " + mTxt }
+			}
 			c.diags.addError(s.span, msg)
 		}
 		ret
@@ -462,7 +484,7 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				}
 				if ctor != nil
 				{
-					if ctor.isDeleted { c.diags.addError(s.span, "use of deleted constructor for '" + vt.name + "'") }
+					if ctor.isDeleted { c.diags.addError(s.span, deletedFuncMsg("use of deleted constructor for '" + vt.name + "'", ctor)) }
 					checkAccess(c, vt, ctor.access, ctor.name, s.span)
 					s.resolvedCtor = ctor
 					ensureMethodInstantiated(c, ctor)
@@ -570,7 +592,7 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				if ctor != nil
 				{
 					if ambig { c.diags.addError(s.span, "ambiguous constructor call for '" + vt.name + "'") }
-					if ctor.isDeleted { c.diags.addError(s.span, "use of deleted constructor for '" + vt.name + "'") }
+					if ctor.isDeleted { c.diags.addError(s.span, deletedFuncMsg("use of deleted constructor for '" + vt.name + "'", ctor)) }
 					checkAccess(c, vt, ctor.access, ctor.name, s.span)
 					s.resolvedCtor = ctor
 					ensureMethodInstantiated(c, ctor)
@@ -674,6 +696,16 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 			}
 		}
 
+		if s.varName == "_"
+		{
+			c.scope.placeholderCount += 1
+			if c.scope.placeholderCount > 1
+			{
+				c.placeholderCounter += 1
+				s.varName = "__ph_" + c.placeholderCounter.str()
+				sym.name = s.varName
+			}
+		}
 		c.scope.define(sym)
 		if len(s.stmts) > 0 and len(s.varName) > 5 and s.varName[:5] == "__sb_" and vt != nil
 		{
@@ -695,8 +727,16 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 						memE.left = idE
 						memE.name = nsFields[sbi].name
 						s.stmts[sbi].varInit = memE
+						if s.isConstexpr { s.stmts[sbi].isConstexpr = true }
 					}
 				}
+			}
+		}
+		if s.isConstexpr and len(s.stmts) > 0
+		{
+			for extra = s.stmts
+			{
+				extra.isConstexpr = true
 			}
 		}
 		for extra = s.stmts { checkStmt(c, extra) }
