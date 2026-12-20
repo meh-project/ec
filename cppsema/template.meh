@@ -292,12 +292,13 @@ fn lookupClassTemplates(c:checker, quals:[]string, name:string) []TemplateEntry,
 		qCls, okQC = lookupType(c, quals[:len(quals) - 1], quals[len(quals) - 1])
 		if okQC and qCls != nil and qCls.kind == cppparse.TypeStruct
 		{
+			if !qCls.isComplete { ensureClassComplete(c, qCls) }
 			qStack = new([]cppparse.Type)
 			append(qStack, qCls)
-			for len(qStack) > 0
+			for qi = 0; qi < len(qStack); qi += 1
 			{
-				curQ = qStack[len(qStack) - 1]
-				qStack = qStack[:len(qStack) - 1]
+				curQ = qStack[qi]
+				if !curQ.isComplete { ensureClassComplete(c, curQ) }
 				curQK = classKey(curQ)
 				listQ, okQ = c.classTemplates[curQK + "::" + name]
 				if okQ { ret listQ, true }
@@ -381,31 +382,48 @@ fn lookupAliasTemplate(c:checker, quals:[]string, name:string) TemplateEntry, bo
 	}
 	if c.curClass != nil
 	{
-		bStackAT = new([]cppparse.Type)
-		append(bStackAT, c.curClass)
-		for len(bStackAT) > 0
+		if c.curClass.enclosingClass == nil and len(c.curClass.bases) == 0
 		{
-			curP = bStackAT[len(bStackAT) - 1]
-			bStackAT = bStackAT[:len(bStackAT) - 1]
-			curKey = classKey(curP)
-			eC, okC = c.aliasTemplates[curKey + "::" + name]
-			if okC { ret eC, true }
-			for bs = curP.bases
+			eC0, okC0 = c.aliasTemplates[classKey(c.curClass) + "::" + name]
+			if okC0 { ret eC0, true }
+		}
+		else
+		{
+			bStackAT = new([]cppparse.Type)
+			append(bStackAT, c.curClass)
+			for bi = 0; bi < len(bStackAT); bi += 1
 			{
-				if bs.baseType != nil { append(bStackAT, bs.baseType) }
+				curP = bStackAT[bi]
+				curKey = classKey(curP)
+				eC, okC = c.aliasTemplates[curKey + "::" + name]
+				if okC { ret eC, true }
+				for bs = curP.bases
+				{
+					if bs.baseType != nil { append(bStackAT, bs.baseType) }
+				}
+				if curP.enclosingClass != nil { append(bStackAT, curP.enclosingClass) }
 			}
-			if curP.enclosingClass != nil { append(bStackAT, curP.enclosingClass) }
 		}
 	}
+	hasInlineNs = len(c.inlineNsChildren) > 0
+	prevNsPrefix = ""
 	for depth = len(c.nsPath); depth >= 0; depth -= 1
 	{
-		k = qualKey(c.nsPath[:depth], name)
+		k = qualKeyPrefix(c.nsPath, depth, name)
 		e, ok = c.aliasTemplates[k]
 		if ok { ret e, true }
-		for ip = inlineNsPrefixes(c, c.nsPath[:depth])
+		if hasInlineNs
 		{
-			ei, oki = c.aliasTemplates[ip + name]
-			if oki { ret ei, true }
+			for ip = inlineNsPrefixesDepth(c, c.nsPath, depth)
+			{
+				if len(prevNsPrefix) > 0 and ip == prevNsPrefix { continue }
+				ei, oki = c.aliasTemplates[ip + name]
+				if oki { ret ei, true }
+			}
+		}
+		if depth > 0
+		{
+			prevNsPrefix = nsKeyDepth(c.nsPath, depth) + "::"
 		}
 	}
 	for uns = c.usingNamespaces
