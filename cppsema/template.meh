@@ -104,11 +104,14 @@ fn templateArgKey(ta:cppparse.TemplateArg) string
 
 fn templateArgsKey(baseKey:string, args:[]cppparse.TemplateArg) string
 {
-	out = baseKey + "<"
-	for i = 0; i < len(args); i += 1
+	n = len(args)
+	if n == 0 { ret baseKey + "<>" }
+	if n == 1 { ret baseKey + "<" + templateArgKey(args[0]) + ">" }
+	if n == 2 { ret baseKey + "<" + templateArgKey(args[0]) + "," + templateArgKey(args[1]) + ">" }
+	out = baseKey + "<" + templateArgKey(args[0])
+	for i = 1; i < n; i += 1
 	{
-		if i > 0 { out = out + "," }
-		out = out + templateArgKey(args[i])
+		out = out + "," + templateArgKey(args[i])
 	}
 	ret out + ">"
 }
@@ -194,7 +197,7 @@ fn evalTemplateArgs(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppars
 fn evalTemplateArgsEx(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cppparse.TemplateParam, defNsPath:[]string, sp:diag.Span, deferTypeArgs:bool) []cppparse.TemplateArg, bool
 {
 	out = new([]cppparse.TemplateArg)
-	argEnv = new substEnv()
+	argEnv:substEnv = nil
 	for i = 0; i < len(rawArgs); i += 1
 	{
 		ra = rawArgs[i]
@@ -229,7 +232,7 @@ fn evalTemplateArgsEx(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppa
 			ta = new cppparse.TemplateArg(true)
 			ta.typeArg = rt
 			append(out, ta)
-			if i < len(tparams) and !tparams[i].isPack and tparams[i].name != ""
+			if argEnv != nil and i < len(tparams) and !tparams[i].isPack and tparams[i].name != ""
 			{
 				argEnv.typeParams[tparams[i].name] = rt
 			}
@@ -257,6 +260,19 @@ fn evalTemplateArgsEx(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppa
 			ta.constVal = cv
 			if i < len(tparams) and tparams[i].valueType != nil
 			{
+				if argEnv == nil
+				{
+					argEnv = new substEnv()
+					for pi = 0; pi < len(out) and pi < len(tparams); pi += 1
+					{
+						if tparams[pi].isPack { break }
+						if tparams[pi].name != ""
+						{
+							if tparams[pi].isType { argEnv.typeParams[tparams[pi].name] = out[pi].typeArg }
+							else { argEnv.setValParam(tparams[pi].name, out[pi].constVal) }
+						}
+					}
+				}
 				ta.typeArg = resolveType(c, substType(tparams[i].valueType, argEnv), sp)
 			}
 			else
@@ -264,7 +280,7 @@ fn evalTemplateArgsEx(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppa
 				ta.typeArg = cppparse.MakeIntType(cppparse.IntULong, 8, true)
 			}
 			append(out, ta)
-			if i < len(tparams) and !tparams[i].isPack and tparams[i].name != ""
+			if argEnv != nil and i < len(tparams) and !tparams[i].isPack and tparams[i].name != ""
 			{
 				argEnv.setValParam(tparams[i].name, cv)
 			}
@@ -276,12 +292,16 @@ fn evalTemplateArgsEx(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppa
 	{
 		prevNsDef = c.nsPath
 		c.nsPath = defNsPath
-		tmpEnv = new substEnv()
-		for i = 0; i < len(out) and i < len(tparams); i += 1
+		tmpEnv = argEnv
+		if tmpEnv == nil
 		{
-			if tparams[i].isPack { break }
-			if tparams[i].isType { tmpEnv.typeParams[tparams[i].name] = out[i].typeArg }
-			else { tmpEnv.setValParam(tparams[i].name, out[i].constVal) }
+			tmpEnv = new substEnv()
+			for i = 0; i < len(out) and i < len(tparams); i += 1
+			{
+				if tparams[i].isPack { break }
+				if tparams[i].isType { tmpEnv.typeParams[tparams[i].name] = out[i].typeArg }
+				else { tmpEnv.setValParam(tparams[i].name, out[i].constVal) }
+			}
 		}
 		for i = len(out); i < len(tparams); i += 1
 		{
