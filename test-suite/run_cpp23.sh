@@ -1,0 +1,111 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+ECP="$ROOT/ecp"
+OUT_DIR="$(mktemp -d /tmp/ecp_cpp23_XXXXXX)"
+trap 'rm -rf "$OUT_DIR"' EXIT
+
+echo "=== ecp C++23 test suite ==="
+
+# --- 1A: Standards, Feature Macros, consteval & constinit ---
+cat > "$OUT_DIR/std_macros.cpp" << 'EOF'
+int main() {
+#if defined(EXPECT_98)
+	static_assert(__cplusplus == 199711L, "c++98");
+#elif defined(EXPECT_11)
+	static_assert(__cplusplus == 201103L, "c++11");
+#elif defined(EXPECT_14)
+	static_assert(__cplusplus == 201402L, "c++14");
+#elif defined(EXPECT_17)
+	static_assert(__cplusplus == 201703L, "c++17");
+#elif defined(EXPECT_20)
+	static_assert(__cplusplus == 202002L, "c++20");
+	static_assert(__cpp_consteval == 201811L, "cpp20 consteval");
+	static_assert(__cpp_constinit == 201907L, "cpp20 constinit");
+#elif defined(EXPECT_23)
+	static_assert(__cplusplus == 202302L, "c++23");
+	static_assert(__cpp_consteval == 202211L, "cpp23 consteval");
+	static_assert(__cpp_constinit == 201907L, "cpp23 constinit");
+	static_assert(__cpp_constexpr >= 202211L, "cpp23 constexpr");
+#elif defined(EXPECT_26)
+	static_assert(__cplusplus == 202602L, "c++26");
+	static_assert(__cpp_consteval == 202211L, "cpp26 consteval");
+	static_assert(__cpp_constexpr >= 202406L, "cpp26 constexpr");
+#endif
+	return 0;
+}
+EOF
+
+"$ECP" -std=c++98 -DEXPECT_98 "$OUT_DIR/std_macros.cpp" -o "$OUT_DIR/m98" && "$OUT_DIR/m98"
+"$ECP" -std=c++03 -DEXPECT_98 "$OUT_DIR/std_macros.cpp" -o "$OUT_DIR/m03" && "$OUT_DIR/m03"
+"$ECP" -std=c++11 -DEXPECT_11 "$OUT_DIR/std_macros.cpp" -o "$OUT_DIR/m11" && "$OUT_DIR/m11"
+"$ECP" -std=c++14 -DEXPECT_14 "$OUT_DIR/std_macros.cpp" -o "$OUT_DIR/m14" && "$OUT_DIR/m14"
+"$ECP" -std=c++17 -DEXPECT_17 "$OUT_DIR/std_macros.cpp" -o "$OUT_DIR/m17" && "$OUT_DIR/m17"
+"$ECP" -std=c++20 -DEXPECT_20 "$OUT_DIR/std_macros.cpp" -o "$OUT_DIR/m20" && "$OUT_DIR/m20"
+"$ECP" -std=c++23 -DEXPECT_23 "$OUT_DIR/std_macros.cpp" -o "$OUT_DIR/m23" && "$OUT_DIR/m23"
+"$ECP" -std=c++26 -DEXPECT_26 "$OUT_DIR/std_macros.cpp" -o "$OUT_DIR/m26" && "$OUT_DIR/m26"
+echo "PASS: 1A __cplusplus and feature-test macros (c++98..c++26)"
+
+cat > "$OUT_DIR/consteval_constinit.cpp" << 'EOF'
+consteval int sq(int x) { return x * x; }
+consteval int sum_sq(int a, int b) { return sq(a) + sq(b); }
+
+constinit int g_counter = sq(6);
+
+int bump() {
+	static constinit int local_c = 10;
+	local_c += 5;
+	return local_c;
+}
+
+int main() {
+	constexpr int v = sum_sq(3, 4);
+	static_assert(v == 25, "consteval nested");
+	g_counter += v; // constinit is mutable (not const)
+	int r1 = bump();
+	int r2 = bump();
+	int k = sq(7);
+	if (g_counter != 61) return 1;
+	if (r1 != 15 || r2 != 20) return 2;
+	if (k != 49) return 3;
+	return 0;
+}
+EOF
+"$ECP" -std=c++23 "$OUT_DIR/consteval_constinit.cpp" -o "$OUT_DIR/ce_ci" && "$OUT_DIR/ce_ci"
+echo "PASS: 1A consteval immediate functions and mutable constinit globals/statics"
+
+# Negative test: consteval with runtime argument must fail
+cat > "$OUT_DIR/bad_consteval.cpp" << 'EOF'
+consteval int sq(int x) { return x * x; }
+int main(int argc, char**) { return sq(argc); }
+EOF
+if "$ECP" -std=c++23 "$OUT_DIR/bad_consteval.cpp" -o "$OUT_DIR/bad_ce" 2>/dev/null; then
+	echo "FAIL: consteval with runtime arg should fail to compile" >&2
+	exit 1
+fi
+echo "PASS: 1A rejects consteval call with non-constant argument"
+
+# Negative test: constinit with non-constant initialiser must fail
+cat > "$OUT_DIR/bad_constinit.cpp" << 'EOF'
+int runtime_val() { return 7; }
+constinit int g = runtime_val();
+int main() { return g; }
+EOF
+if "$ECP" -std=c++23 "$OUT_DIR/bad_constinit.cpp" -o "$OUT_DIR/bad_ci" 2>/dev/null; then
+	echo "FAIL: constinit with runtime init should fail to compile" >&2
+	exit 1
+fi
+echo "PASS: 1A rejects constinit with non-constant initialiser"
+
+# Negative test: non-static local constinit must fail
+cat > "$OUT_DIR/bad_local_constinit.cpp" << 'EOF'
+int main() { constinit int x = 5; return x; }
+EOF
+if "$ECP" -std=c++23 "$OUT_DIR/bad_local_constinit.cpp" -o "$OUT_DIR/bad_lci" 2>/dev/null; then
+	echo "FAIL: non-static local constinit should fail to compile" >&2
+	exit 1
+fi
+echo "PASS: 1A rejects non-static local constinit"
+
+echo "=== All ecp C++23 tests passed ==="

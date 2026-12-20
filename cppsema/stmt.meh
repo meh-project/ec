@@ -512,15 +512,23 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				// Scalar direct init: `int x(5);`
 				s.varInit = s.varInitArgs[0]
 				s.hasDirectInit = false
-				if s.isConstexpr or vt.isConst
+				if s.isConstinit and !s.isStatic
+				{
+					c.diags.addError(s.span, "'constinit' can only be used on a variable with static or thread storage duration")
+				}
+				if s.isConstexpr or vt.isConst or s.isConstinit
 				{
 					cv, ok = evalConstInt(c, s.varInit)
-					if ok
+					if ok and (s.isConstexpr or vt.isConst)
 					{
 						sym.hasConstVal = true
 						sym.constIntVal = cv
 						s.hasConstVal = true
 						s.constIntVal = cv
+					}
+					else if !ok and s.isConstinit and (vt.kind == cppparse.TypeInt or vt.kind == cppparse.TypeBool or vt.kind == cppparse.TypeEnum)
+					{
+						c.diags.addError(s.span, "constinit variable '" + s.varName + "' must have a constant initialiser")
 					}
 				}
 			}
@@ -585,7 +593,11 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 			{
 				ensureCopyCtorsInstantiated(c, vt)
 			}
-			if s.isConstexpr or vt.isConst
+			if s.isConstinit and !s.isStatic
+			{
+				c.diags.addError(s.span, "'constinit' can only be used on a variable with static or thread storage duration")
+			}
+			if s.isConstexpr or vt.isConst or s.isConstinit
 			{
 				if s.varInit.kind == cppparse.ExprStringLit
 				{
@@ -600,10 +612,13 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 					cv, ok = evalConstInt(c, s.varInit)
 					if ok
 					{
-						sym.hasConstVal = true
-						sym.constIntVal = cv
-						s.hasConstVal = true
-						s.constIntVal = cv
+						if s.isConstexpr or vt.isConst
+						{
+							sym.hasConstVal = true
+							sym.constIntVal = cv
+							s.hasConstVal = true
+							s.constIntVal = cv
+						}
 					}
 					else if s.isConstexpr
 					{
@@ -611,6 +626,14 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 						if !allowNonConst
 						{
 							c.diags.addError(s.span, "constexpr variable '" + s.varName + "' must have a constant initialiser")
+						}
+					}
+					else if s.isConstinit
+					{
+						allowNonConst = vt.kind == cppparse.TypeStruct or vt.kind == cppparse.TypeArray or vt.kind == cppparse.TypeFloat or (s.varInit.kind == cppparse.ExprCall and s.varInit.resolvedFunc != nil and s.varInit.resolvedFunc.isConstexpr)
+						if !allowNonConst
+						{
+							c.diags.addError(s.span, "constinit variable '" + s.varName + "' must have a constant initialiser")
 						}
 					}
 				}
