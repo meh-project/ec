@@ -78,6 +78,7 @@ class lowerer
 	tryStack:[]tryFrame
 	deferredPads:[]deferredPad
 	deferredPadMap:map[string]int64
+	inAnonNs:bool
 	inLandingPad:bool
 	stdException:cppparse.Type
 	stdBadCast:cppparse.Type
@@ -715,6 +716,14 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 {
 	for d = decls
 	{
+		if d.kind == cppparse.DeclNamespace and d.name == ""
+		{
+			prevAnon = l.inAnonNs
+			l.inAnonNs = true
+			lowerDecls(l, d.decls)
+			l.inAnonNs = prevAnon
+			continue
+		}
 		if d.kind == cppparse.DeclExportBlock or d.kind == cppparse.DeclNamespace or d.kind == cppparse.DeclExternC
 		{
 			lowerDecls(l, d.decls)
@@ -730,8 +739,8 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			if sz <= 0 { sz = 8 }
 			al = rt.align
 			if al <= 0 { al = 1 }
-			gvStatic = d.isStatic
-			if d.ownerClass != nil { gvStatic = false }
+			gvStatic = d.isStatic or l.inAnonNs
+			if d.ownerClass != nil and !l.inAnonNs { gvStatic = false }
 			if d.ownerClass == nil and !d.isInline and (d.isConstexpr or rt.isConst) { gvStatic = true }
 			gv = new ir.GlobalVar(d.mangledName, sz, al, gvStatic)
 			if d.isInline or (d.ownerClass != nil and d.isStatic and d.isConstexpr)
@@ -962,7 +971,12 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	isStatic = d.isStatic
 	if ownerCls != nil { isStatic = false }
 	isWeak = d.isInline or sig.isInline or d.isTemplateInst or d.isConstexpr or (d.isDefaulted and len(d.qualifiers) == 0) or len(sig.templateArgs) > 0 or len(sig.ownerClassTArgs) > 0
-	if isWeak { isStatic = false }
+	if l.inAnonNs and !d.isExternC
+	{
+		isStatic = true
+		isWeak = false
+	}
+	else if isWeak { isStatic = false }
 	fnIR = new ir.Function(sig.mangledName, isStatic, retSz, retIsF)
 	fnIR.isWeak = isWeak
 	fnIR.isLinkOnce = isWeak
