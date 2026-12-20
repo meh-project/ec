@@ -193,6 +193,7 @@ fn findDeferredPacksInType(t:cppparse.Type, env:substEnv, out:map[string]bool)
 
 fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.TemplateArg
 {
+	if len(targs) == 0 { ret nil }
 	out = new([]cppparse.TemplateArg)
 	for ta = targs
 	{
@@ -321,9 +322,22 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 {
 	if t == nil { ret nil }
-	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and t.elem == nil
+	k = t.kind
+	if k == cppparse.TypeVoid or k == cppparse.TypeBool or k == cppparse.TypeInt or k == cppparse.TypeFloat or k == cppparse.TypeNullptr or k == cppparse.TypeAuto or k == cppparse.TypeEnum or k == cppparse.TypeStruct
 	{
-		if strings.HasPrefix(t.name, "__pack_idx_")
+		ret t
+	}
+	if k == cppparse.TypePtr and t.elem != nil
+	{
+		se = substType(t.elem, env)
+		if se == t.elem { ret t }
+		nt = t.clone()
+		nt.elem = se
+		ret nt
+	}
+	if k == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and t.elem == nil
+	{
+		if len(t.name) > 11 and strings.HasPrefix(t.name, "__pack_idx_")
 		{
 			rest = strings.Substring(t.name, 11, len(t.name) - 11)
 			idxVal:int64 = 0
@@ -359,6 +373,10 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 				res = res.withConst(true)
 			}
 			ret res
+		}
+		if t.arrayLenExpr == nil and t.decltypeExpr == nil and len(t.paramTypes) == 0
+		{
+			ret t
 		}
 	}
 	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) > 0
@@ -468,6 +486,7 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 
 fn substExprList(exprs:[]cppparse.Expr, env:substEnv) []cppparse.Expr
 {
+	if len(exprs) == 0 { ret nil }
 	out = new([]cppparse.Expr)
 	for a = exprs
 	{
@@ -565,6 +584,21 @@ fn foldEmptyIdentity(op:int64, sp:diag.Span) cppparse.Expr
 fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 {
 	if e == nil { ret nil }
+	ek = e.kind
+	if ek == cppparse.ExprIntLit or ek == cppparse.ExprBoolLit or ek == cppparse.ExprFloatLit or ek == cppparse.ExprStringLit or ek == cppparse.ExprNullptr or ek == cppparse.ExprThis
+	{
+		ne = cppparse.NewExprShallow(ek, e.span)
+		ne.intVal = e.intVal
+		ne.floatVal = e.floatVal
+		ne.boolVal = e.boolVal
+		ne.isUnsigned = e.isUnsigned
+		ne.isLong = e.isLong
+		ne.isLongLong = e.isLongLong
+		ne.isChar = e.isChar
+		ne.isFloat32 = e.isFloat32
+		ne.strVal = e.strVal
+		ret ne
+	}
 
 	// C++17 fold expressions: (init op ... op E), (E op ... op init), (E op ...), (... op E)
 	if e.kind == cppparse.ExprBinary
@@ -765,21 +799,13 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 		vp, okVP = env.valPacks[e.name]
 		if okVP and len(vp) == 1
 		{
-			ne = new cppparse.Expr(cppparse.ExprIdent, e.span)
-			ne.name = vp[0]
-			ret ne
-		}
-		// Expanded value-pack element (single-element sentinel from substExprList)
-		vp, okVP = env.valPacks[e.name]
-		if okVP and len(vp) == 1
-		{
-			ne = new cppparse.Expr(cppparse.ExprIdent, e.span)
+			ne = cppparse.NewExprShallow(cppparse.ExprIdent, e.span)
 			ne.name = vp[0]
 			ret ne
 		}
 	}
 
-	ne = new cppparse.Expr(e.kind, e.span)
+	ne = cppparse.NewExprShallow(e.kind, e.span)
 	ne.op = e.op
 	ne.intVal = e.intVal
 	ne.floatVal = e.floatVal
@@ -791,33 +817,45 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 	ne.isFloat32 = e.isFloat32
 	ne.strVal = e.strVal
 	ne.name = e.name
-	for q = e.qualifiers { append(ne.qualifiers, q) }
+	ne.qualifiers = e.qualifiers
 	ne.isArrow = e.isArrow
 	ne.isArrayNewDel = e.isArrayNewDel
-	ne.left = substExpr(e.left, env)
-	ne.right = substExpr(e.right, env)
-	ne.cond = substExpr(e.cond, env)
-	ne.placementExpr = substExpr(e.placementExpr, env)
-	ne.arrayCountExpr = substExpr(e.arrayCountExpr, env)
-	ne.args = substExprList(e.args, env)
-	ne.targetType = substType(e.targetType, env)
-	ne.templateArgs = substTemplateArgs(e.templateArgs, env)
+	if e.left != nil { ne.left = substExpr(e.left, env) }
+	if e.right != nil { ne.right = substExpr(e.right, env) }
+	if e.cond != nil { ne.cond = substExpr(e.cond, env) }
+	if e.placementExpr != nil { ne.placementExpr = substExpr(e.placementExpr, env) }
+	if e.arrayCountExpr != nil { ne.arrayCountExpr = substExpr(e.arrayCountExpr, env) }
+	if len(e.args) > 0 { ne.args = substExprList(e.args, env) }
+	if e.targetType != nil { ne.targetType = substType(e.targetType, env) }
+	if len(e.templateArgs) > 0 { ne.templateArgs = substTemplateArgs(e.templateArgs, env) }
 	ne.baseOffset = e.baseOffset
 	if e.kind == cppparse.ExprRequires
 	{
 		rParams, rEnv = substParams(e.reqParams, env)
 		ne.reqParams = rParams
-		for rt = e.reqTypes
+		if len(e.reqTypes) > 0
 		{
-			append(ne.reqTypes, substType(rt, rEnv))
+			ne.reqTypes = new([]cppparse.Type)
+			for rt = e.reqTypes
+			{
+				append(ne.reqTypes, substType(rt, rEnv))
+			}
 		}
-		for re = e.reqExprs
+		if len(e.reqExprs) > 0
 		{
-			append(ne.reqExprs, substExpr(re, rEnv))
+			ne.reqExprs = new([]cppparse.Expr)
+			for re = e.reqExprs
+			{
+				append(ne.reqExprs, substExpr(re, rEnv))
+			}
 		}
-		for ce = e.reqCheckExprs
+		if len(e.reqCheckExprs) > 0
 		{
-			append(ne.reqCheckExprs, substExpr(ce, rEnv))
+			ne.reqCheckExprs = new([]cppparse.Expr)
+			for ce = e.reqCheckExprs
+			{
+				append(ne.reqCheckExprs, substExpr(ce, rEnv))
+			}
 		}
 	}
 	if e.kind == cppparse.ExprLambda
@@ -825,14 +863,19 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 		ne.defaultCapture = e.defaultCapture
 		ne.lambdaMutable = e.lambdaMutable
 		ne.lambdaNoexcept = e.lambdaNoexcept
-		for cap = e.captures
+		if len(e.captures) > 0
 		{
-			nc = new cppparse.LambdaCapture(cap.name, cap.byRef, cap.isThis, cap.span)
-			append(ne.captures, nc)
+			ne.captures = new([]cppparse.LambdaCapture)
+			for cap = e.captures
+			{
+				nc = new cppparse.LambdaCapture(cap.name, cap.byRef, cap.isThis, cap.span)
+				append(ne.captures, nc)
+			}
 		}
 		lEnv = env
 		if len(e.lambdaTemplateParams) > 0
 		{
+			ne.lambdaTemplateParams = new([]cppparse.TemplateParam)
 			lEnv = env.clone()
 			for ltp = e.lambdaTemplateParams
 			{
