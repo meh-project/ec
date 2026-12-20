@@ -1,0 +1,197 @@
+@mod backend
+@inc asm/arm64obj
+@inc asm/amd64obj
+@inc object/elfobj
+
+// EHSectionSink abstracts emitting .eh_frame and .gcc_except_tab items into any object program.
+interface EHSectionSink
+{
+	fn IsARM64() bool
+	fn EmitEmptyEHFrame(sym:string)
+	fn BeginEHSection(name:string)
+	fn EmitAlign()
+	fn EmitLabel(sym:string)
+	fn EmitAddress(sym:string)
+	fn EmitData(data:[]byte)
+	fn EndEHSection()
+}
+
+// DWARFSectionSink abstracts attaching DWARF debug sections to any object program.
+interface DWARFSectionSink
+{
+	fn IsARM64() bool
+	fn AddDebugSection(baseName:string, data:[]byte)
+}
+
+// ObjectMetaTarget is the capability shared by object program targets that support both EH and DWARF metadata.
+capability ObjectMetaTarget
+{
+	EHSectionSink
+	DWARFSectionSink
+}
+
+class machoMetaSink
+{
+	prog:arm64obj.Program
+	cur:arm64obj.OutputSection
+
+	fn init(prog:arm64obj.Program) { self.prog = prog }
+	fn IsARM64() bool { ret true }
+
+	fn EmitEmptyEHFrame(sym:string)
+	{
+		sec = new arm64obj.OutputSection("__DATA_CONST", "__eh_frame")
+		sec.alignment = 3
+		append(sec.items, arm64obj.Align(3))
+		append(sec.items, arm64obj.Label(sym))
+		append(sec.items, arm64obj.Data(appendU32LE(bytes(0), uint64(0))))
+		append(self.prog.sections, sec)
+	}
+
+	fn BeginEHSection(name:string)
+	{
+		secName = "__" + name
+		sec = new arm64obj.OutputSection("__DATA_CONST", secName)
+		sec.alignment = 3
+		self.cur = sec
+	}
+
+	fn EmitAlign() { append(self.cur.items, arm64obj.Align(3)) }
+	fn EmitLabel(sym:string) { append(self.cur.items, arm64obj.Label(sym)) }
+	fn EmitAddress(sym:string) { append(self.cur.items, arm64obj.Address(8, new arm64obj.Expression(sym, 0))) }
+	fn EmitData(data:[]byte) { append(self.cur.items, arm64obj.Data(data)) }
+	fn EndEHSection() { append(self.prog.sections, self.cur); self.cur = nil }
+
+	fn AddDebugSection(baseName:string, data:[]byte)
+	{
+		sec = new arm64obj.OutputSection("__DWARF", "__" + baseName)
+		sec.flags = machoAttrDebug
+		sec.alignment = 0
+		append(sec.items, arm64obj.Data(data))
+		append(self.prog.sections, sec)
+	}
+}
+
+class arm64ElfMetaSink
+{
+	prog:arm64obj.ELFProgram
+	cur:arm64obj.ELFOutputSection
+
+	fn init(prog:arm64obj.ELFProgram) { self.prog = prog }
+	fn IsARM64() bool { ret true }
+	fn EmitEmptyEHFrame(sym:string) {}
+
+	fn BeginEHSection(name:string)
+	{
+		sec = new arm64obj.ELFOutputSection("." + name)
+		sec.type = elfobj.Progbits
+		sec.flags = elfobj.Alloc
+		sec.alignment = 8
+		self.cur = sec
+	}
+
+	fn EmitAlign() { append(self.cur.items, arm64obj.Align(3)) }
+	fn EmitLabel(sym:string) { append(self.cur.items, arm64obj.Label(sym)) }
+	fn EmitAddress(sym:string) { append(self.cur.items, arm64obj.Address(8, new arm64obj.Expression(sym, 0))) }
+	fn EmitData(data:[]byte) { append(self.cur.items, arm64obj.Data(data)) }
+	fn EndEHSection() { append(self.prog.sections, self.cur); self.cur = nil }
+
+	fn AddDebugSection(baseName:string, data:[]byte)
+	{
+		sec = new arm64obj.ELFOutputSection("." + baseName)
+		sec.type = elfobj.Progbits
+		sec.flags = 0
+		sec.alignment = 0
+		append(sec.items, arm64obj.Data(data))
+		append(self.prog.sections, sec)
+	}
+}
+
+class amd64ElfMetaSink
+{
+	prog:amd64obj.ELFProgram
+	cur:amd64obj.ELFOutputSection
+
+	fn init(prog:amd64obj.ELFProgram) { self.prog = prog }
+	fn IsARM64() bool { ret false }
+	fn EmitEmptyEHFrame(sym:string) {}
+
+	fn BeginEHSection(name:string)
+	{
+		sec = new amd64obj.ELFOutputSection("." + name)
+		sec.type = elfobj.Progbits
+		sec.flags = elfobj.Alloc
+		sec.alignment = 8
+		self.cur = sec
+	}
+
+	fn EmitAlign() { append(self.cur.items, amd64obj.Align(8)) }
+	fn EmitLabel(sym:string) { append(self.cur.items, amd64obj.Label(sym)) }
+	fn EmitAddress(sym:string) { append(self.cur.items, amd64obj.Address(8, new amd64obj.Expression(sym, 0))) }
+	fn EmitData(data:[]byte) { append(self.cur.items, amd64obj.Data(data)) }
+	fn EndEHSection() { append(self.prog.sections, self.cur); self.cur = nil }
+
+	fn AddDebugSection(baseName:string, data:[]byte)
+	{
+		sec = new amd64obj.ELFOutputSection("." + baseName)
+		sec.type = elfobj.Progbits
+		sec.flags = 0
+		sec.alignment = 0
+		append(sec.items, amd64obj.Data(data))
+		append(self.prog.sections, sec)
+	}
+}
+
+fn attachEH[T:ObjectMetaTarget](sink:T, ehFrameSym:string, personalitySym:string, funcs:[]EHFunc)
+{
+	if len(funcs) == 0
+	{
+		sink.EmitEmptyEHFrame(ehFrameSym)
+		ret
+	}
+	sink.BeginEHSection("eh_frame")
+	sink.EmitAlign()
+	sink.EmitLabel(ehFrameSym)
+	chunks = BuildEHFrameChunks(sink.IsARM64(), personalitySym, funcs)
+	for ch = chunks
+	{
+		if ch.isAddr { sink.EmitAddress(ch.sym) }
+		else if len(ch.data) > 0 { sink.EmitData(ch.data) }
+	}
+	sink.EndEHSection()
+
+	hasAnyLSDA = false
+	for f = funcs
+	{
+		if len(f.callSites) > 0 and len(f.lsdaSym) > 0
+		{
+			hasAnyLSDA = true
+			break
+		}
+	}
+	if hasAnyLSDA
+	{
+		sink.BeginEHSection("gcc_except_tab")
+		for f = funcs
+		{
+			if len(f.callSites) == 0 or len(f.lsdaSym) == 0 { continue }
+			sink.EmitAlign()
+			sink.EmitLabel(f.lsdaSym)
+			lchunks = BuildLSDAChunks(f)
+			for ch = lchunks
+			{
+				if ch.isAddr { sink.EmitAddress(ch.sym) }
+				else if len(ch.data) > 0 { sink.EmitData(ch.data) }
+			}
+		}
+		sink.EndEHSection()
+	}
+}
+
+fn attachDWARF[T:ObjectMetaTarget](sink:T, sourcePath:string, producer:string, funcs:[]DWARFFunc)
+{
+	secs = BuildDWARFSectionsFull(sourcePath, producer, sink.IsARM64(), funcs)
+	sink.AddDebugSection("debug_abbrev", secs.abbrev)
+	sink.AddDebugSection("debug_info", secs.info)
+	sink.AddDebugSection("debug_line", secs.line)
+}

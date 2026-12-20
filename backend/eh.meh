@@ -391,187 +391,20 @@ fn BuildLSDAChunks(f:EHFunc) []EHChunk
 }
 
 // AttachMachOEH attaches __DATA_CONST,__eh_frame and __DATA_CONST,__gcc_except_tab
-// to a Mach-O arm64obj.Program, plus returns the label name of the __eh_frame start
-// so a __mod_init_func constructor can register all FDEs with libunwind.
+// to a Mach-O arm64obj.Program.
 fn AttachMachOEH(prog:arm64obj.Program, ehFrameSym:string, personalitySym:string, funcs:[]EHFunc)
 {
-	ehSec = new arm64obj.OutputSection("__DATA_CONST", "__eh_frame")
-	ehSec.alignment = 3
-	append(ehSec.items, arm64obj.Align(3))
-	append(ehSec.items, arm64obj.Label(ehFrameSym))
-	if len(funcs) == 0
-	{
-		append(ehSec.items, arm64obj.Data(ehAppendU32LE(bytes(0), uint64(0))))
-		append(prog.sections, ehSec)
-		ret
-	}
-	chunks = BuildEHFrameChunks(true, personalitySym, funcs)
-	for ch = chunks
-	{
-		if ch.isAddr
-		{
-			append(ehSec.items, arm64obj.Address(8, new arm64obj.Expression(ch.sym, 0)))
-		}
-		else if len(ch.data) > 0
-		{
-			append(ehSec.items, arm64obj.Data(ch.data))
-		}
-	}
-	append(prog.sections, ehSec)
-
-	hasAnyLSDA = false
-	for f = funcs
-	{
-		if len(f.callSites) > 0 and len(f.lsdaSym) > 0
-		{
-			hasAnyLSDA = true
-			break
-		}
-	}
-	if hasAnyLSDA
-	{
-		lsdaSec = new arm64obj.OutputSection("__DATA_CONST", "__gcc_except_tab")
-		lsdaSec.alignment = 3
-		for f = funcs
-		{
-			if len(f.callSites) == 0 or len(f.lsdaSym) == 0 { continue }
-			append(lsdaSec.items, arm64obj.Align(3))
-			append(lsdaSec.items, arm64obj.Label(f.lsdaSym))
-			lchunks = BuildLSDAChunks(f)
-			for ch = lchunks
-			{
-				if ch.isAddr
-				{
-					append(lsdaSec.items, arm64obj.Address(8, new arm64obj.Expression(ch.sym, 0)))
-				}
-				else if len(ch.data) > 0
-				{
-					append(lsdaSec.items, arm64obj.Data(ch.data))
-				}
-			}
-		}
-		append(prog.sections, lsdaSec)
-	}
+	attachEH(new machoMetaSink(prog), ehFrameSym, personalitySym, funcs)
 }
 
 // AttachARM64ELFEH attaches .eh_frame and .gcc_except_tab to an ARM64 ELFProgram.
 fn AttachARM64ELFEH(prog:arm64obj.ELFProgram, ehFrameSym:string, personalitySym:string, funcs:[]EHFunc)
 {
-	if len(funcs) == 0 { ret }
-	ehSec = new arm64obj.ELFOutputSection(".eh_frame")
-	ehSec.type = elfobj.Progbits
-	ehSec.flags = elfobj.Alloc
-	ehSec.alignment = 8
-	append(ehSec.items, arm64obj.Align(3))
-	append(ehSec.items, arm64obj.Label(ehFrameSym))
-	chunks = BuildEHFrameChunks(true, personalitySym, funcs)
-	for ch = chunks
-	{
-		if ch.isAddr
-		{
-			append(ehSec.items, arm64obj.Address(8, new arm64obj.Expression(ch.sym, 0)))
-		}
-		else if len(ch.data) > 0
-		{
-			append(ehSec.items, arm64obj.Data(ch.data))
-		}
-	}
-	append(prog.sections, ehSec)
-
-	hasAnyLSDA = false
-	for f = funcs
-	{
-		if len(f.callSites) > 0 and len(f.lsdaSym) > 0
-		{
-			hasAnyLSDA = true
-			break
-		}
-	}
-	if hasAnyLSDA
-	{
-		lsdaSec = new arm64obj.ELFOutputSection(".gcc_except_tab")
-		lsdaSec.type = elfobj.Progbits
-		lsdaSec.flags = elfobj.Alloc
-		lsdaSec.alignment = 8
-		for f = funcs
-		{
-			if len(f.callSites) == 0 or len(f.lsdaSym) == 0 { continue }
-			append(lsdaSec.items, arm64obj.Align(3))
-			append(lsdaSec.items, arm64obj.Label(f.lsdaSym))
-			lchunks = BuildLSDAChunks(f)
-			for ch = lchunks
-			{
-				if ch.isAddr
-				{
-					append(lsdaSec.items, arm64obj.Address(8, new arm64obj.Expression(ch.sym, 0)))
-				}
-				else if len(ch.data) > 0
-				{
-					append(lsdaSec.items, arm64obj.Data(ch.data))
-				}
-			}
-		}
-		append(prog.sections, lsdaSec)
-	}
+	attachEH(new arm64ElfMetaSink(prog), ehFrameSym, personalitySym, funcs)
 }
 
 // AttachAMD64ELFEH attaches .eh_frame and .gcc_except_tab to an AMD64 ELFProgram.
 fn AttachAMD64ELFEH(prog:amd64obj.ELFProgram, ehFrameSym:string, personalitySym:string, funcs:[]EHFunc)
 {
-	if len(funcs) == 0 { ret }
-	ehSec = new amd64obj.ELFOutputSection(".eh_frame")
-	ehSec.type = elfobj.Progbits
-	ehSec.flags = elfobj.Alloc
-	ehSec.alignment = 8
-	append(ehSec.items, amd64obj.Align(8))
-	append(ehSec.items, amd64obj.Label(ehFrameSym))
-	chunks = BuildEHFrameChunks(false, personalitySym, funcs)
-	for ch = chunks
-	{
-		if ch.isAddr
-		{
-			append(ehSec.items, amd64obj.Address(8, new amd64obj.Expression(ch.sym, 0)))
-		}
-		else if len(ch.data) > 0
-		{
-			append(ehSec.items, amd64obj.Data(ch.data))
-		}
-	}
-	append(prog.sections, ehSec)
-
-	hasAnyLSDA = false
-	for f = funcs
-	{
-		if len(f.callSites) > 0 and len(f.lsdaSym) > 0
-		{
-			hasAnyLSDA = true
-			break
-		}
-	}
-	if hasAnyLSDA
-	{
-		lsdaSec = new amd64obj.ELFOutputSection(".gcc_except_tab")
-		lsdaSec.type = elfobj.Progbits
-		lsdaSec.flags = elfobj.Alloc
-		lsdaSec.alignment = 8
-		for f = funcs
-		{
-			if len(f.callSites) == 0 or len(f.lsdaSym) == 0 { continue }
-			append(lsdaSec.items, amd64obj.Align(8))
-			append(lsdaSec.items, amd64obj.Label(f.lsdaSym))
-			lchunks = BuildLSDAChunks(f)
-			for ch = lchunks
-			{
-				if ch.isAddr
-				{
-					append(lsdaSec.items, amd64obj.Address(8, new amd64obj.Expression(ch.sym, 0)))
-				}
-				else if len(ch.data) > 0
-				{
-					append(lsdaSec.items, amd64obj.Data(ch.data))
-				}
-			}
-		}
-		append(prog.sections, lsdaSec)
-	}
+	attachEH(new amd64ElfMetaSink(prog), ehFrameSym, personalitySym, funcs)
 }
