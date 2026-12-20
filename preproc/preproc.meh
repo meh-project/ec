@@ -1250,32 +1250,96 @@ class engine
 		ret ok and m.isFunc
 	}
 
+	fn makeSpan(file:string, lineNo:int64) diag.Span
+	{
+		sp = new diag.Span(file, lineNo, 1)
+		sp.inSystemHeader = self.inSystemHeader
+		ret sp
+	}
+
 	fn handleDirective(file:string, lineNo:int64, rest:string, stack:condStack)
 	{
-		if len(rest) == 0
+		nRest = len(rest)
+		if nRest == 0
 		{
 			ret
 		}
-		sp = new diag.Span(file, lineNo, 1)
-		sp.inSystemHeader = self.inSystemHeader
-		name, tail = splitIdentWord(rest)
+		ni:int64 = 0
+		for ni < nRest and (rest[ni] == 32 or rest[ni] == 9)
+		{
+			ni += 1
+		}
+		nameStart = ni
+		for ni < nRest and isIdentChar(int64(rest[ni]))
+		{
+			ni += 1
+		}
+		if ni == nameStart
+		{
+			ret
+		}
+		name = rest[nameStart : ni]
+		if name == "endif"
+		{
+			if stack.empty()
+			{
+				self.diags.addError(self.makeSpan(file, lineNo), "#endif without matching #if")
+				ret
+			}
+			stack.pop()
+			ret
+		}
+		if name == "else"
+		{
+			if stack.empty()
+			{
+				self.diags.addError(self.makeSpan(file, lineNo), "#else without matching #if")
+				ret
+			}
+			top = stack.top()
+			if top.seenElse
+			{
+				self.diags.addError(self.makeSpan(file, lineNo), "duplicate #else")
+				ret
+			}
+			top.seenElse = true
+			top.active = top.parentActive and !top.branchTaken
+			top.branchTaken = true
+			ret
+		}
 		if name == "ifdef" or name == "ifndef"
 		{
 			parent = stack.isActive()
-			ident, _ = splitIdentWord(tail)
-			_, exists = self.macros[ident]
-			if ident == "__has_include" or ident == "__has_include_next" or ident == "__has_attribute" or ident == "__has_builtin" or ident == "__LINE__" or ident == "__FILE__" or ident == "__COUNTER__"
+			if !parent
 			{
-				exists = true
+				stack.push(false, false)
+				ret
+			}
+			ti = ni
+			for ti < nRest and (rest[ti] == 32 or rest[ti] == 9) { ti += 1 }
+			idStart = ti
+			for ti < nRest and isIdentChar(int64(rest[ti])) { ti += 1 }
+			ident = rest[idStart : ti]
+			_, exists = self.macros[ident]
+			if !exists and len(ident) >= 8 and ident[0] == 95 and ident[1] == 95
+			{
+				if ident == "__has_include" or ident == "__has_include_next" or ident == "__has_attribute" or ident == "__has_builtin" or ident == "__LINE__" or ident == "__FILE__" or ident == "__COUNTER__"
+				{
+					exists = true
+				}
 			}
 			cond = exists
 			if name == "ifndef"
 			{
 				cond = !exists
 			}
-			stack.push(parent, cond)
+			stack.push(true, cond)
 			ret
 		}
+		ti = ni
+		for ti < nRest and (rest[ti] == 32 or rest[ti] == 9) { ti += 1 }
+		tail = ""
+		if ti < nRest { tail = rest[ti : nRest] }
 		if name == "if"
 		{
 			parent = stack.isActive()
@@ -1283,7 +1347,7 @@ class engine
 			if parent
 			{
 				evalText = expandIfCondition(self, tail)
-				cond = evalIfExpr(evalText, sp, self.diags) != 0
+				cond = evalIfExpr(evalText, self.makeSpan(file, lineNo), self.diags) != 0
 			}
 			stack.push(parent, cond)
 			ret
@@ -1292,19 +1356,19 @@ class engine
 		{
 			if stack.empty()
 			{
-				self.diags.addError(sp, "#elif without matching #if")
+				self.diags.addError(self.makeSpan(file, lineNo), "#elif without matching #if")
 				ret
 			}
 			top = stack.top()
 			if top.seenElse
 			{
-				self.diags.addError(sp, "#elif after #else")
+				self.diags.addError(self.makeSpan(file, lineNo), "#elif after #else")
 				ret
 			}
 			if top.parentActive and !top.branchTaken
 			{
 				evalText = expandIfCondition(self, tail)
-				if evalIfExpr(evalText, sp, self.diags) != 0
+				if evalIfExpr(evalText, self.makeSpan(file, lineNo), self.diags) != 0
 				{
 					top.active = true
 					top.branchTaken = true
@@ -1324,13 +1388,13 @@ class engine
 		{
 			if stack.empty()
 			{
-				self.diags.addError(sp, "#" + name + " without matching #if")
+				self.diags.addError(self.makeSpan(file, lineNo), "#" + name + " without matching #if")
 				ret
 			}
 			top = stack.top()
 			if top.seenElse
 			{
-				self.diags.addError(sp, "#" + name + " after #else")
+				self.diags.addError(self.makeSpan(file, lineNo), "#" + name + " after #else")
 				ret
 			}
 			if top.parentActive and !top.branchTaken
@@ -1362,34 +1426,6 @@ class engine
 			}
 			ret
 		}
-		if name == "else"
-		{
-			if stack.empty()
-			{
-				self.diags.addError(sp, "#else without matching #if")
-				ret
-			}
-			top = stack.top()
-			if top.seenElse
-			{
-				self.diags.addError(sp, "duplicate #else")
-				ret
-			}
-			top.seenElse = true
-			top.active = top.parentActive and !top.branchTaken
-			top.branchTaken = true
-			ret
-		}
-		if name == "endif"
-		{
-			if stack.empty()
-			{
-				self.diags.addError(sp, "#endif without matching #if")
-				ret
-			}
-			stack.pop()
-			ret
-		}
 
 		if !stack.isActive()
 		{
@@ -1398,7 +1434,7 @@ class engine
 
 		if name == "define"
 		{
-			self.handleDefine(sp, tail)
+			self.handleDefine(self.makeSpan(file, lineNo), tail)
 			ret
 		}
 		if name == "undef"
@@ -1417,12 +1453,12 @@ class engine
 		}
 		if name == "include" or name == "include_next"
 		{
-			self.handleInclude(file, sp, tail, name == "include_next")
+			self.handleInclude(file, self.makeSpan(file, lineNo), tail, name == "include_next")
 			ret
 		}
 		if name == "embed"
 		{
-			self.handleEmbed(file, sp, tail)
+			self.handleEmbed(file, self.makeSpan(file, lineNo), tail)
 			ret
 		}
 		if name == "pragma"
@@ -1435,26 +1471,33 @@ class engine
 			}
 			if arg == "once"
 			{
-				canon, e = os.AbsPath(file)
-				if e == nil
+				if len(file) > 0 and file[0] == 47
 				{
-					self.onceFiles[canon] = true
+					self.onceFiles[file] = true
 				}
 				else
 				{
-					self.onceFiles[file] = true
+					canon, e = os.AbsPath(file)
+					if e == nil
+					{
+						self.onceFiles[canon] = true
+					}
+					else
+					{
+						self.onceFiles[file] = true
+					}
 				}
 			}
 			ret
 		}
 		if name == "error"
 		{
-			self.diags.addError(sp, "#error " + strings.Trim(tail))
+			self.diags.addError(self.makeSpan(file, lineNo), "#error " + strings.Trim(tail))
 			ret
 		}
 		if name == "warning"
 		{
-			self.diags.addWarning(sp, "#warning " + strings.Trim(tail))
+			self.diags.addWarning(self.makeSpan(file, lineNo), "#warning " + strings.Trim(tail))
 			ret
 		}
 		if name == "line"

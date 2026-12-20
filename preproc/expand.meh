@@ -10,6 +10,14 @@ fn appendStrBytes(buf:[]byte, s:string)
 	}
 }
 
+fn appendSubBytes(buf:[]byte, s:string, start:int64, end:int64)
+{
+	for i = start; i < end; i += 1
+	{
+		append(buf, s[i])
+	}
+}
+
 fn expandIfCondition(pp:engine, expr:string) string
 {
 	// First resolve defined(NAME) and defined NAME before normal macro expansion.
@@ -277,7 +285,7 @@ fn resolveHasIncludePass(pp:engine, expr:string) string
 
 fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 {
-	chunks:[]string = nil
+	out:[]byte = nil
 	verbatimStart:int64 = 0
 	i:int64 = 0
 	n = len(text)
@@ -351,27 +359,29 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 				if word == "__FILE__"
 				{
 					pp.usedDynamicMacro = true
-					if chunks == nil { chunks = new([]string) }
-					if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
-					append(chunks, "\"" + escapeString(pp.curFile) + "\"")
+					if out == nil { out = new([]byte) }
+					if start > verbatimStart { appendSubBytes(out, text, verbatimStart, start) }
+					append(out, byte(34))
+					appendStrBytes(out, escapeString(pp.curFile))
+					append(out, byte(34))
 					verbatimStart = i
 					continue
 				}
 				if word == "__LINE__"
 				{
 					pp.usedDynamicMacro = true
-					if chunks == nil { chunks = new([]string) }
-					if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
-					append(chunks, pp.curLine.str())
+					if out == nil { out = new([]byte) }
+					if start > verbatimStart { appendSubBytes(out, text, verbatimStart, start) }
+					appendStrBytes(out, pp.curLine.str())
 					verbatimStart = i
 					continue
 				}
 				if word == "__COUNTER__"
 				{
 					pp.usedDynamicMacro = true
-					if chunks == nil { chunks = new([]string) }
-					if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
-					append(chunks, pp.counter.str())
+					if out == nil { out = new([]byte) }
+					if start > verbatimStart { appendSubBytes(out, text, verbatimStart, start) }
+					appendStrBytes(out, pp.counter.str())
 					pp.counter += 1
 					verbatimStart = i
 					continue
@@ -384,18 +394,17 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			}
 			if hide[word]
 			{
-				if chunks == nil { chunks = new([]string) }
-				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
-				bp = bytes(1)
-				bp[0] = 1
-				append(chunks, str(bp, 0, 1) + word)
+				if out == nil { out = new([]byte) }
+				if start > verbatimStart { appendSubBytes(out, text, verbatimStart, start) }
+				append(out, byte(1))
+				appendStrBytes(out, word)
 				verbatimStart = i
 				continue
 			}
 			if !m.isFunc
 			{
-				if chunks == nil { chunks = new([]string) }
-				if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
+				if out == nil { out = new([]byte) }
+				if start > verbatimStart { appendSubBytes(out, text, verbatimStart, start) }
 				if len(pp.lastExpandedMacro) == 0
 				{
 					pp.lastExpandedMacro = word
@@ -449,14 +458,14 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 								i = afterParen
 								substituted = substituteFuncMacro(pp, m2, args, hide)
 								nextHide2 = copyHide(hide, trimmed)
-								append(chunks, expandLine(pp, substituted, nextHide2))
+								appendStrBytes(out, expandLine(pp, substituted, nextHide2))
 								verbatimStart = i
 								continue
 							}
 						}
 					}
 				}
-				append(chunks, exp)
+				appendStrBytes(out, exp)
 				verbatimStart = i
 				continue
 			}
@@ -475,8 +484,8 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			{
 				continue
 			}
-			if chunks == nil { chunks = new([]string) }
-			if start > verbatimStart { append(chunks, strings.Substring(text, verbatimStart, start - verbatimStart)) }
+			if out == nil { out = new([]byte) }
+			if start > verbatimStart { appendSubBytes(out, text, verbatimStart, start) }
 			if len(pp.lastExpandedMacro) == 0
 			{
 				pp.lastExpandedMacro = word
@@ -527,7 +536,7 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 				prefix = strings.Substring(exp, 0, tailStart)
 				exp = prefix + expandLine(pp, sub2, nextHide)
 			}
-			append(chunks, exp)
+			appendStrBytes(out, exp)
 			verbatimStart = i
 			continue
 		}
@@ -542,19 +551,28 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 			i += 1
 		}
 	}
-	if chunks == nil
+	if out == nil
 	{
 		ret text
 	}
 	if verbatimStart < n
 	{
-		append(chunks, strings.Substring(text, verbatimStart, n - verbatimStart))
+		appendSubBytes(out, text, verbatimStart, n)
 	}
-	ret strings.Join(chunks, "")
+	ret str(out)
 }
 
 fn substituteFuncMacro(pp:engine, m:macro, rawArgs:[]string, hide:map[string]bool) string
 {
+	if len(m.params) == 0 and !m.isVariadic
+	{
+		hasHash = false
+		for bi = 0; bi < len(m.body); bi += 1
+		{
+			if m.body[bi] == 35 { hasHash = true; break }
+		}
+		if !hasHash { ret m.body }
+	}
 	// Map parameter names to raw and expanded argument values
 	rawMap = new(map[string]string)
 	expMap = new(map[string]string)
