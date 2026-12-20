@@ -48,6 +48,10 @@ class scanner
 	diags:diag.List
 	identCache:map[string]string
 	fileCache:map[string]string
+	fileIdCache:map[string]int32
+	files:[]string
+	curFileId:int32
+	kwMap:map[string]int64
 
 	fn init(file:string, src:string, diags:diag.List)
 	{
@@ -61,7 +65,16 @@ class scanner
 		self.diags = diags
 		self.identCache = new(map[string]string)
 		self.fileCache = new(map[string]string)
-		if len(file) > 0 { self.fileCache[file] = file }
+		self.fileIdCache = new(map[string]int32)
+		self.files = new([]string)
+		append(self.files, file)
+		self.curFileId = int32(0)
+		self.kwMap = getCppKeywordMap()
+		if len(file) > 0
+		{
+			self.fileCache[file] = file
+			self.fileIdCache[file] = int32(0)
+		}
 	}
 
 	fn internIdent(s:string) string
@@ -75,8 +88,16 @@ class scanner
 	fn internFile(s:string) string
 	{
 		v, ok = self.fileCache[s]
-		if ok { ret v }
+		if ok
+		{
+			self.curFileId = self.fileIdCache[v]
+			ret v
+		}
 		self.fileCache[s] = s
+		id = int32(len(self.files))
+		append(self.files, s)
+		self.fileIdCache[s] = id
+		self.curFileId = id
 		ret s
 	}
 
@@ -128,88 +149,126 @@ class scanner
 
 	fn skipWhitespaceAndComments()
 	{
-		for !self.atEnd()
+		src = self.src
+		pos = self.pos
+		endPos = self.endPos
+		ln = self.line
+		cl = self.col
+		for pos < endPos
 		{
-			ch = self.peek()
-			if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 11 or ch == 12
+			ch = int64(src[pos])
+			if ch == 32 or ch == 9 or ch == 13 or ch == 11 or ch == 12
 			{
-				self.advance()
+				pos += 1
+				cl += 1
 				continue
 			}
-			if ch == '/' and self.peekAt(1) == '/'
+			if ch == 10
 			{
-				self.advance()
-				self.advance()
-				for !self.atEnd() and self.peek() != 10
-				{
-					self.advance()
-				}
+				pos += 1
+				ln += 1
+				cl = 1
 				continue
 			}
-			if ch == '/' and self.peekAt(1) == '*'
+			if ch == '/' and pos + 1 < endPos
 			{
-				sp = self.curSpan()
-				self.advance()
-				self.advance()
-				closed = false
-				for !self.atEnd()
+				nxt = int64(src[pos + 1])
+				if nxt == '/'
 				{
-					if self.peek() == '*' and self.peekAt(1) == '/'
+					pos += 2
+					cl += 2
+					for pos < endPos and src[pos] != byte(10)
 					{
-						self.advance()
-						self.advance()
-						closed = true
-						break
+						pos += 1
+						cl += 1
 					}
-					self.advance()
+					continue
 				}
-				if !closed
+				if nxt == '*'
 				{
-					self.diags.addError(sp, "unterminated block comment")
+					sp = new diag.Span(self.file, ln, cl)
+					pos += 2
+					cl += 2
+					closed = false
+					for pos < endPos
+					{
+						c2 = int64(src[pos])
+						if c2 == '*' and pos + 1 < endPos and src[pos + 1] == byte('/')
+						{
+							pos += 2
+							cl += 2
+							closed = true
+							break
+						}
+						pos += 1
+						if c2 == 10 { ln += 1; cl = 1 } else { cl += 1 }
+					}
+					if !closed
+					{
+						self.diags.addError(sp, "unterminated block comment")
+					}
+					continue
 				}
-				continue
 			}
 			// Preprocessor line markers emitted by preproc: `# <line> "<file>" [flags...]`
-			if ch == '#' and self.col == 1
+			if ch == '#' and cl == 1
 			{
-				self.advance() // '#'
-				for !self.atEnd() and (self.peek() == 32 or self.peek() == 9) { self.advance() }
-				if self.peek() >= '0' and self.peek() <= '9'
+				pos += 1
+				cl += 1
+				for pos < endPos and (src[pos] == byte(32) or src[pos] == byte(9)) { pos += 1; cl += 1 }
+				if pos < endPos and src[pos] >= byte('0') and src[pos] <= byte('9')
 				{
 					lineNum:int64 = 0
-					for !self.atEnd() and self.peek() >= '0' and self.peek() <= '9'
+					for pos < endPos and src[pos] >= byte('0') and src[pos] <= byte('9')
 					{
-						lineNum = lineNum * 10 + (self.advance() - '0')
+						lineNum = lineNum * 10 + int64(src[pos] - byte('0'))
+						pos += 1
 					}
-					for !self.atEnd() and (self.peek() == 32 or self.peek() == 9) { self.advance() }
-					if !self.atEnd() and self.peek() == '"'
+					for pos < endPos and (src[pos] == byte(32) or src[pos] == byte(9)) { pos += 1 }
+					if pos < endPos and src[pos] == byte('"')
 					{
-						self.advance()
-						fbytes = new([]byte)
-						for !self.atEnd() and self.peek() != '"' and self.peek() != 10
+						pos += 1
+						fStart = pos
+						hasEsc = false
+						for pos < endPos and src[pos] != byte('"') and src[pos] != byte(10)
 						{
-							c = self.advance()
-							if c == 92 and !self.atEnd() and self.peek() != 10
-							{
-								c = self.advance()
-							}
-							append(fbytes, byte(c))
+							if src[pos] == byte(92) { hasEsc = true; pos += 1 }
+							if pos < endPos and src[pos] != byte(10) { pos += 1 }
 						}
-						if !self.atEnd() and self.peek() == '"' { self.advance() }
-						if len(fbytes) > 0 { self.file = self.internFile(str(fbytes)) }
+						if !hasEsc
+						{
+							if pos > fStart { self.file = self.internFile(src[fStart : pos]) }
+						}
+						else
+						{
+							fbytes = new([]byte)
+							fi = fStart
+							for fi < pos
+							{
+								c = src[fi]
+								if c == byte(92) and fi + 1 < pos { fi += 1; c = src[fi] }
+								append(fbytes, c)
+								fi += 1
+							}
+							if len(fbytes) > 0 { self.file = self.internFile(str(fbytes)) }
+						}
+						if pos < endPos and src[pos] == byte('"') { pos += 1 }
 					}
-					for !self.atEnd() and self.peek() != 10 { self.advance() }
-					if !self.atEnd() and self.peek() == 10 { self.advance() }
-					if lineNum > 0 { self.line = lineNum }
-					self.col = 1
+					for pos < endPos and src[pos] != byte(10) { pos += 1 }
+					if pos < endPos and src[pos] == byte(10) { pos += 1 }
+					if lineNum > 0 { ln = lineNum }
+					cl = 1
 					continue
 				}
 				// Skip any other `#pragma` / directive line left in preprocessed output
-				for !self.atEnd() and self.peek() != 10 { self.advance() }
+				for pos < endPos and src[pos] != byte(10) { pos += 1; cl += 1 }
 				continue
 			}
 			break
 		}
+		self.pos = pos
+		self.line = ln
+		self.col = cl
 	}
 
 	fn scanEscape(sp:diag.Span) int64
@@ -808,6 +867,224 @@ class scanner
 		self.diags.addError(new diag.Span(tf, tl, tc), "unexpected character in C++ source")
 		ret new Token(TokEOF, "", tf, tl, tc)
 	}
+
+	// scanInto scans the next C++ token directly into st's flat SoA arrays,
+	// avoiding heap Token allocation for punctuation, keywords, and identifiers.
+	fn scanInto(st:Stream) int64
+	{
+		for
+		{
+			self.skipWhitespaceAndComments()
+			self.lastTokStart = self.pos
+			bo = int32(self.pos)
+			fid = self.curFileId
+			tl = int32(self.line)
+			tc = int32(self.col)
+			if self.atEnd()
+			{
+				st.pushSimple(TokEOF, bo, tl, tc, fid)
+				ret TokEOF
+			}
+			ch = self.peek()
+			if ch == 'R' and self.peekAt(1) == '"'
+			{
+				t = self.scanRawString(self.file, int64(tl), int64(tc))
+				st.pushText(t.kind, t.text, bo, tl, tc, fid)
+				ret t.kind
+			}
+			if ch == 'L' or ch == 'u' or ch == 'U'
+			{
+				n1c = self.peekAt(1)
+				if n1c == '\''
+				{
+					self.advance()
+					t = self.scanChar(self.file, int64(tl), int64(tc))
+					st.pushLit(t, bo, tl, tc, fid)
+					ret t.kind
+				}
+				if n1c == '"'
+				{
+					self.advance()
+					t = self.scanString(self.file, int64(tl), int64(tc))
+					st.pushText(t.kind, t.text, bo, tl, tc, fid)
+					ret t.kind
+				}
+				if n1c == 'R' and self.peekAt(2) == '"'
+				{
+					self.advance()
+					t = self.scanRawString(self.file, int64(tl), int64(tc))
+					st.pushText(t.kind, t.text, bo, tl, tc, fid)
+					ret t.kind
+				}
+				if ch == 'u' and n1c == '8'
+				{
+					n2c = self.peekAt(2)
+					if n2c == '\''
+					{
+						self.advance(); self.advance()
+						t = self.scanChar(self.file, int64(tl), int64(tc))
+						st.pushLit(t, bo, tl, tc, fid)
+						ret t.kind
+					}
+					if n2c == '"'
+					{
+						self.advance(); self.advance()
+						t = self.scanString(self.file, int64(tl), int64(tc))
+						st.pushText(t.kind, t.text, bo, tl, tc, fid)
+						ret t.kind
+					}
+					if n2c == 'R' and self.peekAt(3) == '"'
+					{
+						self.advance(); self.advance()
+						t = self.scanRawString(self.file, int64(tl), int64(tc))
+						st.pushText(t.kind, t.text, bo, tl, tc, fid)
+						ret t.kind
+					}
+				}
+			}
+			if (ch >= 'a' and ch <= 'z') or (ch >= 'A' and ch <= 'Z') or ch == '_'
+			{
+				src = self.src
+				endPos = self.endPos
+				start = self.pos
+				p = start + 1
+				for p < endPos
+				{
+					c2 = int64(src[p])
+					if (c2 >= 'a' and c2 <= 'z') or (c2 >= 'A' and c2 <= 'Z') or (c2 >= '0' and c2 <= '9') or c2 == '_'
+					{
+						p += 1
+						continue
+					}
+					break
+				}
+				self.pos = p
+				self.col += p - start
+				raw = src[start : p]
+				if raw == "_Pragma"
+				{
+					self.skipWhitespaceAndComments()
+					if !self.atEnd() and self.peek() == '('
+					{
+						self.advance()
+						depth:int64 = 1
+						for !self.atEnd() and depth > 0
+						{
+							c2 = self.advance()
+							if c2 == '"'
+							{
+								for !self.atEnd()
+								{
+									sc = self.advance()
+									if sc == '\\' and !self.atEnd() { self.advance() }
+									else if sc == '"' { break }
+								}
+							}
+							else if c2 == '(' { depth += 1 }
+							else if c2 == ')' { depth -= 1 }
+						}
+						continue
+					}
+				}
+				kw, ok = self.kwMap[raw]
+				if ok
+				{
+					st.pushSimple(kw, bo, tl, tc, fid)
+					ret kw
+				}
+				if raw == "__inline__" or raw == "__inline"
+				{
+					st.pushSimple(TokInline, bo, tl, tc, fid)
+					ret TokInline
+				}
+				text = self.internIdent(raw)
+				st.pushText(TokIdent, text, bo, tl, tc, fid)
+				ret TokIdent
+			}
+			if isDigit(ch) or (ch == '.' and isDigit(self.peekAt(1)))
+			{
+				t = self.scanNumber(self.file, int64(tl), int64(tc))
+				st.pushLit(t, bo, tl, tc, fid)
+				ret t.kind
+			}
+			if ch == '"'
+			{
+				t = self.scanString(self.file, int64(tl), int64(tc))
+				st.pushText(t.kind, t.text, bo, tl, tc, fid)
+				ret t.kind
+			}
+			if ch == '\''
+			{
+				t = self.scanChar(self.file, int64(tl), int64(tc))
+				st.pushLit(t, bo, tl, tc, fid)
+				ret t.kind
+			}
+
+			n1 = self.peekAt(1)
+			n2 = self.peekAt(2)
+			kind:int64 = -1
+			if ch == '<' and n1 == '<' and n2 == '=' { self.advance(); self.advance(); self.advance(); kind = TokLShiftAssign }
+			else if ch == '>' and n1 == '>' and n2 == '=' { self.advance(); self.advance(); self.advance(); kind = TokRShiftAssign }
+			else if ch == '.' and n1 == '.' and n2 == '.' { self.advance(); self.advance(); self.advance(); kind = TokEllipsis }
+			else if ch == '<' and n1 == '=' and n2 == '>' { self.advance(); self.advance(); self.advance(); kind = TokSpaceship }
+			else if ch == ':' and n1 == ':' { self.advance(); self.advance(); kind = TokColonColon }
+			else if ch == '-' and n1 == '>' { self.advance(); self.advance(); kind = TokArrow }
+			else if ch == '+' and n1 == '+' { self.advance(); self.advance(); kind = TokPlusPlus }
+			else if ch == '-' and n1 == '-' { self.advance(); self.advance(); kind = TokMinusMinus }
+			else if ch == '<' and n1 == '<' { self.advance(); self.advance(); kind = TokLShift }
+			else if ch == '>' and n1 == '>' { self.advance(); self.advance(); kind = TokRShift }
+			else if ch == '<' and n1 == '=' { self.advance(); self.advance(); kind = TokLE }
+			else if ch == '>' and n1 == '=' { self.advance(); self.advance(); kind = TokGE }
+			else if ch == '=' and n1 == '=' { self.advance(); self.advance(); kind = TokEQ }
+			else if ch == '!' and n1 == '=' { self.advance(); self.advance(); kind = TokNE }
+			else if ch == '&' and n1 == '&' { self.advance(); self.advance(); kind = TokAndAnd }
+			else if ch == '|' and n1 == '|' { self.advance(); self.advance(); kind = TokOrOr }
+			else if ch == '+' and n1 == '=' { self.advance(); self.advance(); kind = TokPlusAssign }
+			else if ch == '-' and n1 == '=' { self.advance(); self.advance(); kind = TokMinusAssign }
+			else if ch == '*' and n1 == '=' { self.advance(); self.advance(); kind = TokStarAssign }
+			else if ch == '/' and n1 == '=' { self.advance(); self.advance(); kind = TokSlashAssign }
+			else if ch == '%' and n1 == '=' { self.advance(); self.advance(); kind = TokPercentAssign }
+			else if ch == '&' and n1 == '=' { self.advance(); self.advance(); kind = TokAmpAssign }
+			else if ch == '|' and n1 == '=' { self.advance(); self.advance(); kind = TokPipeAssign }
+			else if ch == '^' and n1 == '=' { self.advance(); self.advance(); kind = TokCaretAssign }
+			else
+			{
+				self.advance()
+				if ch == '(' { kind = TokLParen }
+				else if ch == ')' { kind = TokRParen }
+				else if ch == '{' { kind = TokLBrace }
+				else if ch == '}' { kind = TokRBrace }
+				else if ch == '[' { kind = TokLBracket }
+				else if ch == ']' { kind = TokRBracket }
+				else if ch == ';' { kind = TokSemi }
+				else if ch == ',' { kind = TokComma }
+				else if ch == '.' { kind = TokDot }
+				else if ch == ':' { kind = TokColon }
+				else if ch == '?' { kind = TokQuestion }
+				else if ch == '~' { kind = TokTilde }
+				else if ch == '+' { kind = TokPlus }
+				else if ch == '-' { kind = TokMinus }
+				else if ch == '*' { kind = TokStar }
+				else if ch == '/' { kind = TokSlash }
+				else if ch == '%' { kind = TokPercent }
+				else if ch == '&' { kind = TokAmp }
+				else if ch == '|' { kind = TokPipe }
+				else if ch == '^' { kind = TokCaret }
+				else if ch == '!' { kind = TokBang }
+				else if ch == '=' { kind = TokAssign }
+				else if ch == '<' { kind = TokLT }
+				else if ch == '>' { kind = TokGT }
+				else
+				{
+					self.diags.addError(new diag.Span(self.file, int64(tl), int64(tc)), "unexpected character in C++ source")
+					st.pushSimple(TokEOF, bo, tl, tc, fid)
+					ret TokEOF
+				}
+			}
+			st.pushSimple(kind, bo, tl, tc, fid)
+			ret kind
+		}
+	}
 }
 
 fn parseFloatSimple(s:string) float64
@@ -879,53 +1156,265 @@ fn parseFloatSimple(s:string) float64
 	ret res
 }
 
-// Stream lexes C++ tokens on demand without materialising the full token slice.
-// Adjacent string literals are concatenated.
+// Stream lexes C++ tokens on demand into flat SoA sliding arrays without per-token heap Token objects.
+// Adjacent string literals are concatenated automatically.
 class Stream
 {
 	sc:scanner
-	pending:Token
-	eofTok:Token
+	kinds:[]int32
+	byteOffs:[]int32
+	lines:[]int32
+	cols:[]int32
+	fileIds:[]int32
+	texts:[]string
+	litIdx:[]int32
+	litIntVals:[]uint64
+	litFloatVals:[]float64
+	litFlags:[]byte
+	litCount:int64
+	basePos:int64
+	count:int64
+	eofReached:bool
 
 	fn init(file:string, src:string, diags:diag.List)
 	{
 		self.sc = new scanner(file, src, diags)
+		self.kinds = new([]int32)
+		self.byteOffs = new([]int32)
+		self.lines = new([]int32)
+		self.cols = new([]int32)
+		self.fileIds = new([]int32)
+		self.texts = new([]string)
+		self.litIdx = new([]int32)
+		self.litIntVals = new([]uint64)
+		self.litFloatVals = new([]float64)
+		self.litFlags = new([]byte)
+		self.litCount = 0
+		self.basePos = 0
+		self.count = 0
+		self.eofReached = false
 	}
 
-	fn next() Token
+	fn pushSimple(kind:int64, bo:int32, tl:int32, tc:int32, fid:int32)
 	{
-		if self.eofTok != nil { ret self.eofTok }
-		tok:Token = nil
-		if self.pending != nil
+		idx = self.count
+		if idx < len(self.kinds)
 		{
-			tok = self.pending
-			self.pending = nil
+			self.kinds[idx] = int32(kind)
+			self.byteOffs[idx] = bo
+			self.lines[idx] = tl
+			self.cols[idx] = tc
+			self.fileIds[idx] = fid
+			self.texts[idx] = ""
+			self.litIdx[idx] = int32(-1)
 		}
 		else
 		{
-			tok = self.sc.nextToken()
-			tok.byteOff = self.sc.lastTokStart
+			append(self.kinds, int32(kind))
+			append(self.byteOffs, bo)
+			append(self.lines, tl)
+			append(self.cols, tc)
+			append(self.fileIds, fid)
+			append(self.texts, "")
+			append(self.litIdx, int32(-1))
 		}
-		if tok.kind == TokStringLit
+		self.count = idx + 1
+	}
+
+	fn pushText(kind:int64, text:string, bo:int32, tl:int32, tc:int32, fid:int32)
+	{
+		idx = self.count
+		if idx < len(self.kinds)
 		{
-			for
+			self.kinds[idx] = int32(kind)
+			self.byteOffs[idx] = bo
+			self.lines[idx] = tl
+			self.cols[idx] = tc
+			self.fileIds[idx] = fid
+			self.texts[idx] = text
+			self.litIdx[idx] = int32(-1)
+		}
+		else
+		{
+			append(self.kinds, int32(kind))
+			append(self.byteOffs, bo)
+			append(self.lines, tl)
+			append(self.cols, tc)
+			append(self.fileIds, fid)
+			append(self.texts, text)
+			append(self.litIdx, int32(-1))
+		}
+		self.count = idx + 1
+	}
+
+	fn pushLit(t:Token, bo:int32, tl:int32, tc:int32, fid:int32)
+	{
+		li = self.litCount
+		flags:byte = 0
+		if t.isFloat32 { flags = flags | byte(1) }
+		if t.isUnsigned { flags = flags | byte(2) }
+		if t.isLong { flags = flags | byte(4) }
+		if t.isLongLong { flags = flags | byte(8) }
+		if li < len(self.litIntVals)
+		{
+			self.litIntVals[li] = t.intVal
+			self.litFloatVals[li] = t.floatVal
+			self.litFlags[li] = flags
+		}
+		else
+		{
+			append(self.litIntVals, t.intVal)
+			append(self.litFloatVals, t.floatVal)
+			append(self.litFlags, flags)
+		}
+		self.litCount = li + 1
+		idx = self.count
+		if idx < len(self.kinds)
+		{
+			self.kinds[idx] = int32(t.kind)
+			self.byteOffs[idx] = bo
+			self.lines[idx] = tl
+			self.cols[idx] = tc
+			self.fileIds[idx] = fid
+			self.texts[idx] = t.text
+			self.litIdx[idx] = int32(li)
+		}
+		else
+		{
+			append(self.kinds, int32(t.kind))
+			append(self.byteOffs, bo)
+			append(self.lines, tl)
+			append(self.cols, tc)
+			append(self.fileIds, fid)
+			append(self.texts, t.text)
+			append(self.litIdx, int32(li))
+		}
+		self.count = idx + 1
+	}
+
+	fn ensureBuffered(absIdx:int64)
+	{
+		if self.eofReached { ret }
+		if self.basePos + self.count > absIdx and (self.count == 0 or self.kinds[self.count - 1] != int32(TokStringLit))
+		{
+			ret
+		}
+		target = absIdx + 64
+		for !self.eofReached and (self.basePos + self.count <= target or (self.count > 0 and self.kinds[self.count - 1] == int32(TokStringLit)))
+		{
+			k = self.sc.scanInto(self)
+			if k == TokStringLit and self.count >= 2 and self.kinds[self.count - 2] == int32(TokStringLit)
 			{
-				nxt = self.sc.nextToken()
-				nxt.byteOff = self.sc.lastTokStart
-				if nxt.kind == TokStringLit
-				{
-					tok.text = tok.text + nxt.text
-					continue
-				}
-				self.pending = nxt
+				self.texts[self.count - 2] = self.texts[self.count - 2] + self.texts[self.count - 1]
+				self.texts[self.count - 1] = ""
+				self.count -= 1
+				continue
+			}
+			if k == TokEOF
+			{
+				self.eofReached = true
 				break
 			}
 		}
-		if tok.kind == TokEOF
+	}
+
+	fn slotFor(absIdx:int64) int64
+	{
+		self.ensureBuffered(absIdx)
+		rel = absIdx - self.basePos
+		if rel < 0 { rel = 0 }
+		if rel >= self.count { rel = self.count - 1 }
+		ret rel
+	}
+
+	fn kindAt(absIdx:int64) int64
+	{
+		ret int64(self.kinds[self.slotFor(absIdx)])
+	}
+
+	fn textAt(absIdx:int64) string
+	{
+		rel = self.slotFor(absIdx)
+		s = self.texts[rel]
+		if len(s) > 0 or self.kinds[rel] == int32(TokStringLit) or self.kinds[rel] == int32(TokEOF)
 		{
-			self.eofTok = tok
+			ret s
+		}
+		ret KindText(int64(self.kinds[rel]))
+	}
+
+	fn byteOffAt(absIdx:int64) int64
+	{
+		ret int64(self.byteOffs[self.slotFor(absIdx)])
+	}
+
+	fn fileAt(absIdx:int64) string
+	{
+		ret self.sc.files[int64(self.fileIds[self.slotFor(absIdx)])]
+	}
+
+	fn lineAt(absIdx:int64) int32
+	{
+		ret self.lines[self.slotFor(absIdx)]
+	}
+
+	fn colAt(absIdx:int64) int32
+	{
+		ret self.cols[self.slotFor(absIdx)]
+	}
+
+	fn tokenAt(absIdx:int64) Token
+	{
+		rel = self.slotFor(absIdx)
+		k = int64(self.kinds[rel])
+		s = self.texts[rel]
+		if len(s) == 0 and k != TokStringLit and k != TokEOF
+		{
+			s = KindText(k)
+		}
+		tok = new Token(k, s, self.sc.files[int64(self.fileIds[rel])], int64(self.lines[rel]), int64(self.cols[rel]))
+		tok.byteOff = int64(self.byteOffs[rel])
+		li = int64(self.litIdx[rel])
+		if li >= 0
+		{
+			tok.intVal = self.litIntVals[li]
+			tok.floatVal = self.litFloatVals[li]
+			fl = self.litFlags[li]
+			tok.isFloat32 = (fl & byte(1)) != byte(0)
+			tok.isUnsigned = (fl & byte(2)) != byte(0)
+			tok.isLong = (fl & byte(4)) != byte(0)
+			tok.isLongLong = (fl & byte(8)) != byte(0)
 		}
 		ret tok
+	}
+
+	fn discardBefore(keepFrom:int64)
+	{
+		if keepFrom <= self.basePos { ret }
+		drop = keepFrom - self.basePos
+		if drop < 128 { ret }
+		rem = self.count - drop
+		if rem < 0 { rem = 0 }
+		hasLit = false
+		for i = 0; i < rem; i += 1
+		{
+			src = drop + i
+			self.kinds[i] = self.kinds[src]
+			self.byteOffs[i] = self.byteOffs[src]
+			self.lines[i] = self.lines[src]
+			self.cols[i] = self.cols[src]
+			self.fileIds[i] = self.fileIds[src]
+			self.texts[i] = self.texts[src]
+			self.litIdx[i] = self.litIdx[src]
+			if self.litIdx[i] >= int32(0) { hasLit = true }
+		}
+		for i = rem; i < self.count; i += 1
+		{
+			self.texts[i] = ""
+		}
+		self.count = rem
+		self.basePos = keepFrom
+		if !hasLit { self.litCount = 0 }
 	}
 }
 

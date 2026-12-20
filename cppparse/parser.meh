@@ -67,6 +67,22 @@ class parser
 
 	fn curSpan() diag.Span
 	{
+		if self.stream != nil
+		{
+			idx = self.pos
+			if self.pendingGT { idx = self.pos - 1 }
+			ln = self.stream.lineAt(idx)
+			fl = self.stream.fileAt(idx)
+			if self.lastSpan != nil and ln == self.lastSpanLine and fl == self.lastSpanFile
+			{
+				ret self.lastSpan
+			}
+			sp = new diag.Span(fl, int64(ln), int64(self.stream.colAt(idx)))
+			self.lastSpanFile = fl
+			self.lastSpanLine = ln
+			self.lastSpan = sp
+			ret sp
+		}
 		ret self.tokSpan(self.peek())
 	}
 
@@ -76,20 +92,12 @@ class parser
 		ret self.anonCounter
 	}
 
-	fn ensureBuffered(absIdx:int64)
-	{
-		if self.stream == nil { ret }
-		for self.basePos + len(self.tokens) <= absIdx
-		{
-			t = self.stream.next()
-			append(self.tokens, t)
-			if t.kind == cpplex.TokEOF { break }
-		}
-	}
-
 	fn tokenAt(absIdx:int64) cpplex.Token
 	{
-		self.ensureBuffered(absIdx)
+		if self.stream != nil
+		{
+			ret self.stream.tokenAt(absIdx)
+		}
 		rel = absIdx - self.basePos
 		if rel < 0 { rel = 0 }
 		if rel >= len(self.tokens)
@@ -102,19 +110,151 @@ class parser
 	fn discardConsumed()
 	{
 		if self.stream == nil or self.pendingGT { ret }
-		keepFrom = self.pos - 1
-		if keepFrom <= self.basePos { ret }
-		dropCount = keepFrom - self.basePos
-		if dropCount < 64 { ret }
-		rem = len(self.tokens) - dropCount
-		if rem < 0 { rem = 0 }
-		newBuf = new([]cpplex.Token)
-		for i = 0; i < rem; i += 1
+		self.stream.discardBefore(self.pos - 1)
+	}
+
+	fn peekKind() int64
+	{
+		if self.pendingGT { ret cpplex.TokGT }
+		st = self.stream
+		if st != nil
 		{
-			append(newBuf, self.tokens[dropCount + i])
+			rel = self.pos - st.basePos
+			if rel >= 0 and rel < st.count { ret int64(st.kinds[rel]) }
+			ret st.kindAt(self.pos)
 		}
-		self.tokens = newBuf
-		self.basePos = keepFrom
+		ret self.tokenAt(self.pos).kind
+	}
+
+	fn peekAtKind(off:int64) int64
+	{
+		if self.pendingGT
+		{
+			if off == 0 { ret cpplex.TokGT }
+			off -= 1
+		}
+		idx = self.pos + off
+		st = self.stream
+		if st != nil
+		{
+			rel = idx - st.basePos
+			if rel >= 0 and rel < st.count { ret int64(st.kinds[rel]) }
+			if idx < st.basePos { idx = st.basePos }
+			ret st.kindAt(idx)
+		}
+		if idx < 0 { ret self.tokenAt(self.basePos).kind }
+		ret self.tokenAt(idx).kind
+	}
+
+	fn peekText() string
+	{
+		if self.pendingGT { ret ">" }
+		st = self.stream
+		if st != nil
+		{
+			rel = self.pos - st.basePos
+			if rel >= 0 and rel < st.count
+			{
+				s = st.texts[rel]
+				if len(s) > 0 { ret s }
+				k = int64(st.kinds[rel])
+				if k == cpplex.TokStringLit or k == cpplex.TokEOF { ret s }
+				ret cpplex.KindText(k)
+			}
+			ret st.textAt(self.pos)
+		}
+		ret self.tokenAt(self.pos).text
+	}
+
+	fn peekAtText(off:int64) string
+	{
+		if self.pendingGT
+		{
+			if off == 0 { ret ">" }
+			off -= 1
+		}
+		idx = self.pos + off
+		st = self.stream
+		if st != nil
+		{
+			rel = idx - st.basePos
+			if rel >= 0 and rel < st.count
+			{
+				s = st.texts[rel]
+				if len(s) > 0 { ret s }
+				k = int64(st.kinds[rel])
+				if k == cpplex.TokStringLit or k == cpplex.TokEOF { ret s }
+				ret cpplex.KindText(k)
+			}
+			if idx < st.basePos { idx = st.basePos }
+			ret st.textAt(idx)
+		}
+		if idx < 0 { ret self.tokenAt(self.basePos).text }
+		ret self.tokenAt(idx).text
+	}
+
+	fn peekByteOff() int64
+	{
+		st = self.stream
+		if st != nil
+		{
+			idx = self.pos
+			if self.pendingGT { idx = self.pos - 1 }
+			rel = idx - st.basePos
+			if rel >= 0 and rel < st.count { ret int64(st.byteOffs[rel]) }
+			ret st.byteOffAt(idx)
+		}
+		ret self.tokenAt(self.pos).byteOff
+	}
+
+	fn skip()
+	{
+		if self.pendingGT
+		{
+			self.pendingGT = false
+			ret
+		}
+		st = self.stream
+		if st != nil
+		{
+			rel = self.pos - st.basePos
+			if rel >= 0 and rel < st.count
+			{
+				if st.kinds[rel] != int32(cpplex.TokEOF)
+				{
+					self.pos += 1
+				}
+				ret
+			}
+			if st.kindAt(self.pos) != cpplex.TokEOF
+			{
+				self.pos += 1
+			}
+			ret
+		}
+		if self.pos + 1 < len(self.tokens)
+		{
+			self.pos += 1
+		}
+	}
+
+	fn advanceText() string
+	{
+		s = self.peekText()
+		self.skip()
+		ret s
+	}
+
+	fn expectText(kind:int64, what:string) string
+	{
+		s = self.peekText()
+		if self.peekKind() == kind
+		{
+			self.skip()
+			ret s
+		}
+		self.diags.addError(self.curSpan(), "expected " + what + ", got '" + s + "'")
+		ret s
 	}
 
 	fn peek() cpplex.Token
@@ -144,7 +284,7 @@ class parser
 
 	fn atEOF() bool
 	{
-		ret self.peek().kind == cpplex.TokEOF
+		ret self.peekKind() == cpplex.TokEOF
 	}
 
 	fn advance() cpplex.Token
@@ -173,7 +313,7 @@ class parser
 	fn atTemplateClose() bool
 	{
 		if self.pendingGT { ret true }
-		k = self.peek().kind
+		k = self.peekKind()
 		ret k == cpplex.TokGT or k == cpplex.TokRShift
 	}
 
@@ -184,14 +324,15 @@ class parser
 			self.pendingGT = false
 			ret true
 		}
-		if self.peek().kind == cpplex.TokGT
+		k = self.peekKind()
+		if k == cpplex.TokGT
 		{
-			self.advance()
+			self.skip()
 			ret true
 		}
-		if self.peek().kind == cpplex.TokRShift
+		if k == cpplex.TokRShift
 		{
-			self.advance()
+			self.skip()
 			self.pendingGT = true
 			ret true
 		}
@@ -202,17 +343,28 @@ class parser
 	{
 		if !self.eatTemplateClose()
 		{
-			self.diags.addError(self.peek().getSpan(), "expected '>' to close template list, got '" + self.peek().text + "'")
+			self.diags.addError(self.curSpan(), "expected '>' to close template list, got '" + self.peekText() + "'")
 		}
 	}
 
 	fn eat(kind:int64) bool
 	{
-		if self.peek().kind == kind
+		if self.peekKind() == kind
 		{
-			self.advance()
+			self.skip()
 			ret true
 		}
+		ret false
+	}
+
+	fn expectKind(kind:int64, what:string) bool
+	{
+		if self.peekKind() == kind
+		{
+			self.skip()
+			ret true
+		}
+		self.diags.addError(self.curSpan(), "expected " + what + ", got '" + self.peekText() + "'")
 		ret false
 	}
 
@@ -221,7 +373,7 @@ class parser
 		t = self.peek()
 		if t.kind == kind
 		{
-			self.advance()
+			self.skip()
 			ret t
 		}
 		self.diags.addError(t.getSpan(), "expected " + what + ", got '" + t.text + "'")
@@ -230,8 +382,7 @@ class parser
 
 	fn isContextual(kw:string) bool
 	{
-		t = self.peek()
-		ret t.kind == cpplex.TokIdent and t.text == kw
+		ret self.peekKind() == cpplex.TokIdent and self.peekText() == kw
 	}
 
 	fn skipBalancedParens()
@@ -240,10 +391,10 @@ class parser
 		depth:int64 = 1
 		for !self.atEOF() and depth > 0
 		{
-			k = self.peek().kind
+			k = self.peekKind()
 			if k == cpplex.TokLParen { depth += 1 }
 			else if k == cpplex.TokRParen { depth -= 1 }
-			self.advance()
+			self.skip()
 		}
 	}
 
@@ -253,37 +404,37 @@ class parser
 		self.lastNoUniqueAddr = false
 		for !self.atEOF()
 		{
-			if self.peek().kind == cpplex.TokLBracket and self.peekAt(1).kind == cpplex.TokLBracket
+			if self.peekKind() == cpplex.TokLBracket and self.peekAtKind(1) == cpplex.TokLBracket
 			{
-				self.advance()
-				self.advance()
+				self.skip()
+				self.skip()
 				for !self.atEOF()
 				{
-					if self.peek().kind == cpplex.TokRBracket and self.peekAt(1).kind == cpplex.TokRBracket
+					if self.peekKind() == cpplex.TokRBracket and self.peekAtKind(1) == cpplex.TokRBracket
 					{
-						self.advance()
-						self.advance()
+						self.skip()
+						self.skip()
 						break
 					}
-					if self.peek().kind == cpplex.TokIdent and self.peek().text == "noreturn"
+					if self.peekKind() == cpplex.TokIdent and self.peekText() == "noreturn"
 					{
 						isNoReturn = true
 					}
-					if self.peek().kind == cpplex.TokIdent and (self.peek().text == "no_unique_address" or self.peek().text == "__no_unique_address__")
+					if self.peekKind() == cpplex.TokIdent and (self.peekText() == "no_unique_address" or self.peekText() == "__no_unique_address__")
 					{
 						self.lastNoUniqueAddr = true
 					}
-					self.advance()
+					self.skip()
 				}
 				continue
 			}
-			if self.peek().kind == cpplex.TokIdent
+			if self.peekKind() == cpplex.TokIdent
 			{
-				txt = self.peek().text
+				txt = self.peekText()
 				if txt == "__attribute__" or txt == "__attribute"
 				{
-					self.advance()
-					if self.peek().kind == cpplex.TokLParen
+					self.skip()
+					if self.peekKind() == cpplex.TokLParen
 					{
 						// Peek inside for noreturn/__noreturn__
 						p0 = self.pos
@@ -301,13 +452,13 @@ class parser
 				}
 				if txt == "__asm" or txt == "__asm__" or txt == "asm"
 				{
-					self.advance()
+					self.skip()
 					self.skipBalancedParens()
 					continue
 				}
 				if txt == "__extension__" or txt == "__restrict" or txt == "__restrict__" or txt == "restrict"
 				{
-					self.advance()
+					self.skip()
 					continue
 				}
 			}
@@ -332,7 +483,7 @@ class parser
 	{
 		quals:[]string = nil
 		self.eat(cpplex.TokColonColon)
-		if self.peek().kind == cpplex.TokOperator
+		if self.peekKind() == cpplex.TokOperator
 		{
 			opName, opK = parseOperatorName(self)
 			ret quals, opName, opK
@@ -345,7 +496,7 @@ class parser
 			_ = self.eat(cpplex.TokTemplate)
 			if quals == nil { quals = new([]string) }
 			append(quals, cur)
-			if self.peek().kind == cpplex.TokOperator
+			if self.peekKind() == cpplex.TokOperator
 			{
 				opName, opK = parseOperatorName(self)
 				cur = opName
@@ -375,15 +526,15 @@ class parser
 	{
 		isConst = false
 		isVolatile = false
-		for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile__"))
+		for self.peekKind() == cpplex.TokConst or (self.peekKind() == cpplex.TokIdent and (self.peekText() == "volatile" or self.peekText() == "__volatile__"))
 		{
-			if self.peek().kind == cpplex.TokConst { isConst = true }
+			if self.peekKind() == cpplex.TokConst { isConst = true }
 			else { isVolatile = true }
-			self.advance()
+			self.skip()
 		}
 
 		// Builtin primitive type specifiers
-		if self.isBuiltinTypeToken(self.peek().kind) or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "__int128" or self.peek().text == "__int128_t" or self.peek().text == "__uint128_t" or self.peek().text == "_Float16" or self.peek().text == "__fp16" or self.peek().text == "__bf16"))
+		if self.isBuiltinTypeToken(self.peekKind()) or (self.peekKind() == cpplex.TokIdent and (self.peekText() == "__int128" or self.peekText() == "__int128_t" or self.peekText() == "__uint128_t" or self.peekText() == "_Float16" or self.peekText() == "__fp16" or self.peekText() == "__bf16"))
 		{
 			hasSigned = false
 			hasUnsigned = false
@@ -399,7 +550,7 @@ class parser
 
 			for
 			{
-				k = self.peek().kind
+				k = self.peekKind()
 				if k == cpplex.TokConst { isConst = true; self.advance(); continue }
 				if k == cpplex.TokSigned { hasSigned = true; self.advance(); continue }
 				if k == cpplex.TokUnsigned { hasUnsigned = true; self.advance(); continue }
@@ -409,20 +560,20 @@ class parser
 				if k == cpplex.TokLong { longCount += 1; self.advance(); continue }
 				if k == cpplex.TokVoid { hasVoid = true; self.advance(); continue }
 				if k == cpplex.TokBool { hasBool = true; self.advance(); continue }
-				if k == cpplex.TokFloat or (k == cpplex.TokIdent and (self.peek().text == "_Float16" or self.peek().text == "__fp16" or self.peek().text == "__bf16")) { hasFloat = true; self.advance(); continue }
+				if k == cpplex.TokFloat or (k == cpplex.TokIdent and (self.peekText() == "_Float16" or self.peekText() == "__fp16" or self.peekText() == "__bf16")) { hasFloat = true; self.advance(); continue }
 				if k == cpplex.TokDouble { hasDouble = true; self.advance(); continue }
-				if k == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile__") { isVolatile = true; self.advance(); continue }
-				if k == cpplex.TokIdent and (self.peek().text == "__int128" or self.peek().text == "__int128_t")
+				if k == cpplex.TokIdent and (self.peekText() == "volatile" or self.peekText() == "__volatile__") { isVolatile = true; self.advance(); continue }
+				if k == cpplex.TokIdent and (self.peekText() == "__int128" or self.peekText() == "__int128_t")
 				{
 					hasInt128 = true
-					self.advance()
+					self.skip()
 					continue
 				}
-				if k == cpplex.TokIdent and self.peek().text == "__uint128_t"
+				if k == cpplex.TokIdent and self.peekText() == "__uint128_t"
 				{
 					hasInt128 = true
 					hasUnsigned = true
-					self.advance()
+					self.skip()
 					continue
 				}
 				break
@@ -472,26 +623,26 @@ class parser
 		if self.eat(cpplex.TokAuto)
 		{
 			t = MakeAutoType()
-			for self.peek().kind == cpplex.TokConst or self.peek().kind == cpplex.TokConstexpr
+			for self.peekKind() == cpplex.TokConst or self.peekKind() == cpplex.TokConstexpr
 			{
 				isConst = true
-				self.advance()
+				self.skip()
 			}
 			if isConst { t = t.withConst(true) }
 			ret t
 		}
 
 		// `typename decltype(expr)::member` or `decltype(expr)`
-		if self.peek().kind == cpplex.TokTypename and self.peekAt(1).kind == cpplex.TokDecltype
+		if self.peekKind() == cpplex.TokTypename and self.peekAtKind(1) == cpplex.TokDecltype
 		{
-			self.advance()
+			self.skip()
 		}
 		if self.eat(cpplex.TokDecltype)
 		{
-			self.expect(cpplex.TokLParen, "'('")
+			self.expectKind(cpplex.TokLParen, "'('")
 			if self.eat(cpplex.TokAuto)
 			{
-				self.expect(cpplex.TokRParen, "')'")
+				self.expectKind(cpplex.TokRParen, "')'")
 				t = new Type(TypeAuto)
 				t.isElaborated = true
 				t.isConst = isConst
@@ -501,16 +652,16 @@ class parser
 			self.inTemplateArgs = false
 			de = parseExpr(self)
 			self.inTemplateArgs = prevInTA
-			self.expect(cpplex.TokRParen, "')'")
+			self.expectKind(cpplex.TokRParen, "')'")
 			t = new Type(TypeDecltype)
 			t.decltypeExpr = de
 			for self.eat(cpplex.TokColonColon)
 			{
 				_ = self.eat(cpplex.TokTemplate)
-				memberName = self.expect(cpplex.TokIdent, "nested type name").text
+				memberName = self.expectText(cpplex.TokIdent, "nested type name")
 				nt = MakeNamedType(nil, memberName)
 				nt.elem = t
-				if self.peek().kind == cpplex.TokLT
+				if self.peekKind() == cpplex.TokLT
 				{
 					nt.templateArgs = self.parseTemplateArgList()
 					nt.hasTemplateArgs = true
@@ -523,9 +674,9 @@ class parser
 
 		// Optional elaborated or dependent type specifier: typename / struct / class / union / enum
 		isElab = false
-		if self.peek().kind == cpplex.TokTypename or self.peek().kind == cpplex.TokStruct or
-			self.peek().kind == cpplex.TokClass or self.peek().kind == cpplex.TokUnion or
-			self.peek().kind == cpplex.TokEnum
+		if self.peekKind() == cpplex.TokTypename or self.peekKind() == cpplex.TokStruct or
+			self.peekKind() == cpplex.TokClass or self.peekKind() == cpplex.TokUnion or
+			self.peekKind() == cpplex.TokEnum
 		{
 			ek = self.advance().kind
 			_ = self.parseAttributes()
@@ -536,16 +687,16 @@ class parser
 		}
 
 		quals, name = self.parseQualifiedIdent()
-		if len(quals) == 0 and !isElab and self.peek().kind != cpplex.TokLT and
-			!(self.peek().kind == cpplex.TokColonColon and self.peekAt(1).kind != cpplex.TokTilde) and
-			!(isTypeTransformBuiltin(name) and self.peek().kind == cpplex.TokLParen) and
-			self.peek().kind != cpplex.TokAuto
+		if len(quals) == 0 and !isElab and self.peekKind() != cpplex.TokLT and
+			!(self.peekKind() == cpplex.TokColonColon and self.peekAtKind(1) != cpplex.TokTilde) and
+			!(isTypeTransformBuiltin(name) and self.peekKind() == cpplex.TokLParen) and
+			self.peekKind() != cpplex.TokAuto
 		{
-			for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile__"))
+			for self.peekKind() == cpplex.TokConst or (self.peekKind() == cpplex.TokIdent and (self.peekText() == "volatile" or self.peekText() == "__volatile__"))
 			{
-				if self.peek().kind == cpplex.TokConst { isConst = true }
+				if self.peekKind() == cpplex.TokConst { isConst = true }
 				else { isVolatile = true }
-				self.advance()
+				self.skip()
 			}
 			if !isVolatile
 			{
@@ -571,36 +722,36 @@ class parser
 		}
 		t = MakeNamedType(quals, name)
 		t.isElaborated = isElab
-		if len(quals) == 0 and isTypeTransformBuiltin(name) and self.peek().kind == cpplex.TokLParen
+		if len(quals) == 0 and isTypeTransformBuiltin(name) and self.peekKind() == cpplex.TokLParen
 		{
-			self.advance()
+			self.skip()
 			prevInTA = self.inTemplateArgs
 			self.inTemplateArgs = false
 			argT = self.parseType()
 			self.inTemplateArgs = prevInTA
-			self.expect(cpplex.TokRParen, "')'")
+			self.expectKind(cpplex.TokRParen, "')'")
 			ta = new TemplateArg(true)
 			ta.typeArg = argT
 			if t.templateArgs == nil { t.templateArgs = new([]TemplateArg) }
 			append(t.templateArgs, ta)
 			t.hasTemplateArgs = true
 		}
-		else if self.peek().kind == cpplex.TokLT
+		else if self.peekKind() == cpplex.TokLT
 		{
 			t.templateArgs = self.parseTemplateArgList()
 			t.hasTemplateArgs = true
 		}
 		// Nested member type after template instantiation: `foo<T>::type` or `foo<T>::template fn<U>`
-		for self.peek().kind == cpplex.TokColonColon and self.peekAt(1).kind != cpplex.TokTilde
+		for self.peekKind() == cpplex.TokColonColon and self.peekAtKind(1) != cpplex.TokTilde
 		{
-			self.advance()
+			self.skip()
 			_ = self.eat(cpplex.TokTemplate)
 			nxt = self.expect(cpplex.TokIdent, "nested type name")
 			if len(t.templateArgs) > 0 or t.hasTemplateArgs or t.elem != nil
 			{
 				outer = MakeNamedType(nil, nxt.text)
 				outer.elem = t
-				if self.peek().kind == cpplex.TokLT
+				if self.peekKind() == cpplex.TokLT
 				{
 					outer.templateArgs = self.parseTemplateArgList()
 					outer.hasTemplateArgs = true
@@ -612,7 +763,7 @@ class parser
 				if t.qualifiers == nil { t.qualifiers = new([]string) }
 				append(t.qualifiers, t.name)
 				t.name = nxt.text
-				if self.peek().kind == cpplex.TokLT
+				if self.peekKind() == cpplex.TokLT
 				{
 					t.templateArgs = self.parseTemplateArgList()
 					t.hasTemplateArgs = true
@@ -623,11 +774,11 @@ class parser
 		{
 			t = new Type(TypeAuto)
 		}
-		for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile__"))
+		for self.peekKind() == cpplex.TokConst or (self.peekKind() == cpplex.TokIdent and (self.peekText() == "volatile" or self.peekText() == "__volatile__"))
 		{
-			if self.peek().kind == cpplex.TokConst { isConst = true }
+			if self.peekKind() == cpplex.TokConst { isConst = true }
 			else { isVolatile = true }
-			self.advance()
+			self.skip()
 		}
 		t.isConst = isConst
 		t.isVolatile = isVolatile
@@ -643,14 +794,14 @@ class parser
 		self.inTemplateArgs = true
 		for !self.atEOF()
 		{
-			k = self.peek().kind
+			k = self.peekKind()
 			// Unambiguous non-type expression starter
 			if k == cpplex.TokIntLit or k == cpplex.TokFloatLit or k == cpplex.TokCharLit or
 				k == cpplex.TokStringLit or k == cpplex.TokTrue or k == cpplex.TokFalse or
 				k == cpplex.TokNullptr or k == cpplex.TokMinus or k == cpplex.TokPlus or
 				k == cpplex.TokBang or k == cpplex.TokTilde or k == cpplex.TokSizeof or
 				k == cpplex.TokAlignof or k == cpplex.TokLParen or
-				(k == cpplex.TokIdent and (isValueTypeTraitBuiltin(self.peek().text) or self.peek().text == "__builtin_offsetof"))
+				(k == cpplex.TokIdent and (isValueTypeTraitBuiltin(self.peekText()) or self.peekText() == "__builtin_offsetof"))
 			{
 				ta = new TemplateArg(false)
 				ta.exprArg = parseTernaryExpr(self)
@@ -662,7 +813,7 @@ class parser
 				}
 				append(args, ta)
 			}
-			else if (self.isBuiltinTypeToken(k) and self.peekAt(1).kind != cpplex.TokLParen) or k == cpplex.TokConst or k == cpplex.TokStruct or
+			else if (self.isBuiltinTypeToken(k) and self.peekAtKind(1) != cpplex.TokLParen) or k == cpplex.TokConst or k == cpplex.TokStruct or
 				k == cpplex.TokClass or k == cpplex.TokUnion or k == cpplex.TokEnum or
 				k == cpplex.TokTypename or k == cpplex.TokAuto or k == cpplex.TokDecltype
 			{
@@ -683,7 +834,7 @@ class parser
 				candT = self.parseType()
 				candT = self.parseArraySuffixes(candT)
 				if self.eat(cpplex.TokEllipsis) { candT = candT.clone(); candT.isPack = true }
-				if len(self.diags.items) == saveErrs and (self.peek().kind == cpplex.TokComma or self.atTemplateClose())
+				if len(self.diags.items) == saveErrs and (self.peekKind() == cpplex.TokComma or self.atTemplateClose())
 				{
 					ta = new TemplateArg(true)
 					ta.typeArg = candT
@@ -741,10 +892,10 @@ class parser
 				{
 					t = MakePtrType(t)
 				}
-				for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile" or self.peek().text == "__volatile__" or self.peek().text == "__restrict" or self.peek().text == "__restrict__" or self.peek().text == "restrict"))
+				for self.peekKind() == cpplex.TokConst or (self.peekKind() == cpplex.TokIdent and (self.peekText() == "volatile" or self.peekText() == "__volatile" or self.peekText() == "__volatile__" or self.peekText() == "__restrict" or self.peekText() == "__restrict__" or self.peekText() == "restrict"))
 				{
-					if self.peek().kind == cpplex.TokConst { t = t.withConst(true) }
-					self.advance()
+					if self.peekKind() == cpplex.TokConst { t = t.withConst(true) }
+					self.skip()
 				}
 				continue
 			}
@@ -790,23 +941,23 @@ class parser
 			t.isPack = true
 		}
 		// Pointer-to-data-member type: `T C::*`
-		if self.peek().kind == cpplex.TokIdent and self.peekAt(1).kind == cpplex.TokColonColon and self.peekAt(2).kind == cpplex.TokStar
+		if self.peekKind() == cpplex.TokIdent and self.peekAtKind(1) == cpplex.TokColonColon and self.peekAtKind(2) == cpplex.TokStar
 		{
 			self.advance() // C
 			self.advance() // ::
 			self.advance() // *
 			t = MakePtrType(t)
-			for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and self.peek().text == "volatile")
+			for self.peekKind() == cpplex.TokConst or (self.peekKind() == cpplex.TokIdent and self.peekText() == "volatile")
 			{
-				if self.peek().kind == cpplex.TokConst { t = t.withConst(true) }
-				self.advance()
+				if self.peekKind() == cpplex.TokConst { t = t.withConst(true) }
+				self.skip()
 			}
 		}
 		// Function pointer type `R(*)(Args...)`, pointer-to-member-function `R(C::*)(Args...)`, pointer/ref to array `T(*)[]`, or function type `R(Args...)`
-		if self.peek().kind == cpplex.TokLParen
+		if self.peekKind() == cpplex.TokLParen
 		{
-			if (self.peekAt(1).kind == cpplex.TokStar or self.peekAt(1).kind == cpplex.TokAmp or self.peekAt(1).kind == cpplex.TokAndAnd) and
-				self.peekAt(2).kind == cpplex.TokRParen and self.peekAt(3).kind == cpplex.TokLBracket
+			if (self.peekAtKind(1) == cpplex.TokStar or self.peekAtKind(1) == cpplex.TokAmp or self.peekAtKind(1) == cpplex.TokAndAnd) and
+				self.peekAtKind(2) == cpplex.TokRParen and self.peekAtKind(3) == cpplex.TokLBracket
 			{
 				self.advance() // (
 				ptrKind = self.advance().kind
@@ -817,9 +968,9 @@ class parser
 				else { t = MakeRValueRefType(t) }
 				ret t
 			}
-			isPtrToFunc = (self.peekAt(1).kind == cpplex.TokStar or self.peekAt(1).kind == cpplex.TokAmp) and self.peekAt(2).kind == cpplex.TokRParen and self.peekAt(3).kind == cpplex.TokLParen
-			isPtrConstToFunc = self.peekAt(1).kind == cpplex.TokStar and self.peekAt(2).kind == cpplex.TokConst and self.peekAt(3).kind == cpplex.TokRParen and self.peekAt(4).kind == cpplex.TokLParen
-			isPtrToMemFunc = self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(2).kind == cpplex.TokColonColon and self.peekAt(3).kind == cpplex.TokStar and self.peekAt(4).kind == cpplex.TokRParen and self.peekAt(5).kind == cpplex.TokLParen
+			isPtrToFunc = (self.peekAtKind(1) == cpplex.TokStar or self.peekAtKind(1) == cpplex.TokAmp) and self.peekAtKind(2) == cpplex.TokRParen and self.peekAtKind(3) == cpplex.TokLParen
+			isPtrConstToFunc = self.peekAtKind(1) == cpplex.TokStar and self.peekAtKind(2) == cpplex.TokConst and self.peekAtKind(3) == cpplex.TokRParen and self.peekAtKind(4) == cpplex.TokLParen
+			isPtrToMemFunc = self.peekAtKind(1) == cpplex.TokIdent and self.peekAtKind(2) == cpplex.TokColonColon and self.peekAtKind(3) == cpplex.TokStar and self.peekAtKind(4) == cpplex.TokRParen and self.peekAtKind(5) == cpplex.TokLParen
 			if isPtrToFunc or isPtrConstToFunc or isPtrToMemFunc
 			{
 				self.advance() // (
@@ -827,10 +978,10 @@ class parser
 				memClsName = ""
 				if isPtrToMemFunc
 				{
-					memClsName = self.advance().text // C
+					memClsName = self.advanceText() // C
 					self.advance() // ::
 				}
-				if self.peek().kind == cpplex.TokAmp { isRefFunc = true }
+				if self.peekKind() == cpplex.TokAmp { isRefFunc = true }
 				self.advance() // * or &
 				if isPtrConstToFunc { self.advance() } // const
 				self.advance() // )
@@ -845,12 +996,12 @@ class parser
 						if self.eat(cpplex.TokEllipsis) { break }
 						pt = self.parseType()
 						if self.eat(cpplex.TokEllipsis) { pt = pt.clone(); pt.isPack = true }
-						if self.peek().kind == cpplex.TokLParen and self.peekAt(1).kind == cpplex.TokStar
+						if self.peekKind() == cpplex.TokLParen and self.peekAtKind(1) == cpplex.TokStar
 						{
 							self.advance() // (
 							self.advance() // *
-							if self.peek().kind == cpplex.TokIdent { self.advance() }
-							self.expect(cpplex.TokRParen, "')'")
+							if self.peekKind() == cpplex.TokIdent { self.advance() }
+							self.expectKind(cpplex.TokRParen, "')'")
 							if self.eat(cpplex.TokLParen)
 							{
 								subPtypes = new([]Type)
@@ -860,25 +1011,25 @@ class parser
 									{
 										if self.eat(cpplex.TokEllipsis) { break }
 										spt = self.parseType()
-										if self.peek().kind == cpplex.TokIdent { self.advance() }
+										if self.peekKind() == cpplex.TokIdent { self.advance() }
 										spt = self.parseArraySuffixes(spt)
 										append(subPtypes, spt)
 										if !self.eat(cpplex.TokComma) { break }
 									}
-									self.expect(cpplex.TokRParen, "')'")
+									self.expectKind(cpplex.TokRParen, "')'")
 								}
 								pt = MakePtrType(MakeFuncType(pt, subPtypes))
 							}
 						}
 						else
 						{
-							if self.peek().kind == cpplex.TokIdent { self.advance() }
+							if self.peekKind() == cpplex.TokIdent { self.advance() }
 							pt = self.parseArraySuffixes(pt)
 						}
 						append(ptypes, pt)
 						if !self.eat(cpplex.TokComma) { break }
 					}
-					self.expect(cpplex.TokRParen, "')'")
+					self.expectKind(cpplex.TokRParen, "')'")
 				}
 				self.inTemplateArgs = prevInTA
 				// Trailing cv/ref/noexcept qualifiers on function/member-function type
@@ -886,7 +1037,7 @@ class parser
 				for
 				{
 					if self.eat(cpplex.TokConst) { isConstMemFn = true; continue }
-					if self.peek().kind == cpplex.TokIdent and self.peek().text == "volatile" { self.advance(); continue }
+					if self.peekKind() == cpplex.TokIdent and self.peekText() == "volatile" { self.advance(); continue }
 					if self.eat(cpplex.TokAmp) { continue }
 					if self.eat(cpplex.TokAndAnd) { continue }
 					if self.eat(cpplex.TokNoexcept) or self.eat(cpplex.TokThrow)
@@ -896,9 +1047,9 @@ class parser
 							depth:int64 = 1
 							for !self.atEOF() and depth > 0
 							{
-								if self.peek().kind == cpplex.TokLParen { depth += 1 }
-								else if self.peek().kind == cpplex.TokRParen { depth -= 1 }
-								self.advance()
+								if self.peekKind() == cpplex.TokLParen { depth += 1 }
+								else if self.peekKind() == cpplex.TokRParen { depth -= 1 }
+								self.skip()
 							}
 						}
 						continue
@@ -924,12 +1075,12 @@ class parser
 						if self.eat(cpplex.TokEllipsis) { break }
 						pt = self.parseType()
 						if self.eat(cpplex.TokEllipsis) { pt = pt.clone(); pt.isPack = true }
-						if self.peek().kind == cpplex.TokLParen and self.peekAt(1).kind == cpplex.TokStar
+						if self.peekKind() == cpplex.TokLParen and self.peekAtKind(1) == cpplex.TokStar
 						{
 							self.advance() // (
 							self.advance() // *
-							if self.peek().kind == cpplex.TokIdent { self.advance() }
-							self.expect(cpplex.TokRParen, "')'")
+							if self.peekKind() == cpplex.TokIdent { self.advance() }
+							self.expectKind(cpplex.TokRParen, "')'")
 							if self.eat(cpplex.TokLParen)
 							{
 								subPtypes = new([]Type)
@@ -939,31 +1090,31 @@ class parser
 									{
 										if self.eat(cpplex.TokEllipsis) { break }
 										spt = self.parseType()
-										if self.peek().kind == cpplex.TokIdent { self.advance() }
+										if self.peekKind() == cpplex.TokIdent { self.advance() }
 										spt = self.parseArraySuffixes(spt)
 										append(subPtypes, spt)
 										if !self.eat(cpplex.TokComma) { break }
 									}
-									self.expect(cpplex.TokRParen, "')'")
+									self.expectKind(cpplex.TokRParen, "')'")
 								}
 								pt = MakePtrType(MakeFuncType(pt, subPtypes))
 							}
 						}
 						else
 						{
-							if self.peek().kind == cpplex.TokIdent { self.advance() }
+							if self.peekKind() == cpplex.TokIdent { self.advance() }
 							pt = self.parseArraySuffixes(pt)
 						}
 						append(ptypes, pt)
 						if !self.eat(cpplex.TokComma) { break }
 					}
-					self.expect(cpplex.TokRParen, "')'")
+					self.expectKind(cpplex.TokRParen, "')'")
 				}
 				self.inTemplateArgs = prevInTA
 				for
 				{
 					if self.eat(cpplex.TokConst) { continue }
-					if self.peek().kind == cpplex.TokIdent and self.peek().text == "volatile" { self.advance(); continue }
+					if self.peekKind() == cpplex.TokIdent and self.peekText() == "volatile" { self.advance(); continue }
 					if self.eat(cpplex.TokAmp) { continue }
 					if self.eat(cpplex.TokAndAnd) { continue }
 					if self.eat(cpplex.TokNoexcept) or self.eat(cpplex.TokThrow)
@@ -973,9 +1124,9 @@ class parser
 							depth:int64 = 1
 							for !self.atEOF() and depth > 0
 							{
-								if self.peek().kind == cpplex.TokLParen { depth += 1 }
-								else if self.peek().kind == cpplex.TokRParen { depth -= 1 }
-								self.advance()
+								if self.peekKind() == cpplex.TokLParen { depth += 1 }
+								else if self.peekKind() == cpplex.TokRParen { depth -= 1 }
+								self.skip()
 							}
 						}
 						continue
@@ -994,11 +1145,11 @@ class parser
 		for self.eat(cpplex.TokLBracket)
 		{
 			lenExpr:Expr = nil
-			if self.peek().kind != cpplex.TokRBracket
+			if self.peekKind() != cpplex.TokRBracket
 			{
 				lenExpr = parseExpr(self)
 			}
-			self.expect(cpplex.TokRBracket, "']'")
+			self.expectKind(cpplex.TokRBracket, "']'")
 			at = new Type(TypeArray)
 			at.elem = t
 			at.arrayLen = -1
@@ -1044,7 +1195,7 @@ class parser
 
 		// Optional leading global module fragment (`module;`)
 		inGlobalFrag = false
-		if self.isContextual("module") and self.peekAt(1).kind == cpplex.TokSemi
+		if self.isContextual("module") and self.peekAtKind(1) == cpplex.TokSemi
 		{
 			self.advance() // module
 			self.advance() // ;
@@ -1052,7 +1203,7 @@ class parser
 		}
 
 		// Optional leading `export module <name>[:<part>];`
-		if !inGlobalFrag and self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "module"
+		if !inGlobalFrag and self.peekKind() == cpplex.TokExport and self.peekAtKind(1) == cpplex.TokIdent and self.peekAtText(1) == "module"
 		{
 			self.advance() // export
 			self.advance() // module
@@ -1061,21 +1212,21 @@ class parser
 			u.partitionName = part
 			u.isModuleInterface = true
 			self.isModuleInterface = true
-			self.expect(cpplex.TokSemi, "';'")
+			self.expectKind(cpplex.TokSemi, "';'")
 		}
-		else if !inGlobalFrag and self.isContextual("module") and self.peekAt(1).kind == cpplex.TokIdent
+		else if !inGlobalFrag and self.isContextual("module") and self.peekAtKind(1) == cpplex.TokIdent
 		{
 			self.advance() // module
 			mname, part = self.parseModuleDeclName()
 			u.moduleName = mname
 			u.partitionName = part
-			self.expect(cpplex.TokSemi, "';'")
+			self.expectKind(cpplex.TokSemi, "';'")
 		}
 
 		for !self.atEOF()
 		{
 			// Module declaration following a global module fragment (`module; ... export module M;`)
-			if inGlobalFrag and self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "module"
+			if inGlobalFrag and self.peekKind() == cpplex.TokExport and self.peekAtKind(1) == cpplex.TokIdent and self.peekAtText(1) == "module"
 			{
 				self.advance() // export
 				self.advance() // module
@@ -1085,35 +1236,35 @@ class parser
 				u.isModuleInterface = true
 				self.isModuleInterface = true
 				inGlobalFrag = false
-				self.expect(cpplex.TokSemi, "';'")
+				self.expectKind(cpplex.TokSemi, "';'")
 				continue
 			}
-			if inGlobalFrag and self.isContextual("module") and self.peekAt(1).kind == cpplex.TokIdent
+			if inGlobalFrag and self.isContextual("module") and self.peekAtKind(1) == cpplex.TokIdent
 			{
 				self.advance() // module
 				mname, part = self.parseModuleDeclName()
 				u.moduleName = mname
 				u.partitionName = part
 				inGlobalFrag = false
-				self.expect(cpplex.TokSemi, "';'")
+				self.expectKind(cpplex.TokSemi, "';'")
 				continue
 			}
 
 			// Module import declaration: `[export] import <name> | :<part>;`
-			if self.isContextual("import") and (self.peekAt(1).kind == cpplex.TokIdent or self.peekAt(1).kind == cpplex.TokColon)
+			if self.isContextual("import") and (self.peekAtKind(1) == cpplex.TokIdent or self.peekAtKind(1) == cpplex.TokColon)
 			{
-				self.advance()
+				self.skip()
 				mname = self.parseImportTarget(u.moduleName)
-				self.expect(cpplex.TokSemi, "';'")
+				self.expectKind(cpplex.TokSemi, "';'")
 				append(u.imports, mname)
 				continue
 			}
-			if self.peek().kind == cpplex.TokExport and self.peekAt(1).kind == cpplex.TokIdent and self.peekAt(1).text == "import"
+			if self.peekKind() == cpplex.TokExport and self.peekAtKind(1) == cpplex.TokIdent and self.peekAtText(1) == "import"
 			{
-				self.advance()
-				self.advance()
+				self.skip()
+				self.skip()
 				mname = self.parseImportTarget(u.moduleName)
-				self.expect(cpplex.TokSemi, "';'")
+				self.expectKind(cpplex.TokSemi, "';'")
 				append(u.imports, mname)
 				append(u.reExports, mname)
 				continue
@@ -1128,7 +1279,7 @@ class parser
 			}
 			if self.pos == prevPos and !self.atEOF()
 			{
-				self.advance()
+				self.skip()
 			}
 			self.discardConsumed()
 		}
@@ -1144,8 +1295,8 @@ class parser
 
 fn skipBalancedBraces(p:parser) int64
 {
-	if p.peek().kind != cpplex.TokLBrace { ret -1 }
-	p.advance()
+	if p.peekKind() != cpplex.TokLBrace { ret -1 }
+	p.skip()
 	depth:int64 = 1
 	endByte:int64 = -1
 	for !p.atEOF() and depth > 0
@@ -1157,7 +1308,7 @@ fn skipBalancedBraces(p:parser) int64
 			depth -= 1
 			if depth == 0 { endByte = t.byteOff + 1 }
 		}
-		p.advance()
+		p.skip()
 		if p.stream != nil and (p.pos - p.basePos) >= 256
 		{
 			p.discardConsumed()
