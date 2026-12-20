@@ -122,10 +122,10 @@ class emitter
 		self.bssSec = new arm64obj.OutputSection("__DATA", "__bss")
 		self.bssSec.flags = flagZerofill
 		self.bssSec.alignment = 3
-		self.initSec = new arm64obj.OutputSection("__DATA", "__mod_init_func")
+		self.initSec = new arm64obj.OutputSection("__DATA_CONST", "__mod_init_func")
 		self.initSec.flags = flagModInitFunc
 		self.initSec.alignment = 3
-		self.termSec = new arm64obj.OutputSection("__DATA", "__mod_term_func")
+		self.termSec = new arm64obj.OutputSection("__DATA_CONST", "__mod_term_func")
 		self.termSec.flags = flagModTermFunc
 		self.termSec.alignment = 3
 		self.declaredSyms = new(map[string]bool)
@@ -472,6 +472,21 @@ class emitter
 		s.kind = macho.SymbolSection
 		s.external = true
 		s.descriptor = macho.SymbolWeakDefinition
+		append(self.prog.symbols, s)
+	}
+
+	fn declareWeakHiddenSectionSym(name:string)
+	{
+		if self.declaredSyms[name]
+		{
+			ret
+		}
+		self.declaredSyms[name] = true
+		s = new macho.Symbol
+		s.name = name
+		s.kind = macho.SymbolSection
+		s.external = true
+		s.descriptor = macho.SymbolWeakDefinition | macho.SymbolWeakReference
 		append(self.prog.symbols, s)
 	}
 
@@ -1889,7 +1904,12 @@ class emitter
 			mangled = self.tgt.mangle(g.name)
 			alignExp = alignExponent(g.align)
 			useCustom = self.tgt.objectFormat == target.FormatELF and len(g.sectionName) > 0 and g.sectionName != ".data" and g.sectionName != ".bss"
-			if g.hasInit
+			useBss = !g.hasInit
+			if g.hasInit and len(g.relocs) == 0 and !g.isConst and !useCustom and isAllZeroBytes(g.initData)
+			{
+				useBss = true
+			}
+			if !useBss
 			{
 				dstSec = self.dataSec
 				if useCustom
@@ -1972,6 +1992,10 @@ class emitter
 					}
 				}
 				sz = g.size
+				if len(g.initData) > sz
+				{
+					sz = len(g.initData)
+				}
 				if sz < 1
 				{
 					sz = 1
@@ -2613,7 +2637,7 @@ class emitter
 				self.emitLabel(alMangled)
 				if al.isWeak
 				{
-					self.declareWeakSectionSym(alMangled)
+					self.declareWeakHiddenSectionSym(alMangled)
 				}
 				else
 				{
@@ -2623,7 +2647,7 @@ class emitter
 		}
 		if f.isWeak
 		{
-			self.declareWeakSectionSym(mangled)
+			self.declareWeakHiddenSectionSym(mangled)
 		}
 		else
 		{
@@ -3573,4 +3597,16 @@ fn EmitELFWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj
 		backend.AttachARM64ELFEH(prog, ehFrameSym, persSym, em.ehFuncs)
 	}
 	ret prog
+}
+
+fn isAllZeroBytes(data:[]byte) bool
+{
+	for b = data
+	{
+		if b != byte(0)
+		{
+			ret false
+		}
+	}
+	ret true
 }
