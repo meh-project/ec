@@ -450,7 +450,21 @@ namespace refl_ns {
 struct OverloadBox {
 	int pick(double) { return 1; }
 	int pick(this OverloadBox&, int) { return 2; }
+	static int spick(int) { return 10; }
+	int spick(this OverloadBox&, double) { return 20; }
 };
+
+int refl_local_int() {
+	int x = 1;
+	static_assert(std::meta::type_of(^^x) == ^^int);
+	return x;
+}
+
+int refl_local_double() {
+	double x = 2.0;
+	static_assert(std::meta::type_of(^^x) == ^^double);
+	return (int)x;
+}
 
 int g_calls = 0;
 SmallPt make_point_once() {
@@ -480,6 +494,9 @@ int main() {
 	OverloadBox ob;
 	if (ob.pick(42) != 2) return 6;
 	if (ob.pick(3.14) != 1) return 7;
+	if (ob.spick(42) != 10) return 9;
+	if (ob.spick(3.14) != 20) return 10;
+	if (refl_local_int() + refl_local_double() != 3) return 11;
 
 	int sum3 = 0;
 	template for (auto f : make_point_once()) {
