@@ -286,11 +286,20 @@ fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List)
 		src = prefix + "# 1 \"" + path + "\"\n" + src
 	}
 	po = buildPreprocOptions(opts, tgt)
+	if opts.depGen or len(opts.depFile) > 0
+	{
+		po.collectDeps = true
+		po.depExcludeSys = opts.depExcludeSys
+	}
 	if strings.HasSuffix(path, ".S") or opts.inputLang == "assembler-with-cpp"
 	{
 		po.isAssembler = true
 	}
 	out = preproc.Run(path, src, po, diags)
+	if opts.depGen or len(opts.depFile) > 0
+	{
+		opts.lastDeps = po.outDeps
+	}
 	if diags.hasErrors()
 	{
 		diags.printAll()
@@ -702,13 +711,28 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	ret EmitObjectFromIR(irMod, path, tgt, opts)
 }
 
-fn writeDepFile(depFile:string, targetName:string, input:string) error
+fn writeDepFile(opts:Options, defaultTarget:string, input:string) error
 {
+	depFile = opts.depFile
+	if len(depFile) == 0 and opts.depGen and len(defaultTarget) > 0
+	{
+		depFile = replaceExt(defaultTarget, ".d")
+	}
 	if len(depFile) == 0
 	{
 		ret nil
 	}
-	err = os.Writefile(depFile, targetName + ": " + input + "\n")
+	targetName = defaultTarget
+	if len(opts.depTarget) > 0
+	{
+		targetName = opts.depTarget
+	}
+	line = targetName + ": " + input
+	for dep = opts.lastDeps
+	{
+		line = line + " " + dep
+	}
+	err = os.Writefile(depFile, line + "\n")
 	if err != nil
 	{
 		ret error("ec: write depfile '" + depFile + "': " + err.str())
@@ -818,14 +842,14 @@ fn runWithWorkspace(opts:Options, ws:ScratchWorkspace) error
 			{
 				print(text)
 			}
-			if len(opts.depFile) > 0
+			if opts.depGen or len(opts.depFile) > 0
 			{
 				targetName = opts.outputPath
 				if len(targetName) == 0
 				{
 					targetName = input
 				}
-				depErr = writeDepFile(opts.depFile, targetName, input)
+				depErr = writeDepFile(opts, targetName, input)
 				if depErr != nil
 				{
 					ret depErr
@@ -871,7 +895,7 @@ fn runWithWorkspace(opts:Options, ws:ScratchWorkspace) error
 			{
 				ret error("ec: write '" + outPath + "': " + err.str())
 			}
-			depErr = writeDepFile(opts.depFile, outPath, input)
+			depErr = writeDepFile(opts, outPath, input)
 			if depErr != nil
 			{
 				ret depErr
@@ -918,7 +942,7 @@ fn runWithWorkspace(opts:Options, ws:ScratchWorkspace) error
 			{
 				ret err
 			}
-			depErr = writeDepFile(opts.depFile, outPath, input)
+			depErr = writeDepFile(opts, outPath, input)
 			if depErr != nil
 			{
 				ret depErr
