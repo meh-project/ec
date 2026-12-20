@@ -259,6 +259,72 @@ class scanner
 		ret new diag.Span(self.file, self.line, self.col)
 	}
 
+	fn skipLineDirective(startPos:int64, curLn:int64) int64, int64
+	{
+		src = self.src
+		endPos = self.endPos
+		pos = startPos + 1
+		for pos < endPos and (src[pos] == byte(32) or src[pos] == byte(9)) { pos += 1 }
+		if pos < endPos and src[pos] >= byte('0') and src[pos] <= byte('9')
+		{
+			lineNum:int64 = 0
+			for pos < endPos and src[pos] >= byte('0') and src[pos] <= byte('9')
+			{
+				lineNum = lineNum * 10 + int64(src[pos] - byte('0'))
+				pos += 1
+			}
+			for pos < endPos and (src[pos] == byte(32) or src[pos] == byte(9)) { pos += 1 }
+			if pos < endPos and src[pos] == byte('"')
+			{
+				pos += 1
+				fStart = pos
+				hasEsc = false
+				for pos < endPos and src[pos] != byte('"') and src[pos] != byte(10)
+				{
+					if src[pos] == byte(92) { hasEsc = true; pos += 1 }
+					if pos < endPos and src[pos] != byte(10) { pos += 1 }
+				}
+				if !hasEsc
+				{
+					fLen = pos - fStart
+					if fLen > 0
+					{
+						curF = self.file
+						sameF = len(curF) == fLen
+						if sameF
+						{
+							for fi = 0; fi < fLen; fi += 1
+							{
+								if curF[fi] != src[fStart + fi] { sameF = false; break }
+							}
+						}
+						if !sameF { self.file = self.internFile(src[fStart : pos]) }
+					}
+				}
+				else
+				{
+					fbytes = new([]byte)
+					fi = fStart
+					for fi < pos
+					{
+						c = src[fi]
+						if c == byte(92) and fi + 1 < pos { fi += 1; c = src[fi] }
+						append(fbytes, c)
+						fi += 1
+					}
+					if len(fbytes) > 0 { self.file = self.internFile(str(fbytes)) }
+				}
+				if pos < endPos and src[pos] == byte('"') { pos += 1 }
+			}
+			for pos < endPos and src[pos] != byte(10) { pos += 1 }
+			if pos < endPos and src[pos] == byte(10) { pos += 1 }
+			if lineNum > 0 { ret pos, lineNum }
+			ret pos, curLn
+		}
+		for pos < endPos and src[pos] != byte(10) { pos += 1 }
+		ret pos, curLn
+	}
+
 	fn skipWhitespaceAndComments()
 	{
 		src = self.src
@@ -298,7 +364,8 @@ class scanner
 				}
 				if nxt == '*'
 				{
-					sp = new diag.Span(self.file, ln, cl)
+					startLn = ln
+					startCl = cl
 					pos += 2
 					cl += 2
 					closed = false
@@ -317,7 +384,7 @@ class scanner
 					}
 					if !closed
 					{
-						self.diags.addError(sp, "unterminated block comment")
+						self.diags.addError(new diag.Span(self.file, startLn, startCl), "unterminated block comment")
 					}
 					continue
 				}
@@ -325,55 +392,8 @@ class scanner
 			// Preprocessor line markers emitted by preproc: `# <line> "<file>" [flags...]`
 			if ch == '#' and cl == 1
 			{
-				pos += 1
-				cl += 1
-				for pos < endPos and (src[pos] == byte(32) or src[pos] == byte(9)) { pos += 1; cl += 1 }
-				if pos < endPos and src[pos] >= byte('0') and src[pos] <= byte('9')
-				{
-					lineNum:int64 = 0
-					for pos < endPos and src[pos] >= byte('0') and src[pos] <= byte('9')
-					{
-						lineNum = lineNum * 10 + int64(src[pos] - byte('0'))
-						pos += 1
-					}
-					for pos < endPos and (src[pos] == byte(32) or src[pos] == byte(9)) { pos += 1 }
-					if pos < endPos and src[pos] == byte('"')
-					{
-						pos += 1
-						fStart = pos
-						hasEsc = false
-						for pos < endPos and src[pos] != byte('"') and src[pos] != byte(10)
-						{
-							if src[pos] == byte(92) { hasEsc = true; pos += 1 }
-							if pos < endPos and src[pos] != byte(10) { pos += 1 }
-						}
-						if !hasEsc
-						{
-							if pos > fStart { self.file = self.internFile(src[fStart : pos]) }
-						}
-						else
-						{
-							fbytes = new([]byte)
-							fi = fStart
-							for fi < pos
-							{
-								c = src[fi]
-								if c == byte(92) and fi + 1 < pos { fi += 1; c = src[fi] }
-								append(fbytes, c)
-								fi += 1
-							}
-							if len(fbytes) > 0 { self.file = self.internFile(str(fbytes)) }
-						}
-						if pos < endPos and src[pos] == byte('"') { pos += 1 }
-					}
-					for pos < endPos and src[pos] != byte(10) { pos += 1 }
-					if pos < endPos and src[pos] == byte(10) { pos += 1 }
-					if lineNum > 0 { ln = lineNum }
-					cl = 1
-					continue
-				}
-				// Skip any other `#pragma` / directive line left in preprocessed output
-				for pos < endPos and src[pos] != byte(10) { pos += 1; cl += 1 }
+				pos, ln = self.skipLineDirective(pos, ln)
+				cl = 1
 				continue
 			}
 			break
@@ -381,6 +401,175 @@ class scanner
 		self.pos = pos
 		self.line = ln
 		self.col = cl
+	}
+
+	fn skipBracesRaw(depth:int64) int64
+	{
+		src = self.src
+		pos = self.pos
+		endPos = self.endPos
+		ln = self.line
+		cl = self.col
+		for pos < endPos and depth > 0
+		{
+			ch = int64(src[pos])
+			if ch == '{'
+			{
+				depth += 1
+				pos += 1
+				cl += 1
+				continue
+			}
+			if ch == '}'
+			{
+				depth -= 1
+				pos += 1
+				cl += 1
+				if depth == 0
+				{
+					self.pos = pos
+					self.line = ln
+					self.col = cl
+					ret pos
+				}
+				continue
+			}
+			if ch == 10
+			{
+				pos += 1
+				ln += 1
+				cl = 1
+				continue
+			}
+			if ch == '#' and cl == 1
+			{
+				pos, ln = self.skipLineDirective(pos, ln)
+				cl = 1
+				continue
+			}
+			if ch == '/' and pos + 1 < endPos
+			{
+				nxt = int64(src[pos + 1])
+				if nxt == '/'
+				{
+					pos += 2
+					cl += 2
+					for pos < endPos and src[pos] != byte(10) { pos += 1; cl += 1 }
+					continue
+				}
+				if nxt == '*'
+				{
+					pos += 2
+					cl += 2
+					for pos < endPos
+					{
+						c2 = int64(src[pos])
+						if c2 == '*' and pos + 1 < endPos and src[pos + 1] == byte('/')
+						{
+							pos += 2
+							cl += 2
+							break
+						}
+						pos += 1
+						if c2 == 10 { ln += 1; cl = 1 } else { cl += 1 }
+					}
+					continue
+				}
+			}
+			if ch == 'R' and pos + 1 < endPos and src[pos + 1] == byte('"') and (pos == 0 or !isAlnum(int64(src[pos - 1])))
+			{
+				dStart = pos + 2
+				dEnd = dStart
+				for dEnd < endPos and src[dEnd] != byte('(') and src[dEnd] != byte(10) { dEnd += 1 }
+				if dEnd < endPos and src[dEnd] == byte('(')
+				{
+					dLen = dEnd - dStart
+					pos = dEnd + 1
+					cl += dLen + 3
+					for pos < endPos
+					{
+						c2 = int64(src[pos])
+						if c2 == ')' and pos + 1 + dLen < endPos and src[pos + 1 + dLen] == byte('"')
+						{
+							matched = true
+							for di = 0; di < dLen; di += 1
+							{
+								if src[pos + 1 + di] != src[dStart + di] { matched = false; break }
+							}
+							if matched
+							{
+								pos = pos + 2 + dLen
+								cl += 2 + dLen
+								break
+							}
+						}
+						pos += 1
+						if c2 == 10 { ln += 1; cl = 1 } else { cl += 1 }
+					}
+					continue
+				}
+			}
+			if ch == '"'
+			{
+				pos += 1
+				cl += 1
+				for pos < endPos
+				{
+					c2 = int64(src[pos])
+					if c2 == 92 and pos + 1 < endPos
+					{
+						pos += 2
+						cl += 2
+						continue
+					}
+					pos += 1
+					if c2 == 10 { ln += 1; cl = 1 } else { cl += 1 }
+					if c2 == '"' { break }
+				}
+				continue
+			}
+			if ch == '\''
+			{
+				// Guard C++14 digit separators like 1'000'000 while keeping u8'a' as char literals.
+				isDigitSep = false
+				if pos > 0
+				{
+					prev = int64(src[pos - 1])
+					if (prev >= '0' and prev <= '9') or (prev >= 'a' and prev <= 'f') or (prev >= 'A' and prev <= 'F')
+					{
+						if !(prev == '8' and pos >= 2 and src[pos - 2] == byte('u'))
+						{
+							isDigitSep = true
+						}
+					}
+				}
+				pos += 1
+				cl += 1
+				if !isDigitSep
+				{
+					for pos < endPos
+					{
+						c2 = int64(src[pos])
+						if c2 == 92 and pos + 1 < endPos
+						{
+							pos += 2
+							cl += 2
+							continue
+						}
+						pos += 1
+						if c2 == 10 { ln += 1; cl = 1 } else { cl += 1 }
+						if c2 == '\'' { break }
+					}
+				}
+				continue
+			}
+			pos += 1
+			cl += 1
+		}
+		self.pos = pos
+		self.line = ln
+		self.col = cl
+		ret -1
 	}
 
 	fn scanEscape(sp:diag.Span) int64
@@ -1611,6 +1800,43 @@ class Stream
 			tok.isLongLong = (fl & byte(8)) != byte(0)
 		}
 		ret tok
+	}
+
+	// skipBraces skips a balanced `{ ... }` block starting at absIdx.
+	// Returns (endByte, nextAbsIdx) without allocating Tokens or lexing skipped bodies past the buffer.
+	fn skipBraces(absIdx:int64) int64, int64
+	{
+		rel = self.slotFor(absIdx)
+		if self.kinds[rel] != int32(TokLBrace) { ret -1, absIdx }
+		depth:int64 = 1
+		for i = rel + 1; i < self.count; i += 1
+		{
+			k = self.kinds[i]
+			if k == int32(TokLBrace) { depth += 1 }
+			else if k == int32(TokRBrace)
+			{
+				depth -= 1
+				if depth == 0
+				{
+					ret int64(self.byteOffs[i]) + 1, self.basePos + i + 1
+				}
+			}
+			else if k == int32(TokEOF)
+			{
+				ret -1, self.basePos + i
+			}
+		}
+		// Body extends past the current buffer: scan raw bytes from self.sc.pos.
+		endByte = self.sc.skipBracesRaw(depth)
+		for i = 0; i < self.count; i += 1
+		{
+			self.texts[i] = ""
+		}
+		self.basePos = absIdx + 1
+		self.count = 0
+		self.litCount = 0
+		self.eofReached = false
+		ret endByte, absIdx + 1
 	}
 
 	fn discardBefore(keepFrom:int64)
