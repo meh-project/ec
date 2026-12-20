@@ -6,6 +6,8 @@ class parser
 {
 	file:string
 	tokens:[]cpplex.Token
+	stream:cpplex.Stream
+	basePos:int64
 	pos:int64
 	diags:diag.List
 	longSize:int64
@@ -22,6 +24,13 @@ class parser
 	anonCounter:int64
 	typeNames:map[string]bool
 	concepts:map[string]bool
+	bareNamedTypes:map[string]Type
+	bareConstNamedTypes:map[string]Type
+	barePtrTypes:map[string]Type
+	bareConstPtrTypes:map[string]Type
+	bareRefTypes:map[string]Type
+	bareConstRefTypes:map[string]Type
+	bareRRefTypes:map[string]Type
 
 	fn init(file:string, tokens:[]cpplex.Token, diags:diag.List, longSize:int64)
 	{
@@ -34,6 +43,13 @@ class parser
 		self.inTemplateArgs = false
 		self.typeNames = new(map[string]bool)
 		self.concepts = new(map[string]bool)
+		self.bareNamedTypes = new(map[string]Type)
+		self.bareConstNamedTypes = new(map[string]Type)
+		self.barePtrTypes = new(map[string]Type)
+		self.bareConstPtrTypes = new(map[string]Type)
+		self.bareRefTypes = new(map[string]Type)
+		self.bareConstRefTypes = new(map[string]Type)
+		self.bareRRefTypes = new(map[string]Type)
 	}
 
 	fn tokSpan(t:cpplex.Token) diag.Span
@@ -60,18 +76,55 @@ class parser
 		ret self.anonCounter
 	}
 
+	fn ensureBuffered(absIdx:int64)
+	{
+		if self.stream == nil { ret }
+		for self.basePos + len(self.tokens) <= absIdx
+		{
+			t = self.stream.next()
+			append(self.tokens, t)
+			if t.kind == cpplex.TokEOF { break }
+		}
+	}
+
+	fn tokenAt(absIdx:int64) cpplex.Token
+	{
+		self.ensureBuffered(absIdx)
+		rel = absIdx - self.basePos
+		if rel < 0 { rel = 0 }
+		if rel >= len(self.tokens)
+		{
+			ret self.tokens[len(self.tokens) - 1]
+		}
+		ret self.tokens[rel]
+	}
+
+	fn discardConsumed()
+	{
+		if self.stream == nil or self.pendingGT { ret }
+		keepFrom = self.pos - 1
+		if keepFrom <= self.basePos { ret }
+		dropCount = keepFrom - self.basePos
+		if dropCount < 64 { ret }
+		rem = len(self.tokens) - dropCount
+		if rem < 0 { rem = 0 }
+		newBuf = new([]cpplex.Token)
+		for i = 0; i < rem; i += 1
+		{
+			append(newBuf, self.tokens[dropCount + i])
+		}
+		self.tokens = newBuf
+		self.basePos = keepFrom
+	}
+
 	fn peek() cpplex.Token
 	{
 		if self.pendingGT
 		{
-			pt = self.tokens[self.pos - 1]
+			pt = self.tokenAt(self.pos - 1)
 			ret new cpplex.Token(cpplex.TokGT, ">", pt.file, int64(pt.line), int64(pt.col))
 		}
-		if self.pos >= len(self.tokens)
-		{
-			ret self.tokens[len(self.tokens) - 1]
-		}
-		ret self.tokens[self.pos]
+		ret self.tokenAt(self.pos)
 	}
 
 	fn peekAt(off:int64) cpplex.Token
@@ -82,11 +135,11 @@ class parser
 			off -= 1
 		}
 		idx = self.pos + off
-		if idx < 0 or idx >= len(self.tokens)
+		if idx < 0
 		{
-			ret self.tokens[len(self.tokens) - 1]
+			ret self.tokenAt(self.basePos)
 		}
-		ret self.tokens[idx]
+		ret self.tokenAt(idx)
 	}
 
 	fn atEOF() bool
@@ -99,11 +152,18 @@ class parser
 		if self.pendingGT
 		{
 			self.pendingGT = false
-			pt = self.tokens[self.pos - 1]
+			pt = self.tokenAt(self.pos - 1)
 			ret new cpplex.Token(cpplex.TokGT, ">", pt.file, int64(pt.line), int64(pt.col))
 		}
-		t = self.peek()
-		if self.pos + 1 < len(self.tokens)
+		t = self.tokenAt(self.pos)
+		if self.stream != nil
+		{
+			if t.kind != cpplex.TokEOF
+			{
+				self.pos += 1
+			}
+		}
+		else if self.pos + 1 < len(self.tokens)
 		{
 			self.pos += 1
 		}
@@ -230,7 +290,8 @@ class parser
 						self.skipBalancedParens()
 						for k = p0; k < self.pos; k += 1
 						{
-							if self.tokens[k].kind == cpplex.TokIdent and (self.tokens[k].text == "noreturn" or self.tokens[k].text == "__noreturn__")
+							tk = self.tokenAt(k)
+							if tk.kind == cpplex.TokIdent and (tk.text == "noreturn" or tk.text == "__noreturn__")
 							{
 								isNoReturn = true
 							}
@@ -447,7 +508,7 @@ class parser
 			{
 				_ = self.eat(cpplex.TokTemplate)
 				memberName = self.expect(cpplex.TokIdent, "nested type name").text
-				nt = MakeNamedType(new([]string), memberName)
+				nt = MakeNamedType(nil, memberName)
 				nt.elem = t
 				if self.peek().kind == cpplex.TokLT
 				{
@@ -475,6 +536,39 @@ class parser
 		}
 
 		quals, name = self.parseQualifiedIdent()
+		if len(quals) == 0 and !isElab and self.peek().kind != cpplex.TokLT and
+			!(self.peek().kind == cpplex.TokColonColon and self.peekAt(1).kind != cpplex.TokTilde) and
+			!(isTypeTransformBuiltin(name) and self.peek().kind == cpplex.TokLParen) and
+			self.peek().kind != cpplex.TokAuto
+		{
+			for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile__"))
+			{
+				if self.peek().kind == cpplex.TokConst { isConst = true }
+				else { isVolatile = true }
+				self.advance()
+			}
+			if !isVolatile
+			{
+				if isConst
+				{
+					ct, okC = self.bareConstNamedTypes[name]
+					if okC { ret ct }
+					ct = MakeNamedType(nil, name)
+					ct.isConst = true
+					self.bareConstNamedTypes[name] = ct
+					ret ct
+				}
+				bt, okB = self.bareNamedTypes[name]
+				if okB { ret bt }
+				bt = MakeNamedType(nil, name)
+				self.bareNamedTypes[name] = bt
+				ret bt
+			}
+			t = MakeNamedType(nil, name)
+			t.isConst = isConst
+			t.isVolatile = true
+			ret t
+		}
 		t = MakeNamedType(quals, name)
 		t.isElaborated = isElab
 		if len(quals) == 0 and isTypeTransformBuiltin(name) and self.peek().kind == cpplex.TokLParen
@@ -630,7 +724,23 @@ class parser
 		{
 			if self.eat(cpplex.TokStar)
 			{
-				t = MakePtrType(t)
+				if isBareNamed(t)
+				{
+					if t.isConst
+					{
+						pt, okP = self.bareConstPtrTypes[t.name]
+						if okP { t = pt } else { t = MakePtrType(t); self.bareConstPtrTypes[t.elem.name] = t }
+					}
+					else
+					{
+						pt, okP = self.barePtrTypes[t.name]
+						if okP { t = pt } else { t = MakePtrType(t); self.barePtrTypes[t.elem.name] = t }
+					}
+				}
+				else
+				{
+					t = MakePtrType(t)
+				}
 				for self.peek().kind == cpplex.TokConst or (self.peek().kind == cpplex.TokIdent and (self.peek().text == "volatile" or self.peek().text == "__volatile" or self.peek().text == "__volatile__" or self.peek().text == "__restrict" or self.peek().text == "__restrict__" or self.peek().text == "restrict"))
 				{
 					if self.peek().kind == cpplex.TokConst { t = t.withConst(true) }
@@ -640,12 +750,36 @@ class parser
 			}
 			if self.eat(cpplex.TokAmp)
 			{
-				t = MakeRefType(t)
+				if isBareNamed(t)
+				{
+					if t.isConst
+					{
+						rt, okR = self.bareConstRefTypes[t.name]
+						if okR { t = rt } else { t = MakeRefType(t); self.bareConstRefTypes[t.elem.name] = t }
+					}
+					else
+					{
+						rt, okR = self.bareRefTypes[t.name]
+						if okR { t = rt } else { t = MakeRefType(t); self.bareRefTypes[t.elem.name] = t }
+					}
+				}
+				else
+				{
+					t = MakeRefType(t)
+				}
 				continue
 			}
 			if self.eat(cpplex.TokAndAnd)
 			{
-				t = MakeRValueRefType(t)
+				if isBareNamed(t) and !t.isConst
+				{
+					rt, okR = self.bareRRefTypes[t.name]
+					if okR { t = rt } else { t = MakeRValueRefType(t); self.bareRRefTypes[t.elem.name] = t }
+				}
+				else
+				{
+					t = MakeRValueRefType(t)
+				}
 				continue
 			}
 			break
@@ -773,7 +907,7 @@ class parser
 				}
 				ft = MakeFuncType(t, ptypes)
 				if isConstMemFn { ft.isConst = true }
-				if memClsName != "" { ft.enclosingClass = MakeNamedType(new([]string), memClsName) }
+				if memClsName != "" { ft.enclosingClass = MakeNamedType(nil, memClsName) }
 				if isRefFunc { t = MakeRefType(ft) }
 				else { t = MakePtrType(ft) }
 			}
@@ -996,6 +1130,7 @@ class parser
 			{
 				self.advance()
 			}
+			self.discardConsumed()
 		}
 		if self.hasDeferredBodies
 		{
@@ -1023,8 +1158,17 @@ fn skipBalancedBraces(p:parser) int64
 			if depth == 0 { endByte = t.byteOff + 1 }
 		}
 		p.advance()
+		if p.stream != nil and (p.pos - p.basePos) >= 256
+		{
+			p.discardConsumed()
+		}
 	}
 	ret endByte
+}
+
+fn isBareNamed(t:Type) bool
+{
+	ret t != nil and t.kind == TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and !t.hasTemplateArgs and !t.isElaborated and !t.isVolatile and t.elem == nil
 }
 
 fn isTypeTransformBuiltin(name:string) bool
@@ -1063,4 +1207,15 @@ fn Parse(file:string, tokens:[]cpplex.Token, diags:diag.List, longSize:int64) Un
 {
 	p = new parser(file, tokens, diags, longSize)
 	ret p.parseUnit()
+}
+
+// ParseSource lexes and parses a C++ source string on demand without materialising the full token stream.
+fn ParseSource(file:string, src:string, diags:diag.List, longSize:int64) Unit
+{
+	p = new parser(file, new([]cpplex.Token), diags, longSize)
+	p.stream = cpplex.NewStream(file, src, diags)
+	u = p.parseUnit()
+	p.tokens = nil
+	p.stream = nil
+	ret u
 }

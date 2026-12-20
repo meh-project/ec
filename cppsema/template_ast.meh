@@ -3,6 +3,14 @@
 @inc diag
 @inc strings
 
+// Shared immutable empty map sentinels for lazy map allocation in substEnv / cexprFrame.
+mut emptyIntMap:map[string]int64 = new(map[string]int64)
+mut emptyTypeMap:map[string]cppparse.Type = new(map[string]cppparse.Type)
+mut emptyTypeSliceMap:map[string][]cppparse.Type = new(map[string][]cppparse.Type)
+mut emptyStrSliceMap:map[string][]string = new(map[string][]string)
+mut emptyIntSliceMap:map[string][]int64 = new(map[string][]int64)
+mut emptyBoolMap:map[string]bool = new(map[string]bool)
+
 // substEnv holds template parameter bindings for AST cloning and substitution.
 class substEnv
 {
@@ -13,28 +21,120 @@ class substEnv
 	valPacks:map[string][]string
 	constPacks:map[string][]int64
 	deferredPacks:map[string]bool
+	hasValParams:bool
+	hasValParamTypes:bool
+	hasTypePacks:bool
+	hasValPacks:bool
+	hasConstPacks:bool
+	hasDeferredPacks:bool
 
 	fn init()
 	{
 		self.typeParams = new(map[string]cppparse.Type)
-		self.valParams = new(map[string]int64)
-		self.valParamTypes = new(map[string]cppparse.Type)
-		self.typePacks = new(map[string][]cppparse.Type)
-		self.valPacks = new(map[string][]string)
-		self.constPacks = new(map[string][]int64)
-		self.deferredPacks = new(map[string]bool)
+		self.valParams = emptyIntMap
+		self.valParamTypes = emptyTypeMap
+		self.typePacks = emptyTypeSliceMap
+		self.valPacks = emptyStrSliceMap
+		self.constPacks = emptyIntSliceMap
+		self.deferredPacks = emptyBoolMap
+	}
+
+	fn setValParam(k:string, v:int64)
+	{
+		if !self.hasValParams { self.valParams = new(map[string]int64); self.hasValParams = true }
+		self.valParams[k] = v
+	}
+
+	fn setValParamType(k:string, v:cppparse.Type)
+	{
+		if !self.hasValParamTypes { self.valParamTypes = new(map[string]cppparse.Type); self.hasValParamTypes = true }
+		self.valParamTypes[k] = v
+	}
+
+	fn setTypePack(k:string, v:[]cppparse.Type)
+	{
+		if !self.hasTypePacks { self.typePacks = new(map[string][]cppparse.Type); self.hasTypePacks = true }
+		self.typePacks[k] = v
+	}
+
+	fn setValPack(k:string, v:[]string)
+	{
+		if !self.hasValPacks { self.valPacks = new(map[string][]string); self.hasValPacks = true }
+		self.valPacks[k] = v
+	}
+
+	fn setConstPack(k:string, v:[]int64)
+	{
+		if !self.hasConstPacks { self.constPacks = new(map[string][]int64); self.hasConstPacks = true }
+		self.constPacks[k] = v
+	}
+
+	fn setDeferredPack(k:string, v:bool)
+	{
+		if !self.hasDeferredPacks { self.deferredPacks = new(map[string]bool); self.hasDeferredPacks = true }
+		self.deferredPacks[k] = v
+	}
+
+	fn delValParam(k:string)
+	{
+		if self.hasValParams { delete(self.valParams, k) }
+	}
+
+	fn delTypePack(k:string)
+	{
+		if self.hasTypePacks { delete(self.typePacks, k) }
+	}
+
+	fn delValPack(k:string)
+	{
+		if self.hasValPacks { delete(self.valPacks, k) }
+	}
+
+	fn delDeferredPack(k:string)
+	{
+		if self.hasDeferredPacks { delete(self.deferredPacks, k) }
 	}
 
 	fn clone() substEnv
 	{
 		e = new substEnv()
 		for k, v = self.typeParams { e.typeParams[k] = v }
-		for k, v = self.valParams { e.valParams[k] = v }
-		for k, v = self.valParamTypes { e.valParamTypes[k] = v }
-		for k, v = self.typePacks { e.typePacks[k] = v }
-		for k, v = self.valPacks { e.valPacks[k] = v }
-		for k, v = self.constPacks { e.constPacks[k] = v }
-		for k, v = self.deferredPacks { e.deferredPacks[k] = v }
+		if self.hasValParams
+		{
+			e.valParams = new(map[string]int64)
+			e.hasValParams = true
+			for k, v = self.valParams { e.valParams[k] = v }
+		}
+		if self.hasValParamTypes
+		{
+			e.valParamTypes = new(map[string]cppparse.Type)
+			e.hasValParamTypes = true
+			for k, v = self.valParamTypes { e.valParamTypes[k] = v }
+		}
+		if self.hasTypePacks
+		{
+			e.typePacks = new(map[string][]cppparse.Type)
+			e.hasTypePacks = true
+			for k, v = self.typePacks { e.typePacks[k] = v }
+		}
+		if self.hasValPacks
+		{
+			e.valPacks = new(map[string][]string)
+			e.hasValPacks = true
+			for k, v = self.valPacks { e.valPacks[k] = v }
+		}
+		if self.hasConstPacks
+		{
+			e.constPacks = new(map[string][]int64)
+			e.hasConstPacks = true
+			for k, v = self.constPacks { e.constPacks[k] = v }
+		}
+		if self.hasDeferredPacks
+		{
+			e.deferredPacks = new(map[string]bool)
+			e.hasDeferredPacks = true
+			for k, v = self.deferredPacks { e.deferredPacks[k] = v }
+		}
 		ret e
 	}
 }
@@ -237,11 +337,11 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 					}
 					for cpName, cpList = env.constPacks
 					{
-						if i < len(cpList) { subEnv.valParams[cpName] = cpList[i] }
+						if i < len(cpList) { subEnv.setValParam(cpName, cpList[i]) }
 					}
 					for dpName, _ = defPacks
 					{
-						subEnv.typeParams[dpName] = cppparse.MakeNamedType(new([]string), "__pack_idx_" + i.str() + "_" + dpName)
+						subEnv.typeParams[dpName] = cppparse.MakeNamedType(nil, "__pack_idx_" + i.str() + "_" + dpName)
 					}
 					nta = new cppparse.TemplateArg(true)
 					nta.typeArg = substType(baseT, subEnv)
@@ -272,7 +372,7 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 					}
 					for cpName, cpList = env.constPacks
 					{
-						if i < len(cpList) { subEnv.valParams[cpName] = cpList[i] }
+						if i < len(cpList) { subEnv.setValParam(cpName, cpList[i]) }
 					}
 					for vpName, vpList = env.valPacks
 					{
@@ -280,7 +380,7 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 						{
 							single = new([]string)
 							append(single, vpList[i])
-							subEnv.valPacks[vpName] = single
+							subEnv.setValPack(vpName, single)
 						}
 					}
 					nta = new cppparse.TemplateArg(false)
@@ -331,6 +431,7 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 	{
 		se = substType(t.elem, env)
 		if se == t.elem { ret t }
+		if !t.isConst and !t.isVolatile { ret cppparse.MakePtrType(se) }
 		nt = t.clone()
 		nt.elem = se
 		ret nt
@@ -513,7 +614,7 @@ fn substExprList(exprs:[]cppparse.Expr, env:substEnv) []cppparse.Expr
 					}
 					for cpName, cpList = env.constPacks
 					{
-						if i < len(cpList) { subEnv.valParams[cpName] = cpList[i] }
+						if i < len(cpList) { subEnv.setValParam(cpName, cpList[i]) }
 					}
 					for vpName, vpList = env.valPacks
 					{
@@ -522,7 +623,7 @@ fn substExprList(exprs:[]cppparse.Expr, env:substEnv) []cppparse.Expr
 							// Rewrite identifier vpName -> vpList[i] via a sentinel in valPacks (single-element)
 							single = new([]string)
 							append(single, vpList[i])
-							subEnv.valPacks[vpName] = single
+							subEnv.setValPack(vpName, single)
 						}
 					}
 					append(out, substExpr(a.left, subEnv))
@@ -557,7 +658,7 @@ fn expandFoldPack(pattern:cppparse.Expr, env:substEnv) []cppparse.Expr
 		}
 		for cpName, cpList = env.constPacks
 		{
-			if i < len(cpList) { subEnv.valParams[cpName] = cpList[i] }
+			if i < len(cpList) { subEnv.setValParam(cpName, cpList[i]) }
 		}
 		for vpName, vpList = env.valPacks
 		{
@@ -565,7 +666,7 @@ fn expandFoldPack(pattern:cppparse.Expr, env:substEnv) []cppparse.Expr
 			{
 				single = new([]string)
 				append(single, vpList[i])
-				subEnv.valPacks[vpName] = single
+				subEnv.setValPack(vpName, single)
 			}
 		}
 		append(out, substExpr(pattern, subEnv))
@@ -750,7 +851,7 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 			curT = bound
 			for qi = 1; qi < len(e.qualifiers); qi += 1
 			{
-				mid = cppparse.MakeNamedType(new([]string), e.qualifiers[qi])
+				mid = cppparse.MakeNamedType(nil, e.qualifiers[qi])
 				mid.elem = curT
 				curT = mid
 			}
@@ -888,9 +989,9 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 				ntp.defaultExpr = substExpr(ltp.defaultExpr, lEnv)
 				append(ne.lambdaTemplateParams, ntp)
 				delete(lEnv.typeParams, ltp.name)
-				delete(lEnv.valParams, ltp.name)
-				delete(lEnv.typePacks, ltp.name)
-				delete(lEnv.valPacks, ltp.name)
+				lEnv.delValParam(ltp.name)
+				lEnv.delTypePack(ltp.name)
+				lEnv.delValPack(ltp.name)
 			}
 		}
 		lParams, lBodyEnv = substParams(e.lambdaParams, lEnv)
@@ -977,7 +1078,7 @@ fn substParams(params:[]cppparse.Param, env:substEnv) []cppparse.Param, substEnv
 				}
 				if p.name != ""
 				{
-					nextEnv.valPacks[p.name] = vpNames
+					nextEnv.setValPack(p.name, vpNames)
 				}
 				continue
 			}
@@ -1001,30 +1102,30 @@ fn mergeDeferredEnv(c:checker, prevId:int64, bodyEnv:substEnv) int64
 			for k, v = bodyEnv.typeParams
 			{
 				merged.typeParams[k] = v
-				delete(merged.deferredPacks, k)
+				merged.delDeferredPack(k)
 			}
 			for k, v = bodyEnv.valParams
 			{
-				merged.valParams[k] = v
-				delete(merged.deferredPacks, k)
+				merged.setValParam(k, v)
+				merged.delDeferredPack(k)
 			}
-			for k, v = bodyEnv.valParamTypes { merged.valParamTypes[k] = v }
+			for k, v = bodyEnv.valParamTypes { merged.setValParamType(k, v) }
 			for k, v = bodyEnv.typePacks
 			{
-				merged.typePacks[k] = v
-				delete(merged.deferredPacks, k)
+				merged.setTypePack(k, v)
+				merged.delDeferredPack(k)
 			}
 			for k, v = bodyEnv.valPacks
 			{
-				merged.valPacks[k] = v
-				delete(merged.deferredPacks, k)
+				merged.setValPack(k, v)
+				merged.delDeferredPack(k)
 			}
 			for k, v = bodyEnv.constPacks
 			{
-				merged.constPacks[k] = v
-				delete(merged.deferredPacks, k)
+				merged.setConstPack(k, v)
+				merged.delDeferredPack(k)
 			}
-			for k, v = bodyEnv.deferredPacks { merged.deferredPacks[k] = v }
+			for k, v = bodyEnv.deferredPacks { merged.setDeferredPack(k, v) }
 			eff = merged
 		}
 	}
@@ -1108,7 +1209,7 @@ fn substMemInits(memInits:[]cppparse.MemInit, bodyEnv:substEnv) []cppparse.MemIn
 					}
 					for cpName, cpList = bodyEnv.constPacks
 					{
-						if pi < len(cpList) { subEnv.valParams[cpName] = cpList[pi] }
+						if pi < len(cpList) { subEnv.setValParam(cpName, cpList[pi]) }
 					}
 					for vpName, vpList = bodyEnv.valPacks
 					{
@@ -1116,7 +1217,7 @@ fn substMemInits(memInits:[]cppparse.MemInit, bodyEnv:substEnv) []cppparse.MemIn
 						{
 							single = new([]string)
 							append(single, vpList[pi])
-							subEnv.valPacks[vpName] = single
+							subEnv.setValPack(vpName, single)
 						}
 					}
 					fnName = mi.fieldName
@@ -1153,7 +1254,8 @@ fn substDecl(d:cppparse.Decl, env:substEnv) cppparse.Decl
 fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse.Decl
 {
 	if d == nil { ret nil }
-	nd = new cppparse.Decl(d.kind, d.name, d.span)
+	nd = new cppparse.Decl(-1, d.name, d.span)
+	nd.kind = d.kind
 	nd.qualifiers = d.qualifiers
 	nd.isExported = d.isExported
 	nd.isGlobalModuleFrag = d.isGlobalModuleFrag
@@ -1216,7 +1318,7 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 						}
 						for cpName, cpList = env.constPacks
 						{
-							if pi < len(cpList) { subEnv.valParams[cpName] = cpList[pi] }
+							if pi < len(cpList) { subEnv.setValParam(cpName, cpList[pi]) }
 						}
 						append(nd.baseTypes, substType(baseT, subEnv))
 						append(nd.baseAccesses, ba)
@@ -1274,8 +1376,8 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 			if tp.name != ""
 			{
 				delete(tpEnv.typeParams, tp.name)
-				delete(tpEnv.valParams, tp.name)
-				delete(tpEnv.typePacks, tp.name)
+				tpEnv.delValParam(tp.name)
+				tpEnv.delTypePack(tp.name)
 			}
 			ntp = new cppparse.TemplateParam(tp.name, tp.isType, tp.span)
 			ntp.isPack = tp.isPack
@@ -1341,54 +1443,70 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 		}
 	}
 
-	for fd = d.fields
+	if len(d.fields) > 0
 	{
-		append(nd.fields, substDeclEx(c, fd, env, skipBody))
-	}
-	for md = d.methods
-	{
-		// If md is itself a member function template, substitute outer params only (avoid shadowing md's own template params)
-		if len(md.templateParams) > 0
+		nd.fields = new([]cppparse.Decl)
+		for fd = d.fields
 		{
-			mEnv = env.clone()
-			for tp = md.templateParams
+			append(nd.fields, substDeclEx(c, fd, env, skipBody))
+		}
+	}
+	if len(d.methods) > 0
+	{
+		nd.methods = new([]cppparse.Decl)
+		for md = d.methods
+		{
+			// If md is itself a member function template, substitute outer params only (avoid shadowing md's own template params)
+			if len(md.templateParams) > 0
 			{
-				delete(mEnv.typeParams, tp.name)
-				delete(mEnv.valParams, tp.name)
-				delete(mEnv.typePacks, tp.name)
-				if tp.isPack and tp.name != "" { mEnv.deferredPacks[tp.name] = true }
+				mEnv = env.clone()
+				for tp = md.templateParams
+				{
+					delete(mEnv.typeParams, tp.name)
+					mEnv.delValParam(tp.name)
+					mEnv.delTypePack(tp.name)
+					if tp.isPack and tp.name != "" { mEnv.setDeferredPack(tp.name, true) }
+				}
+				append(nd.methods, substDeclEx(c, md, mEnv, skipBody))
 			}
-			append(nd.methods, substDeclEx(c, md, mEnv, skipBody))
-		}
-		else
-		{
-			append(nd.methods, substDeclEx(c, md, env, skipBody))
-		}
-	}
-	for sd = d.decls
-	{
-		if len(sd.templateParams) > 0
-		{
-			sEnv = env.clone()
-			for tp = sd.templateParams
+			else
 			{
-				delete(sEnv.typeParams, tp.name)
-				delete(sEnv.valParams, tp.name)
-				delete(sEnv.typePacks, tp.name)
-				if tp.isPack and tp.name != "" { sEnv.deferredPacks[tp.name] = true }
+				append(nd.methods, substDeclEx(c, md, env, skipBody))
 			}
-			append(nd.decls, substDeclEx(c, sd, sEnv, skipBody))
-		}
-		else
-		{
-			append(nd.decls, substDeclEx(c, sd, env, skipBody))
 		}
 	}
-	for ei = d.enumItems
+	if len(d.decls) > 0
 	{
-		nei = new cppparse.EnumItem(ei.name, ei.span)
-		nei.valueExpr = substExpr(ei.valueExpr, env)
-		append(nd.enumItems, nei)
+		nd.decls = new([]cppparse.Decl)
+		for sd = d.decls
+		{
+			if len(sd.templateParams) > 0
+			{
+				sEnv = env.clone()
+				for tp = sd.templateParams
+				{
+					delete(sEnv.typeParams, tp.name)
+					sEnv.delValParam(tp.name)
+					sEnv.delTypePack(tp.name)
+					if tp.isPack and tp.name != "" { sEnv.setDeferredPack(tp.name, true) }
+				}
+				append(nd.decls, substDeclEx(c, sd, sEnv, skipBody))
+			}
+			else
+			{
+				append(nd.decls, substDeclEx(c, sd, env, skipBody))
+			}
+		}
+	}
+	if len(d.enumItems) > 0
+	{
+		nd.enumItems = new([]cppparse.EnumItem)
+		for ei = d.enumItems
+		{
+			nei = new cppparse.EnumItem(ei.name, ei.span)
+			nei.valueExpr = substExpr(ei.valueExpr, env)
+			append(nd.enumItems, nei)
+		}
 	}
 	ret nd
 }

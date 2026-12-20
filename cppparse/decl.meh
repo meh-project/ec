@@ -326,7 +326,7 @@ fn parseFuncTail(p:parser, d:Decl)
 	}
 	if p.peek().kind == cpplex.TokLBrace
 	{
-		if !p.isModuleInterface and d.span.file != "" and d.span.file != p.file and (d.isInline or d.isConstexpr or p.inClassDepth > 0 or len(d.templateParams) > 0)
+		if !p.isModuleInterface and d.span.file != "" and d.span.file != p.file and (d.isInline or d.isConstexpr or d.isStatic or p.inClassDepth > 0 or len(d.templateParams) > 0)
 		{
 			openTok = p.peek()
 			d.bodyStartByte = openTok.byteOff
@@ -675,6 +675,9 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 	if p.eat(cpplex.TokSemi)
 	{
 		d.isForwardDecl = true
+		d.decls = nil
+		d.fields = nil
+		d.methods = nil
 		ret d // forward declaration
 	}
 	p.expect(cpplex.TokLBrace, "'{'")
@@ -1111,7 +1114,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 				append(d.decls, ncd)
 				fd = new Decl(DeclVar, fldName, msp)
 				fd.access = curAccess
-				fd.type = MakeNamedType(new([]string), ncd.name)
+				fd.type = MakeNamedType(nil, ncd.name)
 				append(d.fields, fd)
 				continue
 			}
@@ -1139,7 +1142,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 				fd = new Decl(DeclVar, "", msp)
 				fd.access = curAccess
 				fd.isAnonFlat = true
-				fd.type = MakeNamedType(new([]string), ncd.name)
+				fd.type = MakeNamedType(nil, ncd.name)
 				append(d.fields, fd)
 				continue
 			}
@@ -1453,9 +1456,13 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		}
 		p.expect(cpplex.TokSemi, "';'")
 		if p.pos == prevPos and !p.atEOF() { p.advance() }
+		p.discardConsumed()
 	}
 	p.inClassDepth -= 1
 	p.expect(cpplex.TokRBrace, "'}'")
+	if len(d.decls) == 0 { d.decls = nil }
+	if len(d.fields) == 0 { d.fields = nil }
+	if len(d.methods) == 0 { d.methods = nil }
 	_ = p.parseAttributes()
 	if p.peek().kind == cpplex.TokIdent and d.name == "" and p.peekAt(1).kind != cpplex.TokComma
 	{
@@ -1490,7 +1497,7 @@ fn parseClassDecl(p:parser, isClass:bool, isUnion:bool, isExported:bool, sp:diag
 		append(grp.decls, d)
 		for !p.atEOF()
 		{
-			nt = MakeNamedType(new([]string), d.name)
+			nt = MakeNamedType(nil, d.name)
 			for p.eat(cpplex.TokStar) { nt = MakePtrType(nt) }
 			_ = p.parseAttributes()
 			if p.peek().kind != cpplex.TokIdent { break }
@@ -1607,7 +1614,7 @@ fn parseEnumClassDecl(p:parser, isExported:bool, sp:diag.Span) Decl
 		append(grp.decls, d)
 		for !p.atEOF()
 		{
-			nt = MakeNamedType(new([]string), d.name)
+			nt = MakeNamedType(nil, d.name)
 			for p.eat(cpplex.TokStar) { nt = MakePtrType(nt) }
 			_ = p.parseAttributes()
 			if p.peek().kind != cpplex.TokIdent { break }
@@ -1669,6 +1676,7 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 				sub = parseTopLevelDecl(p, true, isExternC)
 				if sub != nil { append(eb.decls, sub) }
 				if p.pos == prevPos and !p.atEOF() { p.advance() }
+				p.discardConsumed()
 			}
 			p.expect(cpplex.TokRBrace, "'}'")
 			ret eb
@@ -1711,6 +1719,7 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 			sub = parseTopLevelDecl(p, isExported, isExternC)
 			if sub != nil { append(cur.decls, sub) }
 			if p.pos == prevPos and !p.atEOF() { p.advance() }
+			p.discardConsumed()
 		}
 		p.expect(cpplex.TokRBrace, "'}'")
 		ret root
@@ -1737,6 +1746,7 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 				sub = parseTopLevelDecl(p, isExported, isCAbi)
 				if sub != nil { append(ec.decls, sub) }
 				if p.pos == prevPos and !p.atEOF() { p.advance() }
+				p.discardConsumed()
 			}
 			p.expect(cpplex.TokRBrace, "'}'")
 			ret ec
