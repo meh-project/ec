@@ -132,6 +132,11 @@ class scanner
 	files:[]string
 	curFileId:int32
 	kwMap:map[string]int64
+	idCacheStr:[]string
+	idCacheKind:[]int32
+	skipIdentIntern:bool
+	hasIdentCache:bool
+	hasFileCache:bool
 
 	fn init(file:string, src:string, diags:diag.List)
 	{
@@ -143,22 +148,37 @@ class scanner
 		self.line = 1
 		self.col = 1
 		self.diags = diags
-		self.identCache = new(map[string]string)
-		self.fileCache = new(map[string]string)
-		self.fileIdCache = new(map[string]int32)
 		self.files = new([]string)
 		append(self.files, file)
 		self.curFileId = int32(0)
 		self.kwMap = getCppKeywordMap()
-		if len(file) > 0
+		self.idCacheStr = nil
+		self.idCacheKind = nil
+		self.skipIdentIntern = false
+		self.hasIdentCache = false
+		self.hasFileCache = false
+	}
+
+	fn initIdCache()
+	{
+		if self.idCacheStr != nil { ret }
+		self.idCacheStr = new([]string)
+		self.idCacheKind = new([]int32)
+		for ci = 0; ci < 4096; ci += 1
 		{
-			self.fileCache[file] = file
-			self.fileIdCache[file] = int32(0)
+			append(self.idCacheStr, "")
+			append(self.idCacheKind, int32(0))
 		}
 	}
 
 	fn internIdent(s:string) string
 	{
+		if self.skipIdentIntern { ret s }
+		if !self.hasIdentCache
+		{
+			self.identCache = new(map[string]string)
+			self.hasIdentCache = true
+		}
 		v, ok = self.identCache[s]
 		if ok { ret v }
 		self.identCache[s] = s
@@ -167,6 +187,18 @@ class scanner
 
 	fn internFile(s:string) string
 	{
+		if s == self.file { ret self.file }
+		if !self.hasFileCache
+		{
+			self.fileCache = new(map[string]string)
+			self.fileIdCache = new(map[string]int32)
+			self.hasFileCache = true
+			if len(self.file) > 0
+			{
+				self.fileCache[self.file] = self.file
+				self.fileIdCache[self.file] = int32(0)
+			}
+		}
 		v, ok = self.fileCache[s]
 		if ok
 		{
@@ -1027,12 +1059,14 @@ class scanner
 				src = self.src
 				endPos = self.endPos
 				start = self.pos
+				h:int64 = (2166136261 ^ ch) * 16777619
 				p = start + 1
 				for p < endPos
 				{
 					c2 = int64(src[p])
 					if (c2 >= 'a' and c2 <= 'z') or (c2 >= 'A' and c2 <= 'Z') or (c2 >= '0' and c2 <= '9') or c2 == '_'
 					{
+						h = (h ^ c2) * 16777619
 						p += 1
 						continue
 					}
@@ -1048,6 +1082,31 @@ class scanner
 					{
 						st.pushSimple(fkw, bo, tl, tc, fid)
 						ret fkw
+					}
+				}
+				slot = (h ^ (h >> 12)) & 4095
+				cached = self.idCacheStr[slot]
+				if len(cached) == idLen
+				{
+					same = true
+					for ci = 0; ci < idLen; ci += 1
+					{
+						if cached[ci] != src[start + ci]
+						{
+							same = false
+							break
+						}
+					}
+					if same
+					{
+						ck = int64(self.idCacheKind[slot])
+						if ck == TokIdent
+						{
+							st.pushText(TokIdent, cached, bo, tl, tc, fid)
+							ret TokIdent
+						}
+						st.pushSimple(ck, bo, tl, tc, fid)
+						ret ck
 					}
 				}
 				raw = src[start : p]
@@ -1076,18 +1135,27 @@ class scanner
 						continue
 					}
 				}
-				kw, ok = self.kwMap[raw]
-				if ok
+				if !(ch >= 'A' and ch <= 'Z')
 				{
-					st.pushSimple(kw, bo, tl, tc, fid)
-					ret kw
-				}
-				if raw == "__inline__" or raw == "__inline"
-				{
-					st.pushSimple(TokInline, bo, tl, tc, fid)
-					ret TokInline
+					kw, ok = self.kwMap[raw]
+					if ok
+					{
+						self.idCacheStr[slot] = raw
+						self.idCacheKind[slot] = int32(kw)
+						st.pushSimple(kw, bo, tl, tc, fid)
+						ret kw
+					}
+					if raw == "__inline__" or raw == "__inline"
+					{
+						self.idCacheStr[slot] = raw
+						self.idCacheKind[slot] = int32(TokInline)
+						st.pushSimple(TokInline, bo, tl, tc, fid)
+						ret TokInline
+					}
 				}
 				text = self.internIdent(raw)
+				self.idCacheStr[slot] = text
+				self.idCacheKind[slot] = int32(TokIdent)
 				st.pushText(TokIdent, text, bo, tl, tc, fid)
 				ret TokIdent
 			}
@@ -1315,6 +1383,7 @@ class Stream
 	fn init(file:string, src:string, diags:diag.List)
 	{
 		self.sc = new scanner(file, src, diags)
+		self.sc.initIdCache()
 		self.kinds = new([]int32)
 		self.byteOffs = new([]int32)
 		self.lines = new([]int32)
@@ -1596,5 +1665,6 @@ fn TokeniseRange(file:string, src:string, startByte:int64, endByte:int64, startL
 	if startByte > 0 { sc.pos = startByte }
 	if endByte >= 0 and endByte < sc.endPos { sc.endPos = endByte }
 	if startLine > 0 { sc.line = startLine }
+	if sc.endPos - sc.pos < 2048 { sc.skipIdentIntern = true }
 	ret tokeniseScanner(sc)
 }
