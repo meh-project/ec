@@ -13,6 +13,5 @@
 
 ## Compile-Time & ARC Optimisations (Pending `mehc` Updates)
 
-- **No-ARC / bump-arena build mode**: Re-benchmark `ec` and `ecp` once `mehc` exposes its upcoming no-ARC / arena memory mode (ARC `retain`/`release`/`strRetain`/`strRelease`/`listRelease`/`mapTeardown` currently accounts for ~25–30% of compile time, ~200–250 ms on a 13-header `libc++` TU) and measure speed vs peak RSS trade-offs.
-- **Borrowed field getters (`borrow(self) T`)**: Once `mehc` supports returning borrowed fields/slices from methods without requiring `ret self` or blocking subsequent read-only calls, annotate hot getters (`cppparse/parser.meh` `peekText`/`peekAtText`, `cpplex.Stream.textAt`, `cppsema` `lookupType`/`resolveType`) to eliminate per-call `strRetain`/`retain` pairs.
-- **Release build flags (`-O aggressive --static-runtime --static-stdlib`)**: Evaluate adopting `-O aggressive` + embedded runtime/stdlib for release builds (already measured at -70 ms / -632 M instructions on `ecp`, down to ~0.91 s real / ~78.8 MB Max RSS).
+- **Borrowed field getters (`borrow(self) T`)**: Once `mehc` supports returning borrowed fields/slices from methods without requiring `ret self` or blocking subsequent read-only calls, annotate hot getters (`cppparse/parser.meh` `peekText`/`peekAtText`, `cpplex.Stream.textAt`, `cppsema` `lookupType`/`resolveType`) to eliminate per-call `strRetain`/`retain` pairs in the ARC build.
+- **Release packaging flags (`-O aggressive`, `--memory arena` vs `--memory arc`)**: Evaluate whether release tarballs/installers should default to `-O aggressive` and/or offer both `arc` (low-RAM CI) and `arena` (max-speed) builds.
