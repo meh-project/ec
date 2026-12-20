@@ -1,0 +1,155 @@
+@mod driver
+@inc os
+@inc strings
+
+mut scratchCounter:int64 = 0
+
+fn removeTree(path:string)
+{
+	if len(path) == 0 { ret }
+	if !os.Isdir(path)
+	{
+		_ = os.Remove(path)
+		ret
+	}
+	entries, err = os.Readdir(path)
+	if err == nil
+	{
+		for name = entries
+		{
+			if name == "." or name == ".." { continue }
+			removeTree(os.PathJoin(path, name))
+		}
+	}
+	_ = os.RemoveDir(path)
+}
+
+fn scratchRandHex(seed:int64) string
+{
+	v:uint64 = uint64(seed) * uint64(6364136223846793005) + uint64(1442695040888963407)
+	v = v ^ (v >> 33)
+	v = v * uint64(18397679294719823053)
+	v = v ^ (v >> 33)
+	hex = "0123456789abcdef"
+	buf = bytes(8)
+	for i = 7; i >= 0; i -= 1
+	{
+		buf[i] = hex[int64(v & uint64(15))]
+		v = v >> 4
+	}
+	ret str(buf)
+}
+
+fn sanitiseStem(inPath:string) string
+{
+	_, base = os.SplitPath(inPath)
+	if len(base) == 0 { ret "input" }
+	dot:int64 = -1
+	for i = len(base) - 1; i >= 0; i -= 1
+	{
+		if base[i] == byte('.')
+		{
+			dot = i
+			break
+		}
+	}
+	stem = base
+	if dot > 0
+	{
+		stem = strings.Substring(base, 0, dot)
+	}
+	if len(stem) == 0 { ret "input" }
+	ret stem
+}
+
+// ScratchWorkspace manages a single lazy per-invocation temp directory with
+// defer-based cleanup and -save-temps / MEH_TMPDIR opt-out.
+class ScratchWorkspace
+{
+	toolName:string
+	dir:string
+	keep:bool
+	created:bool
+	usedNames:map[string]int64
+
+	fn init(toolName:string, saveTemps:bool)
+	{
+		self.toolName = toolName
+		self.usedNames = new(map[string]int64)
+		envDir, hasEnv = os.Getenv("MEH_TMPDIR")
+		if hasEnv and len(envDir) > 0
+		{
+			self.dir = envDir
+			self.keep = true
+		}
+		else if saveTemps
+		{
+			self.dir = "build"
+			self.keep = true
+		}
+	}
+
+	fn ensureDir() error
+	{
+		if self.created { ret nil }
+		if len(self.dir) > 0
+		{
+			err = os.Mkdirall(self.dir, 0755)
+			if err != nil
+			{
+				ret error(self.toolName + ": create scratch directory '" + self.dir + "': " + err.str())
+			}
+			self.created = true
+			ret nil
+		}
+
+		pid = os.Pid()
+		baseTmp = os.Tempdir()
+		for attempt = 0; attempt < 32; attempt += 1
+		{
+			scratchCounter += 1
+			tag = scratchRandHex(clock() ^ (pid << 16) ^ (scratchCounter * 7919) ^ attempt)
+			cand = os.PathJoin(baseTmp, self.toolName + "-" + pid.str() + "-" + tag)
+			err = os.Mkdir(cand, 0700)
+			if err == nil
+			{
+				self.dir = cand
+				self.created = true
+				ret nil
+			}
+		}
+		ret error(self.toolName + ": failed to create scratch directory in '" + baseTmp + "'")
+	}
+
+	fn TempFile(inputPath:string, ext:string) string, error
+	{
+		err = self.ensureDir()
+		if err != nil { ret "", err }
+		stem = sanitiseStem(inputPath)
+		key = stem + ext
+		n, seen = self.usedNames[key]
+		if seen
+		{
+			n += 1
+			self.usedNames[key] = n
+			ret os.PathJoin(self.dir, stem + "-" + n.str() + ext), nil
+		}
+		self.usedNames[key] = 0
+		ret os.PathJoin(self.dir, key), nil
+	}
+
+	fn Cleanup()
+	{
+		if !self.keep and self.created and len(self.dir) > 0
+		{
+			removeTree(self.dir)
+		}
+		self.created = false
+	}
+}
+
+// NewScratchWorkspace creates a lazy per-invocation scratch workspace for ec/ecp.
+fn NewScratchWorkspace(toolName:string, saveTemps:bool) ScratchWorkspace
+{
+	ret new ScratchWorkspace(toolName, saveTemps)
+}

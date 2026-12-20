@@ -506,6 +506,13 @@ fn Run(args:[]string) error
 	{
 		ret err
 	}
+	ws = driver.NewScratchWorkspace("ecp", opts.saveTemps)
+	defer ws.Cleanup()
+	ret runWithWorkspace(opts, ws)
+}
+
+fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
+{
 	if opts.showHelp
 	{
 		println("Usage: ecp [options] <inputs...>")
@@ -522,6 +529,7 @@ fn Run(args:[]string) error
 		println("  --emit-bmi=<path>            Explicit output path for emitted .bmi")
 		println("  -fno-runtime (default)       Disable C++ exceptions and RTTI (-fno-exceptions -fno-rtti)")
 		println("  -stdlib=libecxx|libc++       Select C++ standard library (default: libecxx)")
+		println("  -save-temps                  Keep intermediate files in build/ (or $MEH_TMPDIR)")
 		ret nil
 	}
 	if opts.showVersion
@@ -551,7 +559,6 @@ fn Run(args:[]string) error
 	bmiCache = new(map[string]cppbmi.ModuleInterface)
 
 	objPaths = new([]string)
-	tempObjs = new([]string)
 	usedBundledStd = false
 	bundledStdObjs = new([]string)
 
@@ -573,7 +580,6 @@ fn Run(args:[]string) error
 		if tracePhases { println("ECP_PHASE preproc " + (t1 - t0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 		if perr != nil
 		{
-			driver.CleanupTemps(tempObjs)
 			ret perr
 		}
 		if opts.mode == driver.ModePreprocessOnly
@@ -583,7 +589,6 @@ fn Run(args:[]string) error
 				werr = os.Writefile(opts.outputPath, srcText)
 				if werr != nil
 				{
-					driver.CleanupTemps(tempObjs)
 					ret error("ecp: failed to write '" + opts.outputPath + "': " + werr.str())
 				}
 			}
@@ -592,6 +597,14 @@ fn Run(args:[]string) error
 				print(srcText)
 			}
 			continue
+		}
+		if opts.saveTemps
+		{
+			iiPath, iiErr = ws.TempFile(inPath, ".ii")
+			if iiErr == nil
+			{
+				_ = os.Writefile(iiPath, srcText)
+			}
 		}
 		t2 = clock()
 		unit = cppparse.ParseSource(inPath, srcText, diags, longSize)
@@ -605,7 +618,6 @@ fn Run(args:[]string) error
 		if diags.hasErrors()
 		{
 			diags.printAll()
-			driver.CleanupTemps(tempObjs)
 			ret error("ecp: compilation failed for '" + inPath + "'")
 		}
 
@@ -625,7 +637,6 @@ fn Run(args:[]string) error
 				cDir, sObjs, sErr = ensureBundledStdBuilt(opts, tgt, longSize, thash, bmiCache)
 				if sErr != nil
 				{
-					driver.CleanupTemps(tempObjs)
 					ret sErr
 				}
 				newDirs = new([]string)
@@ -638,7 +649,6 @@ fn Run(args:[]string) error
 			}
 			if berr != ""
 			{
-				driver.CleanupTemps(tempObjs)
 				ret error(berr)
 			}
 			append(checkOpts.importedBMIs, bmi)
@@ -653,7 +663,6 @@ fn Run(args:[]string) error
 		if diags.hasErrors()
 		{
 			diags.printAll()
-			driver.CleanupTemps(tempObjs)
 			ret error("ecp: compilation failed for '" + inPath + "'")
 		}
 
@@ -666,7 +675,6 @@ fn Run(args:[]string) error
 			werr = backend.WriteBytes(bmiPath, bmiBytes, 0644)
 			if werr != nil
 			{
-				driver.CleanupTemps(tempObjs)
 				ret error("ecp: failed to write '" + bmiPath + "': " + werr.str())
 			}
 		}
@@ -687,7 +695,6 @@ fn Run(args:[]string) error
 			asmText, aerr = driver.EmitAssemblyFromIR(irMod, tgt, opts)
 			if aerr != nil
 			{
-				driver.CleanupTemps(tempObjs)
 				ret aerr
 			}
 			outPath = opts.outputPath
@@ -699,7 +706,6 @@ fn Run(args:[]string) error
 			werr = os.Writefile(outPath, asmText)
 			if werr != nil
 			{
-				driver.CleanupTemps(tempObjs)
 				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
 			}
 			continue
@@ -711,7 +717,6 @@ fn Run(args:[]string) error
 		if tracePhases { println("ECP_PHASE codegen " + (t11 - t10).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 		if oerr != nil
 		{
-			driver.CleanupTemps(tempObjs)
 			ret oerr
 		}
 
@@ -726,24 +731,19 @@ fn Run(args:[]string) error
 			werr = backend.WriteBytes(outPath, objBytes, 0644)
 			if werr != nil
 			{
-				driver.CleanupTemps(tempObjs)
 				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
 			}
 			continue
 		}
 
-		tmpFile, tmpPath, terr2 = os.CreateTemp(os.Tempdir(), "ecp-link-*.o", 0600)
+		tmpPath, terr2 = ws.TempFile(inPath, objExtForTarget(tgt))
 		if terr2 != nil
 		{
-			driver.CleanupTemps(tempObjs)
-			ret error("ecp: create temp object: " + terr2.str())
+			ret terr2
 		}
-		tmpFile.close()
-		append(tempObjs, tmpPath)
 		werr = backend.WriteBytes(tmpPath, objBytes, 0644)
 		if werr != nil
 		{
-			driver.CleanupTemps(tempObjs)
 			ret error("ecp: failed to write temporary object '" + tmpPath + "': " + werr.str())
 		}
 		append(objPaths, tmpPath)
@@ -773,7 +773,6 @@ fn Run(args:[]string) error
 			libecxxPath, lerr = ensureLibecxxBuilt(opts, tgt, longSize, thash)
 			if lerr != nil
 			{
-				driver.CleanupTemps(tempObjs)
 				ret lerr
 			}
 			if libecxxPath != ""
@@ -783,7 +782,5 @@ fn Run(args:[]string) error
 		}
 	}
 
-	linkErr = driver.LinkObjects(objPaths, tgt, opts, missingTC)
-	driver.CleanupTemps(tempObjs)
-	ret linkErr
+	ret driver.LinkObjects(objPaths, tgt, opts, missingTC)
 }

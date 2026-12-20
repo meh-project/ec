@@ -724,6 +724,13 @@ fn Run(args:[]string) error
 	{
 		ret e
 	}
+	ws = NewScratchWorkspace("ec", opts.saveTemps)
+	defer ws.Cleanup()
+	ret runWithWorkspace(opts, ws)
+}
+
+fn runWithWorkspace(opts:Options, ws:ScratchWorkspace) error
+{
 	if opts.showHelp
 	{
 		printHelp()
@@ -920,9 +927,10 @@ fn Run(args:[]string) error
 		ret nil
 	}
 
-	// Link mode: compile .c inputs to temporary object files, pass existing objects through
+	// Link mode: compile .c inputs to scratch object files, pass existing objects through
 	objPaths = new([]string)
-	tempObjs = new([]string)
+	objExt = ".o"
+	if tgt.objectFormat == target.FormatCOFF { objExt = ".obj" }
 	for input = opts.inputs
 	{
 		if strings.HasSuffix(input, ".o") or strings.HasSuffix(input, ".obj") or strings.HasSuffix(input, ".a") or strings.HasSuffix(input, ".lib") or strings.HasSuffix(input, ".def") or strings.HasSuffix(input, ".pooka") or strings.HasSuffix(input, ".so") or strings.HasSuffix(input, ".dylib") or strings.HasSuffix(input, ".tbd") or strings.Contains(input, ".so.")
@@ -933,44 +941,24 @@ fn Run(args:[]string) error
 		objBytes, err = compileToObjectBytes(input, tgt, opts)
 		if err != nil
 		{
-			cleanupTemps(tempObjs)
 			if err.str() == "preprocessing failed" and !opts.noStdInc
 			{
 				ret withMissingSysrootHint(err, missingTC)
 			}
 			ret err
 		}
-		tmpFile, tmpPath, err = os.CreateTemp(os.Tempdir(), "ec-link-*.o", 0600)
+		tmpPath, err = ws.TempFile(input, objExt)
 		if err != nil
 		{
-			cleanupTemps(tempObjs)
-			ret error("ec: create temp object: " + err.str())
+			ret err
 		}
-		tmpFile.close()
-		append(tempObjs, tmpPath)
 		err = backend.WriteBytes(tmpPath, objBytes, 0644)
 		if err != nil
 		{
-			cleanupTemps(tempObjs)
 			ret err
 		}
 		append(objPaths, tmpPath)
 	}
 
-	linkErr = LinkObjects(objPaths, tgt, opts, missingTC)
-	cleanupTemps(tempObjs)
-	ret linkErr
-}
-
-fn CleanupTemps(paths:[]string)
-{
-	for p = paths
-	{
-		os.Remove(p)
-	}
-}
-
-fn cleanupTemps(paths:[]string)
-{
-	CleanupTemps(paths)
+	ret LinkObjects(objPaths, tgt, opts, missingTC)
 }
