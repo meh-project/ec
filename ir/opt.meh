@@ -1,4 +1,5 @@
 @mod ir
+@inc os
 
 // Optimize runs mid-end IR optimisation passes according to optLevel (0 = none, 1+ = fold/promote/DCE/compact).
 fn Optimize(mod:Module, optLevel:int64)
@@ -19,18 +20,32 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	{
 		ret
 	}
+	traceOptEnv, traceOptOk = os.Getenv("ECP_TRACE_OPT")
+	traceOpt = traceOptOk and len(traceOptEnv) > 0 and traceOptEnv != "0"
+	tInline:int64 = 0
+	tLoop:int64 = 0
+	tPost:int64 = 0
+	tCompact:int64 = 0
+	passMs = new([]int64)
+	for pi = 0; pi < 16; pi += 1 { append(passMs, 0) }
 	if optLevel >= 2 and !noInline
 	{
+		t0 = clock()
 		inlineSmallStaticsAtO2(mod, optSize)
 		pruneDeadStaticInlines(mod)
+		if traceOpt { tInline = clock() - t0 }
 	}
 	constGlobals = buildConstGlobalsMap(mod)
 	for f = mod.functions
 	{
-		optimizeFunction(f, mod, constGlobals, optLevel, optSize)
+		optimizeFunctionTimed(f, mod, constGlobals, optLevel, optSize, traceOpt, passMs)
 	}
 	pruneDeadStaticInlines(mod)
 	pruneDeadStaticGlobals(mod)
+	if traceOpt
+	{
+		println("ECP_OPT inline=" + tInline.str() + "ms fold=" + passMs[0].str() + "ms addr=" + passMs[1].str() + "ms sroa=" + passMs[2].str() + "ms prom=" + passMs[3].str() + "ms zero=" + passMs[4].str() + "ms thr=" + passMs[5].str() + "ms unreach=" + passMs[6].str() + "ms dce=" + passMs[7].str() + "ms rot=" + passMs[8].str() + "ms promV=" + passMs[9].str() + "ms ext=" + passMs[10].str() + "ms cseDom=" + passMs[11].str() + "ms cseIB=" + passMs[12].str() + "ms licm=" + passMs[13].str() + "ms compL=" + passMs[14].str() + "ms compV=" + passMs[15].str() + "ms")
+	}
 }
 
 fn buildConstGlobalsMap(mod:Module) map[string]GlobalVar
@@ -51,6 +66,11 @@ fn buildConstGlobalsMap(mod:Module) map[string]GlobalVar
 
 fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool)
 {
+	optimizeFunctionTimed(f, mod, constGlobals, optLevel, optSize, false, nil)
+}
+
+fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64)
+{
 	rounds:int64 = 2
 	if optLevel >= 2
 	{
@@ -59,26 +79,33 @@ fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, o
 	for r = 0; r < rounds; r += 1
 	{
 		changed = false
+		t0:int64 = 0
+		if traceOpt { t0 = clock() }
 		if foldAndSimplify(f, mod, constGlobals)
 		{
 			changed = true
 		}
+		if traceOpt { t1 = clock(); passMs[0] += t1 - t0; t0 = t1 }
 		if foldAddrLocalMem(f)
 		{
 			changed = true
 		}
+		if traceOpt { t1 = clock(); passMs[1] += t1 - t0; t0 = t1 }
 		if sroaSmallStructs(f)
 		{
 			changed = true
 		}
+		if traceOpt { t1 = clock(); passMs[2] += t1 - t0; t0 = t1 }
 		if promoteLocals(f)
 		{
 			changed = true
 		}
+		if traceOpt { t1 = clock(); passMs[3] += t1 - t0; t0 = t1 }
 		if pruneDeadZeroBranches(f)
 		{
 			changed = true
 		}
+		if traceOpt { t1 = clock(); passMs[4] += t1 - t0; t0 = t1 }
 		if threadBranches(f)
 		{
 			changed = true
@@ -87,14 +114,17 @@ fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, o
 		{
 			changed = true
 		}
+		if traceOpt { t1 = clock(); passMs[5] += t1 - t0; t0 = t1 }
 		if eliminateUnreachable(f)
 		{
 			changed = true
 		}
+		if traceOpt { t1 = clock(); passMs[6] += t1 - t0; t0 = t1 }
 		if eliminateDeadCode(f)
 		{
 			changed = true
 		}
+		if traceOpt { t1 = clock(); passMs[7] += t1 - t0; t0 = t1 }
 		if !changed
 		{
 			break
@@ -133,30 +163,38 @@ fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, o
 	}
 	if optLevel >= 2
 	{
+		t0:int64 = 0
+		if traceOpt { t0 = clock() }
 		if len(f.ehPads) == 0 and !optSize and rotateLoops(f)
 		{
 			eliminateUnreachable(f)
 		}
+		if traceOpt { t1 = clock(); passMs[8] += t1 - t0; t0 = t1 }
 		if len(f.ehPads) == 0
 		{
 			promoteLocalsToVregs(f)
 		}
+		if traceOpt { t1 = clock(); passMs[9] += t1 - t0; t0 = t1 }
 		if eliminateRedundantExtendsAndMasks(f)
 		{
 			eliminateDeadCode(f)
 		}
+		if traceOpt { t1 = clock(); passMs[10] += t1 - t0; t0 = t1 }
 		if len(f.ehPads) == 0 and cseCrossBlockDominator(f)
 		{
 			eliminateDeadCode(f)
 		}
+		if traceOpt { t1 = clock(); passMs[11] += t1 - t0; t0 = t1 }
 		if cseIntraBlock(f)
 		{
 			eliminateDeadCode(f)
 		}
+		if traceOpt { t1 = clock(); passMs[12] += t1 - t0; t0 = t1 }
 		if len(f.ehPads) == 0 and !optSize and hoistReadOnlyLoopLoads(f)
 		{
 			eliminateDeadCode(f)
 		}
+		if traceOpt { t1 = clock(); passMs[13] += t1 - t0; t0 = t1 }
 		if len(f.ehPads) == 0 and !optSize
 		{
 			rotateStepBlocks(f)
@@ -166,8 +204,12 @@ fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, o
 	{
 		eliminateUnreachable(f)
 	}
+	tC:int64 = 0
+	if traceOpt { tC = clock() }
 	compactLocals(f)
+	if traceOpt { tC2 = clock(); passMs[14] += tC2 - tC; tC = tC2 }
 	compactVregs(f)
+	if traceOpt { passMs[15] += clock() - tC }
 }
 
 fn resolveRemainingIsConst(f:Function) bool
@@ -2217,44 +2259,49 @@ fn pruneDeadZeroBranches(f:Function) bool
 		ret false
 	}
 
-	localAddrTaken = optMakeBoolSlice(nLoc)
-	defCount = optComputeDefCounts(f)
-	constVal = new(map[int64]uint64)
-	hasCondOrSw = false
+	// Fast pre-check before any allocations: trackedBit requires at least one
+	// OpCondBr and at least one OpLoadLocal in the function.
+	hasCondBr = false
+	hasLoadLoc = false
+	for inst = f.insts
+	{
+		if inst.op == OpCondBr
+		{
+			hasCondBr = true
+		}
+		else if inst.op == OpLoadLocal
+		{
+			hasLoadLoc = true
+		}
+	}
+	if !hasCondBr or !hasLoadLoc
+	{
+		ret false
+	}
+
+	localAddrTaken = bytes(nLoc)
 	for li = 0; li < nLoc; li += 1
 	{
 		if f.locals[li].isVolatile
 		{
-			localAddrTaken[li] = true
+			localAddrTaken[li] = 1
 		}
 	}
 	for inst = f.insts
 	{
 		if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
 		{
-			localAddrTaken[inst.localIndex] = true
+			localAddrTaken[inst.localIndex] = 1
 		}
 		else if (inst.op == OpLoadLocal or inst.op == OpStoreLocal) and inst.isVolatile and inst.localIndex >= 0 and inst.localIndex < nLoc
 		{
-			localAddrTaken[inst.localIndex] = true
+			localAddrTaken[inst.localIndex] = 1
 		}
-		else if inst.op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
-		{
-			constVal[inst.dst] = inst.imm
-		}
-		else if inst.op == OpCondBr or inst.op == OpSwitch
-		{
-			hasCondOrSw = true
-		}
-	}
-	if !hasCondOrSw
-	{
-		ret false
 	}
 	hasCandidateLoc = false
 	for li = 0; li < nLoc; li += 1
 	{
-		if !localAddrTaken[li] and !f.locals[li].isFloat
+		if localAddrTaken[li] == 0 and !f.locals[li].isFloat
 		{
 			hasCandidateLoc = true
 			break
@@ -2265,22 +2312,31 @@ fn pruneDeadZeroBranches(f:Function) bool
 		ret false
 	}
 
+	defCount = optComputeDefCounts(f)
+	constVal = new(map[int64]uint64)
+	for inst = f.insts
+	{
+		if inst.op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			constVal[inst.dst] = inst.imm
+		}
+	}
+
 	// Partition into basic blocks.
-	isLeader = new([]bool)
-	for i = 0; i < n; i += 1 { append(isLeader, false) }
-	isLeader[0] = true
+	isLeader = bytes(n)
+	isLeader[0] = 1
 	labelToInst = new(map[int64]int64)
 	for i = 0; i < n; i += 1
 	{
 		op = f.insts[i].op
 		if op == OpLabel
 		{
-			isLeader[i] = true
+			isLeader[i] = 1
 			labelToInst[f.insts[i].labelId] = i
 		}
 		if optIsTerminatorOp(op) or (op == OpInlineAsm and len(f.insts[i].asmLabels) > 0)
 		{
-			if i + 1 < n { isLeader[i + 1] = true }
+			if i + 1 < n { isLeader[i + 1] = 1 }
 		}
 	}
 	bbStart = new([]int64)
@@ -2289,7 +2345,7 @@ fn pruneDeadZeroBranches(f:Function) bool
 	curBB:int64 = -1
 	for i = 0; i < n; i += 1
 	{
-		if isLeader[i]
+		if isLeader[i] != 0
 		{
 			if curBB >= 0 { append(bbEnd, i) }
 			curBB += 1
@@ -2316,7 +2372,7 @@ fn pruneDeadZeroBranches(f:Function) bool
 		for i = bbStart[b]; i < bbEnd[b] - 1; i += 1
 		{
 			ins = f.insts[i]
-			if ins.op == OpLoadLocal and ins.dst >= 0 and ins.localIndex >= 0 and ins.localIndex < nLoc and !localAddrTaken[ins.localIndex] and !f.locals[ins.localIndex].isFloat and ins.size >= f.locals[ins.localIndex].size
+			if ins.op == OpLoadLocal and ins.dst >= 0 and ins.localIndex >= 0 and ins.localIndex < nLoc and localAddrTaken[ins.localIndex] == 0 and !f.locals[ins.localIndex].isFloat and ins.size >= f.locals[ins.localIndex].size
 			{
 				vLoc[ins.dst] = ins.localIndex
 				vCmp[ins.dst] = -1
@@ -3206,70 +3262,121 @@ fn isSideEffectFree(op:int64) bool
 // eliminateDeadCode removes unused pure instructions and dead stores to never-read locals.
 fn eliminateDeadCode(f:Function) bool
 {
-	changed = false
+	n = len(f.insts)
+	if n == 0
+	{
+		ret false
+	}
 	vc = optMaxVreg(f)
 	nl = len(f.locals)
+	useCount = optMakeIntSlice(vc, 0)
+	localLoadCount = optMakeIntSlice(nl, 0)
+	localAddrCount = optMakeIntSlice(nl, 0)
+	for inst = f.insts
+	{
+		if inst.src1 >= 0
+		{
+			useCount[inst.src1] += 1
+		}
+		if inst.src2 >= 0
+		{
+			useCount[inst.src2] += 1
+		}
+		if inst.sretVreg >= 0
+		{
+			useCount[inst.sretVreg] += 1
+		}
+		for a = inst.args
+		{
+			if a >= 0
+			{
+				useCount[a] += 1
+			}
+		}
+		if inst.op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < nl
+		{
+			localLoadCount[inst.localIndex] += 1
+		}
+		if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nl
+		{
+			localAddrCount[inst.localIndex] += 1
+		}
+	}
+
+	dead = bytes(n)
+	changed = false
 	for
 	{
-		useCount = optMakeIntSlice(vc, 0)
-		localLoaded = optMakeBoolSlice(nl)
-		addrTaken = optMakeBoolSlice(nl)
-		for inst = f.insts
-		{
-			if inst.src1 >= 0
-			{
-				useCount[inst.src1] = useCount[inst.src1] + 1
-			}
-			if inst.src2 >= 0
-			{
-				useCount[inst.src2] = useCount[inst.src2] + 1
-			}
-			if inst.sretVreg >= 0
-			{
-				useCount[inst.sretVreg] = useCount[inst.sretVreg] + 1
-			}
-			for a = inst.args
-			{
-				if a >= 0
-				{
-					useCount[a] = useCount[a] + 1
-				}
-			}
-			if inst.op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < nl
-			{
-				localLoaded[inst.localIndex] = true
-			}
-			if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nl
-			{
-				addrTaken[inst.localIndex] = true
-			}
-		}
-
 		iterChanged = false
-		out = new([]Inst)
-		for inst = f.insts
+		for i = n - 1; i >= 0; i -= 1
 		{
+			if dead[i] != 0
+			{
+				continue
+			}
+			inst = f.insts[i]
+			kill = false
 			if !inst.isVolatile and isSideEffectFree(inst.op) and inst.dst >= 0 and useCount[inst.dst] == 0 and (inst.dst2 < 0 or useCount[inst.dst2] == 0)
 			{
-				iterChanged = true
-				changed = true
-				continue
+				kill = true
 			}
-			if inst.op == OpStoreLocal and !inst.isVolatile and inst.localIndex >= 0 and (inst.localIndex >= nl or (!f.locals[inst.localIndex].isVolatile and !localLoaded[inst.localIndex] and !addrTaken[inst.localIndex]))
+			else if inst.op == OpStoreLocal and !inst.isVolatile and inst.localIndex >= 0 and (inst.localIndex >= nl or (!f.locals[inst.localIndex].isVolatile and localLoadCount[inst.localIndex] == 0 and localAddrCount[inst.localIndex] == 0))
 			{
+				kill = true
+			}
+			if kill
+			{
+				dead[i] = 1
 				iterChanged = true
 				changed = true
-				continue
+				if inst.src1 >= 0
+				{
+					useCount[inst.src1] -= 1
+				}
+				if inst.src2 >= 0
+				{
+					useCount[inst.src2] -= 1
+				}
+				if inst.sretVreg >= 0
+				{
+					useCount[inst.sretVreg] -= 1
+				}
+				for a = inst.args
+				{
+					if a >= 0
+					{
+						useCount[a] -= 1
+					}
+				}
+				if inst.op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < nl
+				{
+					localLoadCount[inst.localIndex] -= 1
+				}
+				if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nl
+				{
+					localAddrCount[inst.localIndex] -= 1
+				}
 			}
-			append(out, inst)
 		}
-		f.insts = out
 		if !iterChanged
 		{
 			break
 		}
 	}
-	ret changed
+	if !changed
+	{
+		ret false
+	}
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if dead[i] == 0
+		{
+			append(out, f.insts[i])
+		}
+	}
+	f.insts = out
+	ret true
 }
 
 // compactVregs runs linear-scan liveness compaction over virtual registers,

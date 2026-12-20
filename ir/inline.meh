@@ -185,6 +185,151 @@ fn computeInLoopInsts(f:Function) []bool
 	ret inLoop
 }
 
+class inlineSummary
+{
+	hasImmAsm:bool
+	hasCTAssert:bool
+	hasSelfRec:bool
+	hasBadOp:bool
+	hasAlloca:bool
+	hasBadSretRet:bool
+	hasBigParam:bool
+
+	fn init()
+	{
+	}
+}
+
+fn buildInlineSummary(f:Function) inlineSummary
+{
+	s = new inlineSummary()
+	for ps = f.paramSizes
+	{
+		if ps > 8 { s.hasBigParam = true; break }
+	}
+	for inst = f.insts
+	{
+		op = inst.op
+		if op == OpInlineAsm and f.isInline and !s.hasImmAsm
+		{
+			for aa = inst.asmArgs
+			{
+				if !aa.isOutput and !aa.hasImmVal and !aa.isMem and constraintWantsImm(aa.constraint)
+				{
+					s.hasImmAsm = true
+					break
+				}
+			}
+		}
+		else if op == OpCall
+		{
+			if inst.callee == f.name { s.hasSelfRec = true }
+			if !s.hasCTAssert and strings.HasPrefix(inst.callee, "__compiletime_assert_") { s.hasCTAssert = true }
+		}
+		else if op == OpAddrLabel or op == OpIndirectBr or op == OpVaStart
+		{
+			s.hasBadOp = true
+		}
+		else if op == OpAlloca
+		{
+			s.hasAlloca = true
+		}
+		else if op == OpRet and f.retIsSret and inst.src1 >= 0 and (f.retSize <= 0 or f.retSize > 64)
+		{
+			s.hasBadSretRet = true
+		}
+	}
+	ret s
+}
+
+fn canInlineFuncFast(caller:Function, callee:Function, sum:inlineSummary, allowSmallStatic:bool, singleCall:bool, inLoop:bool, hasAddrLocalArg:bool, optSize:bool, noInline:bool) bool
+{
+	if callee == nil or callee.isNoInline or sum.hasSelfRec or sum.hasBadOp or sum.hasBadSretRet or sum.hasBigParam
+	{
+		ret false
+	}
+	if len(callee.sectionName) > 0 and callee.sectionName != caller.sectionName
+	{
+		ret false
+	}
+	needsImmAsm = callee.isInline and sum.hasImmAsm
+	if noInline and !callee.isAlwaysInline and !needsImmAsm
+	{
+		ret false
+	}
+	isInlinable = callee.isStatic or callee.isLinkOnce
+	hasCTAssert = allowSmallStatic and isInlinable and !callee.isConstructor and !callee.isDestructor and sum.hasCTAssert
+	isSmallStaticInline = false
+	isLoopStatic = false
+	isOutParamStatic = false
+	isTinyStatic = false
+	nCallee = len(callee.insts)
+	nCaller = len(caller.insts)
+	if optSize
+	{
+		isSmallStaticInline = isInlinable and (callee.isInline or callee.isLinkOnce) and ((nCallee <= inlineTinyOptSizeInstsMax and nCaller < inlineCallerLargeMax) or (nCallee <= inlineSmallInstsMax and nCaller < inlineCallerMedMax) or (singleCall and nCallee <= inlineSingleCallInstsMax and nCaller < inlineCallerSingleMax))
+		isTinyStatic = allowSmallStatic and isInlinable and !callee.isConstructor and !callee.isDestructor and ((nCallee <= inlineTinyOptSizeInstsMax and nCaller < inlineCallerLargeMax) or (singleCall and nCallee <= inlineSingleCallInstsMax and nCaller < inlineCallerSingleMax) or (hasCTAssert and nCallee <= inlineCTAssertInstsMax))
+	}
+	else if callee.isLinkOnce and !callee.isStatic
+	{
+		// C++ COMDAT inline/template methods: keep tiny getters/wrappers and tight-loop helpers fast
+		// without blowing up large C++ callers and .o text size.
+		isSmallStaticInline = (nCallee <= inlineTinyInstsMax and nCaller < 8000) or (singleCall and nCallee <= 120 and nCaller < 8000) or (inLoop and nCallee <= 45 and nCaller < 8000)
+	}
+	else
+	{
+		isSmallStaticInline = isInlinable and (callee.isInline or callee.isLinkOnce) and ((nCallee <= inlineTinyInstsMax and nCaller < inlineCallerLargeMax) or (nCallee <= inlineSmallInstsMax and nCaller < inlineCallerMedMax) or (nCallee <= inlineMediumInstsMax and nCaller < inlineCallerSmallMax) or (inLoop and nCallee <= inlineLoopInlineInstsMax and nCaller < inlineCallerLargeMax))
+		isLoopStatic = allowSmallStatic and inLoop and isInlinable and !callee.isConstructor and !callee.isDestructor and ((nCallee <= inlineLoopStaticInstsMax and nCaller < inlineCallerLargeMax) or (nCallee <= inlineLoopStaticSmallCallerMax and nCaller < inlineCallerLoopMedMax))
+		isOutParamStatic = allowSmallStatic and hasAddrLocalArg and isInlinable and !callee.isConstructor and !callee.isDestructor and nCallee <= inlineOutParamInstsMax and nCaller < inlineCallerSmallMax
+		isTinyStatic = allowSmallStatic and isInlinable and !callee.isConstructor and !callee.isDestructor and ((nCallee <= inlineTinyInstsMax and nCaller < inlineCallerLargeMax) or (nCallee <= inlineTinySmallCallerMax and nCaller < inlineCallerMedMax) or (singleCall and nCallee <= inlineSingleCallInstsMax and nCaller < inlineCallerSingleMax) or (hasCTAssert and nCallee <= inlineCTAssertInstsMax))
+	}
+	if !callee.isAlwaysInline and !needsImmAsm and !isSmallStaticInline and !isTinyStatic and !isLoopStatic and !isOutParamStatic
+	{
+		ret false
+	}
+	if !isInlinable and !callee.isInline
+	{
+		ret false
+	}
+	maxInsts:int64 = inlineDefaultInstsMax
+	if singleCall and isInlinable
+	{
+		maxInsts = inlineSingleCallInstsMax
+	}
+	if hasCTAssert and maxInsts < inlineCTAssertInstsMax
+	{
+		maxInsts = inlineCTAssertInstsMax
+	}
+	if callee.isAlwaysInline or needsImmAsm
+	{
+		maxInsts = inlineAlwaysInstsMax
+	}
+	if nCallee == 0 or nCallee > maxInsts
+	{
+		ret false
+	}
+	if callee.retIsSret
+	{
+		if callee.sretLocal < 0 or callee.sretLocal >= len(callee.locals)
+		{
+			ret false
+		}
+		if !callee.isAlwaysInline and !singleCall and nCallee > inlineTinyInstsMax
+		{
+			ret false
+		}
+	}
+	else if callee.retSize > 8
+	{
+		ret false
+	}
+	if (isTinyStatic or isLoopStatic or isOutParamStatic) and !callee.isAlwaysInline and !callee.isInline and sum.hasAlloca
+	{
+		ret false
+	}
+	ret true
+}
+
 fn funcHasCompiletimeAssert(f:Function) bool
 {
 	for inst = f.insts
@@ -456,24 +601,50 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 			}
 		}
 	}
+	fnSummary = new(map[string]inlineSummary)
+	for f = mod.functions
+	{
+		if f.isStatic or f.isLinkOnce or f.isInline or f.isAlwaysInline
+		{
+			fnSummary[f.name] = buildInlineSummary(f)
+		}
+	}
 	anyChanged = false
 	for caller = mod.functions
 	{
+		// Quick check: skip callers with zero calls to known defined functions
+		hasKnownCall = false
+		for ciChk0 = caller.insts
+		{
+			if ciChk0.op == OpCall and len(ciChk0.callee) > 0
+			{
+				cn0 = ciChk0.callee
+				at0, isA0 = aliasToFn[cn0]
+				if isA0 { cn0 = at0 }
+				_, ok0 = fnSummary[cn0]
+				if ok0 { hasKnownCall = true; break }
+			}
+		}
+		if !hasKnownCall { continue }
 		callerChanged = false
 		inLoopInst = computeInLoopInsts(caller)
-		addrLocalVregs = new(map[int64]bool)
+		vcCaller = caller.vregCount
+		if vcCaller < 0 { vcCaller = 0 }
+		addrLocalVregs = bytes(vcCaller)
+		hasAnyAddrLocal = false
 		if allowSmallStatic
 		{
 			for ai = 0; ai < len(caller.insts); ai += 1
 			{
 				ainst = caller.insts[ai]
-				if ainst.op == OpAddrLocal and ainst.dst >= 0
+				if ainst.op == OpAddrLocal and ainst.dst >= 0 and ainst.dst < vcCaller
 				{
-					addrLocalVregs[ainst.dst] = true
+					addrLocalVregs[ainst.dst] = byte(1)
+					hasAnyAddrLocal = true
 				}
-				else if (ainst.op == OpZeroExt or ainst.op == OpSignExt) and ainst.size == 8 and ainst.dst >= 0 and addrLocalVregs[ainst.src1]
+				else if (ainst.op == OpZeroExt or ainst.op == OpSignExt) and ainst.size == 8 and ainst.dst >= 0 and ainst.dst < vcCaller and ainst.src1 >= 0 and ainst.src1 < vcCaller and addrLocalVregs[ainst.src1] != byte(0)
 				{
-					addrLocalVregs[ainst.dst] = true
+					addrLocalVregs[ainst.dst] = byte(1)
 				}
 			}
 		}
@@ -492,6 +663,8 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 					continue
 				}
 				callee, ok = fnByName[calleeName]
+				sum, hasSum = fnSummary[calleeName]
+				if !hasSum { ok = false }
 				if ok and isAliasCall
 				{
 					// Reject if callee calls itself via this alias
@@ -509,11 +682,11 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 				singleCall = allowSmallStatic and callCount[calleeName] == 1 and !fnAddrTaken[calleeName]
 				inLoop = inLoopInst[ciIdx]
 				hasAddrLocalArg = false
-				if allowSmallStatic and len(addrLocalVregs) > 0
+				if allowSmallStatic and hasAnyAddrLocal
 				{
 					for argV = inst.args
 					{
-						if addrLocalVregs[argV]
+						if argV >= 0 and argV < vcCaller and addrLocalVregs[argV] != byte(0)
 						{
 							hasAddrLocalArg = true
 							break
@@ -521,7 +694,11 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 					}
 				}
 				maxNew:int64 = 4500
-				if ok and (len(callee.insts) <= 20 or (inLoop and len(callee.insts) <= 85))
+				if ok and callee.isLinkOnce and !callee.isStatic
+				{
+					maxNew = 8000
+				}
+				else if ok and (len(callee.insts) <= 20 or (inLoop and len(callee.insts) <= 85))
 				{
 					maxNew = 32000
 				}
@@ -529,9 +706,9 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 				{
 					maxNew = 20000
 				}
-				mustInline = ok and (callee.isAlwaysInline or (callee.isInline and funcHasImmAsmParam(callee)))
+				mustInline = ok and (callee.isAlwaysInline or (callee.isInline and sum.hasImmAsm))
 				sretOk = ok and ((!callee.retIsSret and inst.sretVreg < 0) or (callee.retIsSret and callee.sretLocal >= 0 and callee.sretLocal < len(callee.locals) and inst.sretVreg >= 0 and inst.dst < 0 and inst.dst2 < 0))
-				if sretOk and len(callee.ehPads) == 0 and (mustInline or len(newInsts) <= maxNew) and canInlineFunc(caller, callee, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
+				if sretOk and len(callee.ehPads) == 0 and (mustInline or len(newInsts) <= maxNew) and canInlineFuncFast(caller, callee, sum, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
 				{
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
