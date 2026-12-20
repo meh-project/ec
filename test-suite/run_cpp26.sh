@@ -415,4 +415,176 @@ EOF
 "$OUT_DIR/c26_2d"
 echo "PASS: 2D C++26 Static Reflection P2996 (^^, [: :], obj.[: :], enumerators_of, nonstatic_data_members_of, [:: trap)"
 
+# ---------------------------------------------------------------------------
+# Edge-case regression tests: Contracts struct/ref post & predText, Reflection
+# BMI round-trip & info_range helpers, deducing-this ranking & free-func check,
+# template-for single eval, OOB pack index, constexpr/consteval static_assert msg
+# ---------------------------------------------------------------------------
+cat > "$OUT_DIR/edge_ok.cpp" << 'EOF'
+#include <meta>
+
+struct SmallPt { int x; int y; };
+struct BigPt { long long a; long long b; long long c; long long d; };
+
+SmallPt make_small(int v) post(r : r.x == v && r.y == v + 1) {
+	return SmallPt{v, v + 1};
+}
+
+BigPt make_big(long long v) post(r : r.a == v && r.d == v + 3) {
+	return BigPt{v, v + 1, v + 2, v + 3};
+}
+
+int g_val = 99;
+int& get_ref() post(r : r == 99) {
+	return g_val;
+}
+
+consteval std::meta::info_range get_fields(std::meta::info t) {
+	return std::meta::nonstatic_data_members_of(t);
+}
+
+namespace refl_ns {
+	constexpr auto small_fields = std::meta::nonstatic_data_members_of(^^SmallPt);
+}
+
+struct OverloadBox {
+	int pick(double) { return 1; }
+	int pick(this OverloadBox&, int) { return 2; }
+};
+
+int g_calls = 0;
+SmallPt make_point_once() {
+	g_calls += 1;
+	return SmallPt{10, 20};
+}
+
+int main() {
+	SmallPt sp = make_small(5);
+	if (sp.x != 5 || sp.y != 6) return 1;
+	BigPt bp = make_big(10);
+	if (bp.a != 10 || bp.d != 13) return 2;
+	if (get_ref() != 99) return 3;
+
+	int sum1 = 0;
+	template for (constexpr auto m : get_fields(^^SmallPt)) {
+		sum1 += sp.[: m :];
+	}
+	if (sum1 != 11) return 4;
+
+	int sum2 = 0;
+	template for (constexpr auto m : refl_ns::small_fields) {
+		sum2 += sp.[: m :];
+	}
+	if (sum2 != 11) return 5;
+
+	OverloadBox ob;
+	if (ob.pick(42) != 2) return 6;
+	if (ob.pick(3.14) != 1) return 7;
+
+	int sum3 = 0;
+	template for (auto f : make_point_once()) {
+		sum3 += f;
+	}
+	if (sum3 != 30 || g_calls != 1) return 8;
+	return 0;
+}
+EOF
+"$ECP" -std=c++26 -fcontracts=enforce "$OUT_DIR/edge_ok.cpp" -o "$OUT_DIR/edge_ok"
+"$OUT_DIR/edge_ok"
+echo "PASS: Edge cases (struct post, consteval/ns info_range, deducing-this ranking, template-for single eval)"
+
+# Contract violation diagnostic prints actual predicate text
+cat > "$OUT_DIR/edge_predtxt.cpp" << 'EOF'
+int check_pos(int x) pre(x > 0) { return x; }
+int main() { return check_pos(-3); }
+EOF
+"$ECP" -std=c++26 -fcontracts=observe "$OUT_DIR/edge_predtxt.cpp" -o "$OUT_DIR/edge_predtxt"
+"$OUT_DIR/edge_predtxt" 2> "$OUT_DIR/edge_predtxt.err" || true
+grep -q "x > 0" "$OUT_DIR/edge_predtxt.err"
+echo "PASS: Contract violation prints actual predicate expression text"
+
+# Reject mutating int& return binding inside post
+cat > "$OUT_DIR/edge_refpost_err.cpp" << 'EOF'
+int g = 1;
+int& bad() post(r : (r = 2, true)) { return g; }
+int main() { return bad(); }
+EOF
+if "$ECP" -std=c++26 "$OUT_DIR/edge_refpost_err.cpp" -o "$OUT_DIR/edge_refpost_err" 2>/dev/null; then
+	echo "FAIL: mutating int& return in post should fail"
+	exit 1
+fi
+echo "PASS: Rejects mutating reference return binding inside post"
+
+# Reject free function with explicit this parameter
+cat > "$OUT_DIR/edge_freethis_err.cpp" << 'EOF'
+void bad_free(this int x) {}
+int main() { return 0; }
+EOF
+if "$ECP" -std=c++26 "$OUT_DIR/edge_freethis_err.cpp" -o "$OUT_DIR/edge_freethis_err" 2>/dev/null; then
+	echo "FAIL: free function with explicit this should fail"
+	exit 1
+fi
+echo "PASS: Rejects free function with explicit this parameter"
+
+# Reject out-of-bounds pack index (type pack and value pack)
+cat > "$OUT_DIR/edge_oob_type_err.cpp" << 'EOF'
+template<typename... Ts>
+using Bad = Ts...[5];
+int main() { Bad<int, long> x = 0; return x; }
+EOF
+if "$ECP" -std=c++26 "$OUT_DIR/edge_oob_type_err.cpp" -o "$OUT_DIR/edge_oob_type_err" 2>/dev/null; then
+	echo "FAIL: OOB type pack index should fail"
+	exit 1
+fi
+cat > "$OUT_DIR/edge_oob_val_err.cpp" << 'EOF'
+template<typename... Ts>
+int bad_val(Ts... xs) { return xs...[3]; }
+int main() { return bad_val(1, 2); }
+EOF
+if "$ECP" -std=c++26 "$OUT_DIR/edge_oob_val_err.cpp" -o "$OUT_DIR/edge_oob_val_err" 2>/dev/null; then
+	echo "FAIL: OOB value pack index should fail"
+	exit 1
+fi
+echo "PASS: Rejects out-of-bounds type and value pack indexing"
+
+# User static_assert message via constexpr var and consteval function
+cat > "$OUT_DIR/edge_sa_msg.cpp" << 'EOF'
+struct Msg { const char* s; constexpr Msg(const char* p) : s(p) {} };
+consteval Msg make_msg() { return Msg("from_consteval_msg"); }
+constexpr Msg g_msg = Msg("from_constexpr_var");
+static_assert(false, make_msg());
+static_assert(false, g_msg);
+int main() {
+	constexpr Msg l_msg("from_local_var");
+	static_assert(false, l_msg);
+	return 0;
+}
+EOF
+"$ECP" -std=c++26 "$OUT_DIR/edge_sa_msg.cpp" -o "$OUT_DIR/edge_sa_msg" 2> "$OUT_DIR/edge_sa_msg.err" && { echo "FAIL: static_assert(false) should fail"; exit 1; } || true
+grep -q "from_consteval_msg" "$OUT_DIR/edge_sa_msg.err"
+grep -q "from_constexpr_var" "$OUT_DIR/edge_sa_msg.err"
+grep -q "from_local_var" "$OUT_DIR/edge_sa_msg.err"
+echo "PASS: User static_assert messages from constexpr var and consteval fn"
+
+# Reflection template .bmi v5 round-trip
+cat > "$OUT_DIR/refl_mod.cppm" << 'EOF'
+module;
+#include <meta>
+export module refl_mod;
+export template<typename T>
+typename [: ^^T :] refl_echo(typename [: ^^T :] v) {
+	return v;
+}
+EOF
+cat > "$OUT_DIR/refl_use.cpp" << 'EOF'
+import refl_mod;
+int main() {
+	if (refl_echo<int>(77) != 77) return 1;
+	return 0;
+}
+EOF
+"$ECP" -std=c++26 -fmodules-cache-path="$OUT_DIR/bmi_r" "$OUT_DIR/refl_mod.cppm" "$OUT_DIR/refl_use.cpp" -o "$OUT_DIR/refl_use"
+"$OUT_DIR/refl_use"
+echo "PASS: Reflection template .bmi v5 round-trip"
+
 echo "=== All ecp C++26 tests passed ==="

@@ -1,4 +1,5 @@
 @mod cppsema
+@inc cppmangle
 @inc cppparse
 @inc diag
 
@@ -40,6 +41,7 @@ fn ensureMetaInit(c:checker)
 	{
 		c.metaInfos = new([]MetaInfo)
 		append(c.metaInfos, new MetaInfo(MetaKindNull, ""))
+		c.metaIntern = new(map[string]int64)
 		c.metaRanges = new([][]int64)
 		append(c.metaRanges, new([]int64))
 		c.hasMetaInit = true
@@ -82,18 +84,22 @@ fn formatTypeDisplayName(t:cppparse.Type) string
 	ret prefix + t.name
 }
 
+fn metaTypeKey(t:cppparse.Type) string
+{
+	if t == nil { ret "" }
+	k = cppmangle.CanonTypeKey(t)
+	if t.isConst { k = "K" + k }
+	if t.isVolatile { k = "V" + k }
+	ret k
+}
+
 fn internMetaType(c:checker, t:cppparse.Type) int64
 {
 	ensureMetaInit(c)
 	if t == nil { ret 0 }
-	for i:int64 = 1; i < len(c.metaInfos); i += 1
-	{
-		mi = c.metaInfos[i]
-		if mi.kind == MetaKindType and mi.refType != nil and cppparse.TypesEqual(mi.refType, t)
-		{
-			ret i
-		}
-	}
+	key = "T:" + metaTypeKey(t)
+	existing, hit = c.metaIntern[key]
+	if hit { ret existing }
 	nm = t.name
 	if nm == "" { nm = formatTypeDisplayName(t) }
 	mi = new MetaInfo(MetaKindType, nm)
@@ -101,6 +107,7 @@ fn internMetaType(c:checker, t:cppparse.Type) int64
 	mi.refType = t
 	h = len(c.metaInfos)
 	append(c.metaInfos, mi)
+	c.metaIntern[key] = h
 	ret h
 }
 
@@ -108,14 +115,9 @@ fn internMetaField(c:checker, owner:cppparse.Type, f:cppparse.Field) int64
 {
 	ensureMetaInit(c)
 	if owner == nil or f == nil { ret 0 }
-	for i:int64 = 1; i < len(c.metaInfos); i += 1
-	{
-		mi = c.metaInfos[i]
-		if mi.kind == MetaKindField and mi.name == f.name and mi.ownerType != nil and cppparse.TypesEqualIgnoringTopConst(mi.ownerType, owner)
-		{
-			ret i
-		}
-	}
+	key = "F:" + cppmangle.CanonTypeKey(owner) + "::" + f.name
+	existing, hit = c.metaIntern[key]
+	if hit { ret existing }
 	mi = new MetaInfo(MetaKindField, f.name)
 	mi.displayName = owner.name + "::" + f.name
 	mi.ownerType = owner
@@ -124,6 +126,7 @@ fn internMetaField(c:checker, owner:cppparse.Type, f:cppparse.Field) int64
 	mi.offset = f.offset
 	h = len(c.metaInfos)
 	append(c.metaInfos, mi)
+	c.metaIntern[key] = h
 	ret h
 }
 
@@ -131,14 +134,9 @@ fn internMetaEnumerator(c:checker, owner:cppparse.Type, e:cppparse.Enumerator) i
 {
 	ensureMetaInit(c)
 	if owner == nil or e == nil { ret 0 }
-	for i:int64 = 1; i < len(c.metaInfos); i += 1
-	{
-		mi = c.metaInfos[i]
-		if mi.kind == MetaKindEnumerator and mi.name == e.name and mi.ownerType != nil and cppparse.TypesEqualIgnoringTopConst(mi.ownerType, owner)
-		{
-			ret i
-		}
-	}
+	key = "E:" + cppmangle.CanonTypeKey(owner) + "::" + e.name
+	existing, hit = c.metaIntern[key]
+	if hit { ret existing }
 	mi = new MetaInfo(MetaKindEnumerator, e.name)
 	mi.displayName = owner.name + "::" + e.name
 	mi.ownerType = owner
@@ -146,6 +144,7 @@ fn internMetaEnumerator(c:checker, owner:cppparse.Type, e:cppparse.Enumerator) i
 	mi.enumVal = e.value
 	h = len(c.metaInfos)
 	append(c.metaInfos, mi)
+	c.metaIntern[key] = h
 	ret h
 }
 
@@ -153,14 +152,9 @@ fn internMetaBase(c:checker, owner:cppparse.Type, b:cppparse.BaseSpec) int64
 {
 	ensureMetaInit(c)
 	if owner == nil or b == nil or b.baseType == nil { ret 0 }
-	for i:int64 = 1; i < len(c.metaInfos); i += 1
-	{
-		mi = c.metaInfos[i]
-		if mi.kind == MetaKindBase and mi.ownerType != nil and mi.refType != nil and cppparse.TypesEqualIgnoringTopConst(mi.ownerType, owner) and cppparse.TypesEqualIgnoringTopConst(mi.refType, b.baseType)
-		{
-			ret i
-		}
-	}
+	key = "B:" + cppmangle.CanonTypeKey(owner) + "::" + cppmangle.CanonTypeKey(b.baseType)
+	existing, hit = c.metaIntern[key]
+	if hit { ret existing }
 	mi = new MetaInfo(MetaKindBase, b.baseType.name)
 	mi.displayName = b.baseType.name
 	mi.ownerType = owner
@@ -168,6 +162,7 @@ fn internMetaBase(c:checker, owner:cppparse.Type, b:cppparse.BaseSpec) int64
 	mi.offset = b.offset
 	h = len(c.metaInfos)
 	append(c.metaInfos, mi)
+	c.metaIntern[key] = h
 	ret h
 }
 
@@ -175,14 +170,13 @@ fn internMetaFunc(c:checker, sig:cppparse.FuncSig) int64
 {
 	ensureMetaInit(c)
 	if sig == nil { ret 0 }
-	for i:int64 = 1; i < len(c.metaInfos); i += 1
+	key = "M:" + sig.mangledName
+	if sig.mangledName == ""
 	{
-		mi = c.metaInfos[i]
-		if mi.kind == MetaKindFunc and mi.funcSig == sig
-		{
-			ret i
-		}
+		key = "M:" + sig.ownerClass + "::" + sig.name + "#" + len(sig.paramTypes).str()
 	}
+	existing, hit = c.metaIntern[key]
+	if hit { ret existing }
 	mi = new MetaInfo(MetaKindFunc, sig.name)
 	mi.displayName = sig.name
 	if sig.ownerClass != "" { mi.displayName = sig.ownerClass + "::" + sig.name }
@@ -190,6 +184,7 @@ fn internMetaFunc(c:checker, sig:cppparse.FuncSig) int64
 	mi.refType = sig.retType
 	h = len(c.metaInfos)
 	append(c.metaInfos, mi)
+	c.metaIntern[key] = h
 	ret h
 }
 
@@ -197,20 +192,20 @@ fn internMetaVar(c:checker, vs:VarSym) int64
 {
 	ensureMetaInit(c)
 	if vs == nil { ret 0 }
-	for i:int64 = 1; i < len(c.metaInfos); i += 1
+	key = "V:" + vs.mangledName
+	if vs.mangledName == ""
 	{
-		mi = c.metaInfos[i]
-		if mi.kind == MetaKindVar and mi.varSym == vs
-		{
-			ret i
-		}
+		key = "V:" + vs.name
 	}
+	existing, hit = c.metaIntern[key]
+	if hit { ret existing }
 	mi = new MetaInfo(MetaKindVar, vs.name)
 	mi.displayName = vs.name
 	mi.varSym = vs
 	mi.refType = vs.type
 	h = len(c.metaInfos)
 	append(c.metaInfos, mi)
+	c.metaIntern[key] = h
 	ret h
 }
 
@@ -567,16 +562,27 @@ fn evalMetaBuiltinInt(c:checker, name:string, args:[]int64) int64, bool
 fn evalMetaRangeHandle(c:checker, e:cppparse.Expr) int64, bool
 {
 	if e == nil { ret 0, false }
-	if e.kind == cppparse.ExprCall and e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.args) == 1
+	if (e.kind == cppparse.ExprInitList or e.kind == cppparse.ExprConstruct) and len(e.args) == 1
+	{
+		if e.type != nil and e.type.stripRef().name == "info_range"
+		{
+			av, okA = evalConstInt(c, e.args[0])
+			if okA { ret av, true }
+		}
+	}
+	if e.kind == cppparse.ExprCall and e.left != nil and e.left.kind == cppparse.ExprIdent
 	{
 		fnName = e.left.name
 		bName = ""
-		if fnName == "nonstatic_data_members_of" or fnName == "__builtin_meta_nonstatic_data_members_of" { bName = "__builtin_meta_nonstatic_data_members_of" }
-		else if fnName == "static_data_members_of" or fnName == "__builtin_meta_static_data_members_of" { bName = "__builtin_meta_static_data_members_of" }
-		else if fnName == "member_functions_of" or fnName == "__builtin_meta_member_functions_of" { bName = "__builtin_meta_member_functions_of" }
-		else if fnName == "enumerators_of" or fnName == "__builtin_meta_enumerators_of" { bName = "__builtin_meta_enumerators_of" }
-		else if fnName == "bases_of" or fnName == "__builtin_meta_bases_of" { bName = "__builtin_meta_bases_of" }
-		else if fnName == "members_of" or fnName == "__builtin_meta_members_of" { bName = "__builtin_meta_members_of" }
+		if len(e.args) == 1
+		{
+			if fnName == "nonstatic_data_members_of" or fnName == "__builtin_meta_nonstatic_data_members_of" { bName = "__builtin_meta_nonstatic_data_members_of" }
+			else if fnName == "static_data_members_of" or fnName == "__builtin_meta_static_data_members_of" { bName = "__builtin_meta_static_data_members_of" }
+			else if fnName == "member_functions_of" or fnName == "__builtin_meta_member_functions_of" { bName = "__builtin_meta_member_functions_of" }
+			else if fnName == "enumerators_of" or fnName == "__builtin_meta_enumerators_of" { bName = "__builtin_meta_enumerators_of" }
+			else if fnName == "bases_of" or fnName == "__builtin_meta_bases_of" { bName = "__builtin_meta_bases_of" }
+			else if fnName == "members_of" or fnName == "__builtin_meta_members_of" { bName = "__builtin_meta_members_of" }
+		}
 		if bName != ""
 		{
 			av, okA = evalConstInt(c, e.args[0])
@@ -587,13 +593,104 @@ fn evalMetaRangeHandle(c:checker, e:cppparse.Expr) int64, bool
 				ret evalMetaBuiltinInt(c, bName, aVals)
 			}
 		}
-	}
-	if e.kind == cppparse.ExprIdent and len(e.qualifiers) == 0
-	{
-		vs, okV = c.scope.lookup(e.name)
-		if okV and vs != nil and vs.hasConstVal and vs.type != nil and vs.type.stripRef().name == "info_range"
+		// Support constexpr/consteval helper functions returning `std::meta::info_range`
+		sig = e.resolvedFunc
+		if sig != nil and (sig.isConstexpr or sig.isConsteval)
 		{
-			ret vs.constIntVal, true
+			fnDecl, hasBody = c.constexprBodies[sig.mangledName]
+			if hasBody and fnDecl != nil and fnDecl.body != nil
+			{
+				retExpr:cppparse.Expr = nil
+				if fnDecl.body.kind == cppparse.StmtBlock
+				{
+					for st = fnDecl.body.stmts
+					{
+						if st != nil and st.kind == cppparse.StmtReturn and st.expr != nil
+						{
+							retExpr = st.expr
+							break
+						}
+					}
+				}
+				else if fnDecl.body.kind == cppparse.StmtReturn
+				{
+					retExpr = fnDecl.body.expr
+				}
+				if retExpr != nil
+				{
+					c.pushScope()
+					okBind = true
+					for pi = 0; pi < len(fnDecl.params) and pi < len(e.args); pi += 1
+					{
+						av, okA = evalConstInt(c, e.args[pi])
+						if !okA { okBind = false; break }
+						pt = fnDecl.params[pi].type
+						if pi < len(sig.paramTypes) and sig.paramTypes[pi] != nil { pt = sig.paramTypes[pi] }
+						vs = new VarSym(fnDecl.params[pi].name, pt)
+						vs.isConstExpr = true
+						vs.hasConstVal = true
+						vs.constIntVal = av
+						c.scope.define(vs)
+					}
+					rh:int64 = 0
+					okRH = false
+					if okBind
+					{
+						rh, okRH = evalMetaRangeHandle(c, retExpr)
+					}
+					c.popScope()
+					if okRH { ret rh, true }
+				}
+			}
+		}
+	}
+	if e.kind == cppparse.ExprIdent
+	{
+		if len(e.qualifiers) == 0 and c.scope != nil
+		{
+			vs, okV = c.scope.lookup(e.name)
+			if okV and vs != nil and vs.hasConstVal and vs.type != nil and vs.type.stripRef().name == "info_range"
+			{
+				ret vs.constIntVal, true
+			}
+		}
+		// Qualified or namespace/global constexpr `info_range` variable
+		gKey = e.name
+		if len(e.qualifiers) > 0
+		{
+			gKey = qualKey(e.qualifiers, e.name)
+		}
+		else if len(c.nsPath) > 0
+		{
+			nsK = qualKey(c.nsPath, e.name)
+			gvNs, okNs = c.globals[nsK]
+			if okNs and gvNs != nil and gvNs.hasConstVal and gvNs.type != nil and gvNs.type.stripRef().name == "info_range"
+			{
+				ret gvNs.constIntVal, true
+			}
+		}
+		gv, okGV = c.globals[gKey]
+		if okGV and gv != nil and gv.hasConstVal and gv.type != nil and gv.type.stripRef().name == "info_range"
+		{
+			ret gv.constIntVal, true
+		}
+		// Class-scoped static constexpr `info_range` member (`S::members`)
+		if len(e.qualifiers) > 0
+		{
+			ownerQs = e.qualifiers[:len(e.qualifiers) - 1]
+			ownerNm = e.qualifiers[len(e.qualifiers) - 1]
+			ot, okOT = lookupType(c, ownerQs, ownerNm)
+			if okOT and ot != nil and ot.kind == cppparse.TypeStruct
+			{
+				if !ot.isComplete { ensureClassComplete(c, ot) }
+				for fld = ot.fields
+				{
+					if fld.isStatic and fld.name == e.name and fld.defaultInit != nil
+					{
+						ret evalMetaRangeHandle(c, fld.defaultInit)
+					}
+				}
+			}
 		}
 	}
 	ret 0, false

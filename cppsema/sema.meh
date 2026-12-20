@@ -35,6 +35,7 @@ class VarSym
 	isExternC:bool
 	hasConstVal:bool
 	constIntVal:int64
+	constStrVal:string
 	hasConstArray:bool
 	constArrayVals:[]int64
 	nsPath:[]string
@@ -152,6 +153,7 @@ class checker
 	placeholderCounter:int64
 	hasMetaInit:bool
 	metaInfos:[]MetaInfo
+	metaIntern:map[string]int64
 	metaRanges:[][]int64
 
 	types:map[string]cppparse.Type
@@ -1387,6 +1389,10 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			sym.isExternC = extC
 			sym.nsPath = d.nsPath
 			sym.ownerModule = c.moduleName
+			if d.isConstexpr and d.initExpr != nil
+			{
+				sym.constStrVal = evalStaticAssertMsg(c, d.initExpr)
+			}
 
 			if d.initExpr != nil
 			{
@@ -1599,6 +1605,10 @@ fn buildFuncSigEx(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type, skipMangle
 	sig.isNoReturn = d.isNoReturn
 	sig.isConstMethod = d.isConstMethod
 	sig.hasExplicitThis = d.hasExplicitThis
+	if d.hasExplicitThis and ownerCls == nil
+	{
+		c.diags.addError(d.span, "explicit object parameter is only allowed on non-static member functions")
+	}
 	if d.hasExplicitThis and (d.isStatic or d.isVirtual or d.isConstMethod or d.refQual != 0)
 	{
 		c.diags.addError(d.span, "explicit object parameter cannot be combined with 'static', 'virtual', or cv/ref qualifiers")
@@ -2733,7 +2743,16 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 				if ca.retName != "" and c.curFunc != nil and c.curFunc.retType != nil and c.curFunc.retType.kind != cppparse.TypeVoid
 				{
 					c.pushScope()
-					c.scope.define(new VarSym(ca.retName, c.curFunc.retType.withConst(true)))
+					cRt = c.curFunc.retType
+					if cRt.isAnyRef() and cRt.elem != nil
+					{
+						cRt = cppparse.MakeRefType(cRt.elem.withConst(true))
+					}
+					else
+					{
+						cRt = cRt.withConst(true)
+					}
+					c.scope.define(new VarSym(ca.retName, cRt))
 					checkExpr(c, ca.pred)
 					c.popScope()
 				}

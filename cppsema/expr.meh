@@ -583,7 +583,44 @@ fn tryResolveMethodOverloadWithRecv(c:checker, cands:[]cppparse.FuncSig, recvT:c
 	bExp, aExp = tryResolveOverloadCat(c, expCands, rArgTypes, rArgCats, sp)
 	if bNorm != nil and bExp == nil { ret bNorm, aNorm }
 	if bExp != nil and bNorm == nil { ret bExp, aExp }
-	if bNorm != nil { ret bNorm, aNorm }
+	if bNorm != nil and bExp != nil
+	{
+		normBetter = false
+		expBetter = false
+		if recvT != nil and len(bExp.paramTypes) > 0
+		{
+			baseRecv = recvT.stripRef()
+			if bNorm.ownerClassType != nil { baseRecv = bNorm.ownerClassType }
+			if bNorm.isConstMethod { baseRecv = baseRecv.withConst(true) }
+			normRecvT = cppparse.MakeRefType(baseRecv)
+			if bNorm.refQual == 2 { normRecvT = cppparse.MakeRValueRefType(baseRecv) }
+			rnRecv = conversionRankCat(recvT, normRecvT, recvCat)
+			reRecv = conversionRankCat(recvT, bExp.paramTypes[0], recvCat)
+			if rnRecv >= 0 and reRecv >= 0
+			{
+				if rnRecv < reRecv { normBetter = true }
+				else if reRecv < rnRecv { expBetter = true }
+			}
+		}
+		for ai = 0; ai < len(argTypes); ai += 1
+		{
+			if ai < len(bNorm.paramTypes) and ai + 1 < len(bExp.paramTypes)
+			{
+				rn = conversionRankCat(argTypes[ai], bNorm.paramTypes[ai], argCats[ai])
+				re = conversionRankCat(argTypes[ai], bExp.paramTypes[ai + 1], argCats[ai])
+				if rn >= 0 and re >= 0
+				{
+					if rn < re { normBetter = true }
+					else if re < rn { expBetter = true }
+				}
+			}
+		}
+		if normBetter and !expBetter { ret bNorm, aNorm }
+		if expBetter and !normBetter { ret bExp, aExp }
+		if !bNorm.hasTemplateArgs and bExp.hasTemplateArgs { ret bNorm, aNorm }
+		if bNorm.hasTemplateArgs and !bExp.hasTemplateArgs { ret bExp, aExp }
+		ret nil, true
+	}
 	ret nil, aNorm or aExp
 }
 
@@ -639,6 +676,15 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 	if e == nil
 	{
 		ret cppparse.MakeVoidType()
+	}
+
+	if e.kind == cppparse.ExprPackIndex
+	{
+		msg = e.name
+		if msg == "" { msg = "pack index out of bounds" }
+		c.diags.addError(e.span, msg)
+		e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+		ret e.type
 	}
 
 	if e.kind == cppparse.ExprReflect

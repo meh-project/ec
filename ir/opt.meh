@@ -89,9 +89,10 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 		if traceOpt { tInline = clock() - t0 }
 	}
 	constGlobals = buildConstGlobalsMap(mod)
+	corePasses = buildCorePasses(mod, constGlobals)
 	for f = mod.functions
 	{
-		optimizeFunctionTimed(f, mod, constGlobals, optLevel, optSize, traceOpt, passMs)
+		optimizeFunctionTimed(f, mod, constGlobals, corePasses, optLevel, optSize, traceOpt, passMs)
 	}
 	if optLevel >= 2 and !noInline
 	{
@@ -105,6 +106,28 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	{
 		println("ECP_OPT inline=" + tInline.str() + "ms fold=" + passMs[0].str() + "ms addr=" + passMs[1].str() + "ms sroa=" + passMs[2].str() + "ms prom=" + passMs[3].str() + "ms zero=" + passMs[4].str() + "ms thr=" + passMs[5].str() + "ms unreach=" + passMs[6].str() + "ms dce=" + passMs[7].str() + "ms rot=" + passMs[8].str() + "ms promV=" + passMs[9].str() + "ms ext=" + passMs[10].str() + "ms cseDom=" + passMs[11].str() + "ms cseIB=" + passMs[12].str() + "ms licm=" + passMs[13].str() + "ms compL=" + passMs[14].str() + "ms compV=" + passMs[15].str() + "ms")
 	}
+}
+
+fn buildCorePasses(mod:Module, constGlobals:map[string]GlobalVar) []FuncPass
+{
+	ret [
+		new fnPass("fold", fn(fnObj:Function) bool { ret foldAndSimplify(fnObj, mod, constGlobals) }),
+		new fnPass("addr", foldAddrLocalMem),
+		new fnPass("sroa", sroaSmallStructs),
+		new fnPass("prom", promoteLocals),
+		new fnPass("zero", pruneDeadZeroBranches),
+		new fnPass("thr", fn(fnObj:Function) bool {
+			c1 = threadBranches(fnObj)
+			c2 = threadConditionalJumps(fnObj)
+			ret c1 or c2
+		}),
+		new fnPass("unreach", fn(fnObj:Function) bool {
+			c1 = eliminateUnreachable(fnObj)
+			c2 = len(fnObj.ehPads) > 0 and pruneUnusedEHPads(fnObj)
+			ret c1 or c2
+		}),
+		new fnPass("dce", eliminateDeadCode),
+	]
 }
 
 fn buildConstGlobalsMap(mod:Module) map[string]GlobalVar
@@ -125,29 +148,11 @@ fn buildConstGlobalsMap(mod:Module) map[string]GlobalVar
 
 fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool)
 {
-	optimizeFunctionTimed(f, mod, constGlobals, optLevel, optSize, false, nil)
+	optimizeFunctionTimed(f, mod, constGlobals, buildCorePasses(mod, constGlobals), optLevel, optSize, false, nil)
 }
 
-fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64)
+fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalVar, corePasses:[]FuncPass, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64)
 {
-	corePasses:[]FuncPass = [
-		new fnPass("fold", fn(fnObj:Function) bool { ret foldAndSimplify(fnObj, mod, constGlobals) }),
-		new fnPass("addr", foldAddrLocalMem),
-		new fnPass("sroa", sroaSmallStructs),
-		new fnPass("prom", promoteLocals),
-		new fnPass("zero", pruneDeadZeroBranches),
-		new fnPass("thr", fn(fnObj:Function) bool {
-			c1 = threadBranches(fnObj)
-			c2 = threadConditionalJumps(fnObj)
-			ret c1 or c2
-		}),
-		new fnPass("unreach", fn(fnObj:Function) bool {
-			c1 = eliminateUnreachable(fnObj)
-			c2 = len(fnObj.ehPads) > 0 and pruneUnusedEHPads(fnObj)
-			ret c1 or c2
-		}),
-		new fnPass("dce", eliminateDeadCode),
-	]
 	rounds:int64 = 2
 	if optLevel >= 2
 	{

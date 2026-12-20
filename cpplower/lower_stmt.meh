@@ -12,7 +12,9 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 
 	if s.kind == cppparse.StmtContractAssert
 	{
-		emitContractCheck(l, s.cond, s.span, "assert", "contract_assert")
+		predTxt = s.assertMsg
+		if predTxt == "" { predTxt = "contract_assert" }
+		emitContractCheck(l, s.cond, s.span, "assert", predTxt)
 		ret
 	}
 	if s.kind == cppparse.StmtStaticAssert
@@ -341,6 +343,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		retV2:int64 = -1
 		retSz:int64 = 0
 		retIsF = false
+		retStructAddr:int64 = -1
 		skipCleanupSlot:int64 = -1
 		if l.curSig != nil and l.curSig.retType != nil and l.curSig.retType.kind != cppparse.TypeVoid
 		{
@@ -454,17 +457,20 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 						if sretDirect
 						{
 							// Constructed directly in caller's sret slot; no copy needed on OpRet
+							retStructAddr = l.emitLoadLocal(l.curSretSlot, 8, true, false)
 							retV = -1
 						}
 						else
 						{
 							// Hidden sret return: OpRet src1 is the struct address; codegen copies retSize bytes to sret pointer
+							retStructAddr = srcAddr
 							retV = srcAddr
 						}
 					}
 					else if rt.size > 8
 					{
 						// 9..16 B struct return in two 64-bit registers (x0/x1 or rax/rdx)
+						retStructAddr = srcAddr
 						retV = l.emitLoadMem(srcAddr, 8, true, false)
 						addr2 = l.emitPtrAddConst(srcAddr, 8)
 						rem = rt.size - 8
@@ -474,6 +480,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					else
 					{
 						// <= 8 B struct return in a single register
+						retStructAddr = srcAddr
 						retV = l.emitLoadMem(srcAddr, rt.size, true, false)
 					}
 				}
@@ -502,10 +509,19 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			for ca = l.curContracts
 			{
 				if !ca.isPost { continue }
-				if ca.retName != "" and retV >= 0 and postRetT != nil and postRetT.kind != cppparse.TypeStruct
+				if ca.retName != "" and postRetT != nil and postRetT.kind == cppparse.TypeStruct and retStructAddr >= 0
 				{
 					l.pushScope()
-					rSlot = l.defineLocal(ca.retName, postRetT, false)
+					rSlot = l.defineLocal(ca.retName, postRetT, true)
+					l.emitStoreLocal(rSlot, retStructAddr, 8, false)
+					emitContractCheck(l, ca.pred, ca.span, "post", ca.predText)
+					l.popScopeNoCleanup()
+				}
+				else if ca.retName != "" and retV >= 0 and postRetT != nil and postRetT.kind != cppparse.TypeStruct
+				{
+					l.pushScope()
+					isRefRet = postRetT.isAnyRef()
+					rSlot = l.defineLocal(ca.retName, postRetT.stripRef(), isRefRet)
 					l.emitStoreLocal(rSlot, retV, retSz, retIsF)
 					emitContractCheck(l, ca.pred, ca.span, "post", ca.predText)
 					l.popScopeNoCleanup()
