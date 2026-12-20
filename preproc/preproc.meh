@@ -146,7 +146,8 @@ class engine
 	sysIncludeCache:map[string]string
 	sysIncludeIsSys:map[string]bool
 	canonCache:map[string]string
-	outLines:[]string
+	outBuf:[]byte
+	outLen:int64
 	curFile:string
 	curLine:int64
 	inSystemHeader:bool
@@ -154,21 +155,24 @@ class engine
 	lastExpandedMacro:string
 	counter:int64
 	emptyHide:map[string]bool
-	macroPrefix2:[]byte
+	macroHash:[]byte
 
 	fn init(opts:Options, diags:diag.List)
 	{
 		self.opts = opts
 		self.diags = diags
 		self.macros = new(map[string]macro)
-		self.macroPrefix2 = bytes(65536)
-		self.macroPrefix2[(95 << 8) | 95] = byte(1)
+		self.macroHash = bytes(65536)
+		self.markMacroHash("__FILE__")
+		self.markMacroHash("__LINE__")
+		self.markMacroHash("__COUNTER__")
 		self.onceFiles = new(map[string]bool)
 		self.includeGuards = new(map[string]string)
 		self.sysIncludeCache = new(map[string]string)
 		self.sysIncludeIsSys = new(map[string]bool)
 		self.canonCache = new(map[string]string)
-		self.outLines = new([]string)
+		self.outBuf = bytes(262144)
+		self.outLen = 0
 		self.curFile = ""
 		self.curLine = 1
 		self.inSystemHeader = false
@@ -177,6 +181,173 @@ class engine
 		self.counter = 0
 		self.emptyHide = new(map[string]bool)
 		self.initPredefined()
+	}
+
+	fn ensureOutCap(extra:int64)
+	{
+		need = self.outLen + extra
+		curCap = len(self.outBuf)
+		if need <= curCap { ret }
+		newCap = curCap * 2
+		if newCap < 262144 { newCap = 262144 }
+		for newCap < need { newCap = newCap * 2 }
+		nb = bytes(newCap)
+		for i = 0; i < self.outLen; i += 1
+		{
+			nb[i] = self.outBuf[i]
+		}
+		self.outBuf = nb
+	}
+
+	fn emitLine(s:string)
+	{
+		n = len(s)
+		self.ensureOutCap(n + 1)
+		off = self.outLen
+		for i = 0; i < n; i += 1
+		{
+			self.outBuf[off + i] = s[i]
+		}
+		self.outBuf[off + n] = byte(10)
+		self.outLen = off + n + 1
+	}
+
+	fn emitBytes(buf:[]byte, s:int64, n:int64)
+	{
+		self.ensureOutCap(n + 1)
+		off = self.outLen
+		for i = 0; i < n; i += 1
+		{
+			self.outBuf[off + i] = buf[s + i]
+		}
+		self.outBuf[off + n] = byte(10)
+		self.outLen = off + n + 1
+	}
+
+	fn bufHasMacroCandidate(buf:[]byte, s:int64, e:int64) bool
+	{
+		i = s
+		for i < e
+		{
+			ch = int64(buf[i])
+			if ch == 82 and i + 1 < e and buf[i + 1] == 34 and (i == s or !isIdentChar(int64(buf[i - 1])))
+			{
+				rawEnd = scanRawStringEndBuf(buf, i, e)
+				if rawEnd > i
+				{
+					i = rawEnd
+					continue
+				}
+			}
+			if ch == 34 or ch == 39
+			{
+				quote = ch
+				i += 1
+				for i < e
+				{
+					if buf[i] == 92 and i + 1 < e
+					{
+						i += 2
+						continue
+					}
+					if int64(buf[i]) == quote
+					{
+						i += 1
+						break
+					}
+					i += 1
+				}
+				continue
+			}
+			if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+			{
+				h:int64 = (2166136261 ^ ch) * 16777619
+				i += 1
+				for i < e
+				{
+					c2 = int64(buf[i])
+					if (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95
+					{
+						h = (h ^ c2) * 16777619
+						i += 1
+						continue
+					}
+					break
+				}
+				if self.macroHash[(h ^ (h >> 16)) & 65535] != byte(0)
+				{
+					ret true
+				}
+				continue
+			}
+			i += 1
+		}
+		ret false
+	}
+
+	fn strHasMacroCandidate(s:string) bool
+	{
+		n = len(s)
+		i:int64 = 0
+		for i < n
+		{
+			ch = int64(s[i])
+			if ch == 34 or ch == 39
+			{
+				quote = ch
+				i += 1
+				for i < n
+				{
+					if s[i] == 92 and i + 1 < n
+					{
+						i += 2
+						continue
+					}
+					if int64(s[i]) == quote
+					{
+						i += 1
+						break
+					}
+					i += 1
+				}
+				continue
+			}
+			if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
+			{
+				h:int64 = (2166136261 ^ ch) * 16777619
+				i += 1
+				for i < n
+				{
+					c2 = int64(s[i])
+					if (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95
+					{
+						h = (h ^ c2) * 16777619
+						i += 1
+						continue
+					}
+					break
+				}
+				if self.macroHash[(h ^ (h >> 16)) & 65535] != byte(0)
+				{
+					ret true
+				}
+				continue
+			}
+			i += 1
+		}
+		ret false
+	}
+
+	fn emitBlanks(count:int64)
+	{
+		if count <= 0 { ret }
+		self.ensureOutCap(count)
+		off = self.outLen
+		for i = 0; i < count; i += 1
+		{
+			self.outBuf[off + i] = byte(10)
+		}
+		self.outLen = off + count
 	}
 
 	fn emitLineMarker(lineNo:int64, file:string, flag:int64, isSys:bool)
@@ -194,23 +365,25 @@ class engine
 		{
 			marker = marker + " 3"
 		}
-		append(self.outLines, marker)
+		self.emitLine(marker)
 	}
 
-	fn markMacroPrefix(name:string)
+	fn markMacroHash(name:string)
 	{
 		n = len(name)
 		if n == 0 { ret }
-		b0 = int64(name[0])
-		b1:int64 = 0
-		if n > 1 { b1 = int64(name[1]) }
-		self.macroPrefix2[(b0 << 8) | b1] = byte(1)
+		h:int64 = 2166136261
+		for i = 0; i < n; i += 1
+		{
+			h = (h ^ int64(name[i])) * 16777619
+		}
+		self.macroHash[(h ^ (h >> 16)) & 65535] = byte(1)
 	}
 
 	fn defineObject(name:string, val:string)
 	{
 		self.macros[name] = new macro(name, val)
-		self.markMacroPrefix(name)
+		self.markMacroHash(name)
 	}
 
 	fn initPredefined()
@@ -578,7 +751,11 @@ class engine
 		}
 		self.depth += 1
 
-		lines = stripAndSplitLines(raw)
+		sl = stripToBuf(raw)
+		buf = sl.buf
+		starts = sl.starts
+		ends = sl.ends
+		numLines = sl.count
 		stack = new condStack
 
 		guardValid = self.depth > 1
@@ -588,14 +765,16 @@ class engine
 		idx:int64 = 0
 		pendingBlanks:int64 = 0
 		hasLineDir = false
-		for idx < len(lines)
+		for idx < numLines
 		{
-			line = lines[idx]
+			ls = int64(starts[idx])
+			le = int64(ends[idx])
 			self.curLine = idx + 1
-			trimmed = trimLeftSpaces(line)
-			if strings.HasPrefix(trimmed, "#")
+			first = firstNonSpaceBuf(buf, ls, le)
+			if first < le and buf[first] == byte('#')
 			{
-				rest = trimLeftSpaces(strings.Substring(trimmed, 1, len(trimmed) - 1))
+				dirStart = firstNonSpaceBuf(buf, first + 1, le)
+				rest = str(buf, dirStart, le - dirStart)
 				preDepth = stack.depth
 				if guardValid
 				{
@@ -638,21 +817,18 @@ class engine
 						}
 						else
 						{
-							for pb = 0; pb < pendingBlanks; pb += 1
-							{
-								append(self.outLines, "")
-							}
+							self.emitBlanks(pendingBlanks)
 						}
 						pendingBlanks = 0
 					}
 				}
-				prevOutLen = len(self.outLines)
+				prevOutLen = self.outLen
 				self.handleDirective(file, self.curLine, rest, stack)
 				if guardValid and guardState == 1 and stack.depth == 0
 				{
 					guardState = 2
 				}
-				if len(self.outLines) == prevOutLen
+				if self.outLen == prevOutLen
 				{
 					pendingBlanks += 1
 				}
@@ -663,35 +839,39 @@ class engine
 				idx += 1
 				continue
 			}
-			if !stack.isActive() or len(trimmed) == 0
+			if !stack.isActive() or first == le
 			{
 				pendingBlanks += 1
 				idx += 1
 				continue
 			}
 			// C++20 header unit import: `[export] import <header>;` or `[export] import "header";`
-			if self.opts.isCpp and (strings.HasPrefix(trimmed, "import ") or strings.HasPrefix(trimmed, "export import "))
+			if self.opts.isCpp and (buf[first] == byte('i') or buf[first] == byte('e'))
 			{
-				huRest = trimmed
-				if strings.HasPrefix(huRest, "export ")
+				trimmed = str(buf, first, le - first)
+				if strings.HasPrefix(trimmed, "import ") or strings.HasPrefix(trimmed, "export import ")
 				{
-					huRest = trimLeftSpaces(strings.Substring(huRest, 7, len(huRest) - 7))
-				}
-				if strings.HasPrefix(huRest, "import ")
-				{
-					huArg = trimLeftSpaces(strings.Substring(huRest, 7, len(huRest) - 7))
-					if len(huArg) >= 3 and (huArg[0] == byte('<') or huArg[0] == byte('"'))
+					huRest = trimmed
+					if strings.HasPrefix(huRest, "export ")
 					{
-						huArg = strings.Trim(huArg)
-						if len(huArg) > 0 and huArg[len(huArg) - 1] == byte(';')
+						huRest = trimLeftSpaces(strings.Substring(huRest, 7, len(huRest) - 7))
+					}
+					if strings.HasPrefix(huRest, "import ")
+					{
+						huArg = trimLeftSpaces(strings.Substring(huRest, 7, len(huRest) - 7))
+						if len(huArg) >= 3 and (huArg[0] == byte('<') or huArg[0] == byte('"'))
 						{
-							huArg = strings.Trim(strings.Substring(huArg, 0, len(huArg) - 1))
+							huArg = strings.Trim(huArg)
+							if len(huArg) > 0 and huArg[len(huArg) - 1] == byte(';')
+							{
+								huArg = strings.Trim(strings.Substring(huArg, 0, len(huArg) - 1))
+							}
+							prevOutLen = self.outLen
+							self.handleDirective(file, self.curLine, "include " + huArg, stack)
+							if self.outLen == prevOutLen { pendingBlanks += 1 } else { pendingBlanks = 0 }
+							idx += 1
+							continue
 						}
-						prevOutLen = len(self.outLines)
-						self.handleDirective(file, self.curLine, "include " + huArg, stack)
-						if len(self.outLines) == prevOutLen { pendingBlanks += 1 } else { pendingBlanks = 0 }
-						idx += 1
-						continue
 					}
 				}
 			}
@@ -700,6 +880,24 @@ class engine
 				guardValid = false
 			}
 			startLine = self.curLine
+			// Fast passthrough: if no identifier on this line hashes to any defined macro,
+			// copy bytes straight from stripped buffer to outBuf with zero string allocations.
+			if !self.bufHasMacroCandidate(buf, first, le)
+			{
+				if pendingBlanks > 4 and !self.opts.noLineMarkers and !hasLineDir
+				{
+					self.emitLineMarker(startLine, file, 0, isSystem)
+				}
+				else
+				{
+					self.emitBlanks(pendingBlanks)
+				}
+				pendingBlanks = 0
+				self.emitBytes(buf, ls, le - ls)
+				idx += 1
+				continue
+			}
+			line = str(buf, ls, le - ls)
 			extraLines:int64 = 0
 			openDepth:int64 = 0
 			if strings.Contains(line, "(")
@@ -708,21 +906,23 @@ class engine
 			}
 			parts:[]string = nil
 			lastLine = line
-			for idx + 1 < len(lines)
+			for idx + 1 < numLines
 			{
 				needMore = openDepth > 0
 				if !needMore and self.endsWithFuncMacro(lastLine)
 				{
 					peek = idx + 1
-					for peek < len(lines)
+					for peek < numLines
 					{
-						pt = trimLeftSpaces(lines[peek])
-						if len(pt) == 0
+						ps = int64(starts[peek])
+						pe = int64(ends[peek])
+						pf = firstNonSpaceBuf(buf, ps, pe)
+						if pf == pe
 						{
 							peek += 1
 							continue
 						}
-						if strings.HasPrefix(pt, "(")
+						if buf[pf] == byte('(')
 						{
 							needMore = true
 						}
@@ -733,10 +933,13 @@ class engine
 				{
 					break
 				}
-				nextTrim = trimLeftSpaces(lines[idx + 1])
-				if strings.HasPrefix(nextTrim, "#")
+				ns = int64(starts[idx + 1])
+				ne = int64(ends[idx + 1])
+				nf = firstNonSpaceBuf(buf, ns, ne)
+				if nf < ne and buf[nf] == byte('#')
 				{
-					restDir = trimLeftSpaces(strings.Substring(nextTrim, 1, len(nextTrim) - 1))
+					nd = firstNonSpaceBuf(buf, nf + 1, ne)
+					restDir = str(buf, nd, ne - nd)
 					if strings.HasPrefix(restDir, "ifdef") or strings.HasPrefix(restDir, "ifndef") or strings.HasPrefix(restDir, "if") or strings.HasPrefix(restDir, "elif") or strings.HasPrefix(restDir, "else") or strings.HasPrefix(restDir, "endif")
 					{
 						idx += 1
@@ -751,7 +954,7 @@ class engine
 				extraLines += 1
 				if stack.isActive()
 				{
-					curL = lines[idx]
+					curL = str(buf, ns, ne - ns)
 					if parts == nil
 					{
 						parts = new([]string)
@@ -785,7 +988,7 @@ class engine
 				expanded = stripBluePaint(expanded)
 				self.diags.setMacroOrigin(file, startLine, self.lastExpandedMacro)
 			}
-			if len(trimLeftSpaces(expanded)) == 0
+			if firstNonSpaceIdx(expanded) == len(expanded)
 			{
 				pendingBlanks += 1 + extraLines
 			}
@@ -797,13 +1000,10 @@ class engine
 				}
 				else
 				{
-					for pb = 0; pb < pendingBlanks; pb += 1
-					{
-						append(self.outLines, "")
-					}
+					self.emitBlanks(pendingBlanks)
 				}
 				pendingBlanks = 0
-				append(self.outLines, expanded)
+				self.emitLine(expanded)
 				pendingBlanks += extraLines
 			}
 			idx += 1
@@ -854,11 +1054,27 @@ class engine
 			if isIdentStartChar(ch)
 			{
 				start = i
+				h:int64 = (2166136261 ^ ch) * 16777619
+				i += 1
 				for i < n and isIdentChar(int64(text[i]))
 				{
+					h = (h ^ int64(text[i])) * 16777619
 					i += 1
 				}
-				ident = strings.Substring(text, start, i - start)
+				if self.macroHash[(h ^ (h >> 16)) & 65535] == byte(0)
+				{
+					continue
+				}
+				j = i
+				for j < n and (text[j] == 32 or text[j] == 9)
+				{
+					j += 1
+				}
+				if j >= n or text[j] != 40
+				{
+					continue
+				}
+				ident = text[start : i]
 				m, ok = self.macros[ident]
 				hops:int64 = 0
 				for ok and !m.isFunc and hops < 8
@@ -873,55 +1089,47 @@ class engine
 				}
 				if ok and m.isFunc
 				{
-					j = i
-					for j < n and (text[j] == 32 or text[j] == 9)
+					depth:int64 = 1
+					j += 1
+					for j < n and depth > 0
 					{
-						j += 1
-					}
-					if j < n and text[j] == 40
-					{
-						depth:int64 = 1
-						j += 1
-						for j < n and depth > 0
+						c2 = int64(text[j])
+						if c2 == 34 or c2 == 39
 						{
-							c2 = int64(text[j])
-							if c2 == 34 or c2 == 39
-							{
-								q2 = c2
-								j += 1
-								for j < n
-								{
-									if int64(text[j]) == 92 and j + 1 < n
-									{
-										j += 2
-										continue
-									}
-									if int64(text[j]) == q2
-									{
-										j += 1
-										break
-									}
-									j += 1
-								}
-								continue
-							}
-							if c2 == 40
-							{
-								depth += 1
-							}
-							else if c2 == 41
-							{
-								depth -= 1
-							}
+							q2 = c2
 							j += 1
+							for j < n
+							{
+								if int64(text[j]) == 92 and j + 1 < n
+								{
+									j += 2
+									continue
+								}
+								if int64(text[j]) == q2
+								{
+									j += 1
+									break
+								}
+								j += 1
+							}
+							continue
 						}
-						if depth > 0
+						if c2 == 40
 						{
-							ret depth
+							depth += 1
 						}
-						i = j
-						continue
+						else if c2 == 41
+						{
+							depth -= 1
+						}
+						j += 1
 					}
+					if depth > 0
+					{
+						ret depth
+					}
+					i = j
+					continue
 				}
 				continue
 			}
@@ -950,7 +1158,16 @@ class engine
 		{
 			ret false
 		}
-		ident = strings.Substring(text, start, end - start)
+		h:int64 = 2166136261
+		for hi = start; hi < end; hi += 1
+		{
+			h = (h ^ int64(text[hi])) * 16777619
+		}
+		if self.macroHash[(h ^ (h >> 16)) & 65535] == byte(0)
+		{
+			ret false
+		}
+		ident = text[start : end]
 		m, ok = self.macros[ident]
 		hops:int64 = 0
 		for ok and !m.isFunc and hops < 8
@@ -1141,7 +1358,7 @@ class engine
 			arg = strings.Trim(tail)
 			if strings.HasPrefix(arg, "pack")
 			{
-				append(self.outLines, "#pragma " + arg)
+				self.emitLine("#pragma " + arg)
 				ret
 			}
 			if arg == "once"
@@ -1249,7 +1466,7 @@ class engine
 		{
 			append(parts, int64(b).str())
 		}
-		append(self.outLines, strings.Join(parts, ", "))
+		self.emitLine(strings.Join(parts, ", "))
 	}
 
 	fn handleDefine(sp:diag.Span, tail:string)
@@ -1309,7 +1526,7 @@ class engine
 			m.body = strings.Trim(strings.Substring(s, i, len(s) - i))
 		}
 		self.macros[name] = m
-		self.markMacroPrefix(name)
+		self.markMacroHash(name)
 	}
 
 	fn handleInclude(curFile:string, sp:diag.Span, tail:string, isNext:bool)
@@ -1673,7 +1890,33 @@ fn Run(file:string, src:string, opts:Options, diags:diag.List) string
 		}
 		ret joinLines(lines)
 	}
-	ret joinLines(eng.outLines)
+	if eng.outLen == 0 { ret "" }
+	ret str(eng.outBuf, 0, eng.outLen)
+}
+
+fn firstNonSpaceIdx(s:string) int64
+{
+	i:int64 = 0
+	n = len(s)
+	for i < n
+	{
+		b = s[i]
+		if b != byte(32) and b != byte(9) and b != byte(13) { ret i }
+		i += 1
+	}
+	ret n
+}
+
+fn firstNonSpaceBuf(buf:[]byte, s:int64, e:int64) int64
+{
+	i = s
+	for i < e
+	{
+		b = buf[i]
+		if b != byte(32) and b != byte(9) and b != byte(13) { ret i }
+		i += 1
+	}
+	ret e
 }
 
 fn updateParenDepth(text:string, depth:int64) int64

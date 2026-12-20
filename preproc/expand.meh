@@ -319,25 +319,25 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 		if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
 		{
 			start = i
+			h:int64 = (2166136261 ^ ch) * 16777619
 			i += 1
 			for i < n
 			{
 				c2 = int64(text[i])
 				if (c2 >= 65 and c2 <= 90) or (c2 >= 97 and c2 <= 122) or (c2 >= 48 and c2 <= 57) or c2 == 95
 				{
+					h = (h ^ c2) * 16777619
 					i += 1
 					continue
 				}
 				break
 			}
-			b1:int64 = 0
-			if i - start > 1 { b1 = int64(text[start + 1]) }
-			if pp.macroPrefix2[(ch << 8) | b1] == byte(0)
+			if pp.macroHash[(h ^ (h >> 16)) & 65535] == byte(0)
 			{
 				continue
 			}
 			word = text[start : i]
-			if ch == 95 and b1 == 95
+			if ch == 95 and i - start > 1 and text[start + 1] == byte(95)
 			{
 				if word == "__FILE__"
 				{
@@ -388,12 +388,20 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 				{
 					pp.lastExpandedMacro = word
 				}
-				nextHide = copyHide(hide, word)
-				exp = expandLine(pp, m.body, nextHide)
+				if len(m.body) == 0
+				{
+					verbatimStart = i
+					continue
+				}
+				exp = m.body
+				nextHide = hide
+				if pp.strHasMacroCandidate(m.body)
+				{
+					nextHide = copyHide(hide, word)
+					exp = expandLine(pp, m.body, nextHide)
+				}
 				// If an object-like macro expands to a function-like macro name and '(' follows in the outer stream, invoke it.
-				trimmed = strings.Trim(exp)
-				m2, ok2 = pp.macros[trimmed]
-				if ok2 and m2.isFunc and !nextHide[trimmed]
+				if len(exp) > 0
 				{
 					j = i
 					for j < n and (text[j] == 32 or text[j] == 9)
@@ -402,15 +410,20 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 					}
 					if j < n and text[j] == 40
 					{
-						args, afterParen, okArgs = parseMacroArgs(text, j + 1)
-						if okArgs
+						trimmed = strings.Trim(exp)
+						m2, ok2 = pp.macros[trimmed]
+						if ok2 and m2.isFunc and !nextHide[trimmed]
 						{
-							i = afterParen
-							substituted = substituteFuncMacro(pp, m2, args, hide)
-							nextHide2 = copyHide(hide, trimmed)
-							append(chunks, expandLine(pp, substituted, nextHide2))
-							verbatimStart = i
-							continue
+							args, afterParen, okArgs = parseMacroArgs(text, j + 1)
+							if okArgs
+							{
+								i = afterParen
+								substituted = substituteFuncMacro(pp, m2, args, hide)
+								nextHide2 = copyHide(hide, trimmed)
+								append(chunks, expandLine(pp, substituted, nextHide2))
+								verbatimStart = i
+								continue
+							}
 						}
 					}
 				}
@@ -782,16 +795,34 @@ fn parseMacroArgs(text:string, start:int64) []string, int64, bool
 	ret args, start, false
 }
 
-// stripAndSplitLines splices backslash-newlines, strips // and /* */ comments,
-// and splits into physical-line-aligned lines in a single pass.
-fn stripAndSplitLines(src:string) []string
+class strippedLines
 {
-	lines = new([]string)
-	cur = new([]byte)
-	curLen:int64 = 0
-	hasCur = false
-	segStart:int64 = 0
+	buf:[]byte
+	starts:[]int32
+	ends:[]int32
+	count:int64
+
+	fn init(buf:[]byte, starts:[]int32, ends:[]int32)
+	{
+		self.buf = buf
+		self.starts = starts
+		self.ends = ends
+		self.count = len(starts)
+	}
+}
+
+// stripToBuf splices backslash-newlines, strips // and /* */ comments,
+// and records physical-line-aligned [start, end) byte ranges in a single flat []byte buffer.
+fn stripToBuf(src:string) strippedLines
+{
 	n = len(src)
+	bufCap = n
+	if bufCap < 1 { bufCap = 1 }
+	buf = bytes(bufCap)
+	bufLen:int64 = 0
+	lineStart:int64 = 0
+	starts = new([]int32)
+	ends = new([]int32)
 	i:int64 = 0
 	pendingNewlines:int64 = 0
 	inBlockComment = false
@@ -806,38 +837,12 @@ fn stripAndSplitLines(src:string) []string
 		{
 			if i + 1 < n and src[i + 1] == 10
 			{
-				if !inLineComment and !inBlockComment
-				{
-					if !hasCur
-					{
-						for si = segStart; si < i; si += 1
-						{
-							if curLen < len(cur) { cur[curLen] = src[si] }
-							else { append(cur, src[si]) }
-							curLen += 1
-						}
-						hasCur = true
-					}
-				}
 				pendingNewlines += 1
 				i += 2
 				continue
 			}
 			if i + 2 < n and src[i + 1] == 13 and src[i + 2] == 10
 			{
-				if !inLineComment and !inBlockComment
-				{
-					if !hasCur
-					{
-						for si = segStart; si < i; si += 1
-						{
-							if curLen < len(cur) { cur[curLen] = src[si] }
-							else { append(cur, src[si]) }
-							curLen += 1
-						}
-						hasCur = true
-					}
-				}
 				pendingNewlines += 1
 				i += 3
 				continue
@@ -849,20 +854,16 @@ fn stripAndSplitLines(src:string) []string
 			if ch == 10
 			{
 				inLineComment = false
-				if hasCur
-				{
-					if curLen > 0 and cur[curLen - 1] == 13 { curLen -= 1 }
-					if curLen == 0 { append(lines, "") }
-					else { append(lines, str(cur, 0, curLen)) }
-					curLen = 0
-					hasCur = false
-				}
+				if bufLen > lineStart and buf[bufLen - 1] == 13 { bufLen -= 1 }
+				append(starts, int32(lineStart))
+				append(ends, int32(bufLen))
 				for pendingNewlines > 0
 				{
-					append(lines, "")
+					append(starts, int32(bufLen))
+					append(ends, int32(bufLen))
 					pendingNewlines -= 1
 				}
-				segStart = i + 1
+				lineStart = bufLen
 			}
 			i += 1
 			continue
@@ -889,43 +890,26 @@ fn stripAndSplitLines(src:string) []string
 			if ch == 10
 			{
 				inQuote = 0
-				if hasCur
-				{
-					if curLen > 0 and cur[curLen - 1] == 13 { curLen -= 1 }
-					append(lines, str(cur, 0, curLen))
-					curLen = 0
-					hasCur = false
-				}
-				else
-				{
-					end = i
-					if end > segStart and src[end - 1] == 13 { end -= 1 }
-					append(lines, src[segStart : end])
-				}
+				if bufLen > lineStart and buf[bufLen - 1] == 13 { bufLen -= 1 }
+				append(starts, int32(lineStart))
+				append(ends, int32(bufLen))
 				for pendingNewlines > 0
 				{
-					append(lines, "")
+					append(starts, int32(bufLen))
+					append(ends, int32(bufLen))
 					pendingNewlines -= 1
 				}
-				segStart = i + 1
+				lineStart = bufLen
 				i += 1
 				continue
 			}
-			if hasCur
-			{
-				if curLen < len(cur) { cur[curLen] = ch }
-				else { append(cur, ch) }
-				curLen += 1
-			}
+			buf[bufLen] = ch
+			bufLen += 1
 			if ch == 92 and i + 1 < n
 			{
 				i += 1
-				if hasCur
-				{
-					if curLen < len(cur) { cur[curLen] = src[i] }
-					else { append(cur, src[i]) }
-					curLen += 1
-				}
+				buf[bufLen] = src[i]
+				bufLen += 1
 				i += 1
 				continue
 			}
@@ -939,27 +923,16 @@ fn stripAndSplitLines(src:string) []string
 
 		if ch == 10
 		{
-			if hasCur
-			{
-				if curLen > 0 and cur[curLen - 1] == 13 { curLen -= 1 }
-				if curLen == 0 { append(lines, "") }
-				else { append(lines, str(cur, 0, curLen)) }
-				curLen = 0
-				hasCur = false
-			}
-			else
-			{
-				end = i
-				if end > segStart and src[end - 1] == 13 { end -= 1 }
-				if end == segStart { append(lines, "") }
-				else { append(lines, src[segStart : end]) }
-			}
+			if bufLen > lineStart and buf[bufLen - 1] == 13 { bufLen -= 1 }
+			append(starts, int32(lineStart))
+			append(ends, int32(bufLen))
 			for pendingNewlines > 0
 			{
-				append(lines, "")
+				append(starts, int32(bufLen))
+				append(ends, int32(bufLen))
 				pendingNewlines -= 1
 			}
-			segStart = i + 1
+			lineStart = bufLen
 			i += 1
 			continue
 		}
@@ -969,23 +942,12 @@ fn stripAndSplitLines(src:string) []string
 			rawEnd = scanRawStringEnd(src, i)
 			if rawEnd > i
 			{
-				if !hasCur
-				{
-					for si = segStart; si < i; si += 1
-					{
-						if curLen < len(cur) { cur[curLen] = src[si] }
-						else { append(cur, src[si]) }
-						curLen += 1
-					}
-					hasCur = true
-				}
 				for ri = i; ri < rawEnd; ri += 1
 				{
 					rb = src[ri]
 					if rb == 10 { pendingNewlines += 1 }
-					if curLen < len(cur) { cur[curLen] = rb }
-					else { append(cur, rb) }
-					curLen += 1
+					buf[bufLen] = rb
+					bufLen += 1
 				}
 				i = rawEnd
 				continue
@@ -995,12 +957,8 @@ fn stripAndSplitLines(src:string) []string
 		if ch == 34 or ch == 39
 		{
 			inQuote = int64(ch)
-			if hasCur
-			{
-				if curLen < len(cur) { cur[curLen] = ch }
-				else { append(cur, ch) }
-				curLen += 1
-			}
+			buf[bufLen] = ch
+			bufLen += 1
 			i += 1
 			continue
 		}
@@ -1010,70 +968,72 @@ fn stripAndSplitLines(src:string) []string
 			nxt = src[i + 1]
 			if nxt == 47
 			{
-				if !hasCur
-				{
-					end = i
-					if end > segStart and src[end - 1] == 13 { end -= 1 }
-					if end == segStart { append(lines, "") }
-					else { append(lines, src[segStart : end]) }
-				}
 				inLineComment = true
 				i += 2
 				continue
 			}
 			if nxt == 42
 			{
-				if !hasCur
-				{
-					for si = segStart; si < i; si += 1
-					{
-						if curLen < len(cur) { cur[curLen] = src[si] }
-						else { append(cur, src[si]) }
-						curLen += 1
-					}
-					hasCur = true
-				}
 				inBlockComment = true
-				if curLen < len(cur) { cur[curLen] = byte(32) }
-				else { append(cur, byte(32)) }
-				curLen += 1
+				buf[bufLen] = byte(32)
+				bufLen += 1
 				i += 2
 				continue
 			}
 		}
 
-		if hasCur
-		{
-			if curLen < len(cur) { cur[curLen] = ch }
-			else { append(cur, ch) }
-			curLen += 1
-		}
+		buf[bufLen] = ch
+		bufLen += 1
 		i += 1
 	}
 
-	if hasCur
+	if bufLen > lineStart
 	{
-		if curLen > 0
+		if buf[bufLen - 1] == 13 { bufLen -= 1 }
+		if bufLen > lineStart
 		{
-			if cur[curLen - 1] == 13 { curLen -= 1 }
-			append(lines, str(cur, 0, curLen))
-		}
-	}
-	else if !inLineComment and segStart < n
-	{
-		end = n
-		if end > segStart and src[end - 1] == 13 { end -= 1 }
-		if end > segStart
-		{
-			append(lines, src[segStart : end])
+			append(starts, int32(lineStart))
+			append(ends, int32(bufLen))
 		}
 	}
 	for pendingNewlines > 0
 	{
-		append(lines, "")
+		append(starts, int32(bufLen))
+		append(ends, int32(bufLen))
 		pendingNewlines -= 1
 	}
-	ret lines
+	ret new strippedLines(buf, starts, ends)
+}
+
+fn scanRawStringEndBuf(buf:[]byte, start:int64, endLim:int64) int64
+{
+	if start + 3 >= endLim or buf[start] != 82 or buf[start + 1] != 34 { ret -1 }
+	j = start + 2
+	for j < endLim and buf[j] != 40
+	{
+		c = buf[j]
+		if c == 32 or c == 9 or c == 10 or c == 13 or c == 41 or c == 92 { ret -1 }
+		if j - (start + 2) > 16 { ret -1 }
+		j += 1
+	}
+	if j >= endLim or buf[j] != 40 { ret -1 }
+	dStart = start + 2
+	dLen = j - dStart
+	j += 1
+	for j < endLim
+	{
+		if buf[j] == 41 and j + 1 + dLen < endLim and buf[j + 1 + dLen] == 34
+		{
+			matched = true
+			for k = 0; k < dLen; k += 1
+			{
+				if buf[j + 1 + k] != buf[dStart + k] { matched = false; break }
+			}
+			if matched { ret j + 2 + dLen }
+		}
+		j += 1
+	}
+	ret -1
 }
 
 // scanRawStringEnd checks whether s[start..] begins a C++11 raw string literal R"delim(...)delim"
