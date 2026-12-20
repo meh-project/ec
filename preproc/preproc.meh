@@ -158,8 +158,16 @@ class engine
 	relIncludeCache:map[string]string
 	relIncludeIsSys:map[string]bool
 	canonCache:map[string]string
-	outBuf:[]byte
+	rawOutBuf:uint64
+	outCap:int64
 	outLen:int64
+	fileBufs:[][]byte
+	scratch:[]byte
+	scratchLen:int64
+	argRaw:[]string
+	argExp:[]string
+	argDone:[]bool
+	argDepth:int64
 	curFile:string
 	curLine:int64
 	inSystemHeader:bool
@@ -221,8 +229,18 @@ class engine
 		self.usedDynamicMacro = false
 		self.usedBluePaint = false
 		self.ifEval = new exprEval(diags)
-		self.outBuf = bytes(262144)
+		initOutCap:int64 = 262144
+		if opts.isCpp { initOutCap = 2097152 }
+		self.outCap = initOutCap
+		unsafe { self.rawOutBuf = rawAlloc(uint64(initOutCap)) }
 		self.outLen = 0
+		self.fileBufs = new([][]byte)
+		self.scratch = bytes(4096)
+		self.scratchLen = 0
+		self.argRaw = new([]string)
+		self.argExp = new([]string)
+		self.argDone = new([]bool)
+		self.argDepth = 0
 		self.curFile = ""
 		self.curLine = 1
 		self.inSystemHeader = false
@@ -237,20 +255,46 @@ class engine
 	fn ensureOutCap(extra:int64)
 	{
 		need = self.outLen + extra
-		curCap = len(self.outBuf)
+		curCap = self.outCap
 		if need <= curCap { ret }
 		newCap = curCap * 4
 		if curCap >= 2097152 { newCap = curCap * 2 }
 		if newCap < 1048576 { newCap = 1048576 }
 		for newCap < need { newCap = newCap * 2 }
-		nb = bytes(newCap)
-		oldBuf = self.outBuf
+		oldBuf = self.rawOutBuf
 		outLen = self.outLen
-		for i = 0; i < outLen; i += 1
+		unsafe
 		{
-			nb[i] = oldBuf[i]
+			nb = rawAlloc(uint64(newCap))
+			words = outLen & (~7)
+			for i:int64 = 0; i < words; i += 8
+			{
+				rawStore64(nb, i, rawLoad64(oldBuf, i))
+			}
+			for i = words; i < outLen; i += 1
+			{
+				rawStore8(nb, i, rawLoad8(oldBuf, i))
+			}
+			rawFree(oldBuf)
+			self.rawOutBuf = nb
 		}
-		self.outBuf = nb
+		self.outCap = newCap
+	}
+
+	fn emitStrRaw(s:string)
+	{
+		n = len(s)
+		self.ensureOutCap(n)
+		off = self.outLen
+		outBuf = self.rawOutBuf
+		unsafe
+		{
+			for i:int64 = 0; i < n; i += 1
+			{
+				rawStore8(outBuf, off + i, int64(s[i]))
+			}
+		}
+		self.outLen = off + n
 	}
 
 	fn emitLine(s:string)
@@ -258,12 +302,15 @@ class engine
 		n = len(s)
 		self.ensureOutCap(n + 1)
 		off = self.outLen
-		outBuf = self.outBuf
-		for i = 0; i < n; i += 1
+		outBuf = self.rawOutBuf
+		unsafe
 		{
-			outBuf[off + i] = s[i]
+			for i:int64 = 0; i < n; i += 1
+			{
+				rawStore8(outBuf, off + i, int64(s[i]))
+			}
+			rawStore8(outBuf, off + n, 10)
 		}
-		outBuf[off + n] = byte(10)
 		self.outLen = off + n + 1
 	}
 
@@ -271,13 +318,121 @@ class engine
 	{
 		self.ensureOutCap(n + 1)
 		off = self.outLen
-		outBuf = self.outBuf
-		for i = 0; i < n; i += 1
+		outBuf = self.rawOutBuf
+		unsafe
 		{
-			outBuf[off + i] = buf[s + i]
+			for i:int64 = 0; i < n; i += 1
+			{
+				rawStore8(outBuf, off + i, int64(buf[s + i]))
+			}
+			rawStore8(outBuf, off + n, 10)
 		}
-		outBuf[off + n] = byte(10)
 		self.outLen = off + n + 1
+	}
+
+	fn emitScratchRange(base:int64, end:int64)
+	{
+		n = end - base
+		self.ensureOutCap(n + 1)
+		off = self.outLen
+		outBuf = self.rawOutBuf
+		sc = self.scratch
+		unsafe
+		{
+			for i:int64 = 0; i < n; i += 1
+			{
+				rawStore8(outBuf, off + i, int64(sc[base + i]))
+			}
+			rawStore8(outBuf, off + n, 10)
+		}
+		self.outLen = off + n + 1
+	}
+
+	fn scratchEnsure(extra:int64)
+	{
+		need = self.scratchLen + extra
+		curCap = len(self.scratch)
+		if need <= curCap { ret }
+		newCap = curCap * 2
+		for newCap < need { newCap = newCap * 2 }
+		nb = bytes(newCap)
+		old = self.scratch
+		sl = self.scratchLen
+		for i:int64 = 0; i < sl; i += 1
+		{
+			nb[i] = old[i]
+		}
+		self.scratch = nb
+	}
+
+	fn scratchPutByte(b:byte)
+	{
+		if self.scratchLen >= len(self.scratch) { self.scratchEnsure(64) }
+		self.scratch[self.scratchLen] = b
+		self.scratchLen += 1
+	}
+
+	fn scratchPutStr(s:string)
+	{
+		sn = len(s)
+		if sn == 0 { ret }
+		if self.scratchLen + sn > len(self.scratch) { self.scratchEnsure(sn + 64) }
+		sc = self.scratch
+		off = self.scratchLen
+		for i:int64 = 0; i < sn; i += 1
+		{
+			sc[off + i] = s[i]
+		}
+		self.scratchLen = off + sn
+	}
+
+	fn scratchPutSub(s:string, start:int64, end:int64)
+	{
+		sn = end - start
+		if sn <= 0 { ret }
+		if self.scratchLen + sn > len(self.scratch) { self.scratchEnsure(sn + 64) }
+		sc = self.scratch
+		off = self.scratchLen
+		for i:int64 = 0; i < sn; i += 1
+		{
+			sc[off + i] = s[start + i]
+		}
+		self.scratchLen = off + sn
+	}
+
+	fn pushArg(raw:string)
+	{
+		idx = self.argDepth
+		if idx < len(self.argRaw)
+		{
+			self.argRaw[idx] = raw
+			self.argExp[idx] = ""
+			self.argDone[idx] = false
+		}
+		else
+		{
+			append(self.argRaw, raw)
+			append(self.argExp, "")
+			append(self.argDone, false)
+		}
+		self.argDepth = idx + 1
+	}
+
+	fn getDepthBuf(depth:int64, minLen:int64) []byte
+	{
+		for len(self.fileBufs) <= depth
+		{
+			append(self.fileBufs, bytes(0))
+		}
+		b = self.fileBufs[depth]
+		if len(b) < minLen
+		{
+			cap = minLen
+			if cap < 16384 { cap = 16384 }
+			b = bytes(cap)
+			self.fileBufs[depth] = b
+		}
+		ret b
 	}
 
 	fn bufHasMacroCandidate(buf:[]byte, s:int64, e:int64) bool
@@ -403,10 +558,13 @@ class engine
 		if count <= 0 { ret }
 		self.ensureOutCap(count)
 		off = self.outLen
-		outBuf = self.outBuf
-		for i = 0; i < count; i += 1
+		outBuf = self.rawOutBuf
+		unsafe
 		{
-			outBuf[off + i] = byte(10)
+			for i:int64 = 0; i < count; i += 1
+			{
+				rawStore8(outBuf, off + i, 10)
+			}
 		}
 		self.outLen = off + count
 	}
@@ -417,16 +575,20 @@ class engine
 		{
 			ret
 		}
-		marker = "# " + lineNo.str() + " \"" + escapeLineFile(file) + "\""
-		if flag > 0
-		{
-			marker = marker + " " + flag.str()
-		}
-		if isSys
-		{
-			marker = marker + " 3"
-		}
-		self.emitLine(marker)
+		esc = escapeLineFile(file)
+		lnStr = lineNo.str()
+		self.ensureOutCap(len(lnStr) + len(esc) + 12)
+		self.emitStrRaw("# ")
+		self.emitStrRaw(lnStr)
+		self.emitStrRaw(" \"")
+		self.emitStrRaw(esc)
+		self.emitStrRaw("\"")
+		if flag == 1 { self.emitStrRaw(" 1") }
+		else if flag == 2 { self.emitStrRaw(" 2") }
+		else if flag > 0 { self.emitStrRaw(" "); self.emitStrRaw(flag.str()) }
+		if isSys { self.emitStrRaw(" 3") }
+		unsafe { rawStore8(self.rawOutBuf, self.outLen, 10) }
+		self.outLen += 1
 	}
 
 	fn deinit()
@@ -434,6 +596,7 @@ class engine
 		unsafe
 		{
 			if self.rawMacroHash != 0 { rawFree(self.rawMacroHash); self.rawMacroHash = 0 }
+			if self.rawOutBuf != 0 { rawFree(self.rawOutBuf); self.rawOutBuf = 0 }
 		}
 	}
 
@@ -864,9 +1027,11 @@ class engine
 	{
 		ts0:int64 = 0
 		if self.trace { ts0 = clock(); self.nFiles += 1 }
-		sl = stripToBuf(raw)
+		reuseBuf = self.getDepthBuf(self.depth, len(raw))
+		sl = stripToBufInto(raw, reuseBuf)
 		if self.trace { self.tStrip += clock() - ts0; self.nLines += sl.count }
 		self.processStripped(file, sl, isSystem)
+		sl.free()
 	}
 
 	fn processStripped(file:string, sl:strippedLines, isSystem:bool)
@@ -996,6 +1161,49 @@ class engine
 								continue
 							}
 						}
+					}
+				}
+				// Fast-path active #ifdef / #ifndef directly on buf (avoids allocating rest/name/tail).
+				if d0 == byte('i') and stack.isActive()
+				{
+					isIfdef = bufMatchesDirWord(buf, dirStart, le, "ifdef")
+					isIfndef = !isIfdef and bufMatchesDirWord(buf, dirStart, le, "ifndef")
+					if isIfdef or isIfndef
+					{
+						if self.trace { self.nDir += 1 }
+						ti = dirStart + 5
+						if isIfndef { ti = dirStart + 6 }
+						for ti < le and (buf[ti] == 32 or buf[ti] == 9) { ti += 1 }
+						idStart = ti
+						for ti < le and isIdentChar(int64(buf[ti])) { ti += 1 }
+						ident = str(buf, idStart, ti - idStart)
+						if guardValid
+						{
+							if guardState == 0
+							{
+								if isIfndef and len(ident) > 0 and isIdentStartChar(int64(ident[0])) and firstNonSpaceBuf(buf, ti, le) == le
+								{
+									guardCandidate = ident
+									guardState = 1
+								}
+								else
+								{
+									guardValid = false
+								}
+							}
+							else if guardState == 2
+							{
+								guardValid = false
+							}
+						}
+						_, exists = self.macros[ident]
+						if !exists and isBuiltinMacroName(ident) { exists = true }
+						cond = exists
+						if isIfndef { cond = !exists }
+						stack.push(true, cond)
+						pendingBlanks += 1
+						idx += 1
+						continue
 					}
 				}
 				rest = str(buf, dirStart, le - dirStart)
@@ -1982,17 +2190,22 @@ class engine
 		if self.trace { tRec0 = clock() }
 		ts0:int64 = 0
 		if self.trace { ts0 = clock(); self.nFiles += 1 }
-		sl = stripToBuf(src)
-		if self.trace { self.tStrip += clock() - ts0; self.nLines += sl.count }
-		if self.seenFiles[canon]
+		willCache = self.seenFiles[canon]
+		sl:strippedLines = nil
+		if willCache
 		{
+			sl = stripToBuf(src)
 			self.strippedCache[canon] = sl
 		}
 		else
 		{
+			reuseBuf = self.getDepthBuf(self.depth, len(src))
+			sl = stripToBufInto(src, reuseBuf)
 			self.seenFiles[canon] = true
 		}
+		if self.trace { self.tStrip += clock() - ts0; self.nLines += sl.count }
 		self.processStripped(resolved, sl, childSys)
+		if !willCache { sl.free() }
 		if self.trace { self.tDir -= clock() - tRec0 }
 		self.emitLineMarker(lineNo + 1, curFile, 2, self.inSystemHeader)
 	}
@@ -2287,8 +2500,24 @@ fn Run(file:string, src:string, opts:Options, diags:diag.List) string
 		}
 		ret joinLines(lines)
 	}
-	if eng.outLen == 0 { ret "" }
-	ret str(eng.outBuf, 0, eng.outLen)
+	if eng.outLen == 0
+	{
+		unsafe { if eng.rawOutBuf != 0 { rawFree(eng.rawOutBuf); eng.rawOutBuf = 0 } }
+		ret ""
+	}
+	resBuf = bytes(eng.outLen)
+	rawOut = eng.rawOutBuf
+	outLen = eng.outLen
+	unsafe
+	{
+		for oi:int64 = 0; oi < outLen; oi += 1
+		{
+			resBuf[oi] = byte(rawLoad8(rawOut, oi))
+		}
+		rawFree(rawOut)
+		eng.rawOutBuf = 0
+	}
+	ret str(resBuf)
 }
 
 fn firstNonSpaceIdx(s:string) int64

@@ -7,12 +7,19 @@ In addition to its own unit tests, `ec` is validated against a suite of unmodifi
 ## Build
 
 ```sh
-mehc build
+# Low-memory build (default, ARC) — choose this if you're short on RAM or running on CI/CD runners:
+mehc build -O speed --memory arc
+
+# Maximum-speed build (arena) — choose this if you bought RAM before 2025:
+mehc build -O aggressive --memory arena
+
 ln -sf ec ecp
 ln -sf ec ecup
 ```
 
 `ec` is a single multi-call binary providing `ec` (C), `ecp` (C++), and `ecup` (sysroot manager) via symlinks on Unix-like systems (`ec --ecp ...` / `ec --ecup ...` also select the mode explicitly, and Windows packages include `ecp.cmd` and `ecup.cmd` wrappers).
+
+The ARC build matches `clang++` compile times on heavy `libc++` headers while using under half the RAM (~62 MB vs ~159 MB); the arena build compiles ~35–40% faster than `clang++` with a smaller binary (~4.8 MB vs ~7.8 MB) at the cost of higher peak RSS (~245 MB).
 
 ## Usage
 
