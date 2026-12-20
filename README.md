@@ -19,7 +19,7 @@ ln -sf ec ecup
 
 `ec` is a single multi-call binary providing `ec` (C), `ecp` (C++), and `ecup` (sysroot manager) via symlinks on Unix-like systems (`ec --ecp ...` / `ec --ecup ...` also select the mode explicitly, and Windows packages include `ecp.cmd` and `ecup.cmd` wrappers).
 
-The ARC build matches `clang++` compile times on heavy `libc++` headers while using under half the RAM (~62 MB vs ~159 MB); the arena build compiles ~35–40% faster than `clang++` with a smaller binary (~4.8 MB vs ~7.8 MB) at the cost of higher peak RSS (~245 MB).
+The ARC build beats `clang++` compile times on heavy `libc++` headers while using under half the RAM (~62 MB vs ~160 MB); the arena build compiles ~40% faster than `clang++` with a smaller binary (~4.8 MB vs ~7.8 MB) at roughly `clang++`-level peak RSS (~164 MB).
 
 ## Usage
 

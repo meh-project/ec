@@ -162,6 +162,8 @@ class engine
 	outCap:int64
 	outLen:int64
 	fileBufs:[][]byte
+	readChunk:[]byte
+	readBuf:[]byte
 	scratch:[]byte
 	scratchLen:int64
 	argRaw:[]string
@@ -235,6 +237,8 @@ class engine
 		unsafe { self.rawOutBuf = rawAlloc(uint64(initOutCap)) }
 		self.outLen = 0
 		self.fileBufs = new([][]byte)
+		self.readChunk = bytes(65536)
+		self.readBuf = bytes(65536)
 		self.scratch = bytes(4096)
 		self.scratchLen = 0
 		self.argRaw = new([]string)
@@ -416,6 +420,47 @@ class engine
 			append(self.argDone, false)
 		}
 		self.argDepth = idx + 1
+	}
+
+	fn readHeaderBytes(path:string) int64, error
+	{
+		fd, err = os.OpenFd(path, "r", 0o644)
+		if err != nil
+		{
+			ret 0, err
+		}
+		total:int64 = 0
+		for
+		{
+			cnt, rerr = os.Read(fd, self.readChunk)
+			if rerr != nil
+			{
+				_ = os.Close(fd)
+				ret 0, rerr
+			}
+			if cnt <= 0 { break }
+			if total + cnt > len(self.readBuf)
+			{
+				newCap = len(self.readBuf) * 2
+				for newCap < total + cnt { newCap = newCap * 2 }
+				nb = bytes(newCap)
+				old = self.readBuf
+				for bi:int64 = 0; bi < total; bi += 1
+				{
+					nb[bi] = old[bi]
+				}
+				self.readBuf = nb
+			}
+			chunk = self.readChunk
+			rb = self.readBuf
+			for ci:int64 = 0; ci < cnt; ci += 1
+			{
+				rb[total + ci] = chunk[ci]
+			}
+			total += cnt
+		}
+		_ = os.Close(fd)
+		ret total, nil
 	}
 
 	fn getDepthBuf(depth:int64, minLen:int64) []byte
@@ -2179,7 +2224,7 @@ class engine
 		}
 		tio0:int64 = 0
 		if self.trace { tio0 = clock() }
-		src, readErr = os.Readfile(resolved)
+		readLen, readErr = self.readHeaderBytes(resolved)
 		if self.trace { self.tIO += clock() - tio0 }
 		if readErr != nil
 		{
@@ -2194,13 +2239,13 @@ class engine
 		sl:strippedLines = nil
 		if willCache
 		{
-			sl = stripToBuf(src)
+			sl = stripBytesInto(self.readBuf, readLen, nil)
 			self.strippedCache[canon] = sl
 		}
 		else
 		{
-			reuseBuf = self.getDepthBuf(self.depth, len(src))
-			sl = stripToBufInto(src, reuseBuf)
+			reuseBuf = self.getDepthBuf(self.depth, readLen)
+			sl = stripBytesInto(self.readBuf, readLen, reuseBuf)
 			self.seenFiles[canon] = true
 		}
 		if self.trace { self.tStrip += clock() - ts0; self.nLines += sl.count }
