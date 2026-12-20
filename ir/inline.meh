@@ -108,6 +108,10 @@ fn computeInLoopInsts(f:Function) []byte
 		}
 	}
 	// Collect max back-edge end per loop header, then mark intervals.
+	// Fast path: 0-loop and 1-loop functions avoid allocating hdrMax map.
+	firstHdr:int64 = -1
+	firstEnd:int64 = -1
+	hasMulti = false
 	hdrMax = new(map[int64]int64)
 	for i = 0; i < n; i += 1
 	{
@@ -117,10 +121,20 @@ fn computeInLoopInsts(f:Function) []byte
 			p1, ok1 = lblPos[inst.labelId]
 			if ok1 and p1 < i
 			{
-				cur, has = hdrMax[p1]
-				if !has or i > cur
+				if !hasMulti and (firstHdr < 0 or firstHdr == p1)
 				{
-					hdrMax[p1] = i
+					firstHdr = p1
+					if i > firstEnd { firstEnd = i }
+				}
+				else
+				{
+					if !hasMulti
+					{
+						hdrMax[firstHdr] = firstEnd
+						hasMulti = true
+					}
+					cur, has = hdrMax[p1]
+					if !has or i > cur { hdrMax[p1] = i }
 				}
 			}
 			if inst.op == OpCondBr
@@ -128,10 +142,20 @@ fn computeInLoopInsts(f:Function) []byte
 				p2, ok2 = lblPos[inst.falseLabel]
 				if ok2 and p2 < i
 				{
-					cur, has = hdrMax[p2]
-					if !has or i > cur
+					if !hasMulti and (firstHdr < 0 or firstHdr == p2)
 					{
-						hdrMax[p2] = i
+						firstHdr = p2
+						if i > firstEnd { firstEnd = i }
+					}
+					else
+					{
+						if !hasMulti
+						{
+							hdrMax[firstHdr] = firstEnd
+							hasMulti = true
+						}
+						cur, has = hdrMax[p2]
+						if !has or i > cur { hdrMax[p2] = i }
 					}
 				}
 			}
@@ -141,10 +165,20 @@ fn computeInLoopInsts(f:Function) []byte
 			pDef, okDef = lblPos[inst.labelId]
 			if okDef and pDef < i
 			{
-				cur, has = hdrMax[pDef]
-				if !has or i > cur
+				if !hasMulti and (firstHdr < 0 or firstHdr == pDef)
 				{
-					hdrMax[pDef] = i
+					firstHdr = pDef
+					if i > firstEnd { firstEnd = i }
+				}
+				else
+				{
+					if !hasMulti
+					{
+						hdrMax[firstHdr] = firstEnd
+						hasMulti = true
+					}
+					cur, has = hdrMax[pDef]
+					if !has or i > cur { hdrMax[pDef] = i }
 				}
 			}
 			for sl = inst.switchLabels
@@ -152,10 +186,20 @@ fn computeInLoopInsts(f:Function) []byte
 				pS, okS = lblPos[sl]
 				if okS and pS < i
 				{
-					cur, has = hdrMax[pS]
-					if !has or i > cur
+					if !hasMulti and (firstHdr < 0 or firstHdr == pS)
 					{
-						hdrMax[pS] = i
+						firstHdr = pS
+						if i > firstEnd { firstEnd = i }
+					}
+					else
+					{
+						if !hasMulti
+						{
+							hdrMax[firstHdr] = firstEnd
+							hasMulti = true
+						}
+						cur, has = hdrMax[pS]
+						if !has or i > cur { hdrMax[pS] = i }
 					}
 				}
 			}
@@ -167,18 +211,41 @@ fn computeInLoopInsts(f:Function) []byte
 				pA, okA = lblPos[sl]
 				if okA and pA < i
 				{
-					cur, has = hdrMax[pA]
-					if !has or i > cur
+					if !hasMulti and (firstHdr < 0 or firstHdr == pA)
 					{
-						hdrMax[pA] = i
+						firstHdr = pA
+						if i > firstEnd { firstEnd = i }
+					}
+					else
+					{
+						if !hasMulti
+						{
+							hdrMax[firstHdr] = firstEnd
+							hasMulti = true
+						}
+						cur, has = hdrMax[pA]
+						if !has or i > cur { hdrMax[pA] = i }
 					}
 				}
 			}
 		}
 	}
-	if len(hdrMax) == 0
+	if firstHdr < 0
 	{
 		ret nil
+	}
+	if !hasMulti
+	{
+		if firstEnd - firstHdr > 500
+		{
+			ret nil
+		}
+		inLoop = bytes(n)
+		for k = firstHdr; k <= firstEnd; k += 1
+		{
+			inLoop[k] = byte(1)
+		}
+		ret inLoop
 	}
 	inLoop = bytes(n)
 	// Only treat reasonably tight loops (<= 500 IR insts) as hot loop-inlining
@@ -457,7 +524,7 @@ fn canInlineFunc(caller:Function, callee:Function, allowSmallStatic:bool, single
 	ret true
 }
 
-fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, uniqueTag:string, callerLP:int64) Inst
+fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, inlId:int64, callerLP:int64) Inst
 {
 	dst = new Inst(src.op)
 	if callerLP >= 0 and (src.op == OpCall or src.op == OpCallIndirect)
@@ -507,7 +574,7 @@ fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, u
 		}
 		if src.op == OpLabel and len(src.globalName) > 0
 		{
-			dst.globalName = src.globalName + "_" + uniqueTag
+			dst.globalName = src.globalName + "_inl" + inlId.str()
 		}
 	}
 	else
@@ -562,10 +629,8 @@ fn cloneInstForInline(src:Inst, vregBase:int64, slotBase:int64, lblBase:int64, u
 	ret dst
 }
 
-fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allowSmallStatic:bool, optSize:bool, noInline:bool) bool
+fn buildInlineAliasMap(mod:Module, fnByName:map[string]Function) map[string]string
 {
-	callCount = new(map[string]int64)
-	fnAddrTaken = new(map[string]bool)
 	aliasToFn = new(map[string]string)
 	for al = mod.aliases
 	{
@@ -578,8 +643,51 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 			}
 		}
 	}
+	ret aliasToFn
+}
+
+fn buildInlineGlobalAddrTaken(mod:Module, aliasToFn:map[string]string) map[string]bool
+{
+	taken = new(map[string]bool)
+	for gv = mod.globals
+	{
+		for r = gv.relocs
+		{
+			if !r.isStr and len(r.symName) > 0
+			{
+				sn = r.symName
+				at, isA = aliasToFn[sn]
+				if isA { sn = at }
+				taken[sn] = true
+			}
+		}
+	}
+	ret taken
+}
+
+fn buildInlineSummaryMap(mod:Module) map[string]inlineSummary
+{
+	fnSummary = new(map[string]inlineSummary)
+	for f = mod.functions
+	{
+		if f.isStatic or f.isLinkOnce or f.isInline or f.isAlwaysInline
+		{
+			fnSummary[f.name] = buildInlineSummary(f)
+		}
+	}
+	ret fnSummary
+}
+
+fn inlineOneRound(mod:Module, fnByName:map[string]Function, aliasToFn:map[string]string, fnSummary:map[string]inlineSummary, globalAddrTaken:map[string]bool, inlSeq:[]int64, allowSmallStatic:bool, optSize:bool, noInline:bool) bool
+{
+	callCount = new(map[string]int64)
+	fnAddrTaken = new(map[string]bool)
 	if allowSmallStatic
 	{
+		for gn, _ = globalAddrTaken
+		{
+			fnAddrTaken[gn] = true
+		}
 		for f = mod.functions
 		{
 			for inst = f.insts
@@ -599,27 +707,6 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 					fnAddrTaken[gn] = true
 				}
 			}
-		}
-		for gv = mod.globals
-		{
-			for r = gv.relocs
-			{
-				if !r.isStr and len(r.symName) > 0
-				{
-					sn = r.symName
-					at, isA = aliasToFn[sn]
-					if isA { sn = at }
-					fnAddrTaken[sn] = true
-				}
-			}
-		}
-	}
-	fnSummary = new(map[string]inlineSummary)
-	for f = mod.functions
-	{
-		if f.isStatic or f.isLinkOnce or f.isInline or f.isAlwaysInline
-		{
-			fnSummary[f.name] = buildInlineSummary(f)
 		}
 	}
 	anyChanged = false
@@ -730,7 +817,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 					caller.labelCount += callee.labelCount + 1
 					retLbl = caller.labelCount - 1
 					inlSeq[0] = inlSeq[0] + 1
-					uniqueTag = "inl" + inlSeq[0].str()
+					inlId = inlSeq[0]
 
 					for li = 0; li < len(callee.locals); li += 1
 					{
@@ -750,7 +837,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 					if !callee.retIsSret and inst.dst >= 0 and callee.retSize > 0
 					{
 						retSlot = len(caller.locals)
-						append(caller.locals, new LocalSlot(retSlot, "__inl_ret_" + uniqueTag, callee.retSize, callee.retIsUnsigned, callee.retIsFloat))
+						append(caller.locals, new LocalSlot(retSlot, "__inl_ret", callee.retSize, callee.retIsUnsigned, callee.retIsFloat))
 					}
 					for pi = 0; pi < callee.paramCount; pi += 1
 					{
@@ -844,7 +931,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 							append(newInsts, br)
 							continue
 						}
-						append(newInsts, cloneInstForInline(ci, vregBase, slotBase, lblBase, uniqueTag, inst.landingPad))
+						append(newInsts, cloneInstForInline(ci, vregBase, slotBase, lblBase, inlId, inst.landingPad))
 					}
 					rl = new Inst(OpLabel)
 					rl.labelId = retLbl
@@ -869,6 +956,11 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, inlSeq:[]int64, allo
 		if callerChanged
 		{
 			caller.insts = newInsts
+			_, hasSum = fnSummary[caller.name]
+			if hasSum
+			{
+				fnSummary[caller.name] = buildInlineSummary(caller)
+			}
 		}
 	}
 	ret anyChanged
@@ -1412,11 +1504,14 @@ fn inlineAndPruneEx(mod:Module, optSize:bool, noInline:bool)
 	{
 		fnByName[f.name] = f
 	}
+	aliasToFn = buildInlineAliasMap(mod, fnByName)
+	fnSummary = buildInlineSummaryMap(mod)
+	globalAddrTaken = new(map[string]bool)
 	inlSeq = new([]int64)
 	append(inlSeq, 0)
 	for round = 0; round < 4; round += 1
 	{
-		if !inlineOneRound(mod, fnByName, inlSeq, false, optSize, noInline)
+		if !inlineOneRound(mod, fnByName, aliasToFn, fnSummary, globalAddrTaken, inlSeq, false, optSize, noInline)
 		{
 			break
 		}
@@ -1451,11 +1546,14 @@ fn inlineSmallStaticsAtO2(mod:Module, optSize:bool)
 	{
 		fnByName[f.name] = f
 	}
+	aliasToFn = buildInlineAliasMap(mod, fnByName)
+	fnSummary = buildInlineSummaryMap(mod)
+	globalAddrTaken = buildInlineGlobalAddrTaken(mod, aliasToFn)
 	inlSeq = new([]int64)
 	append(inlSeq, 100000)
 	for round = 0; round < 4; round += 1
 	{
-		if !inlineOneRound(mod, fnByName, inlSeq, true, optSize, false)
+		if !inlineOneRound(mod, fnByName, aliasToFn, fnSummary, globalAddrTaken, inlSeq, true, optSize, false)
 		{
 			break
 		}
