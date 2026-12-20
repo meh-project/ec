@@ -440,7 +440,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 	vc = optMaxVreg(f)
 	nLoc = len(f.locals)
 	preConst = optMakeUintSlice(vc)
-	preIsConst = optMakeBoolSlice(vc)
+	preIsConst = bytes(vc)
 	strAddr = new(map[int64]int64)
 	globAddr = new(map[int64]string)
 	localAddrTaken = optMakeBoolSlice(nLoc)
@@ -465,12 +465,12 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		}
 		if inst.op == OpConst and inst.dst >= 0
 		{
-			preIsConst[inst.dst] = true
+			preIsConst[inst.dst] = byte(1)
 			preConst[inst.dst] = maskToSize(inst.imm, inst.size)
 		}
 		else if inst.dst >= 0
 		{
-			preIsConst[inst.dst] = false
+			preIsConst[inst.dst] = byte(0)
 		}
 		if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
 		{
@@ -486,7 +486,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			}
 			cnt = localStoreCnt[idx]
 			localStoreCnt[idx] = cnt + 1
-			if inst.src1 >= 0 and preIsConst[inst.src1]
+			if inst.src1 >= 0 and preIsConst[inst.src1] != byte(0)
 			{
 				sv = preConst[inst.src1]
 				if cnt == 0
@@ -533,21 +533,21 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 	}
 	if hasTrackedLoc
 	{
+		vPosB = optMakeUintSlice(vc)
+		vLoadIdx = optMakeIntSlice(vc, 0)
+		vSelfOrIdx = optMakeIntSlice(vc, 0)
+		vSelfOrMask = optMakeUintSlice(vc)
 		for bp = 0; bp < 4; bp += 1
 		{
 			nextBits = optMakeUintSlice(nLoc)
 			nextBad = optMakeBoolSlice(nLoc)
-			vHasB = optMakeBoolSlice(vc)
-			vPosB = optMakeUintSlice(vc)
-			vLoadIdx = optMakeIntSlice(vc, 0)
-			vSelfOrIdx = optMakeIntSlice(vc, 0)
-			vSelfOrMask = optMakeUintSlice(vc)
+			vHasB = bytes(vc)
 			for inst = f.insts
 			{
 				op0 = inst.op
 				if op0 == OpConst and inst.dst >= 0
 				{
-					vHasB[inst.dst] = true
+					vHasB[inst.dst] = byte(1)
 					vPosB[inst.dst] = maskToSize(inst.imm, inst.size)
 				}
 				else if op0 == OpLoadLocal and inst.dst >= 0 and !inst.isVolatile and !inst.isFloat and inst.localIndex >= f.paramCount and inst.localIndex < nLoc and !f.locals[inst.localIndex].isVolatile and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0
@@ -563,16 +563,16 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						}
 						if sb == uint64(0) or (lb & sb) == uint64(0)
 						{
-							vHasB[inst.dst] = true
+							vHasB[inst.dst] = byte(1)
 							vPosB[inst.dst] = lb
 						}
 					}
 				}
 				else if op0 == OpZeroExt and inst.dst >= 0 and inst.src1 >= 0
 				{
-					if vHasB[inst.src1]
+					if vHasB[inst.src1] != byte(0)
 					{
-						vHasB[inst.dst] = true
+						vHasB[inst.dst] = byte(1)
 						vPosB[inst.dst] = maskToSize(vPosB[inst.src1], inst.fromSize)
 					}
 					if vLoadIdx[inst.src1] > 0
@@ -587,13 +587,13 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 				}
 				else if op0 == OpSignExt and inst.dst >= 0 and inst.src1 >= 0
 				{
-					if vHasB[inst.src1]
+					if vHasB[inst.src1] != byte(0)
 					{
 						sb = uint64(1) << uint64(inst.fromSize * 8 - 1)
 						pb = maskToSize(vPosB[inst.src1], inst.fromSize)
 						if (pb & sb) == uint64(0)
 						{
-							vHasB[inst.dst] = true
+							vHasB[inst.dst] = byte(1)
 							vPosB[inst.dst] = pb
 						}
 					}
@@ -609,17 +609,17 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 				}
 				else if op0 == OpOr and inst.dst >= 0 and inst.src1 >= 0 and inst.src2 >= 0
 				{
-					if vHasB[inst.src1] and vHasB[inst.src2]
+					if vHasB[inst.src1] != byte(0) and vHasB[inst.src2] != byte(0)
 					{
-						vHasB[inst.dst] = true
+						vHasB[inst.dst] = byte(1)
 						vPosB[inst.dst] = maskToSize(vPosB[inst.src1] | vPosB[inst.src2], inst.size)
 					}
-					if vLoadIdx[inst.src1] > 0 and preIsConst[inst.src2]
+					if vLoadIdx[inst.src1] > 0 and preIsConst[inst.src2] != byte(0)
 					{
 						vSelfOrIdx[inst.dst] = vLoadIdx[inst.src1]
 						vSelfOrMask[inst.dst] = maskToSize(preConst[inst.src2], inst.size)
 					}
-					else if vLoadIdx[inst.src2] > 0 and preIsConst[inst.src1]
+					else if vLoadIdx[inst.src2] > 0 and preIsConst[inst.src1] != byte(0)
 					{
 						vSelfOrIdx[inst.dst] = vLoadIdx[inst.src2]
 						vSelfOrMask[inst.dst] = maskToSize(preConst[inst.src1], inst.size)
@@ -627,25 +627,25 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 				}
 				else if op0 == OpAnd and inst.dst >= 0 and inst.src1 >= 0 and inst.src2 >= 0
 				{
-					if vHasB[inst.src1] and vHasB[inst.src2]
+					if vHasB[inst.src1] != byte(0) and vHasB[inst.src2] != byte(0)
 					{
-						vHasB[inst.dst] = true
+						vHasB[inst.dst] = byte(1)
 						vPosB[inst.dst] = maskToSize(vPosB[inst.src1] & vPosB[inst.src2], inst.size)
 					}
-					else if preIsConst[inst.src2]
+					else if preIsConst[inst.src2] != byte(0)
 					{
-						vHasB[inst.dst] = true
+						vHasB[inst.dst] = byte(1)
 						vPosB[inst.dst] = maskToSize(preConst[inst.src2], inst.size)
 					}
-					else if preIsConst[inst.src1]
+					else if preIsConst[inst.src1] != byte(0)
 					{
-						vHasB[inst.dst] = true
+						vHasB[inst.dst] = byte(1)
 						vPosB[inst.dst] = maskToSize(preConst[inst.src1], inst.size)
 					}
 				}
 				else if ((op0 >= OpCmpEq and op0 <= OpCmpUGe) or (op0 >= OpFCmpEq and op0 <= OpFCmpGe) or op0 == OpLogNot) and inst.dst >= 0
 				{
-					vHasB[inst.dst] = true
+					vHasB[inst.dst] = byte(1)
 					vPosB[inst.dst] = 1
 				}
 				else if op0 == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
@@ -655,7 +655,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 					{
 						nextBad[idx] = true
 					}
-					else if inst.src1 >= 0 and vHasB[inst.src1]
+					else if inst.src1 >= 0 and vHasB[inst.src1] != byte(0)
 					{
 						mSz = inst.size
 						if f.locals[idx].size > 0 and f.locals[idx].size < mSz
@@ -712,19 +712,19 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 	minS = optMakeIntSlice(vc, 0)
 	maxS = optMakeIntSlice(vc, 0)
 	alias = new(map[int64]int64)
-	zextWidth = optMakeIntSlice(vc, 0)
-	sextWidth = optMakeIntSlice(vc, 0)
-	isBool01 = optMakeBoolSlice(vc)
-	hasNot = optMakeBoolSlice(vc)
-	notSrc = optMakeIntSlice(vc, -1)
-	hasCmpDef = optMakeBoolSlice(vc)
-	cmpDefInst = optMakeInstSlice(vc)
-	hasAddBase = optMakeBoolSlice(vc)
+	zextWidth = bytes(vc)
+	sextWidth = bytes(vc)
+	isBool01 = bytes(vc)
+	hasNot = bytes(vc)
+	notSrc = new(map[int64]int64)
+	hasCmpDef = bytes(vc)
+	cmpDefInst = new(map[int64]Inst)
+	hasAddBase = bytes(vc)
 	activeAddBases = new([]int64)
-	addBaseVreg = optMakeIntSlice(vc, -1)
-	addBaseDelta = optMakeUintSlice(vc)
-	truncSrc = optMakeIntSlice(vc, -1)
-	truncSize = optMakeIntSlice(vc, 0)
+	addBaseVreg = new(map[int64]int64)
+	addBaseDelta = new(map[int64]uint64)
+	truncSrc = new(map[int64]int64)
+	truncSize = bytes(vc)
 	out = new([]Inst)
 
 	for inst = f.insts
@@ -738,7 +738,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			{
 				for ab = activeAddBases
 				{
-					hasAddBase[ab] = false
+					hasAddBase[ab] = byte(0)
 				}
 				activeAddBases = new([]int64)
 			}
@@ -854,7 +854,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			{
 				cInst.imm = uint64(signExtendVal(cv, inst.size))
 				cInst.size = 8
-				sextWidth[inst.dst] = inst.size
+				sextWidth[inst.dst] = byte(inst.size)
 			}
 			else
 			{
@@ -862,7 +862,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 				cInst.size = inst.size
 				if inst.size <= 4
 				{
-					zextWidth[inst.dst] = inst.size
+					zextWidth[inst.dst] = byte(inst.size)
 				}
 			}
 			isConst[inst.dst] = true
@@ -882,7 +882,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		// This folds !x, !!x, likely(x), and unlikely(x) directly into the branch.
 		if op == OpCondBr and inst.src1 >= 0
 		{
-			for inst.src1 >= 0 and hasNot[inst.src1]
+			for inst.src1 >= 0 and hasNot[inst.src1] != byte(0)
 			{
 				inst.src1 = notSrc[inst.src1]
 				tmp = inst.labelId
@@ -966,7 +966,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 				constVal[c.dst] = c.imm
 				if inst.fromSize >= 1 and inst.fromSize <= 4
 				{
-					sextWidth[c.dst] = inst.fromSize
+					sextWidth[c.dst] = byte(inst.fromSize)
 				}
 				append(out, c)
 				changed = true
@@ -987,17 +987,17 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		// Fold OpLogNot(OpLogNot(b)) -> b for 0/1 booleans, and OpLogNot(OpCmp*) -> inverted OpCmp*.
 		if op == OpLogNot and inst.dst >= 0 and inst.src1 >= 0 and defCount[inst.src1] == 1
 		{
-			if hasNot[inst.src1]
+			if hasNot[inst.src1] != byte(0)
 			{
 				orig = notSrc[inst.src1]
-				if orig >= 0 and isBool01[orig] and defCount[orig] == 1
+				if orig >= 0 and isBool01[orig] != byte(0) and defCount[orig] == 1
 				{
 					alias[inst.dst] = orig
 					changed = true
 					continue
 				}
 			}
-			if hasCmpDef[inst.src1]
+			if hasCmpDef[inst.src1] != byte(0)
 			{
 				ci = cmpDefInst[inst.src1]
 				invOp = invertIntCmp(ci.op)
@@ -1016,7 +1016,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		// Eliminate redundant OpZeroExt when source is already zero-extended to <= fromSize bytes.
 		if op == OpZeroExt and inst.dst >= 0 and inst.src1 >= 0
 		{
-			zw = zextWidth[inst.src1]
+			zw = int64(zextWidth[inst.src1])
 			if zw > 0 and zw <= inst.fromSize
 			{
 				alias[inst.dst] = inst.src1
@@ -1029,20 +1029,20 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		// or already sign-extended values of <= fromSize bytes.
 		if op == OpSignExt and inst.dst >= 0 and inst.src1 >= 0
 		{
-			if isBool01[inst.src1] and inst.fromSize >= 1
+			if isBool01[inst.src1] != byte(0) and inst.fromSize >= 1
 			{
 				alias[inst.dst] = inst.src1
 				changed = true
 				continue
 			}
-			zw = zextWidth[inst.src1]
+			zw = int64(zextWidth[inst.src1])
 			if zw > 0 and zw < inst.fromSize
 			{
 				alias[inst.dst] = inst.src1
 				changed = true
 				continue
 			}
-			sw = sextWidth[inst.src1]
+			sw = int64(sextWidth[inst.src1])
 			if sw > 0 and sw <= inst.fromSize
 			{
 				alias[inst.dst] = inst.src1
@@ -1100,7 +1100,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 				}
 				if canFoldOff and baseOp >= 0
 				{
-					if hasAddBase[baseOp] and defCount[baseOp] == 1 and defCount[addBaseVreg[baseOp]] == 1
+					if hasAddBase[baseOp] != byte(0) and defCount[baseOp] == 1 and defCount[addBaseVreg[baseOp]] == 1
 					{
 						rootBase = addBaseVreg[baseOp]
 						combined = addBaseDelta[baseOp] + stepDelta
@@ -1133,13 +1133,13 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 							inst.src2 = cv
 						}
 						isConst[inst.dst] = false
-						zextWidth[inst.dst] = 0
-						sextWidth[inst.dst] = 0
-						isBool01[inst.dst] = false
+						zextWidth[inst.dst] = byte(0)
+						sextWidth[inst.dst] = byte(0)
+						isBool01[inst.dst] = byte(0)
 						if defCount[inst.dst] == 1
 						{
-							if !hasAddBase[inst.dst] { append(activeAddBases, inst.dst) }
-							hasAddBase[inst.dst] = true
+							if hasAddBase[inst.dst] == byte(0) { append(activeAddBases, inst.dst) }
+							hasAddBase[inst.dst] = byte(1)
 							addBaseVreg[inst.dst] = rootBase
 							addBaseDelta[inst.dst] = combined
 						}
@@ -1149,8 +1149,8 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 					}
 					if defCount[inst.dst] == 1 and defCount[baseOp] == 1
 					{
-						if !hasAddBase[inst.dst] { append(activeAddBases, inst.dst) }
-						hasAddBase[inst.dst] = true
+						if hasAddBase[inst.dst] == byte(0) { append(activeAddBases, inst.dst) }
+						hasAddBase[inst.dst] = byte(1)
 						addBaseVreg[inst.dst] = baseOp
 						addBaseDelta[inst.dst] = stepDelta
 					}
@@ -1247,7 +1247,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 					changed = true
 					continue
 				}
-				if op == OpCmpNe and rv == uint64(0) and inst.src1 >= 0 and isBool01[inst.src1]
+				if op == OpCmpNe and rv == uint64(0) and inst.src1 >= 0 and isBool01[inst.src1] != byte(0)
 				{
 					alias[inst.dst] = inst.src1
 					changed = true
@@ -1281,8 +1281,8 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						inst.op = OpShl
 						inst.src2 = sv
 						isConst[inst.dst] = false
-						zextWidth[inst.dst] = 0
-						isBool01[inst.dst] = false
+						zextWidth[inst.dst] = byte(0)
+						isBool01[inst.dst] = byte(0)
 						append(out, inst)
 						changed = true
 						continue
@@ -1316,8 +1316,8 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						inst.op = OpLShr
 						inst.src2 = sv
 						isConst[inst.dst] = false
-						zextWidth[inst.dst] = 0
-						isBool01[inst.dst] = false
+						zextWidth[inst.dst] = byte(0)
+						isBool01[inst.dst] = byte(0)
 						append(out, inst)
 						changed = true
 						continue
@@ -1336,8 +1336,8 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						inst.op = OpAnd
 						inst.src2 = mv
 						isConst[inst.dst] = false
-						zextWidth[inst.dst] = 0
-						isBool01[inst.dst] = false
+						zextWidth[inst.dst] = byte(0)
+						isBool01[inst.dst] = byte(0)
 						append(out, inst)
 						changed = true
 						continue
@@ -1382,8 +1382,8 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						inst.src1 = inst.src2
 						inst.src2 = sv
 						isConst[inst.dst] = false
-						zextWidth[inst.dst] = 0
-						isBool01[inst.dst] = false
+						zextWidth[inst.dst] = byte(0)
+						isBool01[inst.dst] = byte(0)
 						append(out, inst)
 						changed = true
 						continue
@@ -1397,9 +1397,9 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			isConst[inst.dst] = false
 			hasBits[inst.dst] = false
 			hasRange[inst.dst] = false
-			zextWidth[inst.dst] = 0
-			sextWidth[inst.dst] = 0
-			isBool01[inst.dst] = false
+			zextWidth[inst.dst] = byte(0)
+			sextWidth[inst.dst] = byte(0)
+			isBool01[inst.dst] = byte(0)
 			if op == OpLoadLocal and !inst.isVolatile and !inst.isFloat and inst.localIndex >= f.paramCount and inst.localIndex < nLoc and !f.locals[inst.localIndex].isVolatile and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0
 			{
 				if !localBitsBad[inst.localIndex]
@@ -1427,16 +1427,16 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			{
 				if inst.isUnsigned
 				{
-					zextWidth[inst.dst] = inst.size
+					zextWidth[inst.dst] = byte(inst.size)
 				}
 				else
 				{
-					sextWidth[inst.dst] = inst.size
+					sextWidth[inst.dst] = byte(inst.size)
 				}
 			}
 			else if op == OpZeroExt and inst.fromSize >= 1 and inst.fromSize <= 4
 			{
-				zextWidth[inst.dst] = inst.fromSize
+				zextWidth[inst.dst] = byte(inst.fromSize)
 				if inst.src1 >= 0 and hasBits[inst.src1]
 				{
 					hasBits[inst.dst] = true
@@ -1451,7 +1451,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			}
 			else if op == OpSignExt and inst.fromSize >= 1 and inst.fromSize <= 4
 			{
-				sextWidth[inst.dst] = inst.fromSize
+				sextWidth[inst.dst] = byte(inst.fromSize)
 				if inst.src1 >= 0 and hasBits[inst.src1]
 				{
 					sb = uint64(1) << uint64(inst.fromSize * 8 - 1)
@@ -1503,10 +1503,10 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 						hasBits[inst.dst] = true
 						posBits[inst.dst] = mval
 					}
-					if mval <= uint64(0xff) { zextWidth[inst.dst] = 1 }
-					else if mval <= uint64(0xffff) { zextWidth[inst.dst] = 2 }
-					else if mval <= uint64(0x7fffffff) { zextWidth[inst.dst] = 3 }
-					else if mval <= uint64(0xffffffff) { zextWidth[inst.dst] = 4 }
+					if mval <= uint64(0xff) { zextWidth[inst.dst] = byte(1) }
+					else if mval <= uint64(0xffff) { zextWidth[inst.dst] = byte(2) }
+					else if mval <= uint64(0x7fffffff) { zextWidth[inst.dst] = byte(3) }
+					else if mval <= uint64(0xffffffff) { zextWidth[inst.dst] = byte(4) }
 				}
 			}
 			else if (op == OpSub or op == OpAdd) and (inst.size == 4 or inst.size == 8) and inst.src1 >= 0 and inst.src2 >= 0
@@ -1547,14 +1547,14 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 			else if op == OpLShr and inst.size == 4 and inst.src2 >= 0 and isConst[inst.src2]
 			{
 				sh = constVal[inst.src2] & uint64(31)
-				if sh >= uint64(24) { zextWidth[inst.dst] = 1 }
-				else if sh >= uint64(16) { zextWidth[inst.dst] = 2 }
-				else if sh >= uint64(1) { zextWidth[inst.dst] = 3 }
+				if sh >= uint64(24) { zextWidth[inst.dst] = byte(1) }
+				else if sh >= uint64(16) { zextWidth[inst.dst] = byte(2) }
+				else if sh >= uint64(1) { zextWidth[inst.dst] = byte(3) }
 			}
 			else if (op >= OpCmpEq and op <= OpCmpUGe) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpLogNot
 			{
-				zextWidth[inst.dst] = 1
-				isBool01[inst.dst] = true
+				zextWidth[inst.dst] = byte(1)
+				isBool01[inst.dst] = byte(1)
 				hasBits[inst.dst] = true
 				posBits[inst.dst] = 1
 				hasRange[inst.dst] = true
@@ -1562,12 +1562,12 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 				maxS[inst.dst] = 1
 				if op == OpLogNot and inst.src1 >= 0 and defCount[inst.dst] == 1 and defCount[inst.src1] == 1
 				{
-					hasNot[inst.dst] = true
+					hasNot[inst.dst] = byte(1)
 					notSrc[inst.dst] = inst.src1
 				}
 				else if op >= OpCmpEq and op <= OpCmpUGe and defCount[inst.dst] == 1
 				{
-					hasCmpDef[inst.dst] = true
+					hasCmpDef[inst.dst] = byte(1)
 					cmpDefInst[inst.dst] = inst
 				}
 			}
@@ -1575,14 +1575,13 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar) bo
 		if (op == OpZeroExt or op == OpSignExt) and !inst.isFloat and inst.dst >= 0 and inst.src1 >= 0 and defCount[inst.dst] == 1 and defCount[inst.src1] == 1
 		{
 			truncSrc[inst.dst] = inst.src1
-			truncSize[inst.dst] = inst.fromSize
+			truncSize[inst.dst] = byte(inst.fromSize)
 		}
 		if op == OpStoreMem and !inst.isFloat and inst.size <= 4 and inst.src2 >= 0
 		{
-			ts = truncSrc[inst.src2]
-			if ts >= 0 and truncSize[inst.src2] >= inst.size
+			if int64(truncSize[inst.src2]) >= inst.size
 			{
-				inst.src2 = ts
+				inst.src2 = truncSrc[inst.src2]
 				changed = true
 			}
 		}
