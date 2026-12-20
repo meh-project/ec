@@ -1071,7 +1071,10 @@ class engine
 				{
 					expanded = stripBluePaint(expanded)
 				}
-				self.diags.setMacroOrigin(file, startLine, self.lastExpandedMacro)
+				if !isSystem
+				{
+					self.diags.setMacroOrigin(file, startLine, self.lastExpandedMacro)
+				}
 			}
 			if firstNonSpaceIdx(expanded) == len(expanded)
 			{
@@ -1366,7 +1369,7 @@ class engine
 			if parent
 			{
 				evalText = expandIfCondition(self, tail)
-				cond = evalIfExprWith(self.ifEval, evalText, self.makeSpan(file, lineNo)) != 0
+				cond = evalIfExprLoc(self.ifEval, evalText, file, lineNo) != 0
 			}
 			stack.push(parent, cond)
 			ret
@@ -1387,7 +1390,7 @@ class engine
 			if top.parentActive and !top.branchTaken
 			{
 				evalText = expandIfCondition(self, tail)
-				if evalIfExprWith(self.ifEval, evalText, self.makeSpan(file, lineNo)) != 0
+				if evalIfExprLoc(self.ifEval, evalText, file, lineNo) != 0
 				{
 					top.active = true
 					top.branchTaken = true
@@ -1453,7 +1456,7 @@ class engine
 
 		if name == "define"
 		{
-			self.handleDefine(self.makeSpan(file, lineNo), tail)
+			self.handleDefine(file, lineNo, tail)
 			ret
 		}
 		if name == "undef"
@@ -1472,7 +1475,7 @@ class engine
 		}
 		if name == "include" or name == "include_next"
 		{
-			self.handleInclude(file, self.makeSpan(file, lineNo), tail, name == "include_next")
+			self.handleInclude(file, lineNo, tail, name == "include_next")
 			ret
 		}
 		if name == "embed"
@@ -1603,14 +1606,14 @@ class engine
 		self.emitLine(strings.Join(parts, ", "))
 	}
 
-	fn handleDefine(sp:diag.Span, tail:string)
+	fn handleDefine(file:string, lineNo:int64, tail:string)
 	{
 		n = len(tail)
 		s0:int64 = 0
 		for s0 < n and (tail[s0] == 32 or tail[s0] == 9) { s0 += 1 }
 		if s0 >= n or !isIdentStartChar(int64(tail[s0]))
 		{
-			self.diags.addError(sp, "expected macro name after #define")
+			self.diags.addError(self.makeSpan(file, lineNo), "expected macro name after #define")
 			ret
 		}
 		i = s0 + 1
@@ -1633,7 +1636,7 @@ class engine
 			}
 			if closeIdx < 0
 			{
-				self.diags.addError(sp, "unterminated macro parameter list")
+				self.diags.addError(self.makeSpan(file, lineNo), "unterminated macro parameter list")
 				ret
 			}
 			trimmedParams = strings.Trim(tail[i : closeIdx])
@@ -1674,12 +1677,12 @@ class engine
 		}
 	}
 
-	fn handleInclude(curFile:string, sp:diag.Span, tail:string, isNext:bool)
+	fn handleInclude(curFile:string, lineNo:int64, tail:string, isNext:bool)
 	{
 		spec = strings.Trim(tail)
 		if len(spec) > 0 and spec[0] != 34 and spec[0] != 60
 		{
-			spec = strings.Trim(stripBluePaint(expandLine(self, spec, new(map[string]bool))))
+			spec = strings.Trim(stripBluePaint(expandLine(self, spec, self.emptyHide)))
 		}
 		isSystem = false
 		header = ""
@@ -1702,7 +1705,7 @@ class engine
 		}
 		if len(header) == 0
 		{
-			self.diags.addError(sp, "invalid #include directive")
+			self.diags.addError(self.makeSpan(curFile, lineNo), "invalid #include directive")
 			ret
 		}
 		if isSystem
@@ -1716,7 +1719,7 @@ class engine
 					ret
 				}
 				self.processSource(vpath, bsrc, true)
-				self.emitLineMarker(sp.line + 1, curFile, 2, self.inSystemHeader)
+				self.emitLineMarker(lineNo + 1, curFile, 2, self.inSystemHeader)
 				ret
 			}
 		}
@@ -1751,7 +1754,7 @@ class engine
 			resolved, found, fromSys = self.resolveHeader(curFile, header, isSystem, isNext)
 			if !found
 			{
-				self.diags.addError(sp, "file not found: '" + header + "'")
+				self.diags.addError(self.makeSpan(curFile, lineNo), "file not found: '" + header + "'")
 				ret
 			}
 			if isSystem and !isNext
@@ -1787,7 +1790,7 @@ class engine
 			if self.trace { tRec0 = clock(); self.nFiles += 1; self.nLines += cachedSL.count }
 			self.processStripped(resolved, cachedSL, childSys)
 			if self.trace { self.tDir -= clock() - tRec0 }
-			self.emitLineMarker(sp.line + 1, curFile, 2, self.inSystemHeader)
+			self.emitLineMarker(lineNo + 1, curFile, 2, self.inSystemHeader)
 			ret
 		}
 		tio0:int64 = 0
@@ -1796,7 +1799,7 @@ class engine
 		if self.trace { self.tIO += clock() - tio0 }
 		if readErr != nil
 		{
-			self.diags.addError(sp, "cannot read '" + resolved + "': " + readErr.str())
+			self.diags.addError(self.makeSpan(curFile, lineNo), "cannot read '" + resolved + "': " + readErr.str())
 			ret
 		}
 		tRec0:int64 = 0
@@ -1815,7 +1818,7 @@ class engine
 		}
 		self.processStripped(resolved, sl, childSys)
 		if self.trace { self.tDir -= clock() - tRec0 }
-		self.emitLineMarker(sp.line + 1, curFile, 2, self.inSystemHeader)
+		self.emitLineMarker(lineNo + 1, curFile, 2, self.inSystemHeader)
 	}
 
 	fn resolveHeader(curFile:string, header:string, isSystem:bool, isNext:bool) string, bool, bool
