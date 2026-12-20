@@ -167,6 +167,7 @@ class engine
 	lastExpandedMacro:string
 	counter:int64
 	emptyHide:map[string]bool
+	hideDepth:int64
 	rawMacroHash:uint64
 	macroEpoch:int64
 	usedDynamicMacro:bool
@@ -229,6 +230,7 @@ class engine
 		self.lastExpandedMacro = ""
 		self.counter = 0
 		self.emptyHide = new(map[string]bool)
+		self.hideDepth = 0
 		self.initPredefined()
 	}
 
@@ -932,6 +934,69 @@ class engine
 						idx += 1
 						continue
 					}
+					// Fast-path inactive #if/#ifdef/#ifndef directly on buf (zero string allocations).
+					if d0 == byte('i') and (bufMatchesDirWord(buf, dirStart, le, "if") or bufMatchesDirWord(buf, dirStart, le, "ifdef") or bufMatchesDirWord(buf, dirStart, le, "ifndef"))
+					{
+						if self.trace { self.nDir += 1 }
+						stack.push(false, false)
+						pendingBlanks += 1
+						idx += 1
+						continue
+					}
+				}
+				// Fast-path #endif and #else directly on buf (zero string allocations).
+				d0 = byte(0)
+				if dirStart < le { d0 = buf[dirStart] }
+				if d0 == byte('e') and !stack.empty()
+				{
+					if bufMatchesDirWord(buf, dirStart, le, "endif")
+					{
+						if self.trace { self.nDir += 1 }
+						if guardValid and guardState == 2 { guardValid = false }
+						stack.pop()
+						if guardValid and guardState == 1 and stack.depth == 0 { guardState = 2 }
+						pendingBlanks += 1
+						idx += 1
+						continue
+					}
+					if bufMatchesDirWord(buf, dirStart, le, "else")
+					{
+						top = stack.top()
+						if !top.seenElse
+						{
+							if self.trace { self.nDir += 1 }
+							if guardValid
+							{
+								if (guardState == 1 and stack.depth == 1) or guardState == 2 { guardValid = false }
+							}
+							top.seenElse = true
+							top.active = top.parentActive and !top.branchTaken
+							top.branchTaken = true
+							pendingBlanks += 1
+							idx += 1
+							continue
+						}
+					}
+					// Fast-path #elif/#elifdef/#elifndef when parent is inactive or branch already taken.
+					if !stack.isActive()
+					{
+						top = stack.top()
+						if !top.seenElse and (!top.parentActive or top.branchTaken)
+						{
+							if bufMatchesDirWord(buf, dirStart, le, "elif") or bufMatchesDirWord(buf, dirStart, le, "elifdef") or bufMatchesDirWord(buf, dirStart, le, "elifndef")
+							{
+								if self.trace { self.nDir += 1 }
+								if guardValid
+								{
+									if (guardState == 1 and stack.depth == 1) or guardState == 2 { guardValid = false }
+								}
+								top.active = false
+								pendingBlanks += 1
+								idx += 1
+								continue
+							}
+						}
+					}
 				}
 				rest = str(buf, dirStart, le - dirStart)
 				preDepth = stack.depth
@@ -964,11 +1029,11 @@ class engine
 				}
 				if stack.isActive()
 				{
-					if strings.HasPrefix(rest, "line")
+					if d0 == byte('l') and strings.HasPrefix(rest, "line")
 					{
 						hasLineDir = true
 					}
-					else if strings.HasPrefix(rest, "pragma") or strings.HasPrefix(rest, "embed")
+					else if (d0 == byte('p') and strings.HasPrefix(rest, "pragma")) or (d0 == byte('e') and strings.HasPrefix(rest, "embed"))
 					{
 						if pendingBlanks > 4 and !self.opts.noLineMarkers and !hasLineDir
 						{
@@ -1398,149 +1463,155 @@ class engine
 			ret
 		}
 		name = rest[nameStart : ni]
-		if name == "endif"
+		match name
 		{
-			if stack.empty()
+			case "endif":
 			{
-				self.diags.addError(self.makeSpan(file, lineNo), "#endif without matching #if")
-				ret
-			}
-			stack.pop()
-			ret
-		}
-		if name == "else"
-		{
-			if stack.empty()
-			{
-				self.diags.addError(self.makeSpan(file, lineNo), "#else without matching #if")
-				ret
-			}
-			top = stack.top()
-			if top.seenElse
-			{
-				self.diags.addError(self.makeSpan(file, lineNo), "duplicate #else")
-				ret
-			}
-			top.seenElse = true
-			top.active = top.parentActive and !top.branchTaken
-			top.branchTaken = true
-			ret
-		}
-		if name == "ifdef" or name == "ifndef"
-		{
-			parent = stack.isActive()
-			if !parent
-			{
-				stack.push(false, false)
-				ret
-			}
-			ti = ni
-			for ti < nRest and (rest[ti] == 32 or rest[ti] == 9) { ti += 1 }
-			idStart = ti
-			for ti < nRest and isIdentChar(int64(rest[ti])) { ti += 1 }
-			ident = rest[idStart : ti]
-			_, exists = self.macros[ident]
-			if !exists and isBuiltinMacroName(ident)
-			{
-				exists = true
-			}
-			cond = exists
-			if name == "ifndef"
-			{
-				cond = !exists
-			}
-			stack.push(true, cond)
-			ret
-		}
-		ti = ni
-		for ti < nRest and (rest[ti] == 32 or rest[ti] == 9) { ti += 1 }
-		tail = ""
-		if ti < nRest { tail = rest[ti : nRest] }
-		if name == "if"
-		{
-			parent = stack.isActive()
-			cond = false
-			if parent
-			{
-				evalText = expandIfCondition(self, tail)
-				cond = evalIfExprLoc(self.ifEval, evalText, file, lineNo) != 0
-			}
-			stack.push(parent, cond)
-			ret
-		}
-		if name == "elif"
-		{
-			if stack.empty()
-			{
-				self.diags.addError(self.makeSpan(file, lineNo), "#elif without matching #if")
-				ret
-			}
-			top = stack.top()
-			if top.seenElse
-			{
-				self.diags.addError(self.makeSpan(file, lineNo), "#elif after #else")
-				ret
-			}
-			if top.parentActive and !top.branchTaken
-			{
-				evalText = expandIfCondition(self, tail)
-				if evalIfExprLoc(self.ifEval, evalText, file, lineNo) != 0
+				if stack.empty()
 				{
-					top.active = true
-					top.branchTaken = true
+					self.diags.addError(self.makeSpan(file, lineNo), "#endif without matching #if")
+					ret
 				}
-				else
+				stack.pop()
+				ret
+			}
+			case "else":
+			{
+				if stack.empty()
 				{
-					top.active = false
+					self.diags.addError(self.makeSpan(file, lineNo), "#else without matching #if")
+					ret
 				}
-			}
-			else
-			{
-				top.active = false
-			}
-			ret
-		}
-		if name == "elifdef" or name == "elifndef"
-		{
-			if stack.empty()
-			{
-				self.diags.addError(self.makeSpan(file, lineNo), "#" + name + " without matching #if")
+				top = stack.top()
+				if top.seenElse
+				{
+					self.diags.addError(self.makeSpan(file, lineNo), "duplicate #else")
+					ret
+				}
+				top.seenElse = true
+				top.active = top.parentActive and !top.branchTaken
+				top.branchTaken = true
 				ret
 			}
-			top = stack.top()
-			if top.seenElse
+			case "ifdef", "ifndef":
 			{
-				self.diags.addError(self.makeSpan(file, lineNo), "#" + name + " after #else")
-				ret
-			}
-			if top.parentActive and !top.branchTaken
-			{
-				ident, _ = splitIdentWord(tail)
+				parent = stack.isActive()
+				if !parent
+				{
+					stack.push(false, false)
+					ret
+				}
+				ti = ni
+				for ti < nRest and (rest[ti] == 32 or rest[ti] == 9) { ti += 1 }
+				idStart = ti
+				for ti < nRest and isIdentChar(int64(rest[ti])) { ti += 1 }
+				ident = rest[idStart : ti]
 				_, exists = self.macros[ident]
 				if !exists and isBuiltinMacroName(ident)
 				{
 					exists = true
 				}
 				cond = exists
-				if name == "elifndef"
+				if name == "ifndef"
 				{
 					cond = !exists
 				}
-				if cond
+				stack.push(true, cond)
+				ret
+			}
+		}
+		ti = ni
+		for ti < nRest and (rest[ti] == 32 or rest[ti] == 9) { ti += 1 }
+		tail = ""
+		if ti < nRest { tail = rest[ti : nRest] }
+		match name
+		{
+			case "if":
+			{
+				parent = stack.isActive()
+				cond = false
+				if parent
 				{
-					top.active = true
-					top.branchTaken = true
+					evalText = expandIfCondition(self, tail)
+					cond = evalIfExprLoc(self.ifEval, evalText, file, lineNo) != 0
+				}
+				stack.push(parent, cond)
+				ret
+			}
+			case "elif":
+			{
+				if stack.empty()
+				{
+					self.diags.addError(self.makeSpan(file, lineNo), "#elif without matching #if")
+					ret
+				}
+				top = stack.top()
+				if top.seenElse
+				{
+					self.diags.addError(self.makeSpan(file, lineNo), "#elif after #else")
+					ret
+				}
+				if top.parentActive and !top.branchTaken
+				{
+					evalText = expandIfCondition(self, tail)
+					if evalIfExprLoc(self.ifEval, evalText, file, lineNo) != 0
+					{
+						top.active = true
+						top.branchTaken = true
+					}
+					else
+					{
+						top.active = false
+					}
 				}
 				else
 				{
 					top.active = false
 				}
+				ret
 			}
-			else
+			case "elifdef", "elifndef":
 			{
-				top.active = false
+				if stack.empty()
+				{
+					self.diags.addError(self.makeSpan(file, lineNo), "#" + name + " without matching #if")
+					ret
+				}
+				top = stack.top()
+				if top.seenElse
+				{
+					self.diags.addError(self.makeSpan(file, lineNo), "#" + name + " after #else")
+					ret
+				}
+				if top.parentActive and !top.branchTaken
+				{
+					ident, _ = splitIdentWord(tail)
+					_, exists = self.macros[ident]
+					if !exists and isBuiltinMacroName(ident)
+					{
+						exists = true
+					}
+					cond = exists
+					if name == "elifndef"
+					{
+						cond = !exists
+					}
+					if cond
+					{
+						top.active = true
+						top.branchTaken = true
+					}
+					else
+					{
+						top.active = false
+					}
+				}
+				else
+				{
+					top.active = false
+				}
+				ret
 			}
-			ret
 		}
 
 		if !stack.isActive()
@@ -1548,112 +1619,115 @@ class engine
 			ret
 		}
 
-		if name == "define"
+		match name
 		{
-			self.handleDefine(file, lineNo, tail)
-			ret
-		}
-		if name == "undef"
-		{
-			ident, _ = splitIdentWord(tail)
-			if len(ident) > 0
+			case "define":
 			{
-				_, hadM = self.macros[ident]
-				if hadM
-				{
-					delete(self.macros, ident)
-					self.macroEpoch += 1
-				}
-			}
-			ret
-		}
-		if name == "include" or name == "include_next"
-		{
-			self.handleInclude(file, lineNo, tail, name == "include_next")
-			ret
-		}
-		if name == "embed"
-		{
-			self.handleEmbed(file, self.makeSpan(file, lineNo), tail)
-			ret
-		}
-		if name == "pragma"
-		{
-			arg = strings.Trim(tail)
-			if strings.HasPrefix(arg, "pack")
-			{
-				self.emitLine("#pragma " + arg)
+				self.handleDefine(file, lineNo, tail)
 				ret
 			}
-			if arg == "once"
+			case "undef":
 			{
-				if len(file) > 0 and file[0] == 47
+				ident, _ = splitIdentWord(tail)
+				if len(ident) > 0
 				{
-					self.onceFiles[file] = true
-				}
-				else
-				{
-					canon, e = os.AbsPath(file)
-					if e == nil
+					_, hadM = self.macros[ident]
+					if hadM
 					{
-						self.onceFiles[canon] = true
+						delete(self.macros, ident)
+						self.macroEpoch += 1
 					}
-					else
+				}
+				ret
+			}
+			case "include", "include_next":
+			{
+				self.handleInclude(file, lineNo, tail, name == "include_next")
+				ret
+			}
+			case "embed":
+			{
+				self.handleEmbed(file, self.makeSpan(file, lineNo), tail)
+				ret
+			}
+			case "pragma":
+			{
+				arg = strings.Trim(tail)
+				if strings.HasPrefix(arg, "pack")
+				{
+					self.emitLine("#pragma " + arg)
+					ret
+				}
+				if arg == "once"
+				{
+					if len(file) > 0 and file[0] == 47
 					{
 						self.onceFiles[file] = true
 					}
-				}
-			}
-			ret
-		}
-		if name == "error"
-		{
-			self.diags.addError(self.makeSpan(file, lineNo), "#error " + strings.Trim(tail))
-			ret
-		}
-		if name == "warning"
-		{
-			self.diags.addWarning(self.makeSpan(file, lineNo), "#warning " + strings.Trim(tail))
-			ret
-		}
-		if name == "line"
-		{
-			expTail = strings.Trim(stripBluePaint(expandLine(self, tail, new(map[string]bool))))
-			if len(expTail) > 0
-			{
-				numEnd:int64 = 0
-				for numEnd < len(expTail) and expTail[numEnd] >= 48 and expTail[numEnd] <= 57
-				{
-					numEnd += 1
-				}
-				if numEnd > 0
-				{
-					numStr = strings.Substring(expTail, 0, numEnd)
-					lineVal:int64 = 0
-					for k = 0; k < len(numStr); k += 1
+					else
 					{
-						lineVal = lineVal * 10 + int64(numStr[k] - 48)
-					}
-					newFile = file
-					rem = strings.Trim(strings.Substring(expTail, numEnd, len(expTail) - numEnd))
-					if len(rem) >= 2 and rem[0] == 34
-					{
-						qEnd = strings.IndexOf(strings.Substring(rem, 1, len(rem) - 1), "\"")
-						if qEnd >= 0
+						canon, e = os.AbsPath(file)
+						if e == nil
 						{
-							newFile = strings.Substring(rem, 1, qEnd)
+							self.onceFiles[canon] = true
+						}
+						else
+						{
+							self.onceFiles[file] = true
 						}
 					}
-					self.emitLineMarker(lineVal, newFile, 0, self.inSystemHeader)
 				}
+				ret
 			}
-			ret
+			case "error":
+			{
+				self.diags.addError(self.makeSpan(file, lineNo), "#error " + strings.Trim(tail))
+				ret
+			}
+			case "warning":
+			{
+				self.diags.addWarning(self.makeSpan(file, lineNo), "#warning " + strings.Trim(tail))
+				ret
+			}
+			case "line":
+			{
+				expTail = strings.Trim(stripBluePaint(expandLine(self, tail, self.emptyHide)))
+				if len(expTail) > 0
+				{
+					numEnd:int64 = 0
+					for numEnd < len(expTail) and expTail[numEnd] >= 48 and expTail[numEnd] <= 57
+					{
+						numEnd += 1
+					}
+					if numEnd > 0
+					{
+						numStr = strings.Substring(expTail, 0, numEnd)
+						lineVal:int64 = 0
+						for k = 0; k < len(numStr); k += 1
+						{
+							lineVal = lineVal * 10 + int64(numStr[k] - 48)
+						}
+						newFile = file
+						rem = strings.Trim(strings.Substring(expTail, numEnd, len(expTail) - numEnd))
+						if len(rem) >= 2 and rem[0] == 34
+						{
+							qEnd = strings.IndexOf(strings.Substring(rem, 1, len(rem) - 1), "\"")
+							if qEnd >= 0
+							{
+								newFile = strings.Substring(rem, 1, qEnd)
+							}
+						}
+						self.emitLineMarker(lineVal, newFile, 0, self.inSystemHeader)
+					}
+				}
+				ret
+			}
 		}
 	}
 
 	fn handleEmbed(currentFile:string, sp:diag.Span, tail:string)
 	{
-		expanded = strings.Trim(stripBluePaint(expandLine(self, tail, new(map[string]bool))))
+		expanded = strings.Trim(stripBluePaint(expandLine(self, tail, self.emptyHide)))
 		if len(expanded) < 3 or (expanded[0] != 60 and expanded[0] != 34)
 		{
 			self.diags.addError(sp, "expected \"file\" or <file> after #embed")
@@ -2045,16 +2119,39 @@ class engine
 
 fn escapeLineFile(s:string) string
 {
-	buf = new([]byte)
-	for i = 0; i < len(s); i += 1
+	n = len(s)
+	needsEsc = false
+	for i:int64 = 0; i < n; i += 1
 	{
 		if s[i] == 92 or s[i] == 34
 		{
+			needsEsc = true
+			break
+		}
+	}
+	if !needsEsc { ret s }
+	buf = new([]byte)
+	for j:int64 = 0; j < n; j += 1
+	{
+		if s[j] == 92 or s[j] == 34
+		{
 			append(buf, byte(92))
 		}
-		append(buf, s[i])
+		append(buf, s[j])
 	}
 	ret str(buf)
+}
+
+fn bufMatchesDirWord(buf:[]byte, start:int64, end:int64, word:string) bool
+{
+	wl = len(word)
+	if start + wl > end { ret false }
+	for i:int64 = 0; i < wl; i += 1
+	{
+		if buf[start + i] != word[i] { ret false }
+	}
+	if start + wl == end { ret true }
+	ret !isIdentChar(int64(buf[start + wl]))
 }
 
 fn isDirWord(rest:string, word:string) bool
