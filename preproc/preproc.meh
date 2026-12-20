@@ -472,8 +472,9 @@ class engine
 		b = self.fileBufs[depth]
 		if len(b) < minLen
 		{
-			cap = minLen
-			if cap < 16384 { cap = 16384 }
+			cap = len(b) * 2
+			if cap < 32768 { cap = 32768 }
+			for cap < minLen { cap = cap * 2 }
 			b = bytes(cap)
 			self.fileBufs[depth] = b
 		}
@@ -1208,9 +1209,22 @@ class engine
 						}
 					}
 				}
-				// Fast-path active #ifdef / #ifndef directly on buf (avoids allocating rest/name/tail).
+				// Fast-path active #ifdef / #ifndef / #if 0 / #if 1 directly on buf (avoids allocating rest/name/tail).
 				if d0 == byte('i') and stack.isActive()
 				{
+					if bufMatchesDirWord(buf, dirStart, le, "if")
+					{
+						ti = firstNonSpaceBuf(buf, dirStart + 2, le)
+						if ti < le and (buf[ti] == byte('0') or buf[ti] == byte('1')) and firstNonSpaceBuf(buf, ti + 1, le) == le
+						{
+							if self.trace { self.nDir += 1 }
+							if guardValid and (guardState == 0 or guardState == 2) { guardValid = false }
+							stack.push(true, buf[ti] == byte('1'))
+							pendingBlanks += 1
+							idx += 1
+							continue
+						}
+					}
 					isIfdef = bufMatchesDirWord(buf, dirStart, le, "ifdef")
 					isIfndef = !isIfdef and bufMatchesDirWord(buf, dirStart, le, "ifndef")
 					if isIfdef or isIfndef
@@ -1475,35 +1489,74 @@ class engine
 			}
 			self.lastExpandedMacro = ""
 			self.usedBluePaint = false
-			expanded = expandLine(self, joined, self.emptyHide)
-			if len(self.lastExpandedMacro) > 0
+			scBase = self.scratchLen
+			wroteExp = expandLineIntoScratch(self, joined, self.emptyHide)
+			if wroteExp
 			{
-				if self.usedBluePaint
+				if len(self.lastExpandedMacro) > 0
 				{
-					expanded = stripBluePaint(expanded)
+					if self.usedBluePaint
+					{
+						// Strip blue-paint sentinel (0x01) in-place inside self.scratch.
+						sc = self.scratch
+						wPos = scBase
+						scEnd = self.scratchLen
+						for rPos = scBase; rPos < scEnd; rPos += 1
+						{
+							b = sc[rPos]
+							if b != 1
+							{
+								sc[wPos] = b
+								wPos += 1
+							}
+						}
+						self.scratchLen = wPos
+					}
+					if !isSystem
+					{
+						self.diags.setMacroOrigin(file, startLine, self.lastExpandedMacro)
+					}
 				}
-				if !isSystem
+				if firstNonSpaceBuf(self.scratch, scBase, self.scratchLen) == self.scratchLen
 				{
-					self.diags.setMacroOrigin(file, startLine, self.lastExpandedMacro)
-				}
-			}
-			if firstNonSpaceIdx(expanded) == len(expanded)
-			{
-				pendingBlanks += 1 + extraLines
-			}
-			else
-			{
-				if pendingBlanks > 4 and !self.opts.noLineMarkers and !hasLineDir
-				{
-					self.emitLineMarker(startLine, file, 0, isSystem)
+					pendingBlanks += 1 + extraLines
 				}
 				else
 				{
-					self.emitBlanks(pendingBlanks)
+					if pendingBlanks > 4 and !self.opts.noLineMarkers and !hasLineDir
+					{
+						self.emitLineMarker(startLine, file, 0, isSystem)
+					}
+					else
+					{
+						self.emitBlanks(pendingBlanks)
+					}
+					pendingBlanks = 0
+					self.emitScratchRange(scBase, self.scratchLen)
+					pendingBlanks += extraLines
 				}
-				pendingBlanks = 0
-				self.emitLine(expanded)
-				pendingBlanks += extraLines
+				self.scratchLen = scBase
+			}
+			else
+			{
+				if firstNonSpaceIdx(joined) == len(joined)
+				{
+					pendingBlanks += 1 + extraLines
+				}
+				else
+				{
+					if pendingBlanks > 4 and !self.opts.noLineMarkers and !hasLineDir
+					{
+						self.emitLineMarker(startLine, file, 0, isSystem)
+					}
+					else
+					{
+						self.emitBlanks(pendingBlanks)
+					}
+					pendingBlanks = 0
+					self.emitLine(joined)
+					pendingBlanks += extraLines
+				}
 			}
 			if self.trace { self.tExpand += clock() - tex0 }
 			idx += 1
