@@ -189,4 +189,82 @@ if "$ECP" -std=c++23 "$OUT_DIR/bad_this.cpp" -o "$OUT_DIR/bad_this" 2>/dev/null;
 fi
 echo "PASS: 1B rejects explicit object parameter combined with const"
 
+# --- 1C: if consteval, auto(x), uz/z suffixes, lambdas, static constexpr in constexpr, [[assume]] ---
+cat > "$OUT_DIR/cpp23_exprs.cpp" << 'EOF'
+consteval int only_compile_time(int x) { return x * 100; }
+
+constexpr int dual_mode(int x) {
+	if consteval {
+		return only_compile_time(x);
+	} else {
+		return x + 1;
+	}
+}
+
+constexpr int neg_dual(int x) {
+	if ! consteval {
+		return x + 2;
+	} else {
+		return only_compile_time(x);
+	}
+}
+
+constexpr int table_lookup(int i) {
+	static constexpr int tbl[4] = {10, 20, 30, 40};
+	return tbl[i];
+}
+
+int main() {
+	static_assert(__cpp_if_consteval >= 202106L, "if consteval macro");
+	static_assert(__cpp_auto_cast >= 202110L, "auto cast macro");
+	static_assert(__cpp_size_t_suffix >= 202011L, "size_t suffix macro");
+
+	// if consteval vs runtime
+	constexpr int ct1 = dual_mode(3);
+	static_assert(ct1 == 300, "if consteval compile time");
+	int rt_arg = 3;
+	int rt1 = dual_mode(rt_arg);
+	if (rt1 != 4) return 1;
+
+	constexpr int ct2 = neg_dual(4);
+	static_assert(ct2 == 400, "if ! consteval compile time");
+	int rt2 = neg_dual(rt_arg);
+	if (rt2 != 5) return 2;
+
+	// auto(x) and auto{x} decay-copy
+	const int cx = 42;
+	auto c1 = auto(cx);
+	c1 += 1;
+	if (c1 != 43 || cx != 42) return 3;
+	auto c2 = auto{cx};
+	if (c2 != 42) return 4;
+
+	// uz / zu / z suffixes
+	auto u1 = 10uz;
+	auto u2 = 20zu;
+	auto s1 = 5z;
+	static_assert(sizeof(u1) == sizeof(unsigned long), "uz size");
+	static_assert(sizeof(u2) == sizeof(unsigned long), "zu size");
+	static_assert(sizeof(s1) == sizeof(long), "z size");
+	if (u1 + u2 != 30uz || s1 != 5z) return 5;
+
+	// Parameterless lambda without () with mutable / -> Ret
+	int acc = 10;
+	auto bump = [acc] mutable -> int { acc += 5; return acc; };
+	if (bump() != 15 || bump() != 20) return 6;
+
+	// static constexpr local inside constexpr function
+	static_assert(table_lookup(2) == 30, "static constexpr in constexpr");
+
+	// [[assume(expr)]] without evaluating side effects
+	int side = 0;
+	[[assume(++side > 0)]];
+	if (side != 0) return 7;
+
+	return 0;
+}
+EOF
+"$ECP" -std=c++23 "$OUT_DIR/cpp23_exprs.cpp" -o "$OUT_DIR/cpp23_exprs" && "$OUT_DIR/cpp23_exprs"
+echo "PASS: 1C if consteval, auto(x), uz/z suffixes, parameterless lambdas, static constexpr, [[assume]]"
+
 echo "=== All ecp C++23 tests passed ==="
