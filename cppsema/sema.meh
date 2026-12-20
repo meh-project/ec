@@ -44,7 +44,6 @@ class VarSym
 	{
 		self.name = name
 		self.type = t
-		self.nsPath = new([]string)
 	}
 }
 
@@ -1089,6 +1088,7 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 						c.diags.addError(item.span, "enumerator value must be a constant expression")
 					}
 				}
+				if t.enumerators == nil { t.enumerators = new([]cppparse.Enumerator) }
 				append(t.enumerators, new cppparse.Enumerator(item.name, nextVal))
 				esLocal = new VarSym(item.name, under.withConst(true))
 				esLocal.hasConstVal = true
@@ -1144,7 +1144,7 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				}
 			}
 		}
-		else if d.kind == cppparse.DeclFunc and d.isConstexpr and len(d.templateParams) == 0 and d.body != nil and d.ownerClass == nil
+		else if d.kind == cppparse.DeclFunc and d.isConstexpr and len(d.templateParams) == 0 and (d.body != nil or d.hasDeferredBody) and d.ownerClass == nil
 		{
 			// Pre-register non-template constexpr functions so class templates laid out in pass2
 			// (e.g. SmallDenseMap calling llvm::densemap::detail::usedWords) can evaluate them.
@@ -2383,6 +2383,7 @@ fn materializeDeferredBody(c:checker, d:cppparse.Decl)
 				d.body = substStmt(d.body, dEnv)
 			}
 		}
+		delete(c.deferredEnvs, d.deferredEnvId)
 		d.deferredEnvId = 0
 	}
 	else if len(d.deferredMemInits) > 0
@@ -2740,8 +2741,10 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	ts0 = clock()
 	pass1RegisterTypes(c, unit.decls, false)
 	ts1 = clock()
+	r1 = os.PeakRSS() / 1048576
 	pass2ResolveTypes(c, unit.decls, false)
 	ts2 = clock()
+	r2 = os.PeakRSS() / 1048576
 	for ool = c.pendingOutOfLineMemTpls
 	{
 		if len(ool.qualifiers) == 0 { continue }
@@ -2796,11 +2799,14 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	ts3 = clock()
 	pass3RegisterDecls(c, unit.decls, false, false)
 	ts4 = clock()
+	r4 = os.PeakRSS() / 1048576
 	c.inBodyPass = true
 	checkPendingInstClasses(c)
 	ts5 = clock()
+	r5 = os.PeakRSS() / 1048576
 	pass4CheckBodies(c, unit.decls)
 	ts6 = clock()
+	r6 = os.PeakRSS() / 1048576
 	for len(c.pendingInstClasses) > 0 or len(c.pendingLazyMethods) > 0 or len(c.pendingFuncBodies) > 0
 	{
 		if len(c.pendingInstClasses) > 0
@@ -2943,7 +2949,8 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 	if traceSema
 	{
 		ts7 = clock()
-		println("ECP_SEMA p1=" + (ts1 - ts0).str() + "ms p2=" + (ts2 - ts1).str() + "ms ool=" + (ts3 - ts2).str() + "ms p3=" + (ts4 - ts3).str() + "ms pendInit=" + (ts5 - ts4).str() + "ms p4=" + (ts6 - ts5).str() + "ms drain=" + (ts7 - ts6).str() + "ms instCls=" + len(c.instantiatedClasses).str() + " instFn=" + len(c.instantiatedFuncs).str() + " lazyM=" + len(c.lazyMethods).str() + " usedM=" + len(c.usedMethods).str())
+		r7 = os.PeakRSS() / 1048576
+		println("ECP_SEMA p1=" + (ts1 - ts0).str() + "ms(" + r1.str() + "MB) p2=" + (ts2 - ts1).str() + "ms(" + r2.str() + "MB) ool=" + (ts3 - ts2).str() + "ms p3=" + (ts4 - ts3).str() + "ms(" + r4.str() + "MB) pendInit=" + (ts5 - ts4).str() + "ms(" + r5.str() + "MB) p4=" + (ts6 - ts5).str() + "ms(" + r6.str() + "MB) drain=" + (ts7 - ts6).str() + "ms(" + r7.str() + "MB) instCls=" + len(c.instantiatedClasses).str() + " instFn=" + len(c.instantiatedFuncs).str() + " lazyM=" + len(c.lazyMethods).str() + " usedM=" + len(c.usedMethods).str())
 	}
 	ret res
 }
