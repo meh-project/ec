@@ -133,12 +133,90 @@ fn inlineNsQualKeys(c:checker, nsPath:[]string, name:string) []string
 	ret out
 }
 
+fn getNsSearchPrefixes(c:checker) []string
+{
+	n = len(c.nsPath)
+	if c.lastNsPrefixes != nil and c.lastNsPath != nil and len(c.lastNsPath) == n
+	{
+		same = true
+		for i = 0; i < n; i += 1
+		{
+			if c.lastNsPath[i] != c.nsPath[i] { same = false; break }
+		}
+		if same { ret c.lastNsPrefixes }
+	}
+	origKey = nsKeyDepth(c.nsPath, n)
+	cached, hit = c.nsSearchPrefixesCache[origKey]
+	if !hit
+	{
+		cached = new([]string)
+		hasInlineNs = len(c.inlineNsChildren) > 0
+		prevNsPrefix = ""
+		for depth = n; depth >= 0; depth -= 1
+		{
+			if depth == 0
+			{
+				append(cached, "")
+			}
+			else
+			{
+				append(cached, nsKeyDepth(c.nsPath, depth) + "::")
+			}
+			if hasInlineNs
+			{
+				for ip = inlineNsPrefixesDepth(c, c.nsPath, depth)
+				{
+					if len(prevNsPrefix) > 0 and ip == prevNsPrefix { continue }
+					append(cached, ip)
+				}
+			}
+			if depth > 0
+			{
+				prevNsPrefix = nsKeyDepth(c.nsPath, depth) + "::"
+			}
+		}
+		c.nsSearchPrefixesCache[origKey] = cached
+	}
+	snap = new([]string)
+	for i = 0; i < n; i += 1 { append(snap, c.nsPath[i]) }
+	c.lastNsPath = snap
+	c.lastNsPrefixes = cached
+	ret cached
+}
+
+fn getUsingNsPrefixes(c:checker, uns:[]string) []string
+{
+	origKey = nsKey(uns)
+	cached, hit = c.usingNsPrefixesCache[origKey]
+	if !hit
+	{
+		cached = new([]string)
+		if len(origKey) == 0 { append(cached, "") }
+		else { append(cached, origKey + "::") }
+		if len(c.inlineNsChildren) > 0
+		{
+			for ip = inlineNsPrefixes(c, uns)
+			{
+				append(cached, ip)
+			}
+		}
+		c.usingNsPrefixesCache[origKey] = cached
+	}
+	ret cached
+}
+
 fn lookupTypeOrLazyAlias(c:checker, k:string) cppparse.Type, bool
+{
+	ret lookupTypeOrLazyAliasEx(c, k, true)
+}
+
+fn lookupTypeOrLazyAliasEx(c:checker, k:string, checkLazy:bool) cppparse.Type, bool
 {
 	t, ok = c.types[k]
 	if ok { ret t, true }
 	al, ok2 = c.aliases[k]
 	if ok2 { ret al, true }
+	if !checkLazy { ret nil, false }
 	ad, ok3 = c.aliasDecls[k]
 	if ok3 and ad != nil
 	{
@@ -166,15 +244,16 @@ fn lookupTypeOrLazyAlias(c:checker, k:string) cppparse.Type, bool
 
 fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 {
+	checkLazy = c.aliasDeclNames[name]
 	// 1. Explicit qualifiers
 	if len(quals) > 0
 	{
 		k = qualKey(quals, name)
-		t, ok = lookupTypeOrLazyAlias(c, k)
+		t, ok = lookupTypeOrLazyAliasEx(c, k, checkLazy)
 		if ok { ret t, true }
 		for ip = inlineNsPrefixes(c, quals)
 		{
-			ti, oki = lookupTypeOrLazyAlias(c, ip + name)
+			ti, oki = lookupTypeOrLazyAliasEx(c, ip + name, checkLazy)
 			if oki { ret ti, true }
 		}
 		// Also try when `quals` names a class (or `c.curClass` injected class name / member alias), walking its base hierarchy
@@ -242,11 +321,11 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
 			for q = quals { append(fullNs, q) }
 			k2 = qualKey(fullNs, name)
-			t2, ok3 = lookupTypeOrLazyAlias(c, k2)
+			t2, ok3 = lookupTypeOrLazyAliasEx(c, k2, checkLazy)
 			if ok3 { ret t2, true }
 			for ip = inlineNsPrefixes(c, fullNs)
 			{
-				ti, oki = lookupTypeOrLazyAlias(c, ip + name)
+				ti, oki = lookupTypeOrLazyAliasEx(c, ip + name, checkLazy)
 				if oki { ret ti, true }
 			}
 		}
@@ -326,39 +405,22 @@ fn lookupType(c:checker, quals:[]string, name:string) cppparse.Type, bool
 			}
 		}
 	}
-	hasInlineNs = len(c.inlineNsChildren) > 0
-	prevNsPrefix = ""
-	for depth = len(c.nsPath); depth >= 0; depth -= 1
+	prefixes = getNsSearchPrefixes(c)
+	for p = prefixes
 	{
-		k = qualKeyPrefix(c.nsPath, depth, name)
-		t, ok = lookupTypeOrLazyAlias(c, k)
+		k = name
+		if len(p) > 0 { k = p + name }
+		t, ok = lookupTypeOrLazyAliasEx(c, k, checkLazy)
 		if ok { ret t, true }
-		if hasInlineNs
-		{
-			for ip = inlineNsPrefixesDepth(c, c.nsPath, depth)
-			{
-				if len(prevNsPrefix) > 0 and ip == prevNsPrefix { continue }
-				ti, oki = lookupTypeOrLazyAlias(c, ip + name)
-				if oki { ret ti, true }
-			}
-		}
-		if depth > 0
-		{
-			prevNsPrefix = nsKeyDepth(c.nsPath, depth) + "::"
-		}
 	}
 	for uns = c.usingNamespaces
 	{
-		k = qualKey(uns, name)
-		t, ok = lookupTypeOrLazyAlias(c, k)
-		if ok { ret t, true }
-		if hasInlineNs
+		for up = getUsingNsPrefixes(c, uns)
 		{
-			for ip = inlineNsPrefixes(c, uns)
-			{
-				ti, oki = lookupTypeOrLazyAlias(c, ip + name)
-				if oki { ret ti, true }
-			}
+			k = name
+			if len(up) > 0 { k = up + name }
+			t, ok = lookupTypeOrLazyAliasEx(c, k, checkLazy)
+			if ok { ret t, true }
 		}
 	}
 	ret nil, false
@@ -1215,8 +1277,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			aePre = new TemplateEntry(sd.name, st.nsPath, st.ownerModule, cppparse.DeclUsing)
 			aePre.decl = sd
 			aePre.enclosingClass = st
-			c.aliasTemplates[clsBaseKey + "::" + sd.name] = aePre
-			c.aliasTemplateNames[sd.name] = true
+			registerAliasTemplate(c, clsBaseKey + "::" + sd.name, sd.name, aePre)
 		}
 		else if sd.kind == cppparse.DeclUsing and len(sd.templateParams) == 0 and sd.type != nil
 		{
@@ -1299,8 +1360,7 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 				ae = new TemplateEntry(sd.name, st.nsPath, st.ownerModule, cppparse.DeclUsing)
 				ae.decl = sd
 				ae.enclosingClass = st
-				c.aliasTemplates[clsBaseKey + "::" + sd.name] = ae
-				c.aliasTemplateNames[sd.name] = true
+				registerAliasTemplate(c, clsBaseKey + "::" + sd.name, sd.name, ae)
 				continue
 			}
 			// Defer member `using` referencing `decltype(field)` until after fields are laid out

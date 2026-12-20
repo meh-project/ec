@@ -144,6 +144,7 @@ class checker
 	funcTemplates:map[string][]TemplateEntry
 	memberFuncTemplates:map[string][]TemplateEntry
 	aliasTemplates:map[string]TemplateEntry
+	aliasTemplatesByName:map[string][]aliasTemplateRec
 	varTemplates:map[string][]TemplateEntry
 	concepts:map[string]TemplateEntry
 	classTemplateNames:map[string]bool
@@ -169,6 +170,7 @@ class checker
 	exportedBlobs:[][]byte
 	classDecls:map[string]cppparse.Decl
 	aliasDecls:map[string]cppparse.Decl
+	aliasDeclNames:map[string]bool
 	aliasInProgress:map[string]bool
 
 	// Current traversal context
@@ -176,6 +178,10 @@ class checker
 	usingNamespaces:[][]string
 	inlineNsChildren:map[string][]string
 	inlineNsPrefixCache:map[string][]string
+	nsSearchPrefixesCache:map[string][]string
+	usingNsPrefixesCache:map[string][]string
+	lastNsPath:[]string
+	lastNsPrefixes:[]string
 	conceptCache:map[string]int64
 	aliasInstCache:map[string]cppparse.Type
 	inBodyPass:bool
@@ -226,6 +232,7 @@ class checker
 		self.funcTemplates = new(map[string][]TemplateEntry)
 		self.memberFuncTemplates = new(map[string][]TemplateEntry)
 		self.aliasTemplates = new(map[string]TemplateEntry)
+		self.aliasTemplatesByName = new(map[string][]aliasTemplateRec)
 		self.varTemplates = new(map[string][]TemplateEntry)
 		self.concepts = new(map[string]TemplateEntry)
 		self.classTemplateNames = new(map[string]bool)
@@ -249,11 +256,14 @@ class checker
 		self.exportedBlobs = new([][]byte)
 		self.classDecls = new(map[string]cppparse.Decl)
 		self.aliasDecls = new(map[string]cppparse.Decl)
+		self.aliasDeclNames = new(map[string]bool)
 		self.aliasInProgress = new(map[string]bool)
 		self.nsPath = new([]string)
 		self.usingNamespaces = new([][]string)
 		self.inlineNsChildren = new(map[string][]string)
 		self.inlineNsPrefixCache = new(map[string][]string)
+		self.nsSearchPrefixesCache = new(map[string][]string)
+		self.usingNsPrefixesCache = new(map[string][]string)
 		self.conceptCache = new(map[string]int64)
 		self.aliasInstCache = new(map[string]cppparse.Type)
 		self.deferredLayouts = new([]cppparse.Decl)
@@ -287,6 +297,10 @@ class checker
 		append(list, childKey)
 		self.inlineNsChildren[parentKey] = list
 		self.inlineNsPrefixCache = new(map[string][]string)
+		self.nsSearchPrefixesCache = new(map[string][]string)
+		self.usingNsPrefixesCache = new(map[string][]string)
+		self.lastNsPath = nil
+		self.lastNsPrefixes = nil
 	}
 
 	fn registerInlineNs(parentNs:[]string, childName:string)
@@ -509,8 +523,7 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 		}
 		else if tp.declKind == cppparse.DeclUsing
 		{
-			c.aliasTemplates[key] = entry
-			c.aliasTemplateNames[tp.name] = true
+			registerAliasTemplate(c, key, tp.name, entry)
 		}
 		else if tp.declKind == cppparse.DeclVar
 		{
@@ -734,8 +747,7 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 	}
 	else if d.kind == cppparse.DeclUsing
 	{
-		c.aliasTemplates[key] = entry
-		c.aliasTemplateNames[d.name] = true
+		registerAliasTemplate(c, key, d.name, entry)
 	}
 	else if d.kind == cppparse.DeclVar
 	{
@@ -852,7 +864,11 @@ fn pass1RegisterTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			d.ownerModule = c.moduleName
 			key = qualKey(ns, d.name)
 			_, existsAl = c.aliasDecls[key]
-			if !existsAl { c.aliasDecls[key] = d }
+			if !existsAl
+			{
+				c.aliasDecls[key] = d
+				c.aliasDeclNames[d.name] = true
+			}
 			c.moduleName = prevMod
 			continue
 		}
@@ -982,7 +998,7 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				ct, okCT = c.classTemplates[d.name]
 				if okCT { c.classTemplates[curKey] = ct; c.classTemplateNames[d.name] = true }
 				at, okAT = c.aliasTemplates[d.name]
-				if okAT { c.aliasTemplates[curKey] = at; c.aliasTemplateNames[d.name] = true }
+				if okAT { registerAliasTemplate(c, curKey, d.name, at) }
 				ft, okFT = c.funcTemplates[d.name]
 				if okFT
 				{
@@ -1000,7 +1016,7 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				ct, okCT = lookupClassTemplates(c, d.qualifiers, d.name)
 				if okCT { c.classTemplates[curKey] = ct; c.classTemplateNames[d.name] = true }
 				at, okAT = lookupAliasTemplate(c, d.qualifiers, d.name)
-				if okAT { c.aliasTemplates[curKey] = at; c.aliasTemplateNames[d.name] = true }
+				if okAT { registerAliasTemplate(c, curKey, d.name, at) }
 				ft = lookupFuncTemplates(c, d.qualifiers, d.name, new([]cppparse.Type))
 				if len(ft) > 0
 				{
