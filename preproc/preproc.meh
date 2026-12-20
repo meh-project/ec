@@ -163,7 +163,7 @@ class engine
 	lastExpandedMacro:string
 	counter:int64
 	emptyHide:map[string]bool
-	macroHash:[]byte
+	rawMacroHash:uint64
 	macroEpoch:int64
 	usedDynamicMacro:bool
 	usedBluePaint:bool
@@ -190,7 +190,14 @@ class engine
 		trEnv, trOk = os.Getenv("ECP_TRACE_PREPROC")
 		self.trace = trOk and trEnv != ""
 		self.macros = new(map[string]macro)
-		self.macroHash = bytes(65536)
+		unsafe
+		{
+			self.rawMacroHash = rawAlloc(65536)
+			for zi:int64 = 0; zi < 65536; zi += 8
+			{
+				rawStore64(self.rawMacroHash, zi, 0)
+			}
+		}
 		self.markMacroHash("__FILE__")
 		self.markMacroHash("__LINE__")
 		self.markMacroHash("__COUNTER__")
@@ -315,7 +322,9 @@ class engine
 					}
 					break
 				}
-				if self.macroHash[(h ^ (h >> 16)) & 65535] != byte(0)
+				mh:int64 = 0
+				unsafe { mh = rawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535) }
+				if mh != 0
 				{
 					ret true
 				}
@@ -368,7 +377,9 @@ class engine
 					}
 					break
 				}
-				if self.macroHash[(h ^ (h >> 16)) & 65535] != byte(0)
+				mh:int64 = 0
+				unsafe { mh = rawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535) }
+				if mh != 0
 				{
 					ret true
 				}
@@ -384,9 +395,10 @@ class engine
 		if count <= 0 { ret }
 		self.ensureOutCap(count)
 		off = self.outLen
+		outBuf = self.outBuf
 		for i = 0; i < count; i += 1
 		{
-			self.outBuf[off + i] = byte(10)
+			outBuf[off + i] = byte(10)
 		}
 		self.outLen = off + count
 	}
@@ -409,6 +421,14 @@ class engine
 		self.emitLine(marker)
 	}
 
+	fn deinit()
+	{
+		unsafe
+		{
+			if self.rawMacroHash != 0 { rawFree(self.rawMacroHash); self.rawMacroHash = 0 }
+		}
+	}
+
 	fn markMacroHash(name:string)
 	{
 		n = len(name)
@@ -418,7 +438,7 @@ class engine
 		{
 			h = (h ^ int64(name[i])) * 16777619
 		}
-		self.macroHash[(h ^ (h >> 16)) & 65535] = byte(1)
+		unsafe { rawStore8(self.rawMacroHash, (h ^ (h >> 16)) & 65535, 1) }
 	}
 
 	fn defineObject(name:string, val:string)
@@ -1150,7 +1170,9 @@ class engine
 					h = (h ^ int64(text[i])) * 16777619
 					i += 1
 				}
-				if self.macroHash[(h ^ (h >> 16)) & 65535] == byte(0)
+				mh:int64 = 0
+				unsafe { mh = rawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535) }
+				if mh == 0
 				{
 					continue
 				}
@@ -1252,7 +1274,9 @@ class engine
 		{
 			h = (h ^ int64(text[hi])) * 16777619
 		}
-		if self.macroHash[(h ^ (h >> 16)) & 65535] == byte(0)
+		mh:int64 = 0
+		unsafe { mh = rawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535) }
+		if mh == 0
 		{
 			ret false
 		}
