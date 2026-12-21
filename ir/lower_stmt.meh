@@ -1256,8 +1256,119 @@ fn extractAsmImmSym(e:ast.Expr) string
 	ret ""
 }
 
+fn arm64Crc32BaseWord(mnem:string) uint64, bool
+{
+	if mnem == "crc32b" { ret uint64(0x1ac04000), true }
+	if mnem == "crc32h" { ret uint64(0x1ac04400), true }
+	if mnem == "crc32w" { ret uint64(0x1ac04800), true }
+	if mnem == "crc32x" { ret uint64(0x9ac04c00), true }
+	if mnem == "crc32cb" { ret uint64(0x1ac05000), true }
+	if mnem == "crc32ch" { ret uint64(0x1ac05400), true }
+	if mnem == "crc32cw" { ret uint64(0x1ac05800), true }
+	if mnem == "crc32cx" { ret uint64(0x9ac05c00), true }
+	ret 0, false
+}
+
+fn tryLowerArm64Crc32Asm(l:lowerer, s:ast.Stmt) bool
+{
+	if len(s.asmClobbers) != 0 or len(s.asmLabels) != 0 or len(s.asmOutputs) != 1
+	{
+		ret false
+	}
+	op0 = s.asmOutputs[0]
+	if op0.expr == nil or !strings.Contains(op0.constraint, "r")
+	{
+		ret false
+	}
+	tmpl = strings.Trim(s.asmTemplate)
+	// Split mnemonic and comma-separated operands
+	sp:int64 = -1
+	for i = 0; i < len(tmpl); i += 1
+	{
+		ch = tmpl[i]
+		if ch == 32 or ch == 9
+		{
+			sp = i
+			break
+		}
+	}
+	if sp <= 0
+	{
+		ret false
+	}
+	mnem = tmpl[0 : sp]
+	baseWord, ok = arm64Crc32BaseWord(mnem)
+	if !ok
+	{
+		ret false
+	}
+	rest = strings.Trim(tmpl[sp + 1 : len(tmpl)])
+	parts = strings.Split(rest, ",")
+	if len(parts) != 3
+	{
+		ret false
+	}
+	p0 = strings.Trim(parts[0])
+	p1 = strings.Trim(parts[1])
+	p2 = strings.Trim(parts[2])
+	isRW = strings.Contains(op0.constraint, "+")
+	if isRW and len(s.asmInputs) == 1
+	{
+		op1 = s.asmInputs[0]
+		if op1.expr == nil or !strings.Contains(op1.constraint, "r")
+		{
+			ret false
+		}
+		ok0 = p0 == "%w0" or p0 == "%0"
+		ok1 = p1 == "%w0" or p1 == "%0"
+		ok2 = p2 == "%w1" or p2 == "%x1" or p2 == "%1"
+		if !ok0 or !ok1 or !ok2
+		{
+			ret false
+		}
+		curV = l.lowerExpr(op0.expr)
+		valV = l.lowerExpr(op1.expr)
+		ci = new Inst(OpCrc32)
+		ci.dst = l.fnCur.newVreg()
+		ci.src1 = curV
+		ci.src2 = valV
+		ci.size = 4
+		ci.isUnsigned = true
+		ci.imm = baseWord
+		l.fnCur.emit(ci)
+		dstSz:int64 = 4
+		if op0.expr.type != nil and op0.expr.type.size > 0
+		{
+			dstSz = op0.expr.type.size
+		}
+		if op0.expr.kind == ast.ExprIdent and op0.expr.localIndex >= 0
+		{
+			st = new Inst(OpStoreLocal)
+			st.localIndex = op0.expr.localIndex
+			st.src1 = ci.dst
+			st.size = dstSz
+			l.fnCur.emit(st)
+		}
+		else
+		{
+			addrV = l.lowerAddr(op0.expr)
+			st = new Inst(OpStoreMem)
+			st.src1 = addrV
+			st.src2 = ci.dst
+			st.size = dstSz
+			l.fnCur.emit(st)
+		}
+		ret true
+	}
+	ret false
+}
+
 fn lowerAsmStmt(l:lowerer, s:ast.Stmt)
 {
+	if tryLowerArm64Crc32Asm(l, s)
+	{
+		ret
+	}
 	inst = new Inst(OpInlineAsm)
 	inst.asmTemplate = s.asmTemplate
 	for clob = s.asmClobbers

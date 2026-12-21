@@ -25,7 +25,7 @@ fn mergeReturnTails(f:Function) bool
 	canon = new(map[string]int64)
 	remap = new(map[int64]int64)
 
-	i:int64 = 0
+	i = 0
 	for i < n
 	{
 		if f.insts[i].op != OpLabel
@@ -171,7 +171,79 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 		}
 	}
 
+	// Compute which vregs may have their upper 32 bits (bits 32..63) observed,
+	// and total use counts per vreg for adjacent copy coalescing.
+	sc.preIsConst = optEnsureBytes(sc.preIsConst, nV)
+	needsHigh32 = sc.preIsConst
+	sc.vLoadIdx = optEnsureInt(sc.vLoadIdx, nV, 0)
+	useCount = sc.vLoadIdx
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		s1 = inst.src1
+		s2 = inst.src2
+		if s1 >= 0 and s1 < nV { useCount[s1] += 1 }
+		if s2 >= 0 and s2 < nV { useCount[s2] += 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < nV { useCount[inst.sretVreg] += 1 }
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			av = inst.args[ai]
+			if av >= 0 and av < nV { useCount[av] += 1 }
+		}
+		if (op == OpAdd or op == OpSub or op == OpMul or op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpNeg or op == OpBitNot) and inst.size <= 4 and !inst.isFloat
+		{
+			continue
+		}
+		if op >= OpCmpEq and op <= OpCmpUGe and inst.size <= 4
+		{
+			continue
+		}
+		if (op == OpSignExt or op == OpZeroExt) and inst.fromSize <= 4 and !inst.isFloat
+		{
+			continue
+		}
+		if op == OpIntToFloat and inst.fromSize <= 4
+		{
+			continue
+		}
+		if op == OpStoreMem
+		{
+			if s1 >= 0 and s1 < nV { needsHigh32[s1] = 1 }
+			if (inst.size > 4 or inst.isFloat) and s2 >= 0 and s2 < nV { needsHigh32[s2] = 1 }
+			continue
+		}
+		if op == OpStoreLocal
+		{
+			if (inst.size > 4 or inst.isFloat) and s1 >= 0 and s1 < nV { needsHigh32[s1] = 1 }
+			continue
+		}
+		if op == OpCrc32
+		{
+			if inst.imm >= uint64(0x80000000) and s2 >= 0 and s2 < nV { needsHigh32[s2] = 1 }
+			continue
+		}
+		if op == OpRet
+		{
+			if s2 >= 0 and s2 < nV { needsHigh32[s2] = 1 }
+			if (inst.size > 4 or inst.isFloat or s2 >= 0 or f.sretLocal >= 0) and s1 >= 0 and s1 < nV
+			{
+				needsHigh32[s1] = 1
+			}
+			continue
+		}
+		if s1 >= 0 and s1 < nV { needsHigh32[s1] = 1 }
+		if s2 >= 0 and s2 < nV { needsHigh32[s2] = 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < nV { needsHigh32[inst.sretVreg] = 1 }
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			av = inst.args[ai]
+			if av >= 0 and av < nV { needsHigh32[av] = 1 }
+		}
+	}
+
 	changed = false
+	deletedAny = false
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
@@ -193,14 +265,29 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 		// Fold redundant narrow OpZeroExt into a 64-bit copy (OpZeroExt 8->8).
 		if op == OpZeroExt and inst.fromSize < 8 and inst.src1 >= 0 and inst.src1 < nV and inst.dst >= 0 and inst.dst < nV
 		{
-			if zeroW[inst.src1] <= inst.fromSize
+			if zeroW[inst.src1] <= inst.fromSize or (inst.fromSize == 4 and inst.size == 8 and !inst.isFloat and needsHigh32[inst.dst] == 0)
 			{
+				srcV = inst.src1
+				dstV = inst.dst
+				zeroW[dstV] = zeroW[srcV]
+				signW[dstV] = signW[srcV]
+				constKnown[dstV] = constKnown[srcV]
+				constVal[dstV] = constVal[srcV]
+				if i > 0 and defCount[srcV] == 1 and useCount[srcV] == 1 and f.insts[i - 1] != nil
+				{
+					prev = f.insts[i - 1]
+					pop = prev.op
+					if prev.dst == srcV and prev.dst2 < 0 and pop != OpCall and pop != OpCallIndirect and pop != OpInlineAsm and pop != OpAtomicLoad and pop != OpAtomicRMW and pop != OpAtomicCAS and pop != OpLoadLocal and pop != OpHwCrypto
+					{
+						prev.dst = dstV
+						f.insts[i] = nil
+						deletedAny = true
+						changed = true
+						continue
+					}
+				}
 				inst.fromSize = 8
 				inst.size = 8
-				zeroW[inst.dst] = zeroW[inst.src1]
-				signW[inst.dst] = signW[inst.src1]
-				constKnown[inst.dst] = constKnown[inst.src1]
-				constVal[inst.dst] = constVal[inst.src1]
 				changed = true
 				continue
 			}
@@ -209,15 +296,30 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 		// Fold redundant narrow OpSignExt into a 64-bit copy (OpZeroExt 8->8).
 		if op == OpSignExt and inst.fromSize < 8 and inst.src1 >= 0 and inst.src1 < nV and inst.dst >= 0 and inst.dst < nV
 		{
-			if signW[inst.src1] <= inst.fromSize
+			if signW[inst.src1] <= inst.fromSize or (inst.fromSize == 4 and inst.size == 8 and !inst.isFloat and needsHigh32[inst.dst] == 0)
 			{
+				srcV = inst.src1
+				dstV = inst.dst
+				zeroW[dstV] = zeroW[srcV]
+				signW[dstV] = signW[srcV]
+				constKnown[dstV] = constKnown[srcV]
+				constVal[dstV] = constVal[srcV]
+				if i > 0 and defCount[srcV] == 1 and useCount[srcV] == 1 and f.insts[i - 1] != nil
+				{
+					prev = f.insts[i - 1]
+					pop = prev.op
+					if prev.dst == srcV and prev.dst2 < 0 and pop != OpCall and pop != OpCallIndirect and pop != OpInlineAsm and pop != OpAtomicLoad and pop != OpAtomicRMW and pop != OpAtomicCAS and pop != OpLoadLocal and pop != OpHwCrypto
+					{
+						prev.dst = dstV
+						f.insts[i] = nil
+						deletedAny = true
+						changed = true
+						continue
+					}
+				}
 				inst.op = OpZeroExt
 				inst.fromSize = 8
 				inst.size = 8
-				zeroW[inst.dst] = zeroW[inst.src1]
-				signW[inst.dst] = signW[inst.src1]
-				constKnown[inst.dst] = constKnown[inst.src1]
-				constVal[inst.dst] = constVal[inst.src1]
 				changed = true
 				continue
 			}
@@ -358,6 +460,19 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 			signW[inst.dst2] = 8
 			constKnown[inst.dst2] = false
 		}
+	}
+	if deletedAny
+	{
+		w:int64 = 0
+		for i = 0; i < n; i += 1
+		{
+			if f.insts[i] != nil
+			{
+				f.insts[w] = f.insts[i]
+				w += 1
+			}
+		}
+		f.insts = f.insts[0 : w]
 	}
 	ret changed
 }
@@ -697,4 +812,595 @@ fn pruneDeadStaticGlobals(mod:Module)
 		}
 	}
 	mod.globals = kept
+}
+
+fn optSwapCmpOp(op:int64) int64
+{
+	match op
+	{
+		case OpCmpSLt: ret OpCmpSGt
+		case OpCmpSLe: ret OpCmpSGe
+		case OpCmpSGt: ret OpCmpSLt
+		case OpCmpSGe: ret OpCmpSLe
+		case OpCmpULt: ret OpCmpUGt
+		case OpCmpULe: ret OpCmpUGe
+		case OpCmpUGt: ret OpCmpULt
+		case OpCmpUGe: ret OpCmpULe
+	}
+	ret op
+}
+
+fn optInvertCmpOp(op:int64) int64
+{
+	match op
+	{
+		case OpCmpEq: ret OpCmpNe
+		case OpCmpNe: ret OpCmpEq
+		case OpCmpSLt: ret OpCmpSGe
+		case OpCmpSLe: ret OpCmpSGt
+		case OpCmpSGt: ret OpCmpSLe
+		case OpCmpSGe: ret OpCmpSLt
+		case OpCmpULt: ret OpCmpUGe
+		case OpCmpULe: ret OpCmpUGt
+		case OpCmpUGt: ret OpCmpULe
+		case OpCmpUGe: ret OpCmpULt
+	}
+	ret op
+}
+
+fn optEvalLoopCmp(op:int64, a:uint64, b:uint64, size:int64) bool
+{
+	au = a
+	bu = b
+	as = int64(a)
+	bs = int64(b)
+	if size <= 4
+	{
+		au = uint64(uint32(a))
+		bu = uint64(uint32(b))
+		as = int64(int32(uint32(a)))
+		bs = int64(int32(uint32(b)))
+	}
+	match op
+	{
+		case OpCmpEq: ret au == bu
+		case OpCmpNe: ret au != bu
+		case OpCmpSLt: ret as < bs
+		case OpCmpSLe: ret as <= bs
+		case OpCmpSGt: ret as > bs
+		case OpCmpSGe: ret as >= bs
+		case OpCmpULt: ret au < bu
+		case OpCmpULe: ret au <= bu
+		case OpCmpUGt: ret au > bu
+		case OpCmpUGe: ret au >= bu
+	}
+	ret false
+}
+
+fn optIsUnrollableBodyOp(op:int64) bool
+{
+	if op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet or op == OpCall or op == OpCallIndirect or op == OpInlineAsm or op == OpAlloca or op == OpAddrLabel or op == OpIndirectBr or op == OpLandingPad or op == OpVaStart or op == OpAtomicFence or op == OpAtomicLoad or op == OpAtomicStore or op == OpAtomicRMW or op == OpAtomicCAS or op == OpHwCrypto or op == OpCopyMem
+	{
+		ret false
+	}
+	ret true
+}
+
+// unrollSmallLoopsWithScratch fully unrolls small single-basic-block bottom-tested
+// loops with a compile-time constant trip count (2..16 trips, total <= 220 IR insts).
+fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 6 or vc <= 0
+	{
+		ret false
+	}
+
+	lc = optMaxLabel(f)
+	sc.ensureLabelCap(lc)
+	for li = 0; li < lc; li += 1
+	{
+		sc.labelPreds[li] = 0
+	}
+	sc.lblGen += 1
+	pinGen = sc.lblGen
+
+	// Count single-def constants, branch references per label, and pinned labels.
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpConst and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			isConstV[inst.dst] = true
+			constValV[inst.dst] = inst.imm
+		}
+		else if op == OpLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc and len(inst.globalName) > 0
+			{
+				sc.lblMark[inst.labelId] = pinGen
+			}
+		}
+		else if op == OpBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+		}
+		else if op == OpCondBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+			if inst.falseLabel >= 0 and inst.falseLabel < lc { sc.labelPreds[inst.falseLabel] += 1 }
+		}
+		else if op == OpAddrLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+		}
+		else if op == OpSwitch
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+			for sl = inst.switchLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+		else if op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for sl = inst.asmLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+	}
+
+	// Find candidate single-block loops [hdr .. tail].
+	unrollEnd = new(map[int64]int64)
+	unrollTrips = new(map[int64]int64)
+	unrollIv = new(map[int64]int64)
+	unrollExit = new(map[int64]int64)
+	unrollCmpIdx = new(map[int64]int64)
+	unrollStepIdx = new(map[int64]int64)
+	unrollStepAddIdx = new(map[int64]int64)
+	unrollStart = new(map[int64]uint64)
+	unrollStepVal = new(map[int64]uint64)
+	unrollStepOp = new(map[int64]int64)
+	unrollStepSize = new(map[int64]int64)
+	foundAny = false
+
+	i = 0
+	for i < n
+	{
+		if f.insts[i].op != OpLabel
+		{
+			i += 1
+			continue
+		}
+		hdr = i
+		bodyLbl = f.insts[hdr].labelId
+		if bodyLbl < 0 or bodyLbl >= lc or sc.lblMark[bodyLbl] == pinGen
+		{
+			i += 1
+			continue
+		}
+		// Scan forward to end of this basic block (max 42 instructions).
+		tail:int64 = -1
+		bodyOk = true
+		limit = hdr + 43
+		if limit > n { limit = n }
+		for j = hdr + 1; j < limit; j += 1
+		{
+			ji = f.insts[j]
+			jop = ji.op
+			if jop == OpCondBr
+			{
+				tail = j
+				break
+			}
+			if !optIsUnrollableBodyOp(jop) or len(ji.args) > 0
+			{
+				bodyOk = false
+				break
+			}
+		}
+		if !bodyOk or tail < hdr + 3
+		{
+			i += 1
+			continue
+		}
+		condBr = f.insts[tail]
+		condTrueCont = false
+		exitLbl:int64 = -1
+		if condBr.labelId == bodyLbl and condBr.falseLabel != bodyLbl
+		{
+			condTrueCont = true
+			exitLbl = condBr.falseLabel
+		}
+		else if condBr.falseLabel == bodyLbl and condBr.labelId != bodyLbl
+		{
+			condTrueCont = false
+			exitLbl = condBr.labelId
+		}
+		else
+		{
+			i = tail + 1
+			continue
+		}
+		// Verify bodyLbl has only the back-edge + at most one immediate preheader entry.
+		expectedRefs:int64 = 1
+		if hdr > 0
+		{
+			prevOp = f.insts[hdr - 1].op
+			if prevOp == OpCondBr
+			{
+				if f.insts[hdr - 1].labelId == bodyLbl or f.insts[hdr - 1].falseLabel == bodyLbl
+				{
+					expectedRefs = 2
+				}
+				else
+				{
+					i = tail + 1
+					continue
+				}
+			}
+			else if prevOp == OpBr
+			{
+				if f.insts[hdr - 1].labelId == bodyLbl
+				{
+					expectedRefs = 2
+				}
+				else
+				{
+					i = tail + 1
+					continue
+				}
+			}
+			else if optIsTerminatorOp(prevOp)
+			{
+				i = tail + 1
+				continue
+			}
+		}
+		if sc.labelPreds[bodyLbl] != expectedRefs
+		{
+			i = tail + 1
+			continue
+		}
+
+		// Locate latch comparison defining condBr.src1 inside [hdr+1 .. tail-1].
+		cmpV = condBr.src1
+		cmpIdx:int64 = -1
+		for j = tail - 1; j > hdr; j -= 1
+		{
+			if f.insts[j].dst == cmpV
+			{
+				cmpIdx = j
+				break
+			}
+		}
+		if cmpIdx < 0
+		{
+			i = tail + 1
+			continue
+		}
+		cmpInst = f.insts[cmpIdx]
+		if cmpInst.op < OpCmpEq or cmpInst.op > OpCmpUGe or (cmpInst.size != 4 and cmpInst.size != 8)
+		{
+			i = tail + 1
+			continue
+		}
+		// Resolve constant limit operand (either single-def const or loop-local const).
+		iv:int64 = -1
+		limVal:uint64 = 0
+		cmpOp = cmpInst.op
+		s1 = cmpInst.src1
+		s2 = cmpInst.src2
+		s1Const = s1 >= 0 and s1 < vc and isConstV[s1]
+		s2Const = s2 >= 0 and s2 < vc and isConstV[s2]
+		if s2Const and !s1Const and s1 >= 0 and s1 < vc
+		{
+			iv = s1
+			limVal = constValV[s2]
+		}
+		else if s1Const and !s2Const and s2 >= 0 and s2 < vc
+		{
+			iv = s2
+			limVal = constValV[s1]
+			cmpOp = optSwapCmpOp(cmpOp)
+		}
+		else
+		{
+			i = tail + 1
+			continue
+		}
+		if !condTrueCont
+		{
+			cmpOp = optInvertCmpOp(cmpOp)
+		}
+
+		// Find exact single update to iv inside [hdr+1 .. tail-1]:
+		//   iv = OpAdd/OpSub(iv, constStep)
+		// or
+		//   tmp = OpAdd/OpSub(iv, constStep); iv = OpSignExt/OpZeroExt(tmp)
+		ivDefs:int64 = 0
+		stepIdx:int64 = -1
+		stepAddIdx:int64 = -1
+		stepOp:int64 = -1
+		stepVal:uint64 = 0
+		stepSize:int64 = 0
+		for j = hdr + 1; j < tail; j += 1
+		{
+			ji = f.insts[j]
+			if ji.dst2 == iv
+			{
+				ivDefs += 2
+				break
+			}
+			if ji.dst == iv
+			{
+				ivDefs += 1
+				if ivDefs > 1 { break }
+				if (ji.op == OpAdd or ji.op == OpSub) and !ji.isFloat and ji.src1 == iv and ji.src2 >= 0 and ji.src2 < vc and isConstV[ji.src2]
+				{
+					stepIdx = j
+					stepAddIdx = j
+					stepOp = ji.op
+					stepVal = constValV[ji.src2]
+					stepSize = ji.size
+				}
+				else if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.fromSize == 4 and ji.size == 8 and j > hdr + 1
+				{
+					prev = f.insts[j - 1]
+					if prev.dst == ji.src1 and (prev.op == OpAdd or prev.op == OpSub) and !prev.isFloat and prev.src1 == iv and prev.src2 >= 0 and prev.src2 < vc and isConstV[prev.src2]
+					{
+						stepIdx = j
+						stepAddIdx = j - 1
+						stepOp = prev.op
+						stepVal = constValV[prev.src2]
+						stepSize = prev.size
+					}
+				}
+			}
+		}
+		if ivDefs != 1 or stepIdx < 0 or stepIdx >= cmpIdx or stepVal == 0 or stepSize != cmpInst.size
+		{
+			i = tail + 1
+			continue
+		}
+
+		// Find constant initial value of iv in the immediately preceding basic block.
+		foundStart = false
+		startVal:uint64 = 0
+		for j = hdr - 1; j >= 0; j -= 1
+		{
+			ji = f.insts[j]
+			if ji.op == OpLabel
+			{
+				break
+			}
+			if j < hdr - 1 and optIsTerminatorOp(ji.op)
+			{
+				break
+			}
+			if ji.dst2 == iv
+			{
+				break
+			}
+			if ji.dst == iv
+			{
+				if ji.op == OpConst
+				{
+					startVal = ji.imm
+					foundStart = true
+				}
+				break
+			}
+		}
+		if !foundStart
+		{
+			i = tail + 1
+			continue
+		}
+
+		// Simulate bottom-tested loop to get exact trip count (2..16).
+		cur = startVal
+		trips:int64 = 0
+		exact = false
+		for t:int64 = 1; t <= 16; t += 1
+		{
+			nxt = cur + stepVal
+			if stepOp == OpSub
+			{
+				nxt = cur - stepVal
+			}
+			if stepSize <= 4
+			{
+				nxt = uint64(uint32(nxt))
+			}
+			if !optEvalLoopCmp(cmpOp, nxt, limVal, cmpInst.size)
+			{
+				trips = t
+				exact = true
+				break
+			}
+			cur = nxt
+		}
+		bodyLen = tail - (hdr + 1)
+		if !exact or trips < 2 or trips * bodyLen > 220
+		{
+			i = tail + 1
+			continue
+		}
+
+		unrollEnd[hdr] = tail
+		unrollTrips[hdr] = trips
+		unrollIv[hdr] = iv
+		unrollExit[hdr] = exitLbl
+		unrollCmpIdx[hdr] = cmpIdx
+		unrollStepIdx[hdr] = stepIdx
+		unrollStepAddIdx[hdr] = stepAddIdx
+		unrollStart[hdr] = startVal
+		unrollStepVal[hdr] = stepVal
+		unrollStepOp[hdr] = stepOp
+		unrollStepSize[hdr] = stepSize
+		foundAny = true
+		i = tail + 1
+	}
+
+	if !foundAny
+	{
+		ret false
+	}
+
+	// Build new instruction list with candidate loops fully unrolled.
+	out = new([]Inst)
+	i = 0
+	for i < n
+	{
+		tail, ok = unrollEnd[i]
+		if !ok
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		hdr = i
+		trips = unrollTrips[hdr]
+		iv = unrollIv[hdr]
+		exitLbl = unrollExit[hdr]
+		cmpIdx = unrollCmpIdx[hdr]
+		stepIdx = unrollStepIdx[hdr]
+		stepAddIdx = unrollStepAddIdx[hdr]
+		curVal = unrollStart[hdr]
+		stepVal = unrollStepVal[hdr]
+		stepOp = unrollStepOp[hdr]
+		stepSize = unrollStepSize[hdr]
+
+		// Determine loop-local vregs (defined in [hdr+1..tail-1], never used outside,
+		// and never read before written inside the loop).
+		outsideUse = new(map[int64]bool)
+		for k = 0; k < n; k += 1
+		{
+			if k >= hdr + 1 and k <= tail
+			{
+				continue
+			}
+			ki = f.insts[k]
+			if ki.src1 >= 0 { outsideUse[ki.src1] = true }
+			if ki.src2 >= 0 { outsideUse[ki.src2] = true }
+			if ki.sretVreg >= 0 { outsideUse[ki.sretVreg] = true }
+			for a = ki.args
+			{
+				if a >= 0 { outsideUse[a] = true }
+			}
+		}
+		seenDef = new(map[int64]bool)
+		useBeforeDef = new(map[int64]bool)
+		for k = hdr + 1; k < tail; k += 1
+		{
+			ki = f.insts[k]
+			if ki.src1 >= 0 and !seenDef[ki.src1] { useBeforeDef[ki.src1] = true }
+			if ki.src2 >= 0 and !seenDef[ki.src2] { useBeforeDef[ki.src2] = true }
+			if ki.sretVreg >= 0 and !seenDef[ki.sretVreg] { useBeforeDef[ki.sretVreg] = true }
+			if ki.dst >= 0 { seenDef[ki.dst] = true }
+			if ki.dst2 >= 0 { seenDef[ki.dst2] = true }
+		}
+		localDefs = new([]int64)
+		for k = hdr + 1; k < tail; k += 1
+		{
+			ki = f.insts[k]
+			if ki.dst >= 0 and ki.dst != iv and !outsideUse[ki.dst] and !useBeforeDef[ki.dst]
+			{
+				append(localDefs, ki.dst)
+			}
+			if ki.dst2 >= 0 and ki.dst2 != iv and !outsideUse[ki.dst2] and !useBeforeDef[ki.dst2]
+			{
+				append(localDefs, ki.dst2)
+			}
+		}
+		cmpIsLocal = f.insts[cmpIdx].dst >= 0 and f.insts[cmpIdx].dst != iv and !outsideUse[f.insts[cmpIdx].dst] and !useBeforeDef[f.insts[cmpIdx].dst]
+		stepAddIsLocal = stepAddIdx != stepIdx and f.insts[stepAddIdx].dst >= 0 and !outsideUse[f.insts[stepAddIdx].dst] and !useBeforeDef[f.insts[stepAddIdx].dst]
+
+		// Keep entry label so preheader guard (if any) still lands here.
+		append(out, f.insts[hdr])
+		for it:int64 = 0; it < trips; it += 1
+		{
+			nxtVal = curVal + stepVal
+			if stepOp == OpSub
+			{
+				nxtVal = curVal - stepVal
+			}
+			if stepSize <= 4
+			{
+				if f.insts[stepIdx].op == OpSignExt
+				{
+					nxtVal = uint64(int64(int32(uint32(nxtVal))))
+				}
+				else
+				{
+					nxtVal = uint64(uint32(nxtVal))
+				}
+			}
+
+			vmap = new(map[int64]int64)
+			for lv = localDefs
+			{
+				_, has = vmap[lv]
+				if !has
+				{
+					vmap[lv] = f.newVreg()
+				}
+			}
+			activeVal = curVal
+			for k = hdr + 1; k < tail; k += 1
+			{
+				if k == cmpIdx and cmpIsLocal { continue }
+				if k == stepAddIdx and stepAddIsLocal { continue }
+				if k == stepIdx
+				{
+					activeVal = nxtVal
+					continue
+				}
+				orig = f.insts[k]
+				ci = cloneInstRemapVregs(orig, vmap)
+				if orig.src1 == iv or orig.src2 == iv
+				{
+					vImm = f.newVreg()
+					cImm = new Inst(OpConst)
+					cImm.dst = vImm
+					cImm.imm = activeVal
+					cImm.size = 8
+					append(out, cImm)
+					if orig.src1 == iv { ci.src1 = vImm }
+					if orig.src2 == iv { ci.src2 = vImm }
+				}
+				append(out, ci)
+			}
+			curVal = nxtVal
+		}
+		if outsideUse[iv]
+		{
+			cEnd = new Inst(OpConst)
+			cEnd.dst = iv
+			cEnd.imm = curVal
+			cEnd.size = 8
+			append(out, cEnd)
+		}
+		// Jump to exitLbl if it does not immediately follow tail.
+		if tail + 1 >= n or f.insts[tail + 1].op != OpLabel or f.insts[tail + 1].labelId != exitLbl
+		{
+			brExit = new Inst(OpBr)
+			brExit.labelId = exitLbl
+			append(out, brExit)
+		}
+		i = tail + 1
+	}
+
+	f.insts = out
+	ret true
 }
