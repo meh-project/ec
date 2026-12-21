@@ -206,7 +206,7 @@ fn mcWritesSignExt32(ins:arm64.Instruction) bool
 		ret false
 	}
 	op = ins.opcode
-	if op == arm64.LDRSW or op == arm64.LDRB or op == arm64.LDRH
+	if op == arm64.LDRSW or op == arm64.LDRSB or op == arm64.LDRSH or op == arm64.LDRB or op == arm64.LDRH
 	{
 		ret true
 	}
@@ -356,6 +356,18 @@ fn mcClobbersWithoutReading(ins:arm64.Instruction, reg:arm64.Register) bool
 	if (op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.LDRSW) and ins.memory != nil and ins.memory.mode == arm64.UnsignedOffset and ins.memory.base != nil and !mcSameRegAnyWidth(ins.memory.base, reg)
 	{
 		ret true
+	}
+	if op == arm64.ADDImm or op == arm64.SUBImm or op == arm64.ANDImm or op == arm64.ORRImm or op == arm64.EORImm or op == arm64.UBFM or op == arm64.SBFM
+	{
+		ret ins.rn != nil and !mcSameRegAnyWidth(ins.rn, reg)
+	}
+	if op == arm64.ADDReg or op == arm64.SUBReg or op == arm64.ANDReg or op == arm64.ORRReg or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV
+	{
+		ret (ins.rn == nil or !mcSameRegAnyWidth(ins.rn, reg)) and (ins.rm == nil or !mcSameRegAnyWidth(ins.rm, reg))
+	}
+	if op == arm64.MADD or op == arm64.MSUB
+	{
+		ret (ins.rn == nil or !mcSameRegAnyWidth(ins.rn, reg)) and (ins.rm == nil or !mcSameRegAnyWidth(ins.rm, reg)) and (ins.ra == nil or !mcSameRegAnyWidth(ins.ra, reg))
 	}
 	ret false
 }
@@ -833,11 +845,13 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 				tIdx += 1
 			}
 			// Rule 20: One-sided 64-bit if-then CSEL:
-			//   b.cc Lskip ; [Lfall:] mov xD, xS (or movz xD, #0) ; Lskip: -> csel xD, xD, xS/xzr, cc ; Lskip:
-			if tIdx + 1 < n and mcIsPlainInst(items[tIdx]) and items[tIdx + 1].kind == mcKindLabel and items[tIdx + 1].label == targetLbl
+			//   b.cc Lskip ; [Lfall:] mov xD, xS (or movz xD, #0) ; (Lskip: | b Lskip)
+			//   -> csel xD, xD, xS/xzr, cc ; (Lskip: | b Lskip)
+			if tIdx + 1 < n and mcIsPlainInst(items[tIdx])
 			{
+				endMatch = (items[tIdx + 1].kind == mcKindLabel and items[tIdx + 1].label == targetLbl) or (items[tIdx + 1].kind == mcKindInst and items[tIdx + 1].ins != nil and items[tIdx + 1].ins.opcode == arm64.B and items[tIdx + 1].expr != nil and items[tIdx + 1].expr.addend == 0 and items[tIdx + 1].expr.symbol == targetLbl)
 				a1 = items[tIdx].ins
-				if (mcIsMovReg(a1) or mcIsMovZero(a1)) and mcIsGPR(a1.rd) and a1.rd.width == 64
+				if endMatch and (mcIsMovReg(a1) or mcIsMovZero(a1)) and mcIsGPR(a1.rd) and a1.rd.width == 64
 				{
 					cs = new arm64.Instruction
 					cs.opcode = arm64.CSEL
@@ -944,9 +958,7 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 				}
 			}
 		}
-		// Rule 21b: CBZ/CBNZ two-arm diamond CSEL:
-		//   cbz/cbnz rTest, Lfalse ; [Lfall:] mov rD, #0/rA ; b Ljoin ; Lfalse: movz/movn/mov rD, ... ; Ljoin:
-		//   -> cmp rTest, #0 ; [arm2] ; csel rD, rFalse, rTrue, eq/ne ; Ljoin:
+		// Rule 20b/20c & 21b: CBZ/CBNZ if-conversion (one-sided CSEL, one-sided NEG+SXTW, two-arm diamond CSEL).
 		if it.kind == mcKindInst and it.ins != nil and (it.ins.opcode == arm64.CBZ or it.ins.opcode == arm64.CBNZ) and it.expr != nil and it.expr.addend == 0 and mcIsGPR(it.ins.rd)
 		{
 			targetLbl = it.expr.symbol
@@ -955,6 +967,157 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 			{
 				tIdx += 1
 			}
+			rTest = it.ins.rd
+			cbCond:int64 = condEQ
+			if it.ins.opcode == arm64.CBNZ { cbCond = condNE }
+
+			// Rule 20b: One-sided 64-bit if-then CSEL on CBZ/CBNZ:
+			//   cbz/cbnz rTest, Lskip ; [Lfall:] mov xD, xS/#0 ; (Lskip: | b Lskip)
+			//   -> cmp rTest, #0 ; csel xD, xD, xS/xzr, eq/ne ; (Lskip: | b Lskip)
+			if tIdx + 1 < n and mcIsPlainInst(items[tIdx])
+			{
+				endMatch = (items[tIdx + 1].kind == mcKindLabel and items[tIdx + 1].label == targetLbl) or (items[tIdx + 1].kind == mcKindInst and items[tIdx + 1].ins != nil and items[tIdx + 1].ins.opcode == arm64.B and items[tIdx + 1].expr != nil and items[tIdx + 1].expr.addend == 0 and items[tIdx + 1].expr.symbol == targetLbl)
+				a1 = items[tIdx].ins
+				if endMatch and (mcIsMovReg(a1) or mcIsMovZero(a1)) and mcIsGPR(a1.rd) and a1.rd.width == 64
+				{
+					cmp = new arm64.Instruction
+					cmp.opcode = arm64.SUBSImm
+					cmp.rd = cgZR(rTest.width)
+					cmp.rn = rTest
+					cmp.immediate = 0
+					cmpItem = new mcItem(mcKindInst, it.origOff)
+					cmpItem.ins = cmp
+					outN = peepPushItem(outBuf, outN, cmpItem)
+
+					cs = new arm64.Instruction
+					cs.opcode = arm64.CSEL
+					cs.rd = a1.rd
+					cs.rn = a1.rd
+					if mcIsMovZero(a1) { cs.rm = cgZR(64) } else { cs.rm = a1.rm }
+					cs.condition = cbCond
+					csItem = new mcItem(mcKindInst, it.origOff)
+					csItem.ins = cs
+					outN = peepPushItem(outBuf, outN, csItem)
+					changed = true
+					i = tIdx + 1
+					continue
+				}
+			}
+
+			// Rule 20d: Branchless abs-pattern on CBZ:
+			//   <def wD/xD sign- or zero-ext 32-bit> ; cmp wD, #0 ; cset wTest, lt ; cbz rTest, Lskip ; [Lfall:] neg wD, wD ; Lskip:
+			//   -> <def> ; cmp wD, #0 ; cset wTest, lt ; csneg wD, wD, wD, ge ; Lskip:
+			//   (flags from cmp wD, #0 are still live; when wD >= 0 upper 32 bits of xD are already 0).
+			if it.ins.opcode == arm64.CBZ and i >= 3 and tIdx + 1 < n and mcIsPlainInst(items[tIdx])
+			{
+				endLblOK = false
+				ek = tIdx + 1
+				for ek < n and items[ek].kind == mcKindLabel
+				{
+					if items[ek].label == targetLbl
+					{
+						endLblOK = true
+						break
+					}
+					ek += 1
+				}
+				aNeg = items[tIdx].ins
+				if endLblOK and aNeg.opcode == arm64.SUBReg and aNeg.shift == 0 and mcIsGPR(aNeg.rd) and aNeg.rd.width == 32 and mcIsZR(aNeg.rn) and mcIsGPR(aNeg.rm) and aNeg.rm.width == 32 and aNeg.rd.number == aNeg.rm.number and mcIsPlainInst(items[i - 1])
+				{
+					pCset = items[i - 1].ins
+					csetOK = pCset.opcode == arm64.CSINC and mcIsGPR(pCset.rd) and pCset.rd.number == rTest.number and mcIsZR(pCset.rn) and mcIsZR(pCset.rm) and pCset.condition == condGE
+					cmpOK = false
+					cmpIt = items[i - 2]
+					if mcIsPlainInst(cmpIt)
+					{
+						pCmp = cmpIt.ins
+						cmpOK = pCmp.opcode == arm64.SUBSImm and mcIsZR(pCmp.rd) and pCmp.rd.width == 32 and mcIsGPR(pCmp.rn) and pCmp.rn.width == 32 and pCmp.rn.number == aNeg.rd.number and pCmp.immediate == 0 and pCmp.shift == 0
+					}
+					else if cmpIt != nil and cmpIt.kind == mcKindRaw and len(cmpIt.raw) == 4
+					{
+						cw = uint32(cmpIt.raw[0]) | (uint32(cmpIt.raw[1]) << 8) | (uint32(cmpIt.raw[2]) << 16) | (uint32(cmpIt.raw[3]) << 24)
+						cmpOK = (cw & uint32(0xfffffc1f)) == uint32(0x7100001f) and int64((cw >> 5) & uint32(31)) == aNeg.rd.number
+					}
+					defOK = false
+					defIt = items[i - 3]
+					if mcIsPlainInst(defIt)
+					{
+						pDef = defIt.ins
+						defOK = mcIsGPR(pDef.rd) and pDef.rd.number == aNeg.rd.number and (mcWritesSignExt32(pDef) or mcWritesZeroExt32(pDef))
+					}
+					else if defIt != nil and defIt.kind == mcKindRaw and len(defIt.raw) == 4
+					{
+						rw = uint32(defIt.raw[0]) | (uint32(defIt.raw[1]) << 8) | (uint32(defIt.raw[2]) << 16) | (uint32(defIt.raw[3]) << 24)
+						if (rw & uint32(0x3b200c00)) == uint32(0x38200800) and int64(rw & uint32(31)) == aNeg.rd.number
+						{
+							sz = (rw >> 30) & uint32(3)
+							opc = (rw >> 22) & uint32(3)
+							defOK = sz <= uint32(2) and (opc == uint32(1) or opc == uint32(2))
+						}
+					}
+					if csetOK and cmpOK and defOK
+					{
+						cn = new arm64.Instruction
+						cn.opcode = arm64.CSNEG
+						cn.rd = aNeg.rd
+						cn.rn = aNeg.rd
+						cn.rm = aNeg.rd
+						cn.condition = condGE
+						cnItem = new mcItem(mcKindInst, it.origOff)
+						cnItem.ins = cn
+						outN = peepPushItem(outBuf, outN, cnItem)
+						changed = true
+						i = tIdx + 1
+						continue
+					}
+				}
+			}
+
+			// Rule 20c: One-sided if-then 32-bit NEG + SXTW on CBZ/CBNZ:
+			//   cbz/cbnz rTest, Lskip ; [Lfall:] sub wTmp, wzr, wD ; sxtw xD, wTmp ; Lskip: ; <clobbers wTmp without reading>
+			//   -> cmp rTest, #0 ; sub wTmp, wzr, wD ; sxtw xTmp, wTmp ; csel xD, xD, xTmp, eq/ne ; Lskip:
+			if tIdx + 3 < n and mcIsPlainInst(items[tIdx]) and mcIsPlainInst(items[tIdx + 1]) and items[tIdx + 2].kind == mcKindLabel and items[tIdx + 2].label == targetLbl and mcIsPlainInst(items[tIdx + 3])
+			{
+				aNeg = items[tIdx].ins
+				aSxt = items[tIdx + 1].ins
+				if aNeg.opcode == arm64.SUBReg and aNeg.shift == 0 and mcIsGPR(aNeg.rd) and aNeg.rd.width == 32 and mcIsZR(aNeg.rn) and mcIsGPR(aNeg.rm) and aNeg.rm.width == 32 and aSxt.opcode == arm64.SBFM and mcIsGPR(aSxt.rd) and aSxt.rd.width == 64 and aSxt.shift == 0 and aSxt.bit == 31 and mcIsGPR(aSxt.rn) and aSxt.rn.number == aNeg.rd.number and aSxt.rd.number == aNeg.rm.number and aNeg.rd.number != aSxt.rd.number and mcClobbersWithoutReading(items[tIdx + 3].ins, aNeg.rd)
+				{
+					cmp = new arm64.Instruction
+					cmp.opcode = arm64.SUBSImm
+					cmp.rd = cgZR(rTest.width)
+					cmp.rn = rTest
+					cmp.immediate = 0
+					cmpItem = new mcItem(mcKindInst, it.origOff)
+					cmpItem.ins = cmp
+					outN = peepPushItem(outBuf, outN, cmpItem)
+
+					outN = peepPushItem(outBuf, outN, items[tIdx])
+
+					sx = new arm64.Instruction
+					sx.opcode = arm64.SBFM
+					sx.rd = cgGPR(aNeg.rd.number, 64)
+					sx.rn = aSxt.rn
+					sx.shift = 0
+					sx.bit = 31
+					sxItem = new mcItem(mcKindInst, items[tIdx + 1].origOff)
+					sxItem.ins = sx
+					outN = peepPushItem(outBuf, outN, sxItem)
+
+					cs = new arm64.Instruction
+					cs.opcode = arm64.CSEL
+					cs.rd = aSxt.rd
+					cs.rn = aSxt.rd
+					cs.rm = cgGPR(aNeg.rd.number, 64)
+					cs.condition = cbCond
+					csItem = new mcItem(mcKindInst, it.origOff)
+					csItem.ins = cs
+					outN = peepPushItem(outBuf, outN, csItem)
+					changed = true
+					i = tIdx + 2
+					continue
+				}
+			}
+
 			if tIdx + 4 < n and labelRefs[targetLbl] == 1 and mcIsPlainInst(items[tIdx]) and mcIsPlainInst(items[tIdx + 3])
 			{
 				brJ = items[tIdx + 1]
@@ -964,9 +1127,6 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 				{
 					arm1 = items[tIdx].ins
 					arm2 = items[tIdx + 3].ins
-					rTest = it.ins.rd
-					cbCond:int64 = condEQ
-					if it.ins.opcode == arm64.CBNZ { cbCond = condNE }
 					// Case A: arm1 is pure ALU (not clobbering rTest if needed? cmp runs first!), arm2 is mov reg / mov #0
 					if mcIsPureNonFlagGPRALU(arm1) and (mcIsMovReg(arm2) or mcIsMovZero(arm2)) and mcIsGPR(arm2.rd) and arm2.rd.number == arm1.rd.number
 					{
@@ -1060,11 +1220,21 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 	{
 		it = items[i]
 
-		// Rule 9: Unconditional branch directly to the immediately following label.
-		if it.kind == mcKindInst and it.ins != nil and it.ins.opcode == arm64.B and it.expr != nil and i + 1 < n
+		// Rule 9: Unconditional branch directly to an immediately following label (skipping empty adjacent labels).
+		if it.kind == mcKindInst and it.ins != nil and it.ins.opcode == arm64.B and it.expr != nil and it.expr.addend == 0
 		{
-			nxt = items[i + 1]
-			if nxt.kind == mcKindLabel and nxt.label == it.expr.symbol and it.expr.addend == 0
+			k = i + 1
+			matchedNextLbl = false
+			for k < n and items[k].kind == mcKindLabel
+			{
+				if items[k].label == it.expr.symbol
+				{
+					matchedNextLbl = true
+					break
+				}
+				k += 1
+			}
+			if matchedNextLbl
 			{
 				changed = true
 				i += 1
@@ -2430,7 +2600,7 @@ fn peepholeArm64FullWithScratch(items:[]mcItem, ps:arm64PeepScratch, optLevel:in
 	cur = items
 	if optLevel >= 1
 	{
-		for pass:int64 = 0; pass < 3; pass += 1
+		for pass:int64 = 0; pass < 5; pass += 1
 		{
 			labelRefs = mcBuildLabelRefsInto(cur, ps)
 			n0, c0 = peepholeArm64CSel(cur, ps.buf, labelRefs)

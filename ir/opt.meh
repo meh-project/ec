@@ -2028,6 +2028,103 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 				changed = true
 			}
 		}
+		if op == OpCall and inst.landingPad < 0 and len(inst.args) == 3
+		{
+			cn = inst.callee
+			a0 = inst.args[0]
+			a1 = inst.args[1]
+			a2 = inst.args[2]
+			if (cn == "memcpy" or cn == "__builtin_memcpy") and a0 >= 0 and a1 >= 0 and a2 >= 0 and a2 < vc and isConst[a2]
+			{
+				cpSz = int64(constVal[a2])
+				if cpSz >= 1 and cpSz <= 64
+				{
+					cp = new Inst(OpCopyMem)
+					cp.src1 = a0
+					cp.src2 = a1
+					cp.size = cpSz
+					outN = optPushInst(outBuf, outN, cp)
+					if inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+					{
+						alias[inst.dst] = resolveVreg(a0, alias)
+					}
+					else if inst.dst >= 0
+					{
+						mv = new Inst(OpSignExt)
+						mv.dst = inst.dst
+						mv.src1 = a0
+						mv.fromSize = 8
+						mv.size = 8
+						outN = optPushInst(outBuf, outN, mv)
+					}
+					changed = true
+					continue
+				}
+			}
+			else if (cn == "memset" or cn == "__builtin_memset") and a0 >= 0 and a1 >= 0 and a1 < vc and a2 >= 0 and a2 < vc and isConst[a1] and isConst[a2] and (constVal[a1] & uint64(0xff)) == uint64(0)
+			{
+				zSz = int64(constVal[a2])
+				if zSz >= 1 and zSz <= 64
+				{
+					zConstV = f.vregCount
+					f.vregCount += 1
+					zc = new Inst(OpConst)
+					zc.dst = zConstV
+					zc.imm = 0
+					zc.size = 8
+					outN = optPushInst(outBuf, outN, zc)
+					off:int64 = 0
+					for off < zSz
+					{
+						rem = zSz - off
+						step:int64 = 1
+						if rem >= 8 { step = 8 }
+						else if rem >= 4 { step = 4 }
+						else if rem >= 2 { step = 2 }
+						addrV = a0
+						if off > 0
+						{
+							offV = f.vregCount
+							f.vregCount += 1
+							oc = new Inst(OpConst)
+							oc.dst = offV
+							oc.imm = uint64(off)
+							oc.size = 8
+							outN = optPushInst(outBuf, outN, oc)
+							addrV = f.vregCount
+							f.vregCount += 1
+							ad = new Inst(OpAdd)
+							ad.dst = addrV
+							ad.src1 = a0
+							ad.src2 = offV
+							ad.size = 8
+							outN = optPushInst(outBuf, outN, ad)
+						}
+						st = new Inst(OpStoreMem)
+						st.src1 = addrV
+						st.src2 = zConstV
+						st.size = step
+						outN = optPushInst(outBuf, outN, st)
+						off += step
+					}
+					if inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+					{
+						alias[inst.dst] = resolveVreg(a0, alias)
+					}
+					else if inst.dst >= 0
+					{
+						mv = new Inst(OpSignExt)
+						mv.dst = inst.dst
+						mv.src1 = a0
+						mv.fromSize = 8
+						mv.size = 8
+						outN = optPushInst(outBuf, outN, mv)
+					}
+					changed = true
+					continue
+				}
+			}
+		}
 		outN = optPushInst(outBuf, outN, inst)
 	}
 	if changed
@@ -5234,6 +5331,23 @@ fn cseRestoreScratch(sc:optScratch, st:cseState) int64
 	ret g
 }
 
+fn cseCanonConst(sc:optScratch, g:int64, v:int64) int64
+{
+	if v >= 0 and sc.bbConstGen[v] == g
+	{
+		val = sc.bbConstVal[v]
+		for ci = 0; ci < sc.cseConstLen; ci += 1
+		{
+			ck = sc.cseConstKeys[ci]
+			if sc.bbConstVal[ck] == val
+			{
+				ret ck
+			}
+		}
+	}
+	ret v
+}
+
 fn cseIntraBlock(f:Function, sc:optScratch) bool
 {
 	vc = f.vregCount
@@ -5509,7 +5623,7 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 			sc.cseNarrowLen = 0
 		}
 
-		if op == OpLoadMem and !inst.isVolatile and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc
+		if op == OpLoadMem and !inst.isVolatile and inst.dst >= 0 and inst.dst < vc and inst.src1 >= 0 and inst.src1 < vc
 		{
 			baseV = inst.src1
 			off:int64 = 0
@@ -5520,7 +5634,7 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 			}
 			if baseV >= 0 and baseV < vc
 			{
-				if !inst.isFloat and (inst.size == 1 or inst.size == 2) and defCount[baseV] == 1 and sc.cseNarrowLen > 0
+				if defCount[inst.dst] == 1 and !inst.isFloat and (inst.size == 1 or inst.size == 2) and defCount[baseV] == 1 and sc.cseNarrowLen > 0
 				{
 					hasN = false
 					nval:int64 = 0
@@ -5567,11 +5681,22 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 				}
 				if foundLoad
 				{
-					globalAlias[inst.dst] = prevLoad
+					if defCount[inst.dst] == 1
+					{
+						globalAlias[inst.dst] = prevLoad
+						changed = true
+						continue
+					}
+					// Multi-def destination (e.g. ternary merge): replace load with copy from prevLoad.
+					inst.op = OpSignExt
+					inst.src1 = prevLoad
+					inst.src2 = -1
+					inst.fromSize = 8
+					inst.size = 8
+					op = OpSignExt
 					changed = true
-					continue
 				}
-				if sc.cseLoadLen < 128
+				else if defCount[inst.dst] == 1 and sc.cseLoadLen < 128
 				{
 					ln = sc.cseLoadLen
 					optPushInt(sc.cseLoadBase, ln, baseV)
@@ -5582,21 +5707,13 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 				}
 			}
 		}
-		else if (op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpSignExt or op == OpZeroExt) and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc and defCount[inst.src1] == 1 and (inst.src2 < 0 or (inst.src2 < vc and defCount[inst.src2] == 1))
+		else if op == OpAddrLocal and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.localIndex >= 0
 		{
-			s1 = inst.src1
-			s2 = inst.src2
-			if (op == OpMul or op == OpAnd or op == OpOr or op == OpXor) and s2 >= 0 and s2 < s1
-			{
-				t = s1
-				s1 = s2
-				s2 = t
-			}
 			foundPure = false
 			prevPure:int64 = 0
 			for pi = 0; pi < sc.csePureLen; pi += 1
 			{
-				if sc.csePureOp[pi] == op and sc.csePureS1[pi] == s1 and sc.csePureS2[pi] == s2 and sc.csePureSz[pi] == inst.size and sc.csePureFrom[pi] == inst.fromSize
+				if sc.csePureOp[pi] == OpAddrLocal and sc.csePureS1[pi] == inst.localIndex
 				{
 					foundPure = true
 					prevPure = sc.csePureVal[pi]
@@ -5612,12 +5729,55 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 			if sc.csePureLen < 128
 			{
 				pn = sc.csePureLen
-				optPushInt(sc.csePureOp, pn, op)
-				optPushInt(sc.csePureS1, pn, s1)
-				optPushInt(sc.csePureS2, pn, s2)
-				optPushInt(sc.csePureSz, pn, inst.size)
-				optPushInt(sc.csePureFrom, pn, inst.fromSize)
+				optPushInt(sc.csePureOp, pn, OpAddrLocal)
+				optPushInt(sc.csePureS1, pn, inst.localIndex)
+				optPushInt(sc.csePureS2, pn, -1)
+				optPushInt(sc.csePureSz, pn, 0)
+				optPushInt(sc.csePureFrom, pn, 0)
 				sc.csePureLen = optPushInt(sc.csePureVal, pn, inst.dst)
+			}
+		}
+		else if (op == OpAdd or op == OpSub or op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpSignExt or op == OpZeroExt) and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc and (inst.src2 < 0 or inst.src2 < vc)
+		{
+			isAddrConstAdd = (op == OpAdd or op == OpSub) and inst.size == 8 and (sc.bbConstGen[inst.src1] == g or (inst.src2 >= 0 and sc.bbConstGen[inst.src2] == g))
+			if !isAddrConstAdd
+			{
+				s1 = cseCanonConst(sc, g, inst.src1)
+				s2 = inst.src2
+				if s2 >= 0 { s2 = cseCanonConst(sc, g, s2) }
+				if (op == OpAdd or op == OpMul or op == OpAnd or op == OpOr or op == OpXor) and s2 >= 0 and s2 < s1
+				{
+					t = s1
+					s1 = s2
+					s2 = t
+				}
+				foundPure = false
+				prevPure:int64 = 0
+				for pi = 0; pi < sc.csePureLen; pi += 1
+				{
+					if sc.csePureOp[pi] == op and sc.csePureS1[pi] == s1 and sc.csePureS2[pi] == s2 and sc.csePureSz[pi] == inst.size and sc.csePureFrom[pi] == inst.fromSize
+					{
+						foundPure = true
+						prevPure = sc.csePureVal[pi]
+						break
+					}
+				}
+				if foundPure
+				{
+					globalAlias[inst.dst] = prevPure
+					changed = true
+					continue
+				}
+				if sc.csePureLen < 128
+				{
+					pn = sc.csePureLen
+					optPushInt(sc.csePureOp, pn, op)
+					optPushInt(sc.csePureS1, pn, s1)
+					optPushInt(sc.csePureS2, pn, s2)
+					optPushInt(sc.csePureSz, pn, inst.size)
+					optPushInt(sc.csePureFrom, pn, inst.fromSize)
+					sc.csePureLen = optPushInt(sc.csePureVal, pn, inst.dst)
+				}
 			}
 		}
 
@@ -5681,33 +5841,66 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 			}
 		}
 
-		// Invalidate any cached loads whose multi-def base register is redefined.
-		if sc.cseLoadLen > 0
+		// Invalidate any cached loads/pure ops whose multi-def operand/base register is redefined.
+		if sc.cseLoadLen > 0 or sc.csePureLen > 0
 		{
 			d1 = inst.dst
 			d2 = inst.dst2
 			needInv = (d1 >= 0 and d1 < vc and defCount[d1] > 1) or (d2 >= 0 and d2 < vc and defCount[d2] > 1)
 			if needInv
 			{
-				w:int64 = 0
-				for li = 0; li < sc.cseLoadLen; li += 1
+				if sc.cseLoadLen > 0
 				{
-					lb = sc.cseLoadBase[li]
-					lv = sc.cseLoadVal[li]
-					if lb != d1 and lb != d2 and lv != d1 and lv != d2
+					w:int64 = 0
+					for li = 0; li < sc.cseLoadLen; li += 1
 					{
-						if w != li
+						lb = sc.cseLoadBase[li]
+						lv = sc.cseLoadVal[li]
+						if lb != d1 and lb != d2 and lv != d1 and lv != d2
 						{
-							sc.cseLoadBase[w] = lb
-							sc.cseLoadOff[w] = sc.cseLoadOff[li]
-							sc.cseLoadSz[w] = sc.cseLoadSz[li]
-							sc.cseLoadFlags[w] = sc.cseLoadFlags[li]
-							sc.cseLoadVal[w] = lv
+							if w != li
+							{
+								sc.cseLoadBase[w] = lb
+								sc.cseLoadOff[w] = sc.cseLoadOff[li]
+								sc.cseLoadSz[w] = sc.cseLoadSz[li]
+								sc.cseLoadFlags[w] = sc.cseLoadFlags[li]
+								sc.cseLoadVal[w] = lv
+							}
+							w += 1
 						}
-						w += 1
 					}
+					sc.cseLoadLen = w
 				}
-				sc.cseLoadLen = w
+				if sc.csePureLen > 0
+				{
+					pw:int64 = 0
+					for pi = 0; pi < sc.csePureLen; pi += 1
+					{
+						pop = sc.csePureOp[pi]
+						ps1 = sc.csePureS1[pi]
+						ps2 = sc.csePureS2[pi]
+						pv = sc.csePureVal[pi]
+						keep = pv != d1 and pv != d2
+						if keep and pop != OpAddrLocal
+						{
+							keep = ps1 != d1 and ps1 != d2 and ps2 != d1 and ps2 != d2
+						}
+						if keep
+						{
+							if pw != pi
+							{
+								sc.csePureOp[pw] = pop
+								sc.csePureS1[pw] = ps1
+								sc.csePureS2[pw] = ps2
+								sc.csePureSz[pw] = sc.csePureSz[pi]
+								sc.csePureFrom[pw] = sc.csePureFrom[pi]
+								sc.csePureVal[pw] = pv
+							}
+							pw += 1
+						}
+					}
+					sc.csePureLen = pw
+				}
 			}
 		}
 
