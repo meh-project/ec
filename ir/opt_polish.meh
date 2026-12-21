@@ -138,6 +138,11 @@ fn mergeReturnTails(f:Function) bool
 // block), folding redundant OpZeroExt, OpSignExt, and narrow OpAnd masks into OpCopy.
 fn eliminateRedundantExtendsAndMasks(f:Function) bool
 {
+	ret eliminateRedundantExtendsAndMasksWithScratch(f, new optScratch)
+}
+
+fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
+{
 	nV = f.vregCount
 	n = len(f.insts)
 	if nV == 0 or n == 0
@@ -146,22 +151,23 @@ fn eliminateRedundantExtendsAndMasks(f:Function) bool
 	}
 
 	// Count definitions per vreg; single-def vregs keep their known widths across blocks.
-	defCount = optComputeDefCounts(f)
+	defCount = optComputeDefCountsInto(f, sc)
 
-	zeroW = new([]int64)
-	signW = new([]int64)
-	constKnown = new([]bool)
-	constVal = new([]uint64)
-	multiDefs = new([]int64)
+	sc.cvFirstPos = optEnsureInt(sc.cvFirstPos, nV, 8)
+	zeroW = sc.cvFirstPos
+	sc.cvLastPos = optEnsureInt(sc.cvLastPos, nV, 8)
+	signW = sc.cvLastPos
+	sc.isConst = optEnsureBool(sc.isConst, nV)
+	constKnown = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, nV)
+	constVal = sc.constVal
+	multiDefs = sc.cvOrder
+	multiN:int64 = 0
 	for v = 0; v < nV; v += 1
 	{
-		append(zeroW, 8)
-		append(signW, 8)
-		append(constKnown, false)
-		append(constVal, uint64(0))
 		if defCount[v] > 1
 		{
-			append(multiDefs, v)
+			multiN = optPushInt(multiDefs, multiN, v)
 		}
 	}
 
@@ -174,7 +180,7 @@ fn eliminateRedundantExtendsAndMasks(f:Function) bool
 		if op == OpLabel
 		{
 			// Reset knowledge for multi-def vregs at block boundaries.
-			for mi = 0; mi < len(multiDefs); mi += 1
+			for mi = 0; mi < multiN; mi += 1
 			{
 				v = multiDefs[mi]
 				zeroW[v] = 8
@@ -446,7 +452,7 @@ fn threadConditionalJumps(f:Function) bool
 // cseCrossBlockDominator deduplicates pure, single-def expressions computed in
 // the function entry block (which dominates all reachable blocks) across join
 // points that intra-block CSE cannot cross.
-fn cseCrossBlockDominator(f:Function) bool
+fn cseCrossBlockDominator(f:Function, sc:optScratch) bool
 {
 	n = len(f.insts)
 	nV = f.vregCount
@@ -454,11 +460,14 @@ fn cseCrossBlockDominator(f:Function) bool
 	{
 		ret false
 	}
-	defCount = optComputeDefCounts(f)
+	defCount = optComputeDefCountsInto(f, sc)
 
 	// Collect pure single-def expressions in the entry block (before the first
-	// terminator or second label).
-	entryExpr = new(map[string]int64)
+	// terminator or second label) into flat reusable scratch slices (zero strings/maps).
+	pureN:int64 = 0
+	globNames = new([]string)
+	globDsts = new([]int64)
+
 	entryEnd:int64 = 0
 	for i = 0; i < n; i += 1
 	{
@@ -476,18 +485,80 @@ fn cseCrossBlockDominator(f:Function) bool
 		}
 		if inst.dst >= 0 and inst.dst < nV and defCount[inst.dst] == 1
 		{
-			k = domExprKey(inst, defCount)
-			if k != ""
+			if op == OpAddrGlobal and len(inst.globalName) > 0
 			{
-				_, exists = entryExpr[k]
-				if !exists
+				found = false
+				for gi = 0; gi < len(globNames); gi += 1
 				{
-					entryExpr[k] = inst.dst
+					if globNames[gi] == inst.globalName { found = true; break }
+				}
+				if !found
+				{
+					append(globNames, inst.globalName)
+					append(globDsts, inst.dst)
+				}
+			}
+			else if op == OpAddrString and inst.strIndex >= 0
+			{
+				found = false
+				for ei = 0; ei < pureN; ei += 1
+				{
+					if sc.csePureOp[ei] == OpAddrString and sc.csePureS1[ei] == inst.strIndex { found = true; break }
+				}
+				if !found
+				{
+					optPushInt(sc.csePureOp, pureN, OpAddrString)
+					optPushInt(sc.csePureS1, pureN, inst.strIndex)
+					optPushInt(sc.csePureS2, pureN, 0)
+					optPushInt(sc.csePureSz, pureN, 0)
+					pureN = optPushInt(sc.csePureVal, pureN, inst.dst)
+				}
+			}
+			else if op == OpAddrLocal and inst.localIndex >= 0
+			{
+				found = false
+				for ei = 0; ei < pureN; ei += 1
+				{
+					if sc.csePureOp[ei] == OpAddrLocal and sc.csePureS1[ei] == inst.localIndex { found = true; break }
+				}
+				if !found
+				{
+					optPushInt(sc.csePureOp, pureN, OpAddrLocal)
+					optPushInt(sc.csePureS1, pureN, inst.localIndex)
+					optPushInt(sc.csePureS2, pureN, 0)
+					optPushInt(sc.csePureSz, pureN, 0)
+					pureN = optPushInt(sc.csePureVal, pureN, inst.dst)
+				}
+			}
+			else if (op == OpAdd or op == OpSub or op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr) and inst.src1 >= 0 and inst.src2 >= 0 and inst.src1 < nV and inst.src2 < nV and defCount[inst.src1] == 1 and defCount[inst.src2] == 1
+			{
+				a = inst.src1
+				b = inst.src2
+				if (op == OpAdd or op == OpMul or op == OpAnd or op == OpOr or op == OpXor) and a > b
+				{
+					t = a
+					a = b
+					b = t
+				}
+				found = false
+				for ei = 0; ei < pureN; ei += 1
+				{
+					if sc.csePureOp[ei] == op and sc.csePureSz[ei] == inst.size and sc.csePureS1[ei] == a and sc.csePureS2[ei] == b { found = true; break }
+				}
+				if !found
+				{
+					optPushInt(sc.csePureOp, pureN, op)
+					optPushInt(sc.csePureS1, pureN, a)
+					optPushInt(sc.csePureS2, pureN, b)
+					optPushInt(sc.csePureSz, pureN, inst.size)
+					pureN = optPushInt(sc.csePureVal, pureN, inst.dst)
 				}
 			}
 		}
 	}
-	if len(entryExpr) == 0 or entryEnd <= 0 or entryEnd >= n
+	numPure = pureN
+	numGlob = len(globNames)
+	if (numPure == 0 and numGlob == 0) or entryEnd <= 0 or entryEnd >= n
 	{
 		ret false
 	}
@@ -496,56 +567,60 @@ fn cseCrossBlockDominator(f:Function) bool
 	for i = entryEnd; i < n; i += 1
 	{
 		inst = f.insts[i]
-		if inst.dst >= 0 and inst.dst < nV and defCount[inst.dst] == 1
+		if inst.dst < 0 or inst.dst >= nV or defCount[inst.dst] != 1
 		{
-			k = domExprKey(inst, defCount)
-			if k != ""
+			continue
+		}
+		op = inst.op
+		prevV:int64 = -1
+		if op == OpAddrGlobal and numGlob > 0 and len(inst.globalName) > 0
+		{
+			for gi = 0; gi < numGlob; gi += 1
 			{
-				prevV, ok = entryExpr[k]
-				if ok and prevV != inst.dst
-				{
-					inst.op = OpZeroExt
-					inst.src1 = prevV
-					inst.src2 = -1
-					inst.fromSize = 8
-					inst.size = 8
-					inst.globalName = ""
-					changed = true
-				}
+				if globNames[gi] == inst.globalName { prevV = globDsts[gi]; break }
 			}
+		}
+		else if op == OpAddrString and numPure > 0 and inst.strIndex >= 0
+		{
+			for ei = 0; ei < numPure; ei += 1
+			{
+				if sc.csePureOp[ei] == OpAddrString and sc.csePureS1[ei] == inst.strIndex { prevV = sc.csePureVal[ei]; break }
+			}
+		}
+		else if op == OpAddrLocal and numPure > 0 and inst.localIndex >= 0
+		{
+			for ei = 0; ei < numPure; ei += 1
+			{
+				if sc.csePureOp[ei] == OpAddrLocal and sc.csePureS1[ei] == inst.localIndex { prevV = sc.csePureVal[ei]; break }
+			}
+		}
+		else if numPure > 0 and (op == OpAdd or op == OpSub or op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr) and inst.src1 >= 0 and inst.src2 >= 0 and inst.src1 < nV and inst.src2 < nV and defCount[inst.src1] == 1 and defCount[inst.src2] == 1
+		{
+			a = inst.src1
+			b = inst.src2
+			if (op == OpAdd or op == OpMul or op == OpAnd or op == OpOr or op == OpXor) and a > b
+			{
+				t = a
+				a = b
+				b = t
+			}
+			for ei = 0; ei < numPure; ei += 1
+			{
+				if sc.csePureOp[ei] == op and sc.csePureSz[ei] == inst.size and sc.csePureS1[ei] == a and sc.csePureS2[ei] == b { prevV = sc.csePureVal[ei]; break }
+			}
+		}
+		if prevV >= 0 and prevV != inst.dst
+		{
+			inst.op = OpZeroExt
+			inst.src1 = prevV
+			inst.src2 = -1
+			inst.fromSize = 8
+			inst.size = 8
+			inst.globalName = ""
+			changed = true
 		}
 	}
 	ret changed
-}
-
-fn domExprKey(inst:Inst, defCount:[]int64) string
-{
-	op = inst.op
-	if op == OpAddrGlobal and len(inst.globalName) > 0
-	{
-		ret "g:" + inst.globalName
-	}
-	if op == OpAddrString and inst.strIndex >= 0
-	{
-		ret "s:" + inst.strIndex.str()
-	}
-	if op == OpAddrLocal and inst.localIndex >= 0
-	{
-		ret "l:" + inst.localIndex.str()
-	}
-	if (op == OpAdd or op == OpSub or op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr) and inst.src1 >= 0 and inst.src2 >= 0 and inst.src1 < len(defCount) and inst.src2 < len(defCount) and defCount[inst.src1] == 1 and defCount[inst.src2] == 1
-	{
-		a = inst.src1
-		b = inst.src2
-		if (op == OpAdd or op == OpMul or op == OpAnd or op == OpOr or op == OpXor) and a > b
-		{
-			t = a
-			a = b
-			b = t
-		}
-		ret "b:" + op.str() + ":" + inst.size.str() + ":" + a.str() + ":" + b.str()
-	}
-	ret ""
 }
 
 // pruneDeadStaticGlobals removes unreferenced static globals (such as unused

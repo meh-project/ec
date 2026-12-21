@@ -310,14 +310,20 @@ fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List)
 
 fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, error
 {
+	tpEnv, tpOk = os.Getenv("EC_TRACE_PHASES")
+	tracePhases = tpOk and tpEnv != ""
 	diags = new diag.List
+	t0 = clock()
 	preprocessed, e = preprocessFile(path, opts, tgt, diags)
+	if tracePhases { println("EC_PHASE preproc " + (clock() - t0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if e != nil
 	{
 		ret nil, e
 	}
+	t1 = clock()
 	tokens = lexer.TokeniseWithOpts(path, preprocessed, diags, opts.shortWchar)
 	preprocessed = ""
+	if tracePhases { println("EC_PHASE lex " + (clock() - t1).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if diags.hasErrors()
 	{
 		diags.printAll()
@@ -328,24 +334,32 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 	{
 		ldSize = 16
 	}
+	t2 = clock()
 	tu = parser.ParseWithOpts(path, tokens, diags, ldSize, resolveUnsignedChar(opts, tgt))
 	tokens = nil
+	if tracePhases { println("EC_PHASE parse " + (clock() - t2).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if diags.hasErrors()
 	{
 		diags.printAll()
 		ret nil, error("compilation failed")
 	}
+	t3 = clock()
 	sema.Check(tu, diags)
+	if tracePhases { println("EC_PHASE sema " + (clock() - t3).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if diags.hasErrors()
 	{
 		diags.printAll()
 		ret nil, error("compilation failed")
 	}
+	t4 = clock()
 	irMod = ir.LowerEx(tu, opts.optLevel, opts.optSize, opts.noInline)
 	tu = nil
+	if tracePhases { println("EC_PHASE lower " + (clock() - t4).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if opts.optLevel > 0
 	{
+		t5 = clock()
 		ir.OptimizeWithOpts(irMod, opts.optLevel, opts.optSize, opts.noInline)
+		if tracePhases { println("EC_PHASE opt " + (clock() - t5).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	}
 	ret irMod, nil
 }
@@ -497,7 +511,12 @@ fn EmitObjectFromIR(irMod:ir.Module, path:string, tgt:target.Target, opts:Option
 		}
 		ret backend.AssembleAMD64COFFObject(path, asmText, opts.assembler, opts.verbose)
 	}
+	traceP, hasTP = os.Getenv("EC_TRACE_PHASES")
+	doTP = hasTP and len(traceP) > 0 and traceP != "0"
+	tCG0:int64 = 0
+	if doTP { tCG0 = clock() }
 	prog = arm64cg.EmitWithOpts(irMod, tgt, buildARM64EmitOpts(opts))
+	if doTP { println("EC_PHASE codegen " + (clock() - tCG0).str() + "ms rss=" + (os.PeakRSS() >> 20).str() + "MB"); tCG0 = clock() }
 	if opts.debugInfo
 	{
 		backend.AttachMachODWARF(prog, path, "ec " + Version, collectDWARFFuncs(irMod))
@@ -508,7 +527,9 @@ fn EmitObjectFromIR(irMod:ir.Module, path:string, tgt:target.Target, opts:Option
 		{
 			eprintln("ec: emit (arm64obj -> Mach-O): " + path)
 		}
-		ret backend.EncodeMachO(prog)
+		resBytes, resErr = backend.EncodeMachO(prog)
+		if doTP { println("EC_PHASE encode " + (clock() - tCG0).str() + "ms rss=" + (os.PeakRSS() >> 20).str() + "MB") }
+		ret resBytes, resErr
 	}
 	asmText, e = backend.FormatDarwinAssembly(prog)
 	if e != nil

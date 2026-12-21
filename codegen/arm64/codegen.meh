@@ -29,6 +29,55 @@ const flagZerofill:int64 = 0x00000001
 const flagModInitFunc:int64 = 0x00000009
 const flagModTermFunc:int64 = 0x0000000a
 
+mut cgRegInit:bool = false
+mut cgGPR64:[]arm64.Register = nil
+mut cgGPR32:[]arm64.Register = nil
+mut cgSP64:arm64.Register = nil
+mut cgZR64:arm64.Register = nil
+mut cgZR32:arm64.Register = nil
+
+fn cgInitRegs()
+{
+	if cgRegInit { ret }
+	cgRegInit = true
+	cgGPR64 = new([]arm64.Register)
+	cgGPR32 = new([]arm64.Register)
+	for r = 0; r < 32; r += 1
+	{
+		append(cgGPR64, arm64.GPR(r, 64))
+		append(cgGPR32, arm64.GPR(r, 32))
+	}
+	cgSP64 = arm64.SP(64)
+	cgZR64 = arm64.ZR(64)
+	cgZR32 = arm64.ZR(32)
+}
+
+fn cgGPR(r:int64, w:int64) arm64.Register
+{
+	if !cgRegInit { cgInitRegs() }
+	if r >= 0 and r < 32
+	{
+		if w == 64 { ret cgGPR64[r] }
+		if w == 32 { ret cgGPR32[r] }
+	}
+	ret arm64.GPR(r, w)
+}
+
+fn cgSP(w:int64) arm64.Register
+{
+	if !cgRegInit { cgInitRegs() }
+	if w == 64 { ret cgSP64 }
+	ret arm64.SP(w)
+}
+
+fn cgZR(w:int64) arm64.Register
+{
+	if !cgRegInit { cgInitRegs() }
+	if w == 64 { ret cgZR64 }
+	if w == 32 { ret cgZR32 }
+	ret arm64.ZR(w)
+}
+
 // EmitOptions configures ARM64 code generation gates from driver flags.
 class EmitOptions
 {
@@ -92,12 +141,20 @@ class emitter
 	fnBuffering:bool
 	fnCodeStart:int64
 	fnItems:[]mcItem
+	fnItemsLen:int64
 	emitVolatile:bool
 	volatileSlots:map[int64]bool
 	bbAddrBase:map[int64]int64
 	bbAddrOff:map[int64]int64
+	bbAddrKeys:[]int64
+	bbAddrDrop:[]int64
+	deadableSlots:map[int64]bool
+	deadableKeys:[]int64
+	deadableKeysLen:int64
 	ehFuncs:[]backend.EHFunc
 	curFnIdx:int64
+	raScratch:arm64RegAllocScratch
+	peepScratch:arm64PeepScratch
 
 	fn init(tgt:target.Target)
 	{
@@ -136,6 +193,10 @@ class emitter
 		self.customSecIsCode = new(map[string]bool)
 		self.bbAddrBase = new(map[int64]int64)
 		self.bbAddrOff = new(map[int64]int64)
+		self.bbAddrKeys = new([]int64)
+		self.bbAddrDrop = new([]int64)
+		self.deadableSlots = new(map[int64]bool)
+		self.deadableKeys = new([]int64)
 		self.customSecIsBss = new(map[string]bool)
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
@@ -144,6 +205,9 @@ class emitter
 		self.skipEntryInst = new([]bool)
 		self.volatileSlots = new(map[int64]bool)
 		self.ehFuncs = new([]backend.EHFunc)
+		self.raScratch = new arm64RegAllocScratch
+		self.peepScratch = new arm64PeepScratch
+		self.fnItems = new([]mcItem)
 	}
 
 	fn emitInst(ins:arm64.Instruction)
@@ -153,7 +217,7 @@ class emitter
 			it = new mcItem(mcKindInst, self.textBytes - self.fnCodeStart)
 			it.ins = ins
 			it.isVolatile = self.emitVolatile
-			append(self.fnItems, it)
+			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			self.textBytes += 4
 			ret
 		}
@@ -173,7 +237,7 @@ class emitter
 			it = new mcItem(mcKindRaw, self.textBytes - self.fnCodeStart)
 			it.raw = b
 			it.isVolatile = self.emitVolatile
-			append(self.fnItems, it)
+			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			self.textBytes += 4
 			ret
 		}
@@ -188,7 +252,7 @@ class emitter
 			it = new mcItem(mcKindInst, self.textBytes - self.fnCodeStart)
 			it.ins = ins
 			it.expr = expr
-			append(self.fnItems, it)
+			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			self.textBytes += 4
 			ret
 		}
@@ -207,7 +271,7 @@ class emitter
 		{
 			it = new mcItem(mcKindLabel, self.textBytes - self.fnCodeStart)
 			it.label = name
-			append(self.fnItems, it)
+			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			ret
 		}
 		append(self.text.items, arm64obj.Label(name))
@@ -219,7 +283,7 @@ class emitter
 		{
 			it = new mcItem(mcKindJumpTable, self.textBytes - self.fnCodeStart)
 			it.jtLabels = labels
-			append(self.fnItems, it)
+			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			self.textBytes += len(labels) * 4
 			ret
 		}
@@ -236,7 +300,9 @@ class emitter
 			ret
 		}
 		allowNeon = !self.eopts.generalRegsOnly and !self.eopts.optSize and self.eopts.optLevel >= 2
-		deadableSlots = new(map[int64]bool)
+		deadableSlots = self.deadableSlots
+		for dki = 0; dki < self.deadableKeysLen; dki += 1 { delete(deadableSlots, self.deadableKeys[dki]) }
+		self.deadableKeysLen = 0
 		if !self.hasAlloca
 		{
 			hasAsm = false
@@ -258,9 +324,10 @@ class emitter
 				for v = 0; v < len(self.vregOffsets); v += 1
 				{
 					off = self.vregOffsets[v]
-					if off >= 0 and !self.volatileSlots[off]
+					if off >= 0 and !self.volatileSlots[off] and !deadableSlots[off]
 					{
 						deadableSlots[off] = true
+						self.deadableKeysLen = raPushInt(self.deadableKeys, self.deadableKeysLen, off)
 					}
 				}
 				for li = 0; li < len(self.localOffsets); li += 1
@@ -268,15 +335,16 @@ class emitter
 					if !addrLocals[li] and li < len(f.locals) and f.locals[li].size <= 8
 					{
 						off = self.localOffsets[li]
-						if off >= 0 and !self.volatileSlots[off]
+						if off >= 0 and !self.volatileSlots[off] and !deadableSlots[off]
 						{
 							deadableSlots[off] = true
+							self.deadableKeysLen = raPushInt(self.deadableKeys, self.deadableKeysLen, off)
 						}
 					}
 				}
 			}
 		}
-		opt = peepholeArm64Full(self.fnItems, self.eopts.optLevel, allowNeon, deadableSlots)
+		opt = peepholeArm64FullWithScratch(self.fnItems[:self.fnItemsLen], self.peepScratch, self.eopts.optLevel, allowNeon, deadableSlots)
 		hasJT = false
 		for it = opt
 		{
@@ -443,7 +511,7 @@ class emitter
 		}
 		self.textBytes = self.fnCodeStart + curOff
 		self.fnBuffering = false
-		self.fnItems = nil
+		self.fnItemsLen = 0
 	}
 
 	fn declareSectionSym(name:string, external:bool)
@@ -531,7 +599,7 @@ class emitter
 	// Instruction builders
 	fn emitMovImm64(reg:int64, val:uint64)
 	{
-		rd = arm64.GPR(reg, 64)
+		rd = cgGPR(reg, 64)
 		if val == uint64(0)
 		{
 			ins = new arm64.Instruction
@@ -724,7 +792,7 @@ class emitter
 			ins.opcode = arm64.ADDExt
 			ins.rd = dstReg
 			ins.rn = srcReg
-			ins.rm = arm64.GPR(16, 64)
+			ins.rm = cgGPR(16, 64)
 			ins.extension = arm64.UXTX
 			self.emitInst(ins)
 		}
@@ -735,7 +803,7 @@ class emitter
 			ins.opcode = arm64.SUBExt
 			ins.rd = dstReg
 			ins.rn = srcReg
-			ins.rm = arm64.GPR(16, 64)
+			ins.rm = cgGPR(16, 64)
 			ins.extension = arm64.UXTX
 			self.emitInst(ins)
 		}
@@ -745,10 +813,10 @@ class emitter
 	{
 		if self.hasAlloca
 		{
-			self.emitAddImmSP(arm64.GPR(dstReg, 64), arm64.GPR(29, 64), spOffset - self.fpSaveOffset)
+			self.emitAddImmSP(cgGPR(dstReg, 64), cgGPR(29, 64), spOffset - self.fpSaveOffset)
 			ret
 		}
-		self.emitAddImmSP(arm64.GPR(dstReg, 64), arm64.SP(64), spOffset)
+		self.emitAddImmSP(cgGPR(dstReg, 64), cgSP(64), spOffset)
 	}
 
 	fn emitLoadSlot64(dstReg:int64, spOffset:int64)
@@ -757,8 +825,8 @@ class emitter
 		{
 			ins = new arm64.Instruction
 			ins.opcode = arm64.LDR
-			ins.rd = arm64.GPR(dstReg, 64)
-			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			ins.rd = cgGPR(dstReg, 64)
+			ins.memory = new arm64.MemoryOperand(cgSP(64), arm64.UnsignedOffset, spOffset)
 			self.emitInst(ins)
 			ret
 		}
@@ -774,8 +842,8 @@ class emitter
 		self.emitSlotAddr(17, spOffset)
 		ins = new arm64.Instruction
 		ins.opcode = arm64.LDR
-		ins.rd = arm64.GPR(dstReg, 64)
-		ins.memory = new arm64.MemoryOperand(arm64.GPR(17, 64), arm64.UnsignedOffset, 0)
+		ins.rd = cgGPR(dstReg, 64)
+		ins.memory = new arm64.MemoryOperand(cgGPR(17, 64), arm64.UnsignedOffset, 0)
 		self.emitInst(ins)
 	}
 
@@ -785,8 +853,8 @@ class emitter
 		{
 			ins = new arm64.Instruction
 			ins.opcode = arm64.STR
-			ins.rd = arm64.GPR(srcReg, 64)
-			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			ins.rd = cgGPR(srcReg, 64)
+			ins.memory = new arm64.MemoryOperand(cgSP(64), arm64.UnsignedOffset, spOffset)
 			self.emitInst(ins)
 			ret
 		}
@@ -802,8 +870,8 @@ class emitter
 		self.emitSlotAddr(17, spOffset)
 		ins = new arm64.Instruction
 		ins.opcode = arm64.STR
-		ins.rd = arm64.GPR(srcReg, 64)
-		ins.memory = new arm64.MemoryOperand(arm64.GPR(17, 64), arm64.UnsignedOffset, 0)
+		ins.rd = cgGPR(srcReg, 64)
+		ins.memory = new arm64.MemoryOperand(cgGPR(17, 64), arm64.UnsignedOffset, 0)
 		self.emitInst(ins)
 	}
 
@@ -834,12 +902,12 @@ class emitter
 		{
 			ins = new arm64.Instruction
 			ins.opcode = arm64.STR
-			ins.rd = arm64.GPR(srcReg, 64)
-			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			ins.rd = cgGPR(srcReg, 64)
+			ins.memory = new arm64.MemoryOperand(cgSP(64), arm64.UnsignedOffset, spOffset)
 			self.emitInst(ins)
 			ret
 		}
-		self.emitAddImmSP(arm64.GPR(17, 64), arm64.SP(64), spOffset)
+		self.emitAddImmSP(cgGPR(17, 64), cgSP(64), spOffset)
 		self.emitStoreMem(srcReg, 17, size, false)
 	}
 
@@ -862,9 +930,9 @@ class emitter
 		}
 		ins = new arm64.Instruction
 		ins.opcode = arm64.ORRReg
-		ins.rd = arm64.GPR(dstReg, 64)
-		ins.rn = arm64.ZR(64)
-		ins.rm = arm64.GPR(srcReg, 64)
+		ins.rd = cgGPR(dstReg, 64)
+		ins.rn = cgZR(64)
+		ins.rm = cgGPR(srcReg, 64)
 		self.emitInst(ins)
 	}
 
@@ -1003,7 +1071,7 @@ class emitter
 			ins = new arm64.Instruction
 			ins.opcode = arm64.LDR
 			ins.rd = arm64.SIMD(dstReg, bits)
-			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			ins.memory = new arm64.MemoryOperand(cgSP(64), arm64.UnsignedOffset, spOffset)
 			self.emitInst(ins)
 			ret
 		}
@@ -1020,7 +1088,7 @@ class emitter
 		ins = new arm64.Instruction
 		ins.opcode = arm64.LDR
 		ins.rd = arm64.SIMD(dstReg, bits)
-		ins.memory = new arm64.MemoryOperand(arm64.GPR(17, 64), arm64.UnsignedOffset, 0)
+		ins.memory = new arm64.MemoryOperand(cgGPR(17, 64), arm64.UnsignedOffset, 0)
 		self.emitInst(ins)
 	}
 
@@ -1036,7 +1104,7 @@ class emitter
 			ins = new arm64.Instruction
 			ins.opcode = arm64.STR
 			ins.rd = arm64.SIMD(srcReg, bits)
-			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			ins.memory = new arm64.MemoryOperand(cgSP(64), arm64.UnsignedOffset, spOffset)
 			self.emitInst(ins)
 			ret
 		}
@@ -1053,13 +1121,22 @@ class emitter
 		ins = new arm64.Instruction
 		ins.opcode = arm64.STR
 		ins.rd = arm64.SIMD(srcReg, bits)
-		ins.memory = new arm64.MemoryOperand(arm64.GPR(17, 64), arm64.UnsignedOffset, 0)
+		ins.memory = new arm64.MemoryOperand(cgGPR(17, 64), arm64.UnsignedOffset, 0)
 		self.emitInst(ins)
 	}
 
 	fn clearFoldedAddrs()
 	{
-		if len(self.bbAddrBase) > 0
+		if len(self.bbAddrKeys) > 0
+		{
+			for k = self.bbAddrKeys
+			{
+				delete(self.bbAddrBase, k)
+				delete(self.bbAddrOff, k)
+			}
+			self.bbAddrKeys = self.bbAddrKeys[:0]
+		}
+		else if len(self.bbAddrBase) > 0
 		{
 			self.bbAddrBase = new(map[int64]int64)
 			self.bbAddrOff = new(map[int64]int64)
@@ -1072,13 +1149,14 @@ class emitter
 		delete(self.bbAddrBase, v)
 		delete(self.bbAddrOff, v)
 		if len(self.bbAddrBase) == 0 { ret }
-		toDrop = new([]int64)
+		n:int64 = 0
 		for k, b = self.bbAddrBase
 		{
-			if b == v { append(toDrop, k) }
+			if b == v { n = raPushInt(self.bbAddrDrop, n, k) }
 		}
-		for k = toDrop
+		for i = 0; i < n; i += 1
 		{
+			k = self.bbAddrDrop[i]
 			delete(self.bbAddrBase, k)
 			delete(self.bbAddrOff, k)
 		}
@@ -1125,7 +1203,7 @@ class emitter
 	fn emitLoadMemOff(dstReg:int64, addrReg:int64, offset:int64, size:int64, isUnsigned:bool, isFloat:bool)
 	{
 		ins = new arm64.Instruction
-		ins.memory = new arm64.MemoryOperand(arm64.GPR(addrReg, 64), arm64.UnsignedOffset, offset)
+		ins.memory = new arm64.MemoryOperand(cgGPR(addrReg, 64), arm64.UnsignedOffset, offset)
 		if isFloat
 		{
 			fbits:int64 = 64
@@ -1143,12 +1221,12 @@ class emitter
 			if isUnsigned
 			{
 				ins.opcode = arm64.LDRB
-				ins.rd = arm64.GPR(dstReg, 32)
+				ins.rd = cgGPR(dstReg, 32)
 			}
 			else
 			{
 				ins.opcode = arm64.LDRSB
-				ins.rd = arm64.GPR(dstReg, 64)
+				ins.rd = cgGPR(dstReg, 64)
 			}
 		}
 		else if size == 2
@@ -1156,12 +1234,12 @@ class emitter
 			if isUnsigned
 			{
 				ins.opcode = arm64.LDRH
-				ins.rd = arm64.GPR(dstReg, 32)
+				ins.rd = cgGPR(dstReg, 32)
 			}
 			else
 			{
 				ins.opcode = arm64.LDRSH
-				ins.rd = arm64.GPR(dstReg, 64)
+				ins.rd = cgGPR(dstReg, 64)
 			}
 		}
 		else if size == 4
@@ -1169,18 +1247,18 @@ class emitter
 			if isUnsigned
 			{
 				ins.opcode = arm64.LDR
-				ins.rd = arm64.GPR(dstReg, 32)
+				ins.rd = cgGPR(dstReg, 32)
 			}
 			else
 			{
 				ins.opcode = arm64.LDRSW
-				ins.rd = arm64.GPR(dstReg, 64)
+				ins.rd = cgGPR(dstReg, 64)
 			}
 		}
 		else
 		{
 			ins.opcode = arm64.LDR
-			ins.rd = arm64.GPR(dstReg, 64)
+			ins.rd = cgGPR(dstReg, 64)
 		}
 		self.emitInst(ins)
 	}
@@ -1193,7 +1271,7 @@ class emitter
 	fn emitStoreMemOff(valReg:int64, addrReg:int64, offset:int64, size:int64, isFloat:bool)
 	{
 		ins = new arm64.Instruction
-		ins.memory = new arm64.MemoryOperand(arm64.GPR(addrReg, 64), arm64.UnsignedOffset, offset)
+		ins.memory = new arm64.MemoryOperand(cgGPR(addrReg, 64), arm64.UnsignedOffset, offset)
 		if isFloat
 		{
 			fbits:int64 = 64
@@ -1548,8 +1626,8 @@ class emitter
 			{
 				ai.opcode = arm64.ADDImm
 			}
-			ai.rd = arm64.GPR(rd, w)
-			ai.rn = arm64.GPR(rn, w)
+			ai.rd = cgGPR(rd, w)
+			ai.rn = cgGPR(rn, w)
 			ai.immediate = imm12 & 0xfff
 			self.emitInst(ai)
 			ret
@@ -1634,7 +1712,7 @@ class emitter
 		if !self.hasAlloca and spOffset >= 0 and (spOffset % step) == 0 and spOffset <= 4095 * step
 		{
 			ins = new arm64.Instruction
-			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			ins.memory = new arm64.MemoryOperand(cgSP(64), arm64.UnsignedOffset, spOffset)
 			if isFloat
 			{
 				fbits:int64 = 64
@@ -1652,12 +1730,12 @@ class emitter
 				if isUnsigned
 				{
 					ins.opcode = arm64.LDRB
-					ins.rd = arm64.GPR(dstReg, 32)
+					ins.rd = cgGPR(dstReg, 32)
 				}
 				else
 				{
 					ins.opcode = arm64.LDRSB
-					ins.rd = arm64.GPR(dstReg, 64)
+					ins.rd = cgGPR(dstReg, 64)
 				}
 			}
 			else if size == 2
@@ -1665,12 +1743,12 @@ class emitter
 				if isUnsigned
 				{
 					ins.opcode = arm64.LDRH
-					ins.rd = arm64.GPR(dstReg, 32)
+					ins.rd = cgGPR(dstReg, 32)
 				}
 				else
 				{
 					ins.opcode = arm64.LDRSH
-					ins.rd = arm64.GPR(dstReg, 64)
+					ins.rd = cgGPR(dstReg, 64)
 				}
 			}
 			else if size == 4
@@ -1678,18 +1756,18 @@ class emitter
 				if isUnsigned
 				{
 					ins.opcode = arm64.LDR
-					ins.rd = arm64.GPR(dstReg, 32)
+					ins.rd = cgGPR(dstReg, 32)
 				}
 				else
 				{
 					ins.opcode = arm64.LDRSW
-					ins.rd = arm64.GPR(dstReg, 64)
+					ins.rd = cgGPR(dstReg, 64)
 				}
 			}
 			else
 			{
 				ins.opcode = arm64.LDR
-				ins.rd = arm64.GPR(dstReg, 64)
+				ins.rd = cgGPR(dstReg, 64)
 			}
 			self.emitInst(ins)
 			ret
@@ -1728,7 +1806,7 @@ class emitter
 		if !self.hasAlloca and spOffset >= 0 and (spOffset % step) == 0 and spOffset <= 4095 * step
 		{
 			ins = new arm64.Instruction
-			ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.UnsignedOffset, spOffset)
+			ins.memory = new arm64.MemoryOperand(cgSP(64), arm64.UnsignedOffset, spOffset)
 			if isFloat
 			{
 				fbits:int64 = 64
@@ -1793,9 +1871,9 @@ class emitter
 		{
 			ins = new arm64.Instruction
 			ins.opcode = arm64.ORRReg
-			ins.rd = arm64.GPR(dstReg, 32)
-			ins.rn = arm64.ZR(32)
-			ins.rm = arm64.GPR(srcReg, 32)
+			ins.rd = cgGPR(dstReg, 32)
+			ins.rn = cgZR(32)
+			ins.rm = cgGPR(srcReg, 32)
 			self.emitInst(ins)
 			ret
 		}
@@ -1808,8 +1886,8 @@ class emitter
 		{
 			ins.opcode = arm64.SBFM
 		}
-		ins.rd = arm64.GPR(dstReg, 64)
-		ins.rn = arm64.GPR(srcReg, 64)
+		ins.rd = cgGPR(dstReg, 64)
+		ins.rn = cgGPR(srcReg, 64)
 		ins.shift = 0
 		if fromSize == 1
 		{
@@ -2047,15 +2125,15 @@ class emitter
 		// Copy ptrs into x11 (src) and x12 (dst) so x0..x8 are untouched
 		mvSrc = new arm64.Instruction
 		mvSrc.opcode = arm64.ADDImm
-		mvSrc.rd = arm64.GPR(11, 64)
-		mvSrc.rn = arm64.GPR(srcReg, 64)
+		mvSrc.rd = cgGPR(11, 64)
+		mvSrc.rn = cgGPR(srcReg, 64)
 		mvSrc.immediate = 0
 		self.emitInst(mvSrc)
 
 		mvDst = new arm64.Instruction
 		mvDst.opcode = arm64.ADDImm
-		mvDst.rd = arm64.GPR(12, 64)
-		mvDst.rn = arm64.GPR(dstReg, 64)
+		mvDst.rd = cgGPR(12, 64)
+		mvDst.rn = cgGPR(dstReg, 64)
 		mvDst.immediate = 0
 		self.emitInst(mvDst)
 
@@ -2084,14 +2162,14 @@ class emitter
 
 				dec = new arm64.Instruction
 				dec.opcode = arm64.SUBSImm
-				dec.rd = arm64.GPR(14, 64)
-				dec.rn = arm64.GPR(14, 64)
+				dec.rd = cgGPR(14, 64)
+				dec.rn = cgGPR(14, 64)
 				dec.immediate = 1
 				self.emitInst(dec)
 
 				cbnz = new arm64.Instruction
 				cbnz.opcode = arm64.CBNZ
-				cbnz.rd = arm64.GPR(14, 64)
+				cbnz.rd = cgGPR(14, 64)
 				self.emitInstRef(cbnz, loopLbl)
 
 				rem = rem - vecs * 16
@@ -2121,14 +2199,14 @@ class emitter
 
 				dec = new arm64.Instruction
 				dec.opcode = arm64.SUBSImm
-				dec.rd = arm64.GPR(14, 64)
-				dec.rn = arm64.GPR(14, 64)
+				dec.rd = cgGPR(14, 64)
+				dec.rn = cgGPR(14, 64)
 				dec.immediate = 1
 				self.emitInst(dec)
 
 				cbnz = new arm64.Instruction
 				cbnz.opcode = arm64.CBNZ
-				cbnz.rd = arm64.GPR(14, 64)
+				cbnz.rd = cgGPR(14, 64)
 				self.emitInstRef(cbnz, loopLbl)
 
 				rem = rem - qwords * 8
@@ -2144,14 +2222,14 @@ class emitter
 		{
 			ld4 = new arm64.Instruction
 			ld4.opcode = arm64.LDR
-			ld4.rd = arm64.GPR(13, 32)
-			ld4.memory = new arm64.MemoryOperand(arm64.GPR(11, 64), arm64.UnsignedOffset, 0)
+			ld4.rd = cgGPR(13, 32)
+			ld4.memory = new arm64.MemoryOperand(cgGPR(11, 64), arm64.UnsignedOffset, 0)
 			self.emitInst(ld4)
 
 			st4 = new arm64.Instruction
 			st4.opcode = arm64.STR
-			st4.rd = arm64.GPR(13, 32)
-			st4.memory = new arm64.MemoryOperand(arm64.GPR(12, 64), arm64.UnsignedOffset, 0)
+			st4.rd = cgGPR(13, 32)
+			st4.memory = new arm64.MemoryOperand(cgGPR(12, 64), arm64.UnsignedOffset, 0)
 			self.emitInst(st4)
 
 			rem -= 4
@@ -2159,15 +2237,15 @@ class emitter
 			{
 				incS = new arm64.Instruction
 				incS.opcode = arm64.ADDImm
-				incS.rd = arm64.GPR(11, 64)
-				incS.rn = arm64.GPR(11, 64)
+				incS.rd = cgGPR(11, 64)
+				incS.rn = cgGPR(11, 64)
 				incS.immediate = 4
 				self.emitInst(incS)
 
 				incD = new arm64.Instruction
 				incD.opcode = arm64.ADDImm
-				incD.rd = arm64.GPR(12, 64)
-				incD.rn = arm64.GPR(12, 64)
+				incD.rd = cgGPR(12, 64)
+				incD.rn = cgGPR(12, 64)
 				incD.immediate = 4
 				self.emitInst(incD)
 			}
@@ -2176,27 +2254,27 @@ class emitter
 		{
 			ld2 = new arm64.Instruction
 			ld2.opcode = arm64.LDRH
-			ld2.rd = arm64.GPR(13, 32)
-			ld2.memory = new arm64.MemoryOperand(arm64.GPR(11, 64), arm64.UnsignedOffset, 0)
+			ld2.rd = cgGPR(13, 32)
+			ld2.memory = new arm64.MemoryOperand(cgGPR(11, 64), arm64.UnsignedOffset, 0)
 			self.emitInst(ld2)
 
 			st2 = new arm64.Instruction
 			st2.opcode = arm64.STRH
-			st2.rd = arm64.GPR(13, 32)
-			st2.memory = new arm64.MemoryOperand(arm64.GPR(12, 64), arm64.UnsignedOffset, 0)
+			st2.rd = cgGPR(13, 32)
+			st2.memory = new arm64.MemoryOperand(cgGPR(12, 64), arm64.UnsignedOffset, 0)
 			self.emitInst(st2)
 
 			incS = new arm64.Instruction
 			incS.opcode = arm64.ADDImm
-			incS.rd = arm64.GPR(11, 64)
-			incS.rn = arm64.GPR(11, 64)
+			incS.rd = cgGPR(11, 64)
+			incS.rn = cgGPR(11, 64)
 			incS.immediate = 2
 			self.emitInst(incS)
 
 			incD = new arm64.Instruction
 			incD.opcode = arm64.ADDImm
-			incD.rd = arm64.GPR(12, 64)
-			incD.rn = arm64.GPR(12, 64)
+			incD.rd = cgGPR(12, 64)
+			incD.rn = cgGPR(12, 64)
 			incD.immediate = 2
 			self.emitInst(incD)
 
@@ -2206,14 +2284,14 @@ class emitter
 		{
 			ld1 = new arm64.Instruction
 			ld1.opcode = arm64.LDRB
-			ld1.rd = arm64.GPR(13, 32)
-			ld1.memory = new arm64.MemoryOperand(arm64.GPR(11, 64), arm64.UnsignedOffset, 0)
+			ld1.rd = cgGPR(13, 32)
+			ld1.memory = new arm64.MemoryOperand(cgGPR(11, 64), arm64.UnsignedOffset, 0)
 			self.emitInst(ld1)
 
 			st1 = new arm64.Instruction
 			st1.opcode = arm64.STRB
-			st1.rd = arm64.GPR(13, 32)
-			st1.memory = new arm64.MemoryOperand(arm64.GPR(12, 64), arm64.UnsignedOffset, 0)
+			st1.rd = cgGPR(13, 32)
+			st1.memory = new arm64.MemoryOperand(cgGPR(12, 64), arm64.UnsignedOffset, 0)
 			self.emitInst(st1)
 		}
 	}
@@ -2463,7 +2541,7 @@ class emitter
 		self.outArgArea = outArgArea
 		cursor = outArgArea
 
-		ra = allocateARM64RegsEx(f, self.eopts.generalRegsOnly)
+		ra = allocateARM64RegsWithScratch(f, self.eopts.generalRegsOnly, self.raScratch)
 		self.vregRegs = ra.vregReg
 		self.vregFloatRegs = ra.vregFloatReg
 
@@ -2621,18 +2699,21 @@ class emitter
 
 		self.fnBuffering = true
 		self.fnCodeStart = self.textBytes
-		self.fnItems = new([]mcItem)
+		self.fnItemsLen = 0
 
 		self.emitLabel(mangled)
 		f.codeStart = self.textBytes
-		f.debugLines = new([]ir.DebugLineEntry)
-		f.debugLocals = new([]ir.DebugLocal)
-		for li = 0; li < len(f.locals); li += 1
+		if self.eopts.optDebug
 		{
-			loc = f.locals[li]
-			if len(loc.name) > 0 and !strings.HasPrefix(loc.name, "__") and li < len(self.localOffsets) and self.localOffsets[li] >= 0
+			f.debugLines = new([]ir.DebugLineEntry)
+			f.debugLocals = new([]ir.DebugLocal)
+			for li = 0; li < len(f.locals); li += 1
 			{
-				append(f.debugLocals, new ir.DebugLocal(loc.name, loc.size, loc.isUnsigned, loc.isFloat, li < f.paramCount, self.localOffsets[li] - fpSaveOffset))
+				loc = f.locals[li]
+				if len(loc.name) > 0 and !strings.HasPrefix(loc.name, "__") and li < len(self.localOffsets) and self.localOffsets[li] >= 0
+				{
+					append(f.debugLocals, new ir.DebugLocal(loc.name, loc.size, loc.isUnsigned, loc.isFloat, li < f.paramCount, self.localOffsets[li] - fpSaveOffset))
+				}
 			}
 		}
 		als, hasAl = self.aliasesByTarget[f.name]
@@ -2672,7 +2753,7 @@ class emitter
 		// Prologue
 		if self.frameSize > 0
 		{
-			self.emitAddImmSP(arm64.SP(64), arm64.SP(64), -self.frameSize)
+			self.emitAddImmSP(cgSP(64), cgSP(64), -self.frameSize)
 		}
 		if !omitFP
 		{
@@ -2680,9 +2761,9 @@ class emitter
 			{
 				stp = new arm64.Instruction
 				stp.opcode = arm64.STP
-				stp.rd = arm64.GPR(29, 64)
-				stp.rt2 = arm64.GPR(30, 64)
-				stp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, fpSaveOffset)
+				stp.rd = cgGPR(29, 64)
+				stp.rt2 = cgGPR(30, 64)
+				stp.memory = new arm64.MemoryOperand(cgSP(64), arm64.SignedOffset, fpSaveOffset)
 				self.emitInst(stp)
 			}
 			else
@@ -2690,13 +2771,13 @@ class emitter
 				self.emitStoreSlot64(29, fpSaveOffset)
 				self.emitStoreSlot64(30, fpSaveOffset + 8)
 			}
-			self.emitAddImmSP(arm64.GPR(29, 64), arm64.SP(64), fpSaveOffset)
+			self.emitAddImmSP(cgGPR(29, 64), cgSP(64), fpSaveOffset)
 		}
 		self.emitCalleeSaveRegs(ra.usedRegs, calleeSaveBase, omitFP, fpSaveOffset, false, true)
 		self.emitCalleeSaveRegs(ra.usedFloatRegs, floatSaveBase, omitFP, fpSaveOffset, true, true)
-		if f.ehEnabled and len(self.fnItems) > 0
+		if f.ehEnabled and self.fnItemsLen > 0
 		{
-			self.fnItems[len(self.fnItems) - 1].isPrologueEnd = true
+			self.fnItems[self.fnItemsLen - 1].isPrologueEnd = true
 		}
 		self.hasAlloca = fnHasAlloca
 
@@ -2911,7 +2992,7 @@ class emitter
 			{
 				if self.localOffsets[i] >= 0
 				{
-					self.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), self.localOffsets[i])
+					self.emitAddImmSP(cgGPR(10, 64), cgSP(64), self.localOffsets[i])
 					self.emitCopyBytes(10, inR, pSize)
 				}
 			}
@@ -3047,7 +3128,7 @@ class emitter
 				if self.localOffsets[i] >= 0
 				{
 					self.emitLoadSlot64(9, sOff)
-					self.emitAddImmSP(arm64.GPR(10, 64), arm64.SP(64), self.localOffsets[i])
+					self.emitAddImmSP(cgGPR(10, 64), cgSP(64), self.localOffsets[i])
 					self.emitCopyBytes(10, 9, pSize)
 				}
 			}
@@ -3078,13 +3159,13 @@ class emitter
 		self.emitLabel(self.epilogueLabel)
 		if self.hasAlloca
 		{
-			self.emitAddImmSP(arm64.SP(64), arm64.GPR(29, 64), -fpSaveOffset)
+			self.emitAddImmSP(cgSP(64), cgGPR(29, 64), -fpSaveOffset)
 			self.hasAlloca = false
 		}
 		self.emitEpilogueRestore()
 		retIns = new arm64.Instruction
 		retIns.opcode = arm64.RET
-		retIns.rn = arm64.GPR(30, 64)
+		retIns.rn = cgGPR(30, 64)
 		self.emitInst(retIns)
 		self.flushFnItems(f)
 		f.codeSize = self.textBytes - f.codeStart
@@ -3114,16 +3195,16 @@ class emitter
 					}
 					else
 					{
-						ins.rd = arm64.GPR(regs[i], 64)
-						ins.rt2 = arm64.GPR(regs[i + 1], 64)
+						ins.rd = cgGPR(regs[i], 64)
+						ins.rt2 = cgGPR(regs[i + 1], 64)
 					}
 					if useSP
 					{
-						ins.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, off)
+						ins.memory = new arm64.MemoryOperand(cgSP(64), arm64.SignedOffset, off)
 					}
 					else
 					{
-						ins.memory = new arm64.MemoryOperand(arm64.GPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
+						ins.memory = new arm64.MemoryOperand(cgGPR(29, 64), arm64.SignedOffset, off - fpSaveOffset)
 					}
 					self.emitInst(ins)
 					i += 2
@@ -3160,9 +3241,9 @@ class emitter
 			{
 				ldp = new arm64.Instruction
 				ldp.opcode = arm64.LDP
-				ldp.rd = arm64.GPR(29, 64)
-				ldp.rt2 = arm64.GPR(30, 64)
-				ldp.memory = new arm64.MemoryOperand(arm64.SP(64), arm64.SignedOffset, fpSaveOffset)
+				ldp.rd = cgGPR(29, 64)
+				ldp.rt2 = cgGPR(30, 64)
+				ldp.memory = new arm64.MemoryOperand(cgSP(64), arm64.SignedOffset, fpSaveOffset)
 				self.emitInst(ldp)
 			}
 			else
@@ -3173,7 +3254,7 @@ class emitter
 		}
 		if self.frameSize > 0
 		{
-			self.emitAddImmSP(arm64.SP(64), arm64.SP(64), self.frameSize)
+			self.emitAddImmSP(cgSP(64), cgSP(64), self.frameSize)
 		}
 	}
 }

@@ -43,7 +43,7 @@ fn mcRegKindGPR() int64
 {
 	if mcCachedKindGPR < 0
 	{
-		mcCachedKindGPR = int64(arm64.GPR(0, 64).kind)
+		mcCachedKindGPR = int64(cgGPR(0, 64).kind)
 	}
 	ret mcCachedKindGPR
 }
@@ -52,7 +52,7 @@ fn mcRegKindSP() int64
 {
 	if mcCachedKindSP < 0
 	{
-		mcCachedKindSP = int64(arm64.SP(64).kind)
+		mcCachedKindSP = int64(cgSP(64).kind)
 	}
 	ret mcCachedKindSP
 }
@@ -61,7 +61,7 @@ fn mcRegKindZR() int64
 {
 	if mcCachedKindZR < 0
 	{
-		mcCachedKindZR = int64(arm64.ZR(64).kind)
+		mcCachedKindZR = int64(cgZR(64).kind)
 	}
 	ret mcCachedKindZR
 }
@@ -92,6 +92,55 @@ fn mcBuildLabelRefs(items:[]mcItem) map[string]int64
 			}
 		}
 	}
+	ret labelRefs
+}
+
+fn peepPushStr(s:[]string, n:int64, v:string) int64
+{
+	if n < len(s) { s[n] = v } else { append(s, v) }
+	ret n + 1
+}
+
+fn peepPushInt(s:[]int64, n:int64, v:int64) int64
+{
+	if n < len(s) { s[n] = v } else { append(s, v) }
+	ret n + 1
+}
+
+fn peepPushItem(s:[]mcItem, n:int64, v:mcItem) int64
+{
+	if n < len(s) { s[n] = v } else { append(s, v) }
+	ret n + 1
+}
+
+fn mcBuildLabelRefsInto(items:[]mcItem, ps:arm64PeepScratch) map[string]int64
+{
+	labelRefs = ps.labelRefs
+	for ki = 0; ki < ps.labelRefLen; ki += 1
+	{
+		delete(labelRefs, ps.labelRefKeys[ki])
+	}
+	kLen:int64 = 0
+	for ki = items
+	{
+		if ki.kind == mcKindInst and ki.expr != nil and len(ki.expr.symbol) > 0
+		{
+			sym = ki.expr.symbol
+			prev = labelRefs[sym]
+			if prev == 0 { kLen = peepPushStr(ps.labelRefKeys, kLen, sym) }
+			labelRefs[sym] = prev + 1
+		}
+		else if ki.kind == mcKindJumpTable
+		{
+			for jt = ki.jtLabels
+			{
+				prev = labelRefs[jt]
+				if prev == 0 { kLen = peepPushStr(ps.labelRefKeys, kLen, jt) }
+				labelRefs[jt] = prev + 1
+			}
+		}
+	}
+	ps.labelRefLen = kLen
 	ret labelRefs
 }
 
@@ -222,7 +271,7 @@ fn mcMakeMovReg(dst:arm64.Register, src:arm64.Register) arm64.Instruction
 	ins = new arm64.Instruction
 	ins.opcode = arm64.ORRReg
 	ins.rd = dst
-	ins.rn = arm64.ZR(dst.width)
+	ins.rn = cgZR(dst.width)
 	ins.rm = src
 	ret ins
 }
@@ -316,63 +365,144 @@ fn mcIsControlOrBarrier(op:int64) bool
 	ret op == arm64.B or op == arm64.BCond or op == arm64.BL or op == arm64.BLR or op == arm64.BR or op == arm64.CBZ or op == arm64.CBNZ or op == arm64.TBZ or op == arm64.TBNZ or op == arm64.RET
 }
 
-fn mcInvalidateReg(slotReg:map[int64]arm64.Register, slotWidth:map[int64]int64, r:arm64.Register)
+class arm64PeepScratch
 {
-	if r == nil or mcIsZR(r)
-	{
-		ret
-	}
-	dropKeys = new([]int64)
-	for off, sr = slotReg
-	{
-		if mcSameRegAnyWidth(sr, r)
-		{
-			append(dropKeys, off)
-		}
-	}
-	for k = dropKeys
-	{
-		delete(slotReg, k)
-		delete(slotWidth, k)
-	}
-}
+	buf:[]mcItem
+	sOff:[]int64
+	sReg:[]arm64.Register
+	sWidth:[]int64
+	sLen:int64
+	labelRefs:map[string]int64
+	labelRefKeys:[]string
+	labelRefLen:int64
+	loadedSp:map[int64]bool
+	loadedSpKeys:[]int64
+	loadedSpLen:int64
 
-fn mcInvalidateOverlap(slotReg:map[int64]arm64.Register, slotWidth:map[int64]int64, off:int64, sz:int64)
-{
-	dropKeys = new([]int64)
-	for o2, w2 = slotWidth
+	fn init()
 	{
-		sz2 = w2 / 8
-		if off < o2 + sz2 and o2 < off + sz
-		{
-			append(dropKeys, o2)
-		}
+		self.buf = new([]mcItem)
+		self.sOff = new([]int64)
+		self.sReg = new([]arm64.Register)
+		self.sWidth = new([]int64)
+		self.sLen = 0
+		self.labelRefs = new(map[string]int64)
+		self.labelRefKeys = new([]string)
+		self.labelRefLen = 0
+		self.loadedSp = new(map[int64]bool)
+		self.loadedSpKeys = new([]int64)
+		self.loadedSpLen = 0
 	}
-	for k = dropKeys
+
+	fn clearSlots()
 	{
-		delete(slotReg, k)
-		delete(slotWidth, k)
+		self.sLen = 0
+	}
+
+	fn findSlot(off:int64) arm64.Register, int64, bool
+	{
+		for i = 0; i < self.sLen; i += 1
+		{
+			if self.sOff[i] == off
+			{
+				ret self.sReg[i], self.sWidth[i], true
+			}
+		}
+		ret nil, 0, false
+	}
+
+	fn setSlot(off:int64, r:arm64.Register, width:int64)
+	{
+		for i = 0; i < self.sLen; i += 1
+		{
+			if self.sOff[i] == off
+			{
+				self.sReg[i] = r
+				self.sWidth[i] = width
+				ret
+			}
+		}
+		n = self.sLen
+		if n < len(self.sOff)
+		{
+			self.sOff[n] = off
+			self.sReg[n] = r
+			self.sWidth[n] = width
+		}
+		else
+		{
+			append(self.sOff, off)
+			append(self.sReg, r)
+			append(self.sWidth, width)
+		}
+		self.sLen = n + 1
+	}
+
+	fn invalidateReg(r:arm64.Register)
+	{
+		if r == nil or mcIsZR(r) or self.sLen == 0
+		{
+			ret
+		}
+		w:int64 = 0
+		for i = 0; i < self.sLen; i += 1
+		{
+			if !mcSameRegAnyWidth(self.sReg[i], r)
+			{
+				if w != i
+				{
+					self.sOff[w] = self.sOff[i]
+					self.sReg[w] = self.sReg[i]
+					self.sWidth[w] = self.sWidth[i]
+				}
+				w += 1
+			}
+		}
+		self.sLen = w
+	}
+
+	fn invalidateOverlap(off:int64, sz:int64)
+	{
+		if self.sLen == 0
+		{
+			ret
+		}
+		w:int64 = 0
+		for i = 0; i < self.sLen; i += 1
+		{
+			o2 = self.sOff[i]
+			sz2 = self.sWidth[i] / 8
+			if !(off < o2 + sz2 and o2 < off + sz)
+			{
+				if w != i
+				{
+					self.sOff[w] = o2
+					self.sReg[w] = self.sReg[i]
+					self.sWidth[w] = self.sWidth[i]
+				}
+				w += 1
+			}
+		}
+		self.sLen = w
 	}
 }
 
 // peepholeSpForward tracks SP-relative stack-slot values within each basic block
 // to drop redundant reloads or forward them via register-to-register MOV.
-fn peepholeSpForward(items:[]mcItem) []mcItem, bool
+fn peepholeSpForward(items:[]mcItem, ps:arm64PeepScratch, labelRefs:map[string]int64) []mcItem, bool
 {
 	n = len(items)
-	labelRefs = mcBuildLabelRefs(items)
-	out = new([]mcItem)
+	outBuf = ps.buf
+	outN:int64 = 0
 	changed = false
-	slotReg = new(map[int64]arm64.Register)
-	slotWidth = new(map[int64]int64)
+	ps.clearSlots()
 	for i:int64 = 0; i < n; i += 1
 	{
 		it = items[i]
 		if it.isVolatile
 		{
-			slotReg = new(map[int64]arm64.Register)
-			slotWidth = new(map[int64]int64)
-			append(out, it)
+			ps.clearSlots()
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 		// Handle 64-bit frame-pointer LDUR/STUR [x29, #simm9] (emitted as mcKindRaw in alloca functions).
@@ -390,9 +520,9 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 				}
 				if simm9 < 0 and rt < 31
 				{
-					rdReg = arm64.GPR(rt, 64)
-					cached, ok = slotReg[simm9]
-					if ok and slotWidth[simm9] == 64 and mcIsGPRorZR(cached)
+					rdReg = cgGPR(rt, 64)
+					cached, cw, ok = ps.findSlot(simm9)
+					if ok and cw == 64 and mcIsGPRorZR(cached)
 					{
 						if mcSameReg(cached, rdReg) and !mcIsZR(cached)
 						{
@@ -401,15 +531,14 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 						}
 						mv = new mcItem(mcKindInst, it.origOff)
 						mv.ins = mcMakeMovReg(rdReg, cached)
-						append(out, mv)
-						mcInvalidateReg(slotReg, slotWidth, rdReg)
+						outN = peepPushItem(outBuf, outN, mv)
+						ps.invalidateReg(rdReg)
 						changed = true
 						continue
 					}
-					mcInvalidateReg(slotReg, slotWidth, rdReg)
-					slotReg[simm9] = rdReg
-					slotWidth[simm9] = 64
-					append(out, it)
+					ps.invalidateReg(rdReg)
+					ps.setSlot(simm9, rdReg, 64)
+					outN = peepPushItem(outBuf, outN, it)
 					continue
 				}
 			}
@@ -424,15 +553,14 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 				}
 				if simm9 < 0
 				{
-					srcReg:arm64.Register = arm64.ZR(64)
+					srcReg:arm64.Register = cgZR(64)
 					if rt < 31
 					{
-						srcReg = arm64.GPR(rt, 64)
+						srcReg = cgGPR(rt, 64)
 					}
-					mcInvalidateOverlap(slotReg, slotWidth, simm9, 8)
-					slotReg[simm9] = srcReg
-					slotWidth[simm9] = 64
-					append(out, it)
+					ps.invalidateOverlap(simm9, 8)
+					ps.setSlot(simm9, srcReg, 64)
+					outN = peepPushItem(outBuf, outN, it)
 					continue
 				}
 			}
@@ -441,7 +569,7 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 		// address-taken labels emit a separate mangled globalName label which still clears state.
 		if it != nil and it.kind == mcKindLabel and len(it.label) >= 9 and it.label[0:9] == "L_.ec.bb." and labelRefs[it.label] == 0
 		{
-			append(out, it)
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 		// Conditional branches (including symbolic-target branches with expr != nil)
@@ -451,15 +579,14 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 			bop = it.ins.opcode
 			if bop == arm64.BCond or bop == arm64.CBZ or bop == arm64.CBNZ or bop == arm64.TBZ or bop == arm64.TBNZ
 			{
-				append(out, it)
+				outN = peepPushItem(outBuf, outN, it)
 				continue
 			}
 		}
 		if !mcIsPlainInst(it)
 		{
-			slotReg = new(map[int64]arm64.Register)
-			slotWidth = new(map[int64]int64)
-			append(out, it)
+			ps.clearSlots()
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 		ins = it.ins
@@ -467,9 +594,8 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 
 		if mcIsControlOrBarrier(op)
 		{
-			slotReg = new(map[int64]arm64.Register)
-			slotWidth = new(map[int64]int64)
-			append(out, it)
+			ps.clearSlots()
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 
@@ -482,8 +608,8 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 			fpOff = -ins.immediate
 			if mcIsPlainMem(ins2, arm64.LDR) and mcIsGPR(ins2.memory.base) and ins2.memory.base.number == 17 and ins2.memory.offset == 0 and mcIsGPR(ins2.rd)
 			{
-				cached, ok = slotReg[fpOff]
-				if ok and slotWidth[fpOff] == ins2.rd.width and mcIsGPRorZR(cached)
+				cached, cw, ok = ps.findSlot(fpOff)
+				if ok and cw == ins2.rd.width and mcIsGPRorZR(cached)
 				{
 					if mcSameReg(cached, ins2.rd) and !mcIsZR(cached)
 					{
@@ -493,30 +619,28 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 					}
 					mv = new mcItem(mcKindInst, it2.origOff)
 					mv.ins = mcMakeMovReg(ins2.rd, cached)
-					append(out, mv)
-					mcInvalidateReg(slotReg, slotWidth, ins2.rd)
+					outN = peepPushItem(outBuf, outN, mv)
+					ps.invalidateReg(ins2.rd)
 					i += 1
 					changed = true
 					continue
 				}
-				mcInvalidateReg(slotReg, slotWidth, arm64.GPR(17, 64))
-				mcInvalidateReg(slotReg, slotWidth, ins2.rd)
-				slotReg[fpOff] = ins2.rd
-				slotWidth[fpOff] = ins2.rd.width
-				append(out, it)
-				append(out, it2)
+				ps.invalidateReg(cgGPR(17, 64))
+				ps.invalidateReg(ins2.rd)
+				ps.setSlot(fpOff, ins2.rd, ins2.rd.width)
+				outN = peepPushItem(outBuf, outN, it)
+				outN = peepPushItem(outBuf, outN, it2)
 				i += 1
 				continue
 			}
 			if mcIsPlainMem(ins2, arm64.STR) and mcIsGPR(ins2.memory.base) and ins2.memory.base.number == 17 and ins2.memory.offset == 0 and mcIsGPRorZR(ins2.rd)
 			{
 				sz = ins2.rd.width / 8
-				mcInvalidateOverlap(slotReg, slotWidth, fpOff, sz)
-				mcInvalidateReg(slotReg, slotWidth, arm64.GPR(17, 64))
-				slotReg[fpOff] = ins2.rd
-				slotWidth[fpOff] = ins2.rd.width
-				append(out, it)
-				append(out, it2)
+				ps.invalidateOverlap(fpOff, sz)
+				ps.invalidateReg(cgGPR(17, 64))
+				ps.setSlot(fpOff, ins2.rd, ins2.rd.width)
+				outN = peepPushItem(outBuf, outN, it)
+				outN = peepPushItem(outBuf, outN, it2)
 				i += 1
 				continue
 			}
@@ -525,9 +649,8 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 		// Any SP or FP (x29) modification invalidates all SP/FP-relative offsets.
 		if (ins.rd != nil and (mcIsSP(ins.rd) or (mcIsGPR(ins.rd) and ins.rd.number == 29))) or (ins.memory != nil and (ins.memory.mode == arm64.PreIndex or ins.memory.mode == arm64.PostIndex) and (mcIsSP(ins.memory.base) or (mcIsGPR(ins.memory.base) and ins.memory.base.number == 29)))
 		{
-			slotReg = new(map[int64]arm64.Register)
-			slotWidth = new(map[int64]int64)
-			append(out, it)
+			ps.clearSlots()
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 
@@ -535,8 +658,8 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 		if mcIsPlainMem(ins, arm64.LDR) and mcIsSP(ins.memory.base)
 		{
 			off = ins.memory.offset
-			cached, ok = slotReg[off]
-			if ok and slotWidth[off] == ins.rd.width
+			cached, cw, ok = ps.findSlot(off)
+			if ok and cw == ins.rd.width
 			{
 				sameClass = (mcIsGPRorZR(cached) and mcIsGPR(ins.rd)) or (mcIsSIMD(cached) and mcIsSIMD(ins.rd))
 				if sameClass
@@ -550,17 +673,16 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 					{
 						mv = new mcItem(mcKindInst, it.origOff)
 						mv.ins = mcMakeMovReg(ins.rd, cached)
-						append(out, mv)
-						mcInvalidateReg(slotReg, slotWidth, ins.rd)
+						outN = peepPushItem(outBuf, outN, mv)
+						ps.invalidateReg(ins.rd)
 						changed = true
 						continue
 					}
 				}
 			}
-			mcInvalidateReg(slotReg, slotWidth, ins.rd)
-			slotReg[off] = ins.rd
-			slotWidth[off] = ins.rd.width
-			append(out, it)
+			ps.invalidateReg(ins.rd)
+			ps.setSlot(off, ins.rd, ins.rd.width)
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 
@@ -568,28 +690,28 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 		if mcIsPlainMem(ins, arm64.LDRSW) and mcIsSP(ins.memory.base)
 		{
 			off = ins.memory.offset
-			cached, ok = slotReg[off]
-			if ok and slotWidth[off] == 32 and mcIsGPRorZR(cached) and mcIsGPR(ins.rd)
+			cached, cw, ok = ps.findSlot(off)
+			if ok and cw == 32 and mcIsGPRorZR(cached) and mcIsGPR(ins.rd)
 			{
 				if mcIsZR(cached)
 				{
 					mv0 = new mcItem(mcKindInst, it.origOff)
 					mv0.ins = new arm64.Instruction
 					mv0.ins.opcode = arm64.MOVZ
-					mv0.ins.rd = arm64.GPR(ins.rd.number, 64)
+					mv0.ins.rd = cgGPR(ins.rd.number, 64)
 					mv0.ins.immediate = 0
-					append(out, mv0)
-					mcInvalidateReg(slotReg, slotWidth, ins.rd)
+					outN = peepPushItem(outBuf, outN, mv0)
+					ps.invalidateReg(ins.rd)
 					changed = true
 					continue
 				}
 				// If the exact sequence is: sxtw xR, wS ; str wR, [sp, #off] ; ldrsw xR, [sp, #off],
 				// xR already holds the sign-extended 32-bit value, so the reload is a pure no-op.
 				skipSxtw = false
-				if cached.number == ins.rd.number and len(out) >= 2
+				if cached.number == ins.rd.number and outN >= 2
 				{
-					p1 = out[len(out) - 1]
-					p2 = out[len(out) - 2]
+					p1 = outBuf[outN - 1]
+					p2 = outBuf[outN - 2]
 					if mcIsPlainInst(p1) and mcIsPlainMem(p1.ins, arm64.STR) and mcIsSP(p1.ins.memory.base) and p1.ins.memory.offset == off and mcIsPlainInst(p2) and p2.ins.opcode == arm64.SBFM and p2.ins.rd.width == 64 and p2.ins.shift == 0 and p2.ins.bit == 31 and mcIsGPR(p2.ins.rd) and p2.ins.rd.number == ins.rd.number
 					{
 						skipSxtw = true
@@ -603,17 +725,17 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 				sx = new mcItem(mcKindInst, it.origOff)
 				sx.ins = new arm64.Instruction
 				sx.ins.opcode = arm64.SBFM
-				sx.ins.rd = arm64.GPR(ins.rd.number, 64)
-				sx.ins.rn = arm64.GPR(cached.number, 64)
+				sx.ins.rd = cgGPR(ins.rd.number, 64)
+				sx.ins.rn = cgGPR(cached.number, 64)
 				sx.ins.shift = 0
 				sx.ins.bit = 31
-				append(out, sx)
-				mcInvalidateReg(slotReg, slotWidth, ins.rd)
+				outN = peepPushItem(outBuf, outN, sx)
+				ps.invalidateReg(ins.rd)
 				changed = true
 				continue
 			}
-			mcInvalidateReg(slotReg, slotWidth, ins.rd)
-			append(out, it)
+			ps.invalidateReg(ins.rd)
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 
@@ -622,10 +744,9 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 		{
 			off = ins.memory.offset
 			sz = ins.rd.width / 8
-			mcInvalidateOverlap(slotReg, slotWidth, off, sz)
-			slotReg[off] = ins.rd
-			slotWidth[off] = ins.rd.width
-			append(out, it)
+			ps.invalidateOverlap(off, sz)
+			ps.setSlot(off, ins.rd, ins.rd.width)
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 
@@ -634,49 +755,45 @@ fn peepholeSpForward(items:[]mcItem) []mcItem, bool
 		{
 			off = ins.memory.offset
 			sz = ins.rd.width / 8
-			mcInvalidateOverlap(slotReg, slotWidth, off, sz * 2)
-			slotReg[off] = ins.rd
-			slotWidth[off] = ins.rd.width
-			slotReg[off + sz] = ins.rt2
-			slotWidth[off + sz] = ins.rt2.width
-			append(out, it)
+			ps.invalidateOverlap(off, sz * 2)
+			ps.setSlot(off, ins.rd, ins.rd.width)
+			ps.setSlot(off + sz, ins.rt2, ins.rt2.width)
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 
 		// SP-relative LDP: invalidate dest regs, then record both loaded slots.
 		if mcIsPlainPairMem(ins, arm64.LDP) and mcIsSP(ins.memory.base)
 		{
-			mcInvalidateReg(slotReg, slotWidth, ins.rd)
-			mcInvalidateReg(slotReg, slotWidth, ins.rt2)
+			ps.invalidateReg(ins.rd)
+			ps.invalidateReg(ins.rt2)
 			off = ins.memory.offset
 			sz = ins.rd.width / 8
-			slotReg[off] = ins.rd
-			slotWidth[off] = ins.rd.width
-			slotReg[off + sz] = ins.rt2
-			slotWidth[off + sz] = ins.rt2.width
-			append(out, it)
+			ps.setSlot(off, ins.rd, ins.rd.width)
+			ps.setSlot(off + sz, ins.rt2, ins.rt2.width)
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 
 		// Any other store (non-SP pointer store or narrow SP store) may alias stack slots: clear cache.
 		if op == arm64.STR or op == arm64.STRB or op == arm64.STRH or op == arm64.STP
 		{
-			slotReg = new(map[int64]arm64.Register)
-			slotWidth = new(map[int64]int64)
-			append(out, it)
+			ps.clearSlots()
+			outN = peepPushItem(outBuf, outN, it)
 			continue
 		}
 
 		// General instruction: invalidate any cached register overwritten by rd, rt2, or writeback base.
-		mcInvalidateReg(slotReg, slotWidth, ins.rd)
-		mcInvalidateReg(slotReg, slotWidth, ins.rt2)
+		ps.invalidateReg(ins.rd)
+		ps.invalidateReg(ins.rt2)
 		if ins.memory != nil and (ins.memory.mode == arm64.PreIndex or ins.memory.mode == arm64.PostIndex)
 		{
-			mcInvalidateReg(slotReg, slotWidth, ins.memory.base)
+			ps.invalidateReg(ins.memory.base)
 		}
-		append(out, it)
+		outN = peepPushItem(outBuf, outN, it)
 	}
-	ret out, changed
+	if !changed { ret items, false }
+	ret outBuf[:outN], true
 }
 
 // peepholeArm64Once performs one pass of local machine-instruction peepholes
@@ -696,11 +813,10 @@ fn mcIsPureNonFlagGPRALU(ins:arm64.Instruction) bool
 	ret op == arm64.ADDImm or op == arm64.ADDReg or op == arm64.SUBImm or op == arm64.SUBReg or op == arm64.ANDImm or op == arm64.ANDReg or op == arm64.ORRImm or op == arm64.ORRReg or op == arm64.EORImm or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV or op == arm64.UBFM or op == arm64.SBFM or op == arm64.MOVZ or op == arm64.MOVN
 }
 
-fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
+fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64) []mcItem, bool
 {
 	n = len(items)
-	labelRefs = mcBuildLabelRefs(items)
-	out = new([]mcItem)
+	outN:int64 = 0
 	changed = false
 	i:int64 = 0
 	for i < n
@@ -729,7 +845,7 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 					cs.rn = a1.rd
 					if mcIsMovZero(a1)
 					{
-						cs.rm = arm64.ZR(64)
+						cs.rm = cgZR(64)
 					}
 					else
 					{
@@ -738,7 +854,7 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 					cs.condition = it.ins.condition
 					csItem = new mcItem(mcKindInst, it.origOff)
 					csItem.ins = cs
-					append(out, csItem)
+					outN = peepPushItem(outBuf, outN, csItem)
 					changed = true
 					i = tIdx + 1
 					continue
@@ -764,11 +880,11 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 						clobberOK = mcIsMovZero(arm2) or (arm2.rm.number != arm1.rd.number)
 						if widthOK and clobberOK
 						{
-							rD = arm64.GPR(arm1.rd.number, w)
-							rFalse = arm64.ZR(w)
+							rD = cgGPR(arm1.rd.number, w)
+							rFalse = cgZR(w)
 							if !mcIsMovZero(arm2)
 							{
-								rFalse = arm64.GPR(arm2.rm.number, w)
+								rFalse = cgGPR(arm2.rm.number, w)
 							}
 							cs = new arm64.Instruction
 							cs.opcode = arm64.CSEL
@@ -777,20 +893,20 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 							cs.condition = it.ins.condition
 							if mcIsMovReg(arm1)
 							{
-								cs.rm = arm64.GPR(arm1.rm.number, w)
+								cs.rm = cgGPR(arm1.rm.number, w)
 							}
 							else if mcIsMovZero(arm1)
 							{
-								cs.rm = arm64.ZR(w)
+								cs.rm = cgZR(w)
 							}
 							else
 							{
-								append(out, items[tIdx])
+								outN = peepPushItem(outBuf, outN, items[tIdx])
 								cs.rm = rD
 							}
 							csItem = new mcItem(mcKindInst, it.origOff)
 							csItem.ins = cs
-							append(out, csItem)
+							outN = peepPushItem(outBuf, outN, csItem)
 							changed = true
 							i = tIdx + 4
 							continue
@@ -804,13 +920,13 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 						clobberOK = mcIsMovZero(arm1) or (arm1.rm.number != arm2.rd.number)
 						if widthOK and clobberOK
 						{
-							rD = arm64.GPR(arm2.rd.number, w)
-							rTrue = arm64.ZR(w)
+							rD = cgGPR(arm2.rd.number, w)
+							rTrue = cgZR(w)
 							if !mcIsMovZero(arm1)
 							{
-								rTrue = arm64.GPR(arm1.rm.number, w)
+								rTrue = cgGPR(arm1.rm.number, w)
 							}
-							append(out, items[tIdx + 3])
+							outN = peepPushItem(outBuf, outN, items[tIdx + 3])
 							cs = new arm64.Instruction
 							cs.opcode = arm64.CSEL
 							cs.rd = rD
@@ -819,7 +935,7 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 							cs.condition = it.ins.condition
 							csItem = new mcItem(mcKindInst, it.origOff)
 							csItem.ins = cs
-							append(out, csItem)
+							outN = peepPushItem(outBuf, outN, csItem)
 							changed = true
 							i = tIdx + 4
 							continue
@@ -861,30 +977,30 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 						{
 							cmp = new arm64.Instruction
 							cmp.opcode = arm64.SUBSImm
-							cmp.rd = arm64.ZR(rTest.width)
+							cmp.rd = cgZR(rTest.width)
 							cmp.rn = rTest
 							cmp.immediate = 0
 							cmpItem = new mcItem(mcKindInst, it.origOff)
 							cmpItem.ins = cmp
-							append(out, cmpItem)
-							rD = arm64.GPR(arm1.rd.number, w)
-							rFalse = arm64.ZR(w)
-							if !mcIsMovZero(arm2) { rFalse = arm64.GPR(arm2.rm.number, w) }
+							outN = peepPushItem(outBuf, outN, cmpItem)
+							rD = cgGPR(arm1.rd.number, w)
+							rFalse = cgZR(w)
+							if !mcIsMovZero(arm2) { rFalse = cgGPR(arm2.rm.number, w) }
 							cs = new arm64.Instruction
 							cs.opcode = arm64.CSEL
 							cs.rd = rD
 							cs.rn = rFalse
 							cs.condition = cbCond
-							if mcIsMovReg(arm1) { cs.rm = arm64.GPR(arm1.rm.number, w) }
-							else if mcIsMovZero(arm1) { cs.rm = arm64.ZR(w) }
+							if mcIsMovReg(arm1) { cs.rm = cgGPR(arm1.rm.number, w) }
+							else if mcIsMovZero(arm1) { cs.rm = cgZR(w) }
 							else
 							{
-								append(out, items[tIdx])
+								outN = peepPushItem(outBuf, outN, items[tIdx])
 								cs.rm = rD
 							}
 							csItem = new mcItem(mcKindInst, it.origOff)
 							csItem.ins = cs
-							append(out, csItem)
+							outN = peepPushItem(outBuf, outN, csItem)
 							changed = true
 							i = tIdx + 4
 							continue
@@ -900,16 +1016,16 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 						{
 							cmp = new arm64.Instruction
 							cmp.opcode = arm64.SUBSImm
-							cmp.rd = arm64.ZR(rTest.width)
+							cmp.rd = cgZR(rTest.width)
 							cmp.rn = rTest
 							cmp.immediate = 0
 							cmpItem = new mcItem(mcKindInst, it.origOff)
 							cmpItem.ins = cmp
-							append(out, cmpItem)
-							rD = arm64.GPR(arm2.rd.number, w)
-							rTrue = arm64.ZR(w)
-							if !mcIsMovZero(arm1) { rTrue = arm64.GPR(arm1.rm.number, w) }
-							append(out, items[tIdx + 3])
+							outN = peepPushItem(outBuf, outN, cmpItem)
+							rD = cgGPR(arm2.rd.number, w)
+							rTrue = cgZR(w)
+							if !mcIsMovZero(arm1) { rTrue = cgGPR(arm1.rm.number, w) }
+							outN = peepPushItem(outBuf, outN, items[tIdx + 3])
 							cs = new arm64.Instruction
 							cs.opcode = arm64.CSEL
 							cs.rd = rD
@@ -918,7 +1034,7 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 							cs.condition = cbCond
 							csItem = new mcItem(mcKindInst, it.origOff)
 							csItem.ins = cs
-							append(out, csItem)
+							outN = peepPushItem(outBuf, outN, csItem)
 							changed = true
 							i = tIdx + 4
 							continue
@@ -927,17 +1043,17 @@ fn peepholeArm64CSel(items:[]mcItem) []mcItem, bool
 				}
 			}
 		}
-		append(out, it)
+		outN = peepPushItem(outBuf, outN, it)
 		i += 1
 	}
-	ret out, changed
+	if !changed { ret items, false }
+	ret outBuf[:outN], true
 }
 
-fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
+fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 {
 	n = len(items)
-	labelRefs = mcBuildLabelRefs(items)
-	out = new([]mcItem)
+	outN:int64 = 0
 	changed = false
 	i:int64 = 0
 	for i < n
@@ -958,7 +1074,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 
 		if !mcIsPlainInst(it)
 		{
-			append(out, it)
+			outN = peepPushItem(outBuf, outN, it)
 			i += 1
 			continue
 		}
@@ -983,7 +1099,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				// mov xA, xB ; mov xB, xA -> mov xA, xB (64-bit only so upper-32 zeroing is preserved)
 				if a.rd.width == 64 and b.rd.width == 64 and mcIsGPR(a.rm) and mcSameReg(a.rd, b.rm) and mcSameReg(a.rm, b.rd)
 				{
-					append(out, it)
+					outN = peepPushItem(outBuf, outN, it)
 					changed = true
 					i += 2
 					continue
@@ -991,7 +1107,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				// Exact duplicate mov
 				if mcSameReg(a.rd, b.rd) and mcSameReg(a.rm, b.rm)
 				{
-					append(out, it)
+					outN = peepPushItem(outBuf, outN, it)
 					changed = true
 					i += 2
 					continue
@@ -999,7 +1115,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				// Overwritten mov: mov rA, rB ; mov rA, rC (where rC != rA) -> mov rA, rC
 				if mcSameRegAnyWidth(a.rd, b.rd) and !mcSameRegAnyWidth(a.rd, b.rm)
 				{
-					append(out, it2)
+					outN = peepPushItem(outBuf, outN, it2)
 					changed = true
 					i += 2
 					continue
@@ -1012,13 +1128,13 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					mv.ins = mcMakeMovReg(b.rd, a.rm)
 					if i + 2 < n and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
 					{
-						append(out, mv)
+						outN = peepPushItem(outBuf, outN, mv)
 						changed = true
 						i += 2
 						continue
 					}
-					append(out, it)
-					append(out, mv)
+					outN = peepPushItem(outBuf, outN, it)
+					outN = peepPushItem(outBuf, outN, mv)
 					changed = true
 					i += 2
 					continue
@@ -1034,7 +1150,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					// Same register: drop redundant LDR completely.
 					if mcSameReg(a.rd, b.rd) and !mcIsZR(a.rd)
 					{
-						append(out, it)
+						outN = peepPushItem(outBuf, outN, it)
 						changed = true
 						i += 2
 						continue
@@ -1042,10 +1158,10 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					// Different GPR (or ZR -> GPR): forward via MOV instead of memory load.
 					if mcIsGPRorZR(a.rd) and mcIsGPR(b.rd)
 					{
-						append(out, it)
+						outN = peepPushItem(outBuf, outN, it)
 						mv = new mcItem(mcKindInst, it2.origOff)
 						mv.ins = mcMakeMovReg(b.rd, a.rd)
-						append(out, mv)
+						outN = peepPushItem(outBuf, outN, mv)
 						changed = true
 						i += 2
 						continue
@@ -1073,17 +1189,17 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					{
 						if mcSameReg(srcReg, b.rd) and !mcIsZR(srcReg)
 						{
-							append(out, it)
+							outN = peepPushItem(outBuf, outN, it)
 							changed = true
 							i += 2
 							continue
 						}
 						if mcIsGPRorZR(srcReg) and mcIsGPR(b.rd)
 						{
-							append(out, it)
+							outN = peepPushItem(outBuf, outN, it)
 							mv = new mcItem(mcKindInst, it2.origOff)
 							mv.ins = mcMakeMovReg(b.rd, srcReg)
-							append(out, mv)
+							outN = peepPushItem(outBuf, outN, mv)
 							changed = true
 							i += 2
 							continue
@@ -1100,17 +1216,17 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				{
 					if mcSameReg(a.rd, b.rd)
 					{
-						append(out, it)
+						outN = peepPushItem(outBuf, outN, it)
 						changed = true
 						i += 2
 						continue
 					}
 					if mcIsGPR(a.rd) and mcIsGPR(b.rd)
 					{
-						append(out, it)
+						outN = peepPushItem(outBuf, outN, it)
 						mv = new mcItem(mcKindInst, it2.origOff)
 						mv.ins = mcMakeMovReg(b.rd, a.rd)
-						append(out, mv)
+						outN = peepPushItem(outBuf, outN, mv)
 						changed = true
 						i += 2
 						continue
@@ -1121,7 +1237,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 			// Rule 8: Dead SP-relative STR immediately overwritten at the exact same slot.
 			if mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.STR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and a.memory.offset == b.memory.offset and a.rd.width == b.rd.width
 			{
-				append(out, it2)
+				outN = peepPushItem(outBuf, outN, it2)
 				changed = true
 				i += 2
 				continue
@@ -1147,7 +1263,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 						ldp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off1)
 						paired = new mcItem(mcKindInst, it.origOff)
 						paired.ins = ldp
-						append(out, paired)
+						outN = peepPushItem(outBuf, outN, paired)
 						changed = true
 						i += 2
 						continue
@@ -1162,7 +1278,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 						ldp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off2)
 						paired = new mcItem(mcKindInst, it.origOff)
 						paired.ins = ldp
-						append(out, paired)
+						outN = peepPushItem(outBuf, outN, paired)
 						changed = true
 						i += 2
 						continue
@@ -1190,7 +1306,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 						stp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off1)
 						paired = new mcItem(mcKindInst, it.origOff)
 						paired.ins = stp
-						append(out, paired)
+						outN = peepPushItem(outBuf, outN, paired)
 						changed = true
 						i += 2
 						continue
@@ -1205,7 +1321,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 						stp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off2)
 						paired = new mcItem(mcKindInst, it.origOff)
 						paired.ins = stp
-						append(out, paired)
+						outN = peepPushItem(outBuf, outN, paired)
 						changed = true
 						i += 2
 						continue
@@ -1225,7 +1341,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					pi.memory = new arm64.MemoryOperand(bBase, arm64.PostIndex, delta)
 					ni = new mcItem(mcKindInst, it.origOff)
 					ni.ins = pi
-					append(out, ni)
+					outN = peepPushItem(outBuf, outN, ni)
 					changed = true
 					i += 2
 					continue
@@ -1244,7 +1360,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					pi.memory = new arm64.MemoryOperand(aBase, arm64.PreIndex, delta)
 					ni = new mcItem(mcKindInst, it.origOff)
 					ni.ins = pi
-					append(out, ni)
+					outN = peepPushItem(outBuf, outN, ni)
 					changed = true
 					i += 2
 					continue
@@ -1262,7 +1378,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				st.memory = b.memory
 				ni = new mcItem(mcKindInst, it2.origOff)
 				ni.ins = st
-				append(out, ni)
+				outN = peepPushItem(outBuf, outN, ni)
 				changed = true
 				i += 2
 				continue
@@ -1275,12 +1391,12 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 			{
 				st = new arm64.Instruction
 				st.opcode = b.opcode
-				st.rd = arm64.ZR(b.rd.width)
+				st.rd = cgZR(b.rd.width)
 				st.memory = b.memory
 				ni = new mcItem(mcKindInst, it2.origOff)
 				ni.ins = st
 				ni.isVolatile = it2.isVolatile
-				append(out, ni)
+				outN = peepPushItem(outBuf, outN, ni)
 				changed = true
 				i += 2
 				continue
@@ -1296,7 +1412,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				{
 					re = new arm64.Instruction
 					re.opcode = aop
-					re.rd = arm64.GPR(b.rd.number, a.rd.width)
+					re.rd = cgGPR(b.rd.number, a.rd.width)
 					re.rn = a.rn
 					re.rm = a.rm
 					re.memory = a.memory
@@ -1305,7 +1421,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					re.bit = a.bit
 					ni = new mcItem(mcKindInst, it.origOff)
 					ni.ins = re
-					append(out, ni)
+					outN = peepPushItem(outBuf, outN, ni)
 					changed = true
 					i += 2
 					continue
@@ -1332,7 +1448,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 						mi.memory = new arm64.MemoryOperand(a.rm, b.memory.mode, b.memory.offset)
 						ni = new mcItem(mcKindInst, it2.origOff)
 						ni.ins = mi
-						append(out, ni)
+						outN = peepPushItem(outBuf, outN, ni)
 						changed = true
 						i += 2
 						continue
@@ -1345,24 +1461,24 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 			//   <32-bit write to wR> ; mov wR, wR -> <32-bit write to wR>
 			if mcWritesZeroExt32(a) and mcIsMovReg(b) and b.rd.width == 32 and b.rd.number == a.rd.number and b.rm.number == a.rd.number
 			{
-				append(out, it)
+				outN = peepPushItem(outBuf, outN, it)
 				changed = true
 				i += 2
 				continue
 			}
 			if mcWritesZeroExt32(a) and b.opcode == arm64.UBFM and mcIsGPR(b.rd) and b.rd.width == 64 and mcIsGPR(b.rn) and b.shift == 0 and b.bit == 31 and mcSameRegAnyWidth(a.rd, b.rn)
 			{
-				append(out, it)
+				outN = peepPushItem(outBuf, outN, it)
 				if b.rd.number != a.rd.number
 				{
 					mv = new arm64.Instruction
 					mv.opcode = arm64.ORRReg
 					mv.rd = b.rd
-					mv.rn = arm64.ZR(64)
-					mv.rm = arm64.GPR(a.rd.number, 64)
+					mv.rn = cgZR(64)
+					mv.rm = cgGPR(a.rd.number, 64)
 					ni = new mcItem(mcKindInst, it2.origOff)
 					ni.ins = mv
-					append(out, ni)
+					outN = peepPushItem(outBuf, outN, ni)
 				}
 				changed = true
 				i += 2
@@ -1375,7 +1491,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 			{
 				if b.rd.number == a.rd.number
 				{
-					append(out, it)
+					outN = peepPushItem(outBuf, outN, it)
 					changed = true
 					i += 2
 					continue
@@ -1385,19 +1501,19 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				{
 					rep = new arm64.Instruction
 					rep.opcode = a.opcode
-					rep.rd = arm64.GPR(b.rd.number, a.rd.width)
+					rep.rd = cgGPR(b.rd.number, a.rd.width)
 					rep.rn = a.rn
 					rep.immediate = a.immediate
 					rep.shift = a.shift
 					rep.bit = a.bit
 					ni = new mcItem(mcKindInst, it.origOff)
 					ni.ins = rep
-					append(out, ni)
+					outN = peepPushItem(outBuf, outN, ni)
 					changed = true
 					i += 2
 					continue
 				}
-				append(out, it)
+				outN = peepPushItem(outBuf, outN, it)
 				if a.opcode == arm64.MOVZ and a.shift == 0
 				{
 					mz = new arm64.Instruction
@@ -1407,18 +1523,18 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					mz.shift = 0
 					ni = new mcItem(mcKindInst, it2.origOff)
 					ni.ins = mz
-					append(out, ni)
+					outN = peepPushItem(outBuf, outN, ni)
 				}
 				else
 				{
 					mv = new arm64.Instruction
 					mv.opcode = arm64.ORRReg
 					mv.rd = b.rd
-					mv.rn = arm64.ZR(64)
-					mv.rm = arm64.GPR(a.rd.number, 64)
+					mv.rn = cgZR(64)
+					mv.rm = cgGPR(a.rd.number, 64)
 					ni = new mcItem(mcKindInst, it2.origOff)
 					ni.ins = mv
-					append(out, ni)
+					outN = peepPushItem(outBuf, outN, ni)
 				}
 				changed = true
 				i += 2
@@ -1437,7 +1553,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				sx.bit = 31
 				ni = new mcItem(mcKindInst, it.origOff)
 				ni.ins = sx
-				append(out, ni)
+				outN = peepPushItem(outBuf, outN, ni)
 				changed = true
 				i += 2
 				continue
@@ -1450,17 +1566,17 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 			{
 				if b.opcode == arm64.SBFM and mcIsGPR(b.rd) and b.rd.width == 64 and mcIsGPR(b.rn) and b.shift == 0 and b.bit == 31 and mcSameRegAnyWidth(a.rd, b.rn)
 				{
-					append(out, it)
+					outN = peepPushItem(outBuf, outN, it)
 					if b.rd.number != a.rd.number
 					{
 						mv = new arm64.Instruction
 						mv.opcode = arm64.ORRReg
 						mv.rd = b.rd
-						mv.rn = arm64.ZR(64)
-						mv.rm = arm64.GPR(a.rd.number, 64)
+						mv.rn = cgZR(64)
+						mv.rm = cgGPR(a.rd.number, 64)
 						ni = new mcItem(mcKindInst, it2.origOff)
 						ni.ins = mv
-						append(out, ni)
+						outN = peepPushItem(outBuf, outN, ni)
 					}
 					changed = true
 					i += 2
@@ -1471,18 +1587,18 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 					c = items[i + 2].ins
 					if c.opcode == arm64.SBFM and mcIsGPR(c.rd) and c.rd.width == 64 and mcIsGPR(c.rn) and c.shift == 0 and c.bit == 31 and mcSameRegAnyWidth(b.rd, c.rn)
 					{
-						append(out, it)
-						append(out, it2)
+						outN = peepPushItem(outBuf, outN, it)
+						outN = peepPushItem(outBuf, outN, it2)
 						if c.rd.number != b.rd.number
 						{
 							mv = new arm64.Instruction
 							mv.opcode = arm64.ORRReg
 							mv.rd = c.rd
-							mv.rn = arm64.ZR(64)
-							mv.rm = arm64.GPR(b.rd.number, 64)
+							mv.rn = cgZR(64)
+							mv.rm = cgGPR(b.rd.number, 64)
 							ni = new mcItem(mcKindInst, items[i + 2].origOff)
 							ni.ins = mv
-							append(out, ni)
+							outN = peepPushItem(outBuf, outN, ni)
 						}
 						changed = true
 						i += 3
@@ -1498,19 +1614,19 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 							{
 								srcRegNum = c.rd.number
 							}
-							append(out, it)
-							append(out, it2)
-							append(out, items[i + 2])
+							outN = peepPushItem(outBuf, outN, it)
+							outN = peepPushItem(outBuf, outN, it2)
+							outN = peepPushItem(outBuf, outN, items[i + 2])
 							if d.rd.number != srcRegNum
 							{
 								mv = new arm64.Instruction
 								mv.opcode = arm64.ORRReg
 								mv.rd = d.rd
-								mv.rn = arm64.ZR(64)
-								mv.rm = arm64.GPR(srcRegNum, 64)
+								mv.rn = cgZR(64)
+								mv.rm = cgGPR(srcRegNum, 64)
 								ni = new mcItem(mcKindInst, items[i + 3].origOff)
 								ni.ins = mv
-								append(out, ni)
+								outN = peepPushItem(outBuf, outN, ni)
 							}
 							changed = true
 							i += 4
@@ -1532,7 +1648,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				mz.shift = 0
 				ni = new mcItem(mcKindInst, it2.origOff)
 				ni.ins = mz
-				append(out, ni)
+				outN = peepPushItem(outBuf, outN, ni)
 				changed = true
 				i += 2
 				continue
@@ -1585,10 +1701,10 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 						alu.shift = a.shift
 						aluItem = new mcItem(mcKindInst, it.origOff)
 						aluItem.ins = alu
-						append(out, aluItem)
+						outN = peepPushItem(outBuf, outN, aluItem)
 						if cmpIdx == i + 2
 						{
-							append(out, it2)
+							outN = peepPushItem(outBuf, outN, it2)
 						}
 						newBr = new arm64.Instruction
 						newBr.opcode = arm64.BCond
@@ -1607,7 +1723,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 						newBrItem = new mcItem(mcKindInst, brItem.origOff)
 						newBrItem.ins = newBr
 						newBrItem.expr = brItem.expr
-						append(out, newBrItem)
+						outN = peepPushItem(outBuf, outN, newBrItem)
 						changed = true
 						i = cmpIdx + 2
 						continue
@@ -1618,7 +1734,7 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 			// Rule 17: Eliminate duplicate consecutive SP-relative stores to the exact same slot and width.
 			if mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.STR) and mcIsSP(a.memory.base) and mcIsSP(b.memory.base) and a.memory.offset == b.memory.offset and a.rd.width == b.rd.width
 			{
-				append(out, it2)
+				outN = peepPushItem(outBuf, outN, it2)
 				changed = true
 				i += 2
 				continue
@@ -1632,11 +1748,11 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 				c = items[i + 2].ins
 				if a.rd.width == 64 and b.rd.width == 64 and c.rd.width == 64 and mcIsGPR(a.rd) and mcIsGPR(b.rd) and mcIsGPR(c.rd) and mcSameReg(a.rd, b.rd) and !mcSameReg(a.rd, c.rd) and a.memory.offset == c.memory.offset and a.memory.offset != b.memory.offset
 				{
-					append(out, it)
+					outN = peepPushItem(outBuf, outN, it)
 					mv = new mcItem(mcKindInst, items[i + 2].origOff)
 					mv.ins = mcMakeMovReg(c.rd, a.rd)
-					append(out, mv)
-					append(out, it2)
+					outN = peepPushItem(outBuf, outN, mv)
+					outN = peepPushItem(outBuf, outN, it2)
 					changed = true
 					i += 3
 					continue
@@ -1653,13 +1769,13 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 			{
 				nb = new arm64.Instruction
 				nb.opcode = b2.opcode
-				nb.rd = arm64.GPR(a.rm.number, b2.rd.width)
+				nb.rd = cgGPR(a.rm.number, b2.rd.width)
 				nb.bit = b2.bit
 				nbItem = new mcItem(mcKindInst, items[i + 1].origOff)
 				nbItem.ins = nb
 				nbItem.expr = items[i + 1].expr
-				append(out, it)
-				append(out, nbItem)
+				outN = peepPushItem(outBuf, outN, it)
+				outN = peepPushItem(outBuf, outN, nbItem)
 				changed = true
 				i += 2
 				continue
@@ -1675,26 +1791,31 @@ fn peepholeArm64Once(items:[]mcItem) []mcItem, bool
 			{
 				nb = new arm64.Instruction
 				nb.opcode = b2.opcode
-				nb.rn = arm64.GPR(a.rm.number, 64)
+				nb.rn = cgGPR(a.rm.number, 64)
 				nbItem = new mcItem(mcKindInst, items[i + 1].origOff)
 				nbItem.ins = nb
-				append(out, nbItem)
+				outN = peepPushItem(outBuf, outN, nbItem)
 				changed = true
 				i += 2
 				continue
 			}
 		}
 
-		append(out, it)
+		outN = peepPushItem(outBuf, outN, it)
 		i += 1
 	}
-	ret out, changed
+	if !changed { ret items, false }
+	ret outBuf[:outN], true
 }
 
 // relaxFarTbz rewrites any TBZ/TBNZ whose target label could exceed the +-32 KiB
 // (+-8192 words) immediate range into an inverted TBZ/TBNZ skipping an unconditional B.
 fn relaxFarTbz(items:[]mcItem) []mcItem
 {
+	if len(items) < 4096
+	{
+		ret items
+	}
 	cur = items
 	seq:int64 = 0
 	for round:int64 = 0; round < 3; round += 1
@@ -1810,7 +1931,7 @@ fn mcMatchLdrhPreDec2(it:mcItem) arm64.Register, arm64.Register, bool
 			pNum = int64((w >> 5) & uint32(31))
 			if mNum < 31 and pNum < 31
 			{
-				ret arm64.GPR(mNum, 32), arm64.GPR(pNum, 64), true
+				ret cgGPR(mNum, 32), cgGPR(pNum, 64), true
 			}
 		}
 	}
@@ -1833,7 +1954,7 @@ fn mcMatchSubImm1_32(it:mcItem) arm64.Register, arm64.Register, bool
 			nNum = int64((w >> 5) & uint32(31))
 			if dNum < 31 and nNum < 31
 			{
-				ret arm64.GPR(dNum, 32), arm64.GPR(nNum, 32), true
+				ret cgGPR(dNum, 32), cgGPR(nNum, 32), true
 			}
 		}
 	}
@@ -1908,6 +2029,19 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 	{
 		ret items
 	}
+	hasLdrh = false
+	for it = items
+	{
+		if it.kind == mcKindInst and it.ins != nil and it.ins.opcode == arm64.LDRH
+		{
+			hasLdrh = true
+			break
+		}
+	}
+	if !hasLdrh
+	{
+		ret items
+	}
 	// Count label references across the function. We use reserved scratch SIMD
 	// registers v16/v17 (never allocated by regalloc), and also caller-saved
 	// v18..v20 for 4x unrolling when the function does not touch them.
@@ -1948,7 +2082,7 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 							nNum = int64((sw >> 5) & uint32(31))
 							if dNum < 31 and dNum == nNum
 							{
-								subP = arm64.GPR(dNum, 64)
+								subP = cgGPR(dNum, 64)
 							}
 						}
 					}
@@ -2039,8 +2173,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 											// Guard 2: cmp wN, #8 ; b.ls Lloop (so vector loop runs only while wN > 8, leaving 1..8 for scalar tail)
 											cmpN = new arm64.Instruction
 											cmpN.opcode = arm64.SUBSImm
-											cmpN.rd = arm64.ZR(32)
-											cmpN.rn = arm64.GPR(nNum, 32)
+											cmpN.rd = cgZR(32)
+											cmpN.rn = cgGPR(nNum, 32)
 											cmpN.immediate = 8
 											cmpNItem = new mcItem(mcKindInst, orig)
 											cmpNItem.ins = cmpN
@@ -2060,8 +2194,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 												// cmp wN, #32 ; b.ls Lvec
 												cmpN32 = new arm64.Instruction
 												cmpN32.opcode = arm64.SUBSImm
-												cmpN32.rd = arm64.ZR(32)
-												cmpN32.rn = arm64.GPR(nNum, 32)
+												cmpN32.rd = cgZR(32)
+												cmpN32.rn = cgGPR(nNum, 32)
 												cmpN32.immediate = 32
 												cmpN32Item = new mcItem(mcKindInst, orig)
 												cmpN32Item.ins = cmpN32
@@ -2080,8 +2214,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 												// sub xP, xP, #64
 												subP4 = new arm64.Instruction
 												subP4.opcode = arm64.SUBImm
-												subP4.rd = arm64.GPR(pNum, 64)
-												subP4.rn = arm64.GPR(pNum, 64)
+												subP4.rd = cgGPR(pNum, 64)
+												subP4.rn = cgGPR(pNum, 64)
 												subP4.immediate = 64
 												subP4Item = new mcItem(mcKindInst, orig)
 												subP4Item.ins = subP4
@@ -2100,8 +2234,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 												// sub wN, wN, #32
 												subN4 = new arm64.Instruction
 												subN4.opcode = arm64.SUBImm
-												subN4.rd = arm64.GPR(nNum, 32)
-												subN4.rn = arm64.GPR(nNum, 32)
+												subN4.rd = cgGPR(nNum, 32)
+												subN4.rn = cgGPR(nNum, 32)
 												subN4.immediate = 32
 												subN4Item = new mcItem(mcKindInst, orig)
 												subN4Item.ins = subN4
@@ -2109,8 +2243,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 												// cmp wN, #32 ; b.hi Lvec4
 												cmpN4 = new arm64.Instruction
 												cmpN4.opcode = arm64.SUBSImm
-												cmpN4.rd = arm64.ZR(32)
-												cmpN4.rn = arm64.GPR(nNum, 32)
+												cmpN4.rd = cgZR(32)
+												cmpN4.rn = cgGPR(nNum, 32)
 												cmpN4.immediate = 32
 												cmpN4Item = new mcItem(mcKindInst, orig)
 												cmpN4Item.ins = cmpN4
@@ -2125,8 +2259,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 												// cmp wN, #8 ; b.ls Lloop
 												cmpN4End = new arm64.Instruction
 												cmpN4End.opcode = arm64.SUBSImm
-												cmpN4End.rd = arm64.ZR(32)
-												cmpN4End.rn = arm64.GPR(nNum, 32)
+												cmpN4End.rd = cgZR(32)
+												cmpN4End.rn = cgGPR(nNum, 32)
 												cmpN4End.immediate = 8
 												cmpN4EndItem = new mcItem(mcKindInst, orig)
 												cmpN4EndItem.ins = cmpN4End
@@ -2146,8 +2280,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 											// sub xP, xP, #16
 											subP = new arm64.Instruction
 											subP.opcode = arm64.SUBImm
-											subP.rd = arm64.GPR(pNum, 64)
-											subP.rn = arm64.GPR(pNum, 64)
+											subP.rd = cgGPR(pNum, 64)
+											subP.rn = cgGPR(pNum, 64)
 											subP.immediate = 16
 											subPItem = new mcItem(mcKindInst, orig)
 											subPItem.ins = subP
@@ -2161,8 +2295,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 											// sub wN, wN, #8
 											subN = new arm64.Instruction
 											subN.opcode = arm64.SUBImm
-											subN.rd = arm64.GPR(nNum, 32)
-											subN.rn = arm64.GPR(nNum, 32)
+											subN.rd = cgGPR(nNum, 32)
+											subN.rn = cgGPR(nNum, 32)
 											subN.immediate = 8
 											subNItem = new mcItem(mcKindInst, orig)
 											subNItem.ins = subN
@@ -2170,8 +2304,8 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 											// cmp wN, #8 ; b.hi Lvec
 											cmpN2 = new arm64.Instruction
 											cmpN2.opcode = arm64.SUBSImm
-											cmpN2.rd = arm64.ZR(32)
-											cmpN2.rn = arm64.GPR(nNum, 32)
+											cmpN2.rd = cgZR(32)
+											cmpN2.rn = cgGPR(nNum, 32)
 											cmpN2.immediate = 8
 											cmpN2Item = new mcItem(mcKindInst, orig)
 											cmpN2Item.ins = cmpN2
@@ -2207,13 +2341,18 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 
 // peepholeDeadSpStores deletes non-volatile SP-relative stores to slots in
 // deadableSlots that are never loaded anywhere in the function.
-fn peepholeDeadSpStores(items:[]mcItem, deadableSlots:map[int64]bool) []mcItem, bool
+fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[int64]bool) []mcItem, bool
 {
 	if len(deadableSlots) == 0
 	{
 		ret items, false
 	}
-	loadedSp = new(map[int64]bool)
+	loadedSp = ps.loadedSp
+	for ki = 0; ki < ps.loadedSpLen; ki += 1
+	{
+		delete(loadedSp, ps.loadedSpKeys[ki])
+	}
+	kLen:int64 = 0
 	for it = items
 	{
 		if it.kind != mcKindInst or it.ins == nil
@@ -2227,19 +2366,20 @@ fn peepholeDeadSpStores(items:[]mcItem, deadableSlots:map[int64]bool) []mcItem, 
 			if op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.LDRSW or op == arm64.LDRSB or op == arm64.LDRSH or op == arm64.LDUR or op == arm64.LDURB or op == arm64.LDURH or op == arm64.LDURSW or op == arm64.LDURSB or op == arm64.LDURSH
 			{
 				off = ins.memory.offset
-				loadedSp[off] = true
-				loadedSp[off - (off & 7)] = true
+				if !loadedSp[off] { loadedSp[off] = true; kLen = peepPushInt(ps.loadedSpKeys, kLen, off) }
+				aligned = off - (off & 7)
+				if !loadedSp[aligned] { loadedSp[aligned] = true; kLen = peepPushInt(ps.loadedSpKeys, kLen, aligned) }
 			}
 			else if op == arm64.LDP
 			{
 				off = ins.memory.offset
-				loadedSp[off] = true
-				loadedSp[off + 8] = true
+				if !loadedSp[off] { loadedSp[off] = true; kLen = peepPushInt(ps.loadedSpKeys, kLen, off) }
+				if !loadedSp[off + 8] { loadedSp[off + 8] = true; kLen = peepPushInt(ps.loadedSpKeys, kLen, off + 8) }
 			}
 		}
 	}
-	out = new([]mcItem)
-	changed = false
+	ps.loadedSpLen = kLen
+	hasDead = false
 	for it = items
 	{
 		if !it.isVolatile and mcIsPlainInst(it) and it.ins.memory != nil and it.ins.memory.mode == arm64.UnsignedOffset and mcIsSP(it.ins.memory.base)
@@ -2250,28 +2390,61 @@ fn peepholeDeadSpStores(items:[]mcItem, deadableSlots:map[int64]bool) []mcItem, 
 				off = it.ins.memory.offset
 				if deadableSlots[off] and !loadedSp[off]
 				{
-					changed = true
+					hasDead = true
+					break
+				}
+			}
+		}
+	}
+	if !hasDead
+	{
+		ret items, false
+	}
+	out = new([]mcItem)
+	for it = items
+	{
+		if !it.isVolatile and mcIsPlainInst(it) and it.ins.memory != nil and it.ins.memory.mode == arm64.UnsignedOffset and mcIsSP(it.ins.memory.base)
+		{
+			op = it.ins.opcode
+			if op == arm64.STR or op == arm64.STRH or op == arm64.STRB
+			{
+				off = it.ins.memory.offset
+				if deadableSlots[off] and !loadedSp[off]
+				{
 					continue
 				}
 			}
 		}
 		append(out, it)
 	}
-	ret out, changed
+	ret out, true
 }
 
 fn peepholeArm64Full(items:[]mcItem, optLevel:int64, allowNeon:bool, deadableSlots:map[int64]bool) []mcItem
+{
+	ret peepholeArm64FullWithScratch(items, new arm64PeepScratch, optLevel, allowNeon, deadableSlots)
+}
+
+fn peepholeArm64FullWithScratch(items:[]mcItem, ps:arm64PeepScratch, optLevel:int64, allowNeon:bool, deadableSlots:map[int64]bool) []mcItem
 {
 	cur = items
 	if optLevel >= 1
 	{
 		for pass:int64 = 0; pass < 3; pass += 1
 		{
-			n0, c0 = peepholeArm64CSel(cur)
-			n1, c1 = peepholeSpForward(n0)
-			n1b, c1b = peepholeDeadSpStores(n1, deadableSlots)
-			n2, c2 = peepholeArm64Once(n1b)
-			cur = n2
+			labelRefs = mcBuildLabelRefsInto(cur, ps)
+			n0, c0 = peepholeArm64CSel(cur, ps.buf, labelRefs)
+			if c0
+			{
+				cur = n0
+				labelRefs = mcBuildLabelRefsInto(cur, ps)
+			}
+			n1, c1 = peepholeSpForward(cur, ps, labelRefs)
+			if c1 { cur = n1 }
+			n1b, c1b = peepholeDeadSpStores(cur, ps, deadableSlots)
+			if c1b { cur = n1b }
+			n2, c2 = peepholeArm64Once(cur, ps.buf)
+			if c2 { cur = n2 }
 			if !c0 and !c1 and !c1b and !c2
 			{
 				break
