@@ -1378,13 +1378,19 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 		}
 
 		// Fold unary integer operations on constants.
-		if (op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt) and inst.dst >= 0 and inst.src1 >= 0 and isConst[inst.src1]
+		if (op == OpNeg or op == OpAbs or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt) and inst.dst >= 0 and inst.src1 >= 0 and isConst[inst.src1]
 		{
 			v = constVal[inst.src1]
 			res:uint64 = 0
 			if op == OpNeg
 			{
 				res = uint64(-signExtendVal(v, inst.size))
+			}
+			else if op == OpAbs
+			{
+				sv = signExtendVal(v, inst.size)
+				if sv < 0 { sv = -sv }
+				res = uint64(sv)
 			}
 			else if op == OpBitNot
 			{
@@ -4847,13 +4853,14 @@ fn promoteLocalsToVregsWithScratch(f:Function, sc:optScratch)
 		}
 	}
 
-	// Promote all eligible non-address-taken scalar locals with >= 2 accesses.
+	// Promote all eligible non-address-taken scalar locals with >= 2 accesses,
+	// plus any eligible parameter with >= 1 access (already in a register at entry).
 	sc.cvDefBB = optEnsureInt(sc.cvDefBB, nLoc, -1)
 	localToVreg = sc.cvDefBB
 	promotedCount:int64 = 0
 	for li = 0; li < nLoc; li += 1
 	{
-		if eligible[li] and accesses[li] >= 2
+		if eligible[li] and (accesses[li] >= 2 or (li < f.paramCount and accesses[li] >= 1))
 		{
 			localToVreg[li] = f.vregCount
 			f.vregCount += 1
@@ -4979,7 +4986,7 @@ fn promoteLocalsToVregsWithScratch(f:Function, sc:optScratch)
 				pop = prev.op
 				if loc.isUnsigned
 				{
-					if (pop == OpLoadMem and !prev.isFloat and prev.isUnsigned and prev.size <= 4) or (pop == OpZeroExt and prev.fromSize <= 4) or (pop == OpConst and prev.imm <= uint64(0xffffffff)) or (prev.size == 4 and (pop == OpAdd or pop == OpSub or pop == OpMul or pop == OpSDiv or pop == OpUDiv or pop == OpSRem or pop == OpURem or pop == OpAnd or pop == OpOr or pop == OpXor or pop == OpShl or pop == OpLShr or pop == OpAShr or pop == OpNeg or pop == OpBitNot)) or (pop >= OpCmpEq and pop <= OpCmpUGe) or (pop >= OpFCmpEq and pop <= OpFCmpGe) or pop == OpLogNot
+					if (pop == OpLoadMem and !prev.isFloat and prev.isUnsigned and prev.size <= 4) or (pop == OpZeroExt and prev.fromSize <= 4) or (pop == OpConst and prev.imm <= uint64(0xffffffff)) or (prev.size == 4 and (pop == OpAdd or pop == OpSub or pop == OpMul or pop == OpSDiv or pop == OpUDiv or pop == OpSRem or pop == OpURem or pop == OpAnd or pop == OpOr or pop == OpXor or pop == OpShl or pop == OpLShr or pop == OpAShr or pop == OpNeg or pop == OpAbs or pop == OpBitNot)) or (pop >= OpCmpEq and pop <= OpCmpUGe) or (pop >= OpFCmpEq and pop <= OpFCmpGe) or pop == OpLogNot
 					{
 						canCoalesce = true
 					}
@@ -5823,7 +5830,7 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 
 		if inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
 		{
-			if (op == OpLoadMem and !inst.isFloat and inst.isUnsigned and inst.size <= 4) or (op == OpZeroExt and inst.fromSize <= 4) or (op == OpConst and inst.imm <= uint64(0xffffffff)) or (inst.size == 4 and (op == OpAdd or op == OpSub or op == OpMul or op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpNeg or op == OpBitNot)) or (op >= OpCmpEq and op <= OpCmpUGe) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpLogNot
+			if (op == OpLoadMem and !inst.isFloat and inst.isUnsigned and inst.size <= 4) or (op == OpZeroExt and inst.fromSize <= 4) or (op == OpConst and inst.imm <= uint64(0xffffffff)) or (inst.size == 4 and (op == OpAdd or op == OpSub or op == OpMul or op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpNeg or op == OpAbs or op == OpBitNot)) or (op >= OpCmpEq and op <= OpCmpUGe) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpLogNot
 			{
 				if sc.bbZextGen[inst.dst] != g
 				{
@@ -6074,6 +6081,7 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 		sc.vregMarkGen += 1
 		loopDefGen = sc.vregMarkGen
 		hasOpaqueBarrier = false
+		hasCall = false
 		headerEnd = loopEnd
 		seenHeaderBranch = false
 		storeN:int64 = 0
@@ -6083,6 +6091,10 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 		{
 			inst = f.insts[i]
 			op = inst.op
+			if op == OpCall or op == OpCallIndirect or op == OpInlineAsm
+			{
+				hasCall = true
+			}
 			if op == OpLabel and i > hdrIdx and inst.labelId >= 0 and inst.labelId < lc
 			{
 				sc.lblMark[inst.labelId] = innerLblGen
@@ -6245,7 +6257,33 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 				bg = sc.bbGen
 				continue
 			}
-			// Tier 1: Unconditional pure-op hoisting for OpAddrGlobal in call/barrier-free loops.
+			// Tier 1a: Loop-invariant pure OpSignExt / OpZeroExt in call-free loops.
+			if !hasCall and (op == OpSignExt or op == OpZeroExt) and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc and defCount[inst.src1] == 1 and sc.vregMark[inst.src1] != loopDefGen
+			{
+				extKey = "EX:" + op.str() + ":" + inst.src1.str() + ":" + inst.fromSize.str() + ":" + inst.size.str()
+				prevV, hasPrev = hoistedKeyToVreg[extKey]
+				if hasPrev
+				{
+					hoistAlias[inst.dst] = prevV
+					sc.vregMark[inst.dst] = 0
+					removeIdx[i] = true
+					changed = true
+					continue
+				}
+				hoistedKeyToVreg[extKey] = inst.dst
+				pInst = new Inst(op)
+				pInst.dst = inst.dst
+				pInst.src1 = inst.src1
+				pInst.fromSize = inst.fromSize
+				pInst.size = inst.size
+				pInst.line = inst.line
+				append(hoisted, pInst)
+				sc.vregMark[inst.dst] = 0
+				removeIdx[i] = true
+				changed = true
+				continue
+			}
+			// Tier 1b: Unconditional pure-op hoisting for OpAddrGlobal in call/barrier-free loops.
 			// Avoid hoisting OpAddrString (typically cold error/format strings) or globals across calls,
 			// which otherwise bloat preheaders and increase spill pressure on register-constrained targets.
 			if op == OpAddrGlobal and !hasOpaqueBarrier and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
