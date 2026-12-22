@@ -5717,7 +5717,7 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 
 	// Pre-scan incoming control-flow predecessor counts per label so CSE state
 	// can propagate safely along single-predecessor dominating edges.
-	prevTerminates = true
+	prevTerminates = false
 	for inst = f.insts
 	{
 		op = inst.op
@@ -5742,23 +5742,29 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 		}
 		if op == OpBr
 		{
-			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+			if !prevTerminates and inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
 			prevTerminates = true
 			continue
 		}
 		if op == OpCondBr
 		{
-			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
-			if inst.falseLabel >= 0 and inst.falseLabel < lc { sc.labelPreds[inst.falseLabel] += 1 }
+			if !prevTerminates
+			{
+				if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+				if inst.falseLabel >= 0 and inst.falseLabel < lc { sc.labelPreds[inst.falseLabel] += 1 }
+			}
 			prevTerminates = true
 			continue
 		}
 		if op == OpSwitch
 		{
-			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
-			for sl = inst.switchLabels
+			if !prevTerminates
 			{
-				if sl >= 0 and sl < lc { sc.labelPreds[sl] += 1 }
+				if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+				for sl = inst.switchLabels
+				{
+					if sl >= 0 and sl < lc { sc.labelPreds[sl] += 1 }
+				}
 			}
 			prevTerminates = true
 			continue
@@ -5772,7 +5778,10 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 			prevTerminates = false
 			continue
 		}
-		prevTerminates = op == OpRet or op == OpIndirectBr
+		if !prevTerminates
+		{
+			prevTerminates = op == OpRet or op == OpIndirectBr or (op == OpCall and inst.landingPad < 0 and optIsNoreturnCallee(inst.callee))
+		}
 	}
 
 	savedState = new(map[int64]cseState)
@@ -6063,6 +6072,10 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 		{
 			sc.cseLoadLen = 0
 			sc.cseNarrowLen = 0
+			if op == OpCall and inst.landingPad < 0 and optIsNoreturnCallee(inst.callee)
+			{
+				curReachable = false
+			}
 		}
 
 		if op == OpLoadMem and !inst.isVolatile and inst.dst >= 0 and inst.dst < vc and inst.src1 >= 0 and inst.src1 < vc
