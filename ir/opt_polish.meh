@@ -3564,3 +3564,262 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 	f.insts = out
 	ret true
 }
+
+// lowerSmallCopyMem lowers non-volatile 1/2/4/8-byte OpCopyMem instructions into
+// OpLoadMem + OpStoreMem before local promotion and CSE so small struct copies
+// (e.g. inlined 8-byte struct returns) can be promoted to registers and forwarded.
+fn lowerSmallCopyMem(f:Function) bool
+{
+	n = len(f.insts)
+	hasSmall = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpCopyMem and !inst.isVolatile and (inst.size == 1 or inst.size == 2 or inst.size == 4 or inst.size == 8) and inst.src1 >= 0 and inst.src2 >= 0
+		{
+			hasSmall = true
+			break
+		}
+	}
+	if !hasSmall { ret false }
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpCopyMem and !inst.isVolatile and (inst.size == 1 or inst.size == 2 or inst.size == 4 or inst.size == 8) and inst.src1 >= 0 and inst.src2 >= 0
+		{
+			tmp = f.newVreg()
+			ld = new Inst(OpLoadMem)
+			ld.dst = tmp
+			ld.src1 = inst.src2
+			ld.size = inst.size
+			ld.isUnsigned = true
+			append(out, ld)
+
+			st = new Inst(OpStoreMem)
+			st.src1 = inst.src1
+			st.src2 = tmp
+			st.size = inst.size
+			append(out, st)
+			continue
+		}
+		append(out, inst)
+	}
+	f.insts = out
+	ret true
+}
+
+// eliminateRedundantMasks runs a backwards demanded-bits analysis to remove
+// single-def OpAnd(x, constMask) operations whose cleared bits are never
+// demanded by any downstream use (e.g. ((a & 0xff) - b - c) & 0xff).
+fn eliminateRedundantMasks(f:Function) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 3 or vc <= 0 { ret false }
+
+	defCount = makeSlice[int64](vc, 0)
+	isConstV = makeSlice[bool](vc, false)
+	constValV = makeSlice[uint64](vc, 0)
+	hasAndConst = false
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCount[inst.dst] += 1
+			if inst.op == OpConst and !inst.isFloat
+			{
+				isConstV[inst.dst] = true
+				constValV[inst.dst] = inst.imm
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCount[inst.dst2] += 1 }
+	}
+	for v = 0; v < vc; v += 1
+	{
+		if defCount[v] != 1 { isConstV[v] = false }
+	}
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpAnd and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
+		{
+			if isConstV[inst.src2] or isConstV[inst.src1]
+			{
+				hasAndConst = true
+				break
+			}
+		}
+	}
+	if !hasAndConst { ret false }
+
+	allBits = uint64(0) - uint64(1)
+	demanded = makeSlice[uint64](vc, uint64(0))
+
+	for sweep = 0; sweep < 3; sweep += 1
+	{
+		for i = n - 1; i >= 0; i -= 1
+		{
+			inst = f.insts[i]
+			op = inst.op
+			if inst.sretVreg >= 0 and inst.sretVreg < vc { demanded[inst.sretVreg] = allBits }
+			for a = inst.args
+			{
+				if a >= 0 and a < vc { demanded[a] = allBits }
+			}
+			d:uint64 = allBits
+			if inst.dst >= 0 and inst.dst < vc
+			{
+				d = demanded[inst.dst]
+			}
+			if op == OpAnd and !inst.isFloat and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
+			{
+				if isConstV[inst.src2]
+				{
+					demanded[inst.src1] = demanded[inst.src1] | (d & constValV[inst.src2])
+					demanded[inst.src2] = allBits
+				}
+				else if isConstV[inst.src1]
+				{
+					demanded[inst.src2] = demanded[inst.src2] | (d & constValV[inst.src1])
+					demanded[inst.src1] = allBits
+				}
+				else
+				{
+					demanded[inst.src1] = demanded[inst.src1] | d
+					demanded[inst.src2] = demanded[inst.src2] | d
+				}
+				continue
+			}
+			if (op == OpOr or op == OpXor) and !inst.isFloat and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
+			{
+				demanded[inst.src1] = demanded[inst.src1] | d
+				demanded[inst.src2] = demanded[inst.src2] | d
+				continue
+			}
+			if op == OpBitNot and !inst.isFloat and inst.src1 >= 0 and inst.src1 < vc
+			{
+				demanded[inst.src1] = demanded[inst.src1] | d
+				continue
+			}
+			if (op == OpAdd or op == OpSub or op == OpMul) and !inst.isFloat and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
+			{
+				if d != uint64(0) and (d & (d + uint64(1))) == uint64(0)
+				{
+					demanded[inst.src1] = demanded[inst.src1] | d
+					demanded[inst.src2] = demanded[inst.src2] | d
+				}
+				else if d != uint64(0)
+				{
+					demanded[inst.src1] = allBits
+					demanded[inst.src2] = allBits
+				}
+				continue
+			}
+			if op == OpNeg and !inst.isFloat and inst.src1 >= 0 and inst.src1 < vc
+			{
+				if d != uint64(0) and (d & (d + uint64(1))) == uint64(0)
+				{
+					demanded[inst.src1] = demanded[inst.src1] | d
+				}
+				else if d != uint64(0)
+				{
+					demanded[inst.src1] = allBits
+				}
+				continue
+			}
+			if op == OpShl and !inst.isFloat and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
+			{
+				if isConstV[inst.src2] and constValV[inst.src2] < uint64(64)
+				{
+					demanded[inst.src1] = demanded[inst.src1] | (d >> constValV[inst.src2])
+				}
+				else
+				{
+					demanded[inst.src1] = allBits
+				}
+				demanded[inst.src2] = allBits
+				continue
+			}
+			if op == OpStoreMem and !inst.isFloat
+			{
+				if inst.src1 >= 0 and inst.src1 < vc { demanded[inst.src1] = allBits }
+				if inst.src2 >= 0 and inst.src2 < vc
+				{
+					stMask = allBits
+					if inst.size == 1 { stMask = uint64(0xff) }
+					else if inst.size == 2 { stMask = uint64(0xffff) }
+					else if inst.size == 4 { stMask = uint64(0xffffffff) }
+					demanded[inst.src2] = demanded[inst.src2] | stMask
+				}
+				continue
+			}
+			if (op == OpZeroExt or op == OpSignExt) and !inst.isFloat and inst.src1 >= 0 and inst.src1 < vc
+			{
+				extMask = d
+				if inst.fromSize == 1 { extMask = uint64(0xff) }
+				else if inst.fromSize == 2 { extMask = uint64(0xffff) }
+				else if inst.fromSize == 4 { extMask = uint64(0xffffffff) }
+				demanded[inst.src1] = demanded[inst.src1] | extMask
+				continue
+			}
+			if inst.src1 >= 0 and inst.src1 < vc { demanded[inst.src1] = allBits }
+			if inst.src2 >= 0 and inst.src2 < vc { demanded[inst.src2] = allBits }
+		}
+	}
+
+	alias = makeSlice[int64](vc, -1)
+	anyAlias = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpAnd and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
+		{
+			xV:int64 = -1
+			mVal:uint64 = 0
+			if isConstV[inst.src2] and !isConstV[inst.src1]
+			{
+				xV = inst.src1
+				mVal = constValV[inst.src2]
+			}
+			else if isConstV[inst.src1] and !isConstV[inst.src2]
+			{
+				xV = inst.src2
+				mVal = constValV[inst.src1]
+			}
+			if xV >= 0 and xV != inst.dst and defCount[xV] == 1
+			{
+				dv = demanded[inst.dst]
+				if dv != uint64(0) and dv != allBits and (dv & mVal) == dv
+				{
+					// Resolve chains.
+					root = xV
+					for root >= 0 and root < vc and alias[root] >= 0
+					{
+						root = alias[root]
+					}
+					alias[inst.dst] = root
+					anyAlias = true
+				}
+			}
+		}
+	}
+	if !anyAlias { ret false }
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.src1 >= 0 and inst.src1 < vc and alias[inst.src1] >= 0 { inst.src1 = alias[inst.src1] }
+		if inst.src2 >= 0 and inst.src2 < vc and alias[inst.src2] >= 0 { inst.src2 = alias[inst.src2] }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc and alias[inst.sretVreg] >= 0 { inst.sretVreg = alias[inst.sretVreg] }
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			a = inst.args[ai]
+			if a >= 0 and a < vc and alias[a] >= 0 { inst.args[ai] = alias[a] }
+		}
+	}
+	ret true
+}
