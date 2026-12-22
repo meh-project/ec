@@ -5254,16 +5254,20 @@ fn cloneCseStateFromScratch(sc:optScratch, vc:int64, defCount:[]int64) cseState
 	sc.savedConstLen = n
 
 	st.addrOff = sc.savedAddrLen
-	st.addrLen = sc.cseAddrLen
 	n = sc.savedAddrLen
 	for i = 0; i < sc.cseAddrLen; i += 1
 	{
 		k = sc.cseAddrKeys[i]
-		optPushInt(sc.savedAddrKeys, n, k)
-		optPushInt(sc.savedAddrBases, n, sc.bbAddrBase[k])
-		n = optPushInt(sc.savedAddrOffs, n, sc.bbAddrOff[k])
+		ab = sc.bbAddrBase[k]
+		if sc.bbAddrGen[k] == sc.bbGen and ab >= 0 and ab < vc and defCount[ab] == 1
+		{
+			optPushInt(sc.savedAddrKeys, n, k)
+			optPushInt(sc.savedAddrBases, n, ab)
+			n = optPushInt(sc.savedAddrOffs, n, sc.bbAddrOff[k])
+		}
 	}
 	sc.savedAddrLen = n
+	st.addrLen = n - st.addrOff
 
 	st.zextOff = sc.savedZextLen
 	st.zextLen = sc.cseZextLen
@@ -5846,32 +5850,43 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 		}
 		else if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src2 >= 0
 		{
-			if inst.src2 < vc and sc.bbConstGen[inst.src2] == g and inst.src1 < vc and defCount[inst.src1] == 1
+			if inst.src2 < vc and sc.bbConstGen[inst.src2] == g and inst.src1 < vc
 			{
+				baseR = inst.src1
+				delta = int64(sc.bbConstVal[inst.src2])
+				if op == OpSub
+				{
+					delta = -delta
+				}
+				if sc.bbAddrGen[baseR] == g
+				{
+					delta += sc.bbAddrOff[baseR]
+					baseR = sc.bbAddrBase[baseR]
+				}
 				if sc.bbAddrGen[inst.dst] != g
 				{
 					sc.bbAddrGen[inst.dst] = g
 					sc.cseAddrLen = optPushInt(sc.cseAddrKeys, sc.cseAddrLen, inst.dst)
 				}
-				sc.bbAddrBase[inst.dst] = inst.src1
-				if op == OpAdd
-				{
-					sc.bbAddrOff[inst.dst] = int64(sc.bbConstVal[inst.src2])
-				}
-				else
-				{
-					sc.bbAddrOff[inst.dst] = -int64(sc.bbConstVal[inst.src2])
-				}
+				sc.bbAddrBase[inst.dst] = baseR
+				sc.bbAddrOff[inst.dst] = delta
 			}
-			else if op == OpAdd and inst.src1 < vc and sc.bbConstGen[inst.src1] == g and inst.src2 < vc and defCount[inst.src2] == 1
+			else if op == OpAdd and inst.src1 < vc and sc.bbConstGen[inst.src1] == g and inst.src2 < vc
 			{
+				baseR = inst.src2
+				delta = int64(sc.bbConstVal[inst.src1])
+				if sc.bbAddrGen[baseR] == g
+				{
+					delta += sc.bbAddrOff[baseR]
+					baseR = sc.bbAddrBase[baseR]
+				}
 				if sc.bbAddrGen[inst.dst] != g
 				{
 					sc.bbAddrGen[inst.dst] = g
 					sc.cseAddrLen = optPushInt(sc.cseAddrKeys, sc.cseAddrLen, inst.dst)
 				}
-				sc.bbAddrBase[inst.dst] = inst.src2
-				sc.bbAddrOff[inst.dst] = int64(sc.bbConstVal[inst.src1])
+				sc.bbAddrBase[inst.dst] = baseR
+				sc.bbAddrOff[inst.dst] = delta
 			}
 		}
 
@@ -5895,14 +5910,36 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 			}
 		}
 
-		// Invalidate any cached loads/pure ops whose multi-def operand/base register is redefined.
-		if sc.cseLoadLen > 0 or sc.csePureLen > 0
+		// Invalidate any cached loads/pure ops/addrs whose multi-def operand/base register is redefined.
+		if sc.cseLoadLen > 0 or sc.csePureLen > 0 or sc.cseAddrLen > 0
 		{
 			d1 = inst.dst
 			d2 = inst.dst2
 			needInv = (d1 >= 0 and d1 < vc and defCount[d1] > 1) or (d2 >= 0 and d2 < vc and defCount[d2] > 1)
 			if needInv
 			{
+				if sc.cseAddrLen > 0
+				{
+					aw:int64 = 0
+					for ai = 0; ai < sc.cseAddrLen; ai += 1
+					{
+						ak = sc.cseAddrKeys[ai]
+						ab = sc.bbAddrBase[ak]
+						if ab != d1 and ab != d2
+						{
+							if aw != ai
+							{
+								sc.cseAddrKeys[aw] = ak
+							}
+							aw += 1
+						}
+						else
+						{
+							sc.bbAddrGen[ak] = 0
+						}
+					}
+					sc.cseAddrLen = aw
+				}
 				if sc.cseLoadLen > 0
 				{
 					w:int64 = 0

@@ -361,7 +361,7 @@ fn mcClobbersWithoutReading(ins:arm64.Instruction, reg:arm64.Register) bool
 	{
 		ret ins.rn != nil and !mcSameRegAnyWidth(ins.rn, reg)
 	}
-	if op == arm64.ADDReg or op == arm64.SUBReg or op == arm64.ANDReg or op == arm64.ORRReg or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV
+	if op == arm64.ADDReg or op == arm64.SUBReg or op == arm64.ANDReg or op == arm64.ORRReg or op == arm64.EORReg or op == arm64.LSLV or op == arm64.LSRV or op == arm64.ASRV or op == arm64.CSEL or op == arm64.CSNEG or op == arm64.CSINC or op == arm64.CSINV
 	{
 		ret (ins.rn == nil or !mcSameRegAnyWidth(ins.rn, reg)) and (ins.rm == nil or !mcSameRegAnyWidth(ins.rm, reg))
 	}
@@ -1824,6 +1824,45 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 				}
 			}
 
+			// Rule 10a: Post-index via dead copy:
+			//   mov xTmp, xBase ; add/sub xBase, xTmp, #delta ; ldr*/str* rVal, [xTmp, #0]
+			//   (where ldr* overwrites xTmp, or next inst clobbers xTmp without reading it)
+			//   -> ldr*/str* rVal, [xBase], #delta
+			if i + 2 < n and mcIsMovReg(a) and a.rd.width == 64 and mcIsGPR(a.rm) and !mcSameReg(a.rd, a.rm) and b.shift == 0 and mcIsGPR(b.rd) and b.rd.width == 64 and mcSameReg(b.rd, a.rm) and mcSameReg(b.rn, a.rd) and (b.opcode == arm64.ADDImm or b.opcode == arm64.SUBImm) and mcIsPlainInst(items[i + 2])
+			{
+				delta:int64 = 0
+				okDelta = false
+				if b.opcode == arm64.ADDImm and b.immediate > 0 and b.immediate <= 255
+				{
+					delta = b.immediate
+					okDelta = true
+				}
+				else if b.opcode == arm64.SUBImm and b.immediate > 0 and b.immediate <= 256
+				{
+					delta = -b.immediate
+					okDelta = true
+				}
+				cMem = items[i + 2].ins
+				if okDelta and mcIsIndexableMem(cMem) and mcSameReg(cMem.memory.base, a.rd) and !mcSameRegAnyWidth(cMem.rd, a.rm)
+				{
+					isLoadC = cMem.opcode == arm64.LDR or cMem.opcode == arm64.LDRB or cMem.opcode == arm64.LDRH or cMem.opcode == arm64.LDRSW
+					deadTmp = (isLoadC and mcSameRegAnyWidth(cMem.rd, a.rd)) or (!mcSameRegAnyWidth(cMem.rd, a.rd) and i + 3 < n and mcIsPlainInst(items[i + 3]) and mcClobbersWithoutReading(items[i + 3].ins, a.rd))
+					if deadTmp
+					{
+						pi = new arm64.Instruction
+						pi.opcode = cMem.opcode
+						pi.rd = cMem.rd
+						pi.memory = new arm64.MemoryOperand(a.rm, arm64.PostIndex, delta)
+						ni = new mcItem(mcKindInst, items[i + 2].origOff)
+						ni.ins = pi
+						outN = peepPushItem(outBuf, outN, ni)
+						changed = true
+						i += 3
+						continue
+					}
+				}
+			}
+
 			// Rule 12: Dead-scratch MOV copy-fold into STR:
 			//   mov rTmp, rSrc ; str rTmp, [base, #off] ; <overwrites rTmp without reading rTmp>
 			//   -> str rSrc, [base, #off] ; <overwrites rTmp>
@@ -1842,9 +1881,9 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 			}
 
 			// Rule 12a: Dead-scratch MOV #0 fold into STR/STRH/STRB XZR/WZR:
-			//   mov xTmp, #0 ; str*/strh/strb xTmp/wTmp, [base, #off] ; <overwrites xTmp without reading it>
-			//   -> str*/strh/strb xzr/wzr, [base, #off]
-			if i + 2 < n and mcIsMovZero(a) and mcIsGPR(a.rd) and b.memory != nil and b.memory.mode == arm64.UnsignedOffset and b.rd != nil and mcIsGPR(b.rd) and b.rd.number == a.rd.number and !mcSameRegAnyWidth(a.rd, b.memory.base) and (b.opcode == arm64.STR or b.opcode == arm64.STRH or b.opcode == arm64.STRB) and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
+			//   mov xTmp, #0 ; str*/strh/strb xTmp/wTmp, [base, #off / idx] ; <overwrites xTmp without reading it>
+			//   -> str*/strh/strb xzr/wzr, [base, #off / idx]
+			if i + 2 < n and mcIsMovZero(a) and mcIsGPR(a.rd) and b.memory != nil and (b.memory.mode == arm64.UnsignedOffset or (b.memory.mode == arm64.RegisterOffset and !mcSameRegAnyWidth(a.rd, b.memory.index))) and b.rd != nil and mcIsGPR(b.rd) and b.rd.number == a.rd.number and !mcSameRegAnyWidth(a.rd, b.memory.base) and (b.opcode == arm64.STR or b.opcode == arm64.STRH or b.opcode == arm64.STRB) and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
 			{
 				st = new arm64.Instruction
 				st.opcode = b.opcode
@@ -1860,18 +1899,20 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 			}
 
 			// Rule 12c: Dead-copy retargeting:
-			//   add/sub/ldr*/movz xTmp, ... ; mov xDst, xTmp ; <overwrites xTmp without reading it>
-			//   -> add/sub/ldr*/movz xDst, ...
-			if i + 2 < n and mcIsMovReg(b) and b.rd.width == 64 and mcIsGPR(a.rd) and a.rd.width == 64 and mcSameReg(a.rd, b.rm) and !mcSameReg(a.rd, b.rd) and !it.isVolatile and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
+			//   add/sub/ldr*/movz/csneg/csel rTmp, ... ; mov rDst, rTmp ; <overwrites rTmp without reading it>
+			//   -> add/sub/ldr*/movz/csneg/csel rDst, ...
+			if i + 2 < n and mcIsMovReg(b) and mcIsGPR(a.rd) and mcSameRegAnyWidth(a.rd, b.rm) and !mcSameRegAnyWidth(a.rd, b.rd) and (a.rd.width == 32 or b.rd.width == 64) and !it.isVolatile and mcIsPlainInst(items[i + 2]) and mcClobbersWithoutReading(items[i + 2].ins, a.rd)
 			{
 				aop = a.opcode
-				if aop == arm64.ADDImm or aop == arm64.SUBImm or aop == arm64.LDR or aop == arm64.LDRSW or aop == arm64.MOVZ
+				if aop == arm64.ADDImm or aop == arm64.SUBImm or aop == arm64.ADDReg or aop == arm64.SUBReg or aop == arm64.LDR or aop == arm64.LDRSW or aop == arm64.LDRB or aop == arm64.LDRH or aop == arm64.MOVZ or aop == arm64.CSNEG or aop == arm64.CSEL or aop == arm64.CSINC or aop == arm64.CSINV
 				{
 					re = new arm64.Instruction
 					re.opcode = aop
 					re.rd = cgGPR(b.rd.number, a.rd.width)
 					re.rn = a.rn
 					re.rm = a.rm
+					re.ra = a.ra
+					re.condition = a.condition
 					re.memory = a.memory
 					re.immediate = a.immediate
 					re.shift = a.shift
@@ -2133,8 +2174,8 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 				continue
 			}
 
-			// Rule 19: Fuse ADD/SUB [+ optional flag-preserving STR*] + CMP rD, #0 + B.cond (EQ/NE/LT/GE)
-			// into ADDS/SUBS [+ STR*] + B.cond (remapping LT->MI, GE->PL so overflow V-flag cannot differ).
+			// Rule 19: Fuse ADD/SUB [+ optional flag-preserving STR*/ADD/SUB] + CMP rD, #0 + B.cond/CSNEG/CSEL/CSINC/CSINV (EQ/NE/LT/GE)
+			// into ADDS/SUBS [+ STR*/ADD/SUB] + B.cond/CS* (remapping LT->MI, GE->PL so overflow V-flag cannot differ).
 			if (a.opcode == arm64.ADDImm or a.opcode == arm64.SUBImm or a.opcode == arm64.ADDReg or a.opcode == arm64.SUBReg) and mcIsGPR(a.rd)
 			{
 				cmpIdx:int64 = -1
@@ -2142,7 +2183,7 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 				{
 					cmpIdx = i + 1
 				}
-				else if i + 3 < n and (mcIsPlainMem(b, arm64.STR) or mcIsPlainMem(b, arm64.STRH) or mcIsPlainMem(b, arm64.STRB)) and mcIsPlainInst(items[i + 2])
+				else if i + 3 < n and mcIsPlainInst(items[i + 2]) and (mcIsPlainMem(b, arm64.STR) or mcIsPlainMem(b, arm64.STRH) or mcIsPlainMem(b, arm64.STRB) or ((b.opcode == arm64.ADDImm or b.opcode == arm64.SUBImm or b.opcode == arm64.ADDReg or b.opcode == arm64.SUBReg) and mcIsGPR(b.rd) and !mcSameRegAnyWidth(b.rd, a.rd)))
 				{
 					cCmp = items[i + 2].ins
 					if cCmp.opcode == arm64.SUBSImm and mcIsZR(cCmp.rd) and mcSameReg(cCmp.rn, a.rd) and cCmp.immediate == 0 and cCmp.shift == 0
@@ -2150,11 +2191,13 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 						cmpIdx = i + 2
 					}
 				}
-				if cmpIdx > 0 and cmpIdx + 1 < n and items[cmpIdx + 1].kind == mcKindInst and items[cmpIdx + 1].ins != nil and items[cmpIdx + 1].ins.opcode == arm64.BCond
+				if cmpIdx > 0 and cmpIdx + 1 < n and items[cmpIdx + 1].kind == mcKindInst and items[cmpIdx + 1].ins != nil
 				{
 					brItem = items[cmpIdx + 1]
+					bop = brItem.ins.opcode
+					isCondUse = bop == arm64.BCond or (mcIsPlainInst(brItem) and (bop == arm64.CSNEG or bop == arm64.CSEL or bop == arm64.CSINC or bop == arm64.CSINV))
 					bc = brItem.ins.condition
-					if bc == condEQ or bc == condNE or bc == condLT or bc == condGE
+					if isCondUse and (bc == condEQ or bc == condNE or bc == condLT or bc == condGE)
 					{
 						alu = new arm64.Instruction
 						if a.opcode == arm64.ADDImm
@@ -2186,7 +2229,10 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 							outN = peepPushItem(outBuf, outN, it2)
 						}
 						newBr = new arm64.Instruction
-						newBr.opcode = arm64.BCond
+						newBr.opcode = bop
+						newBr.rd = brItem.ins.rd
+						newBr.rn = brItem.ins.rn
+						newBr.rm = brItem.ins.rm
 						if bc == condLT
 						{
 							newBr.condition = condMI
