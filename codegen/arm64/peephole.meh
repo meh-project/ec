@@ -1343,11 +1343,12 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 				{
 					arm1 = items[tIdx].ins
 					arm2 = items[tIdx + 3].ins
-					isNeg = arm1.opcode == arm64.SUBReg and arm1.shift == 0 and mcIsGPR(arm1.rd) and arm1.rd.width == 32 and mcIsZR(arm1.rn) and mcIsGPR(arm1.rm) and arm1.rm.width == 32 and arm1.rm.number == rTest.number
+					isNeg = arm1.opcode == arm64.SUBReg and arm1.shift == 0 and mcIsGPR(arm1.rd) and arm1.rd.width == 32 and mcIsZR(arm1.rn) and mcIsGPR(arm1.rm) and arm1.rm.width == 32
 					if isNeg
 					{
+						rVal = arm1.rm
 						arm2OK = false
-						if mcIsMovReg(arm2) and mcIsGPR(arm2.rd) and arm2.rd.number == arm1.rd.number and mcIsGPR(arm2.rm) and arm2.rm.number == rTest.number
+						if mcIsMovReg(arm2) and mcIsGPR(arm2.rd) and arm2.rd.number == arm1.rd.number and mcIsGPR(arm2.rm) and arm2.rm.number == rVal.number
 						{
 							if arm2.rd.width == 32
 							{
@@ -1355,7 +1356,9 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 							}
 							else
 							{
-								// 64-bit mov xD, xR: verify rTest's defining write in this block (in outBuf) zero-extended upper 32 bits.
+								// 64-bit mov xD, xVal: verify rVal's defining write in this block (following
+								// register copies in outBuf) zero-extended upper 32 bits.
+								trackReg = rVal.number
 								k = outN - 1
 								for k >= 0
 								{
@@ -1364,15 +1367,22 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 									{
 										break
 									}
-									if (pk.ins.opcode == arm64.LDP and pk.ins.rt2 != nil and mcIsGPR(pk.ins.rt2) and pk.ins.rt2.number == rTest.number)
+									if (pk.ins.opcode == arm64.LDP and pk.ins.rt2 != nil and mcIsGPR(pk.ins.rt2) and pk.ins.rt2.number == trackReg)
 									{
 										break
 									}
-									if pk.ins.rd != nil and mcIsGPR(pk.ins.rd) and pk.ins.rd.number == rTest.number and pk.ins.opcode != arm64.STR and pk.ins.opcode != arm64.STRB and pk.ins.opcode != arm64.STRH and pk.ins.opcode != arm64.STP
+									if pk.ins.rd != nil and mcIsGPR(pk.ins.rd) and pk.ins.rd.number == trackReg and pk.ins.opcode != arm64.STR and pk.ins.opcode != arm64.STRB and pk.ins.opcode != arm64.STRH and pk.ins.opcode != arm64.STP
 									{
 										if mcWritesZeroExt32(pk.ins)
 										{
 											arm2OK = true
+											break
+										}
+										if mcIsMovReg(pk.ins) and mcIsGPR(pk.ins.rm)
+										{
+											trackReg = pk.ins.rm.number
+											k -= 1
+											continue
 										}
 										break
 									}
@@ -1380,11 +1390,11 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 								}
 							}
 						}
-						else if i >= 1 and mcIsPlainInst(items[i - 1]) and arm1.rd.number == rTest.number and mcIsGPR(arm2.rd) and arm2.rd.width == 32 and arm2.rd.number == rTest.number
+						else if rVal.number == rTest.number and i >= 1 and mcIsPlainInst(items[i - 1]) and mcIsGPR(arm2.rd) and arm2.rd.width == 32 and arm2.rd.number == arm1.rd.number
 						{
-							// Lelse repeats the exact 32-bit ADD/SUB that produced wR right before tbz.
+							// Lelse repeats the exact 32-bit ADD/SUB that produced wR right before tbz (possibly into a different rd).
 							prev = items[i - 1].ins
-							if prev.opcode == arm2.opcode and (prev.opcode == arm64.ADDReg or prev.opcode == arm64.SUBReg or prev.opcode == arm64.ADDImm or prev.opcode == arm64.SUBImm) and mcSameReg(prev.rd, arm2.rd) and mcSameReg(prev.rn, arm2.rn) and prev.shift == arm2.shift and prev.immediate == arm2.immediate and ((prev.rm == nil and arm2.rm == nil) or (prev.rm != nil and arm2.rm != nil and mcSameReg(prev.rm, arm2.rm)))
+							if prev.opcode == arm2.opcode and (prev.opcode == arm64.ADDReg or prev.opcode == arm64.SUBReg or prev.opcode == arm64.ADDImm or prev.opcode == arm64.SUBImm) and mcIsGPR(prev.rd) and prev.rd.width == 32 and prev.rd.number == rTest.number and mcSameReg(prev.rn, arm2.rn) and prev.shift == arm2.shift and prev.immediate == arm2.immediate and ((prev.rm == nil and arm2.rm == nil) or (prev.rm != nil and arm2.rm != nil and mcSameReg(prev.rm, arm2.rm)))
 							{
 								arm2OK = true
 							}
@@ -1392,6 +1402,7 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 						if arm2OK
 						{
 							rW = cgGPR(rTest.number, 32)
+							rVW = cgGPR(rVal.number, 32)
 							cmp = new arm64.Instruction
 							cmp.opcode = arm64.SUBSImm
 							cmp.rd = cgZR(32)
@@ -1404,8 +1415,8 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 							cn = new arm64.Instruction
 							cn.opcode = arm64.CSNEG
 							cn.rd = arm1.rd
-							cn.rn = rW
-							cn.rm = rW
+							cn.rn = rVW
+							cn.rm = rVW
 							cn.condition = condGE
 							cnItem = new mcItem(mcKindInst, it.origOff)
 							cnItem.ins = cn

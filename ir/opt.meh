@@ -1848,10 +1848,15 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 					changed = true
 					continue
 				}
-				if op == OpUDiv and (inst.size == 4 or inst.size == 8)
+				isPow2Div = op == OpUDiv
+				if op == OpSDiv and inst.src1 >= 0 and inst.src1 < vc
+				{
+					isPow2Div = (hasRange[inst.src1] and minS[inst.src1] >= 0) or (inst.size == 4 and zextWidth[inst.src1] >= byte(1) and zextWidth[inst.src1] <= byte(3)) or (inst.size == 8 and zextWidth[inst.src1] >= byte(1) and zextWidth[inst.src1] <= byte(4))
+				}
+				if isPow2Div and (inst.size == 4 or inst.size == 8)
 				{
 					sh = pow2Shift(rv, inst.size)
-					if sh > 0
+					if sh > 0 and (op == OpUDiv or sh < inst.size * 8 - 1)
 					{
 						sv = f.vregCount
 						f.vregCount += 1
@@ -1868,10 +1873,15 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 						continue
 					}
 				}
-				if op == OpURem and (inst.size == 4 or inst.size == 8)
+				isPow2Rem = op == OpURem
+				if op == OpSRem and inst.src1 >= 0 and inst.src1 < vc
+				{
+					isPow2Rem = (hasRange[inst.src1] and minS[inst.src1] >= 0) or (inst.size == 4 and zextWidth[inst.src1] >= byte(1) and zextWidth[inst.src1] <= byte(3)) or (inst.size == 8 and zextWidth[inst.src1] >= byte(1) and zextWidth[inst.src1] <= byte(4))
+				}
+				if isPow2Rem and (inst.size == 4 or inst.size == 8)
 				{
 					sh = pow2Shift(rv, inst.size)
-					if sh > 0
+					if sh > 0 and (op == OpURem or sh < inst.size * 8 - 1)
 					{
 						mv = f.vregCount
 						f.vregCount += 1
@@ -1980,6 +1990,12 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 				if inst.isUnsigned
 				{
 					zextWidth[inst.dst] = byte(inst.size)
+					if !hasRange[inst.dst] and (inst.size == 1 or inst.size == 2)
+					{
+						hasRange[inst.dst] = true
+						minS[inst.dst] = 0
+						if inst.size == 1 { maxS[inst.dst] = 255 } else { maxS[inst.dst] = 65535 }
+					}
 				}
 				else
 				{
@@ -1999,6 +2015,12 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 					hasRange[inst.dst] = true
 					minS[inst.dst] = minS[inst.src1]
 					maxS[inst.dst] = maxS[inst.src1]
+				}
+				else if inst.fromSize == 1 or inst.fromSize == 2
+				{
+					hasRange[inst.dst] = true
+					minS[inst.dst] = 0
+					if inst.fromSize == 1 { maxS[inst.dst] = 255 } else { maxS[inst.dst] = 65535 }
 				}
 			}
 			else if op == OpSignExt and inst.fromSize >= 1 and inst.fromSize <= 4
@@ -2093,6 +2115,27 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 						hasRange[inst.dst] = true
 						minS[inst.dst] = lo + sc
 						maxS[inst.dst] = hi + sc
+					}
+				}
+				else if hasRange[inst.src1] and hasRange[inst.src2]
+				{
+					lo1 = minS[inst.src1]
+					hi1 = maxS[inst.src1]
+					lo2 = minS[inst.src2]
+					hi2 = maxS[inst.src2]
+					if lo1 >= -1000000000 and hi1 <= 1000000000 and lo2 >= -1000000000 and hi2 <= 1000000000
+					{
+						hasRange[inst.dst] = true
+						if op == OpAdd
+						{
+							minS[inst.dst] = lo1 + lo2
+							maxS[inst.dst] = hi1 + hi2
+						}
+						else
+						{
+							minS[inst.dst] = lo1 - hi2
+							maxS[inst.dst] = hi1 - lo2
+						}
 					}
 				}
 			}
