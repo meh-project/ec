@@ -1160,9 +1160,21 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 	prevBB:int64 = -1
 	prevI:int64 = 0
 	justFolded = false
+	rmwStoreIdx:int64 = -1
+	rmwBaseV:int64 = -1
+	rmwIdxV:int64 = -1
 	i:int64 = 0
 	for i < n
 	{
+		if i == rmwStoreIdx
+		{
+			used = emitFoldedRegMem(em, f, ra, vregUses, i, rmwBaseV, rmwIdxV, 3, true)
+			rmwStoreIdx = -1
+			rmwBaseV = -1
+			rmwIdxV = -1
+			i += used
+			continue
+		}
 		if ra.hasLiveness
 		{
 			curBB = ra.instToBB[i]
@@ -2049,6 +2061,42 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 								used = emitFoldedRegMem(em, f, ra, vregUses, i + 3, baseV, otherSrc, 3, true)
 								i += 3 + used
 								continue
+							}
+							// RMW pair: OpConst(k) + OpShl + OpAdd(base, sh) + OpLoadMem + 1..4 pure ALU + OpStoreMem(same ptr).
+							if rmwStoreIdx < 0 and baseV >= 0 and baseV < f.vregCount and baseV != inst.dst and baseV != next.dst and baseV < len(ra.vregReg) and otherSrc < len(ra.vregReg) and ra.vregReg[baseV] >= 0 and ra.vregReg[otherSrc] >= 0 and mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst and mInst.dst != baseV and mInst.dst != otherSrc and mInst.dst != aInst.dst and isValidRegMemSize(mInst.size, mInst.isFloat) and mInst.size == (int64(1) << int64(inst.imm))
+							{
+								matchStore:int64 = -1
+								limJ = i + 8
+								if limJ > n { limJ = n }
+								for j = i + 4; j < limJ; j += 1
+								{
+									ji = f.insts[j]
+									if ji.op == ir.OpStoreMem and ji.src1 == aInst.dst and ji.src2 != aInst.dst and ji.size == mInst.size and ji.isFloat == mInst.isFloat and isDeadAfter(f.insts, ra, j, aInst.dst, vregUses)
+									{
+										// Ensure previous inst is not an OpConst feeding ji.src2 (which could be consumed by OpConst+OpStoreMem fold).
+										prevSt = f.insts[j - 1]
+										if !(prevSt.op == ir.OpConst and prevSt.dst == ji.src2)
+										{
+											matchStore = j
+										}
+										break
+									}
+									if ji.src1 == aInst.dst or ji.src2 == aInst.dst { break }
+									if ji.dst == baseV or ji.dst == otherSrc or ji.dst2 == baseV or ji.dst2 == otherSrc { break }
+									if ji.op == ir.OpLabel or ji.op == ir.OpBr or ji.op == ir.OpCondBr or ji.op == ir.OpSwitch or ji.op == ir.OpRet or ji.op == ir.OpCall or ji.op == ir.OpCallIndirect or ji.op == ir.OpStoreMem or ji.op == ir.OpInlineAsm or ji.isVolatile { break }
+								}
+								if matchStore >= 0
+								{
+									used = emitFoldedRegMem(em, f, ra, vregUses, i + 3, baseV, otherSrc, 3, true)
+									if i + 3 + used <= matchStore
+									{
+										rmwStoreIdx = matchStore
+										rmwBaseV = baseV
+										rmwIdxV = otherSrc
+										i += 3 + used
+										continue
+									}
+								}
 							}
 						}
 					}

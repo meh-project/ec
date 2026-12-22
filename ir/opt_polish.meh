@@ -2538,3 +2538,346 @@ fn splitCallFreeLoopInvariants(f:Function, sc:optScratch) bool
 	f.insts = out
 	ret true
 }
+
+// widenSignedLoopIVs widens 32-bit signed induction variables of the form
+//   tmp = OpAdd(size=4, iv, constStep)
+//   iv  = OpSignExt(fromSize=4, size=8, tmp)
+// directly to
+//   iv  = OpAdd(size=8, iv, constStep)
+// in single-back-edge bottom-tested loops when iv starts at a non-negative
+// 32-bit constant and the signed '<' / '<=' exit guard proves iv + constStep
+// cannot overflow int32.
+fn widenSignedLoopIVs(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	lc = f.labelCount
+	if n < 6 or vc <= 0 or lc <= 0 { ret false }
+
+	lblIdx = makeSlice[int64](lc, -1)
+	labelPreds = makeSlice[int64](lc, 0)
+	defCount = makeSlice[int64](vc, 0)
+	useCount = makeSlice[int64](vc, 0)
+	isConstV = makeSlice[bool](vc, false)
+	constValV = makeSlice[uint64](vc, 0)
+
+	prevTerm = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc
+			{
+				lblIdx[inst.labelId] = i
+				if !prevTerm { labelPreds[inst.labelId] += 1 }
+				if len(inst.globalName) > 0 { labelPreds[inst.labelId] += 2 }
+			}
+			prevTerm = false
+			continue
+		}
+		if op == OpAddrLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { labelPreds[inst.labelId] += 2 }
+		}
+		else if op == OpBr
+		{
+			if !prevTerm and inst.labelId >= 0 and inst.labelId < lc { labelPreds[inst.labelId] += 1 }
+			prevTerm = true
+		}
+		else if op == OpCondBr
+		{
+			if !prevTerm
+			{
+				if inst.labelId >= 0 and inst.labelId < lc { labelPreds[inst.labelId] += 1 }
+				if inst.falseLabel >= 0 and inst.falseLabel < lc { labelPreds[inst.falseLabel] += 1 }
+			}
+			prevTerm = true
+		}
+		else if op == OpSwitch
+		{
+			if !prevTerm
+			{
+				if inst.labelId >= 0 and inst.labelId < lc { labelPreds[inst.labelId] += 1 }
+				for sl = inst.switchLabels
+				{
+					if sl >= 0 and sl < lc { labelPreds[sl] += 1 }
+				}
+			}
+			prevTerm = true
+		}
+		else if op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for al = inst.asmLabels
+			{
+				if al >= 0 and al < lc { labelPreds[al] += 2 }
+			}
+			prevTerm = false
+		}
+		else if op == OpRet or op == OpIndirectBr
+		{
+			prevTerm = true
+		}
+
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCount[inst.dst] += 1
+			if op == OpConst and !inst.isFloat
+			{
+				isConstV[inst.dst] = true
+				constValV[inst.dst] = inst.imm
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCount[inst.dst2] += 1 }
+		if inst.src1 >= 0 and inst.src1 < vc { useCount[inst.src1] += 1 }
+		if inst.src2 >= 0 and inst.src2 < vc { useCount[inst.src2] += 1 }
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { useCount[a] += 1 }
+		}
+	}
+	for v = 0; v < vc; v += 1
+	{
+		if defCount[v] != 1 { isConstV[v] = false }
+	}
+
+	dead = makeSlice[bool](n, false)
+	changed = false
+
+	for tail = 0; tail < n; tail += 1
+	{
+		br = f.insts[tail]
+		if br.op != OpCondBr or tail < 3 { continue }
+		hdrLbl:int64 = -1
+		condTrueCont = true
+		if br.labelId >= 0 and br.labelId < lc and lblIdx[br.labelId] >= 0 and lblIdx[br.labelId] < tail
+		{
+			hdrLbl = br.labelId
+			condTrueCont = true
+		}
+		else if br.falseLabel >= 0 and br.falseLabel < lc and lblIdx[br.falseLabel] >= 0 and lblIdx[br.falseLabel] < tail
+		{
+			hdrLbl = br.falseLabel
+			condTrueCont = false
+		}
+		else
+		{
+			continue
+		}
+		hdr = lblIdx[hdrLbl]
+		if hdr <= 0 or labelPreds[hdrLbl] != 2 { continue }
+
+		cmpInst = f.insts[tail - 1]
+		if cmpInst.dst != br.src1 or cmpInst.size != 4 or cmpInst.isFloat { continue }
+		cmpOp = cmpInst.op
+		if cmpOp != OpCmpSLt and cmpOp != OpCmpSLe and cmpOp != OpCmpSGt and cmpOp != OpCmpSGe { continue }
+		if !condTrueCont { cmpOp = optInvertCmpOp(cmpOp) }
+
+		iv:int64 = -1
+		lim:int64 = -1
+		if cmpOp == OpCmpSLt or cmpOp == OpCmpSLe
+		{
+			iv = cmpInst.src1
+			lim = cmpInst.src2
+		}
+		else if cmpOp == OpCmpSGt or cmpOp == OpCmpSGe
+		{
+			iv = cmpInst.src2
+			lim = cmpInst.src1
+			cmpOp = optSwapCmpOp(cmpOp)
+		}
+		if iv < 0 or iv >= vc or lim < 0 or lim >= vc or iv == lim { continue }
+
+		// Find exact single update to iv inside [hdr+1 .. tail-2]:
+		//   tmp = OpAdd(4, iv, constStep)
+		//   iv  = OpSignExt(4->8, tmp)
+		ivDefs:int64 = 0
+		stepIdx:int64 = -1
+		stepVal:int64 = 0
+		for j = hdr + 1; j < tail - 1; j += 1
+		{
+			ji = f.insts[j]
+			if ji.dst2 == iv
+			{
+				ivDefs += 2
+				break
+			}
+			if ji.dst == iv
+			{
+				ivDefs += 1
+				if ivDefs > 1 { break }
+				if ji.op == OpSignExt and !ji.isFloat and ji.fromSize == 4 and ji.size == 8 and j > hdr + 1
+				{
+					prev = f.insts[j - 1]
+					if prev.op == OpAdd and !prev.isFloat and prev.size == 4 and prev.dst == ji.src1 and prev.dst >= 0 and prev.dst < vc and useCount[prev.dst] == 1 and !dead[j]
+					{
+						if prev.src1 == iv and prev.src2 >= 0 and prev.src2 < vc and isConstV[prev.src2]
+						{
+							sv = int64(constValV[prev.src2])
+							if sv >= 1 and sv <= 1024
+							{
+								stepIdx = j
+								stepVal = sv
+							}
+						}
+						else if prev.src2 == iv and prev.src1 >= 0 and prev.src1 < vc and isConstV[prev.src1]
+						{
+							sv = int64(constValV[prev.src1])
+							if sv >= 1 and sv <= 1024
+							{
+								stepIdx = j
+								stepVal = sv
+							}
+						}
+					}
+				}
+			}
+		}
+		if ivDefs != 1 or stepIdx < 0 { continue }
+
+		// Check signed 32-bit overflow safety from exit guard.
+		guardSafe = false
+		if cmpOp == OpCmpSLt
+		{
+			if stepVal == 1
+			{
+				guardSafe = true
+			}
+			else if isConstV[lim]
+			{
+				lv = int64(int32(uint32(constValV[lim])))
+				if lv >= 0 and lv <= 0x7fffffff - stepVal + 1 { guardSafe = true }
+			}
+		}
+		else if cmpOp == OpCmpSLe and isConstV[lim]
+		{
+			lv = int64(int32(uint32(constValV[lim])))
+			if lv >= 0 and lv <= 0x7fffffff - stepVal { guardSafe = true }
+		}
+		if !guardSafe { continue }
+
+		// Verify iv is initialised to a non-negative 32-bit constant in the
+		// single preheader block immediately preceding hdr.
+		foundStart = false
+		startVal:int64 = -1
+		for j = hdr - 1; j >= 0; j -= 1
+		{
+			ji = f.insts[j]
+			if ji.op == OpLabel { break }
+			if j == hdr - 1 and ji.op == OpCondBr and (ji.labelId == hdrLbl or ji.falseLabel == hdrLbl)
+			{
+				continue
+			}
+			if optIsTerminatorOp(ji.op) { break }
+			if ji.dst2 == iv { break }
+			if ji.dst == iv
+			{
+				if ji.op == OpConst and !ji.isFloat
+				{
+					sv = int64(ji.imm)
+					if sv >= 0 and sv <= 0x7fffffff - stepVal
+					{
+						startVal = sv
+						foundStart = true
+					}
+				}
+				break
+			}
+		}
+		if !foundStart or startVal < 0 { continue }
+
+		// Safe to widen! Rewrite addInst to 64-bit direct update of iv and delete OpSignExt.
+		addInst = f.insts[stepIdx - 1]
+		addInst.size = 8
+		addInst.dst = iv
+		dead[stepIdx] = true
+		changed = true
+	}
+
+	if !changed { ret false }
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if !dead[i] { append(out, f.insts[i]) }
+	}
+	f.insts = out
+	ret true
+}
+
+// isLow32OnlyUse reports whether inst only reads the low 32 bits of vreg v.
+fn isLow32OnlyUse(inst:Inst, v:int64) bool
+{
+	op = inst.op
+	if inst.isFloat { ret false }
+	if op == OpAdd or op == OpSub or op == OpMul or op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpAbs or op == OpCmpEq or op == OpCmpNe or op == OpCmpSLt or op == OpCmpSLe or op == OpCmpSGt or op == OpCmpSGe or op == OpCmpULt or op == OpCmpULe or op == OpCmpUGt or op == OpCmpUGe
+	{
+		ret inst.size <= 4
+	}
+	if op == OpStoreMem
+	{
+		ret inst.size <= 4 and inst.src2 == v and inst.src1 != v
+	}
+	if op == OpSignExt or op == OpZeroExt
+	{
+		ret inst.fromSize <= 4
+	}
+	ret false
+}
+
+// mergeExtendedNarrowLiveRanges eliminates duplicate live ranges where a
+// single-def 32-bit value src is immediately sign- or zero-extended to 64-bit
+// single-def ext, by redirecting subsequent low-32-bit-only uses of src to ext.
+// This lets src die immediately at the extend instead of occupying a second
+// register across calls/loops alongside ext.
+fn mergeExtendedNarrowLiveRanges(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 3 or vc <= 0 { ret false }
+
+	defCount = makeSlice[int64](vc, 0)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc { defCount[inst.dst] += 1 }
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCount[inst.dst2] += 1 }
+	}
+
+	alias = makeSlice[int64](vc, -1)
+	hasAlias = false
+	for i = 0; i + 1 < n; i += 1
+	{
+		a = f.insts[i]
+		if a.isFloat or a.size != 4 or a.op == OpConst or a.dst < 0 or a.dst >= vc or defCount[a.dst] != 1 { continue }
+		b = f.insts[i + 1]
+		if (b.op == OpSignExt or b.op == OpZeroExt) and !b.isFloat and b.fromSize == 4 and b.size == 8 and b.src1 == a.dst and b.dst >= 0 and b.dst < vc and b.dst != a.dst and defCount[b.dst] == 1
+		{
+			alias[a.dst] = b.dst
+			hasAlias = true
+		}
+	}
+	if !hasAlias { ret false }
+
+	changed = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		// Do not rewrite the extending instruction itself.
+		if (inst.op == OpSignExt or inst.op == OpZeroExt) and !inst.isFloat and inst.fromSize == 4 and inst.size == 8 and inst.src1 >= 0 and inst.src1 < vc and alias[inst.src1] == inst.dst
+		{
+			continue
+		}
+		if inst.src1 >= 0 and inst.src1 < vc and alias[inst.src1] >= 0 and isLow32OnlyUse(inst, inst.src1)
+		{
+			inst.src1 = alias[inst.src1]
+			changed = true
+		}
+		if inst.src2 >= 0 and inst.src2 < vc and alias[inst.src2] >= 0 and isLow32OnlyUse(inst, inst.src2)
+		{
+			inst.src2 = alias[inst.src2]
+			changed = true
+		}
+	}
+	ret changed
+}
