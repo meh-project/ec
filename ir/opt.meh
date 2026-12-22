@@ -6035,6 +6035,11 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 	ret changed
 }
 
+fn optIsNoreturnCallee(name:string) bool
+{
+	ret name == "abort" or name == "_abort" or name == "exit" or name == "_exit" or name == "_Exit" or name == "quick_exit" or name == "__assert_rtn" or name == "__assert_fail" or name == "_wassert" or name == "__stack_chk_fail" or name == "__cxa_throw" or name == "__cxa_rethrow" or name == "_Unwind_Resume" or name == "longjmp" or name == "_longjmp" or name == "siglongjmp"
+}
+
 fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 {
 	n = len(f.insts)
@@ -6199,15 +6204,57 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 		headerEnd = loopEnd
 		seenHeaderBranch = false
 		storeN:int64 = 0
-		sc.bbGen += 1
-		sg = sc.bbGen
+		// Identify basic blocks inside the loop that end in a noreturn call (e.g. assert()),
+		// and track vregs used outside direct OpLoadMem/OpStoreMem base operands.
+		hasNoreturnBB = false
+		noreturnBB = new(map[int64]bool)
+		nonDirectMemUse = new(map[int64]bool)
+		curBB = hdrIdx
 		for i = hdrIdx; i <= loopEnd; i += 1
 		{
 			inst = f.insts[i]
 			op = inst.op
-			if op == OpCall or op == OpCallIndirect or op == OpInlineAsm
+			if op == OpLabel
 			{
-				hasCall = true
+				curBB = i
+			}
+			else if op == OpCall and inst.landingPad < 0 and optIsNoreturnCallee(inst.callee)
+			{
+				noreturnBB[curBB] = true
+				hasNoreturnBB = true
+			}
+			if optIsBlockBoundary(op) and op != OpLabel
+			{
+				curBB = i + 1
+			}
+		}
+		sc.bbGen += 1
+		sg = sc.bbGen
+		curBB = hdrIdx
+		for i = hdrIdx; i <= loopEnd; i += 1
+		{
+			inst = f.insts[i]
+			op = inst.op
+			if op == OpLabel
+			{
+				curBB = i
+			}
+			inNR = hasNoreturnBB and noreturnBB[curBB]
+			if !inNR
+			{
+				if op == OpCall or op == OpCallIndirect or op == OpInlineAsm
+				{
+					hasCall = true
+				}
+				if op != OpLoadMem and op != OpStoreMem
+				{
+					if inst.src1 >= 0 and inst.src1 < vc { nonDirectMemUse[inst.src1] = true }
+					if inst.src2 >= 0 and inst.src2 < vc { nonDirectMemUse[inst.src2] = true }
+				}
+				else if op == OpStoreMem and inst.src2 >= 0 and inst.src2 < vc
+				{
+					nonDirectMemUse[inst.src2] = true
+				}
 			}
 			if op == OpLabel and i > hdrIdx and inst.labelId >= 0 and inst.labelId < lc
 			{
@@ -6217,6 +6264,10 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 			{
 				sc.bbGen += 1
 				sg = sc.bbGen
+				if op != OpLabel
+				{
+					curBB = i + 1
+				}
 			}
 			if !seenHeaderBranch and i > hdrIdx and (op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet)
 			{
@@ -6250,7 +6301,7 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 					sc.bbAddrOff[inst.dst] = int64(sc.bbConstVal[inst.src1])
 				}
 			}
-			if !hasOpaqueBarrier
+			if !inNR and !hasOpaqueBarrier
 			{
 				if inst.isVolatile
 				{
@@ -6356,8 +6407,10 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 		hoisted = new([]Inst)
 		hoistedKeyToVreg = new(map[string]int64)
 		hoistedGlobals:int64 = 0
+		hoistedPure:int64 = 0
 		sc.bbGen += 1
 		bg = sc.bbGen
+		curBB = hdrIdx
 		for i = hdrIdx; i <= loopEnd; i += 1
 		{
 			if removeIdx[i]
@@ -6366,10 +6419,22 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 			}
 			inst = f.insts[i]
 			op = inst.op
+			if op == OpLabel
+			{
+				curBB = i
+			}
 			if optIsBlockBoundary(op)
 			{
 				sc.bbGen += 1
 				bg = sc.bbGen
+				if op != OpLabel
+				{
+					curBB = i + 1
+				}
+				continue
+			}
+			if hasNoreturnBB and noreturnBB[curBB]
+			{
 				continue
 			}
 			// Tier 1a: Loop-invariant pure OpSignExt / OpZeroExt in call-free loops.
@@ -6398,11 +6463,11 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 				changed = true
 				continue
 			}
-			// Tier 1b: Unconditional pure-op hoisting for OpAddrGlobal in small call-free loops.
+			// Tier 1b: Unconditional pure-op hoisting for OpAddrGlobal in call-free loops.
 			// Avoid hoisting OpAddrString (typically cold error/format strings), globals across calls,
 			// or globals in large high-pressure loops (where spilling an OpAddrGlobal costs more than
-			// rematerialising adrp+add/ldr), and cap at 2 in loops with stores/barriers.
-			if op == OpAddrGlobal and !hasCall and loopEnd - hdrIdx <= 65 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+			// rematerialising adrp+add/ldr), and cap at 5 in loops with stores/barriers.
+			if op == OpAddrGlobal and !hasCall and loopEnd - hdrIdx <= 140 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
 			{
 				pureKey = "AG:" + inst.globalName
 				prevV, hasPrev = hoistedKeyToVreg[pureKey]
@@ -6414,7 +6479,7 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 					changed = true
 					continue
 				}
-				if !hasOpaqueBarrier or hoistedGlobals < 2
+				if !hasOpaqueBarrier or hoistedGlobals < 5
 				{
 					hoistedGlobals += 1
 					hoistedKeyToVreg[pureKey] = inst.dst
@@ -6435,8 +6500,145 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 			{
 				sc.bbConstGen[inst.dst] = bg
 				sc.bbConstVal[inst.dst] = inst.imm
+				continue
 			}
-			else if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src2 >= 0
+			// Tier 1c: Pure loop-invariant unary/binary arithmetic in call-free loops (e.g. -stride, -2*stride, base+0xc0).
+			if !hasCall and loopEnd - hdrIdx <= 140 and hoistedPure < 6 and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and (inst.size == 4 or inst.size == 8)
+			{
+				if op == OpNeg and inst.src1 >= 0 and inst.src1 < vc and defCount[inst.src1] == 1 and sc.vregMark[inst.src1] != loopDefGen
+				{
+					negKey = "NEG:" + inst.src1.str() + ":" + inst.size.str()
+					prevV, hasPrev = hoistedKeyToVreg[negKey]
+					if hasPrev
+					{
+						hoistAlias[inst.dst] = prevV
+						sc.vregMark[inst.dst] = 0
+						removeIdx[i] = true
+						changed = true
+						continue
+					}
+					hoistedPure += 1
+					hoistedKeyToVreg[negKey] = inst.dst
+					pInst = new Inst(OpNeg)
+					pInst.dst = inst.dst
+					pInst.src1 = inst.src1
+					pInst.size = inst.size
+					pInst.line = inst.line
+					append(hoisted, pInst)
+					sc.vregMark[inst.dst] = 0
+					removeIdx[i] = true
+					changed = true
+					continue
+				}
+				if (op == OpAdd or op == OpSub or op == OpMul or op == OpShl) and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
+				{
+					allowHoist = op == OpMul or op == OpShl or inst.size == 4 or nonDirectMemUse[inst.dst]
+					if allowHoist
+					{
+						inv1 = defCount[inst.src1] == 1 and sc.vregMark[inst.src1] != loopDefGen
+						inv2 = defCount[inst.src2] == 1 and sc.vregMark[inst.src2] != loopDefGen
+						c1 = sc.bbConstGen[inst.src1] == bg
+						c2 = sc.bbConstGen[inst.src2] == bg
+						if inv1 and inv2
+						{
+							bKey = "BIN:" + op.str() + ":" + inst.src1.str() + ":" + inst.src2.str() + ":" + inst.size.str()
+							prevV, hasPrev = hoistedKeyToVreg[bKey]
+							if hasPrev
+							{
+								hoistAlias[inst.dst] = prevV
+								sc.vregMark[inst.dst] = 0
+								removeIdx[i] = true
+								changed = true
+								continue
+							}
+							hoistedPure += 1
+							hoistedKeyToVreg[bKey] = inst.dst
+							pInst = new Inst(op)
+							pInst.dst = inst.dst
+							pInst.src1 = inst.src1
+							pInst.src2 = inst.src2
+							pInst.size = inst.size
+							pInst.line = inst.line
+							append(hoisted, pInst)
+							sc.vregMark[inst.dst] = 0
+							removeIdx[i] = true
+							changed = true
+							continue
+						}
+						if inv1 and c2
+						{
+							cv = sc.bbConstVal[inst.src2]
+							bKey = "BINC:" + op.str() + ":" + inst.src1.str() + ":" + int64(cv).str() + ":" + inst.size.str()
+							prevV, hasPrev = hoistedKeyToVreg[bKey]
+							if hasPrev
+							{
+								hoistAlias[inst.dst] = prevV
+								sc.vregMark[inst.dst] = 0
+								removeIdx[i] = true
+								changed = true
+								continue
+							}
+							hoistedPure += 1
+							hoistedKeyToVreg[bKey] = inst.dst
+							hc = f.vregCount
+							f.vregCount += 1
+							cInst = new Inst(OpConst)
+							cInst.dst = hc
+							cInst.imm = cv
+							cInst.size = inst.size
+							cInst.line = inst.line
+							pInst = new Inst(op)
+							pInst.dst = inst.dst
+							pInst.src1 = inst.src1
+							pInst.src2 = hc
+							pInst.size = inst.size
+							pInst.line = inst.line
+							append(hoisted, cInst)
+							append(hoisted, pInst)
+							sc.vregMark[inst.dst] = 0
+							removeIdx[i] = true
+							changed = true
+							continue
+						}
+						if c1 and inv2 and (op == OpAdd or op == OpMul)
+						{
+							cv = sc.bbConstVal[inst.src1]
+							bKey = "BINC:" + op.str() + ":" + inst.src2.str() + ":" + int64(cv).str() + ":" + inst.size.str()
+							prevV, hasPrev = hoistedKeyToVreg[bKey]
+							if hasPrev
+							{
+								hoistAlias[inst.dst] = prevV
+								sc.vregMark[inst.dst] = 0
+								removeIdx[i] = true
+								changed = true
+								continue
+							}
+							hoistedPure += 1
+							hoistedKeyToVreg[bKey] = inst.dst
+							hc = f.vregCount
+							f.vregCount += 1
+							cInst = new Inst(OpConst)
+							cInst.dst = hc
+							cInst.imm = cv
+							cInst.size = inst.size
+							cInst.line = inst.line
+							pInst = new Inst(op)
+							pInst.dst = inst.dst
+							pInst.src1 = inst.src2
+							pInst.src2 = hc
+							pInst.size = inst.size
+							pInst.line = inst.line
+							append(hoisted, cInst)
+							append(hoisted, pInst)
+							sc.vregMark[inst.dst] = 0
+							removeIdx[i] = true
+							changed = true
+							continue
+						}
+					}
+				}
+			}
+			if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src2 >= 0
 			{
 				if inst.src2 < vc and sc.bbConstGen[inst.src2] == bg and inst.src1 < vc and defCount[inst.src1] == 1
 				{
