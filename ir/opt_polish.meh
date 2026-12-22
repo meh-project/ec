@@ -2893,3 +2893,511 @@ fn mergeExtendedNarrowLiveRanges(f:Function, sc:optScratch) bool
 	}
 	ret changed
 }
+
+// scaleShiftedLoopIVs strength-reduces 64-bit constant-step induction variables
+// whose only non-control uses are OpShl(8, iv, k) with a uniform shift k in 1..3:
+//   iv = init; while (iv < bound) { ... (iv << k) ...; iv += step; }
+// becomes:
+//   iv = init << k; while (iv < bound << k) { ... iv ...; iv += step << k; }
+fn scaleShiftedLoopIVs(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 6 or vc <= 0 { ret false }
+
+	defCount = makeSlice[int64](vc, 0)
+	isConstV = makeSlice[bool](vc, false)
+	constValV = makeSlice[uint64](vc, 0)
+	initIdx = makeSlice[int64](vc, -1)
+	stepIdx = makeSlice[int64](vc, -1)
+	stepVal = makeSlice[int64](vc, 0)
+	candOK = makeSlice[bool](vc, true)
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCount[inst.dst] += 1
+			if op == OpConst and !inst.isFloat
+			{
+				isConstV[inst.dst] = true
+				constValV[inst.dst] = inst.imm
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc
+		{
+			defCount[inst.dst2] += 1
+			candOK[inst.dst2] = false
+		}
+	}
+	for v = 0; v < vc; v += 1
+	{
+		if defCount[v] != 1 { isConstV[v] = false }
+		if defCount[v] != 2 { candOK[v] = false }
+	}
+
+	// Identify candidate IVs with exactly one OpConst init and one OpAdd(8, iv, constStep) step.
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		v = inst.dst
+		if v < 0 or v >= vc or !candOK[v] { continue }
+		if inst.op == OpConst and !inst.isFloat and initIdx[v] < 0
+		{
+			iv0 = int64(inst.imm)
+			if iv0 >= 0 and iv0 <= 0x0fffffff
+			{
+				initIdx[v] = i
+				continue
+			}
+		}
+		else if inst.op == OpAdd and !inst.isFloat and inst.size == 8 and stepIdx[v] < 0
+		{
+			cV:int64 = -1
+			if inst.src1 == v and inst.src2 >= 0 and inst.src2 < vc and inst.src2 != v and isConstV[inst.src2]
+			{
+				cV = inst.src2
+			}
+			else if inst.src2 == v and inst.src1 >= 0 and inst.src1 < vc and inst.src1 != v and isConstV[inst.src1]
+			{
+				cV = inst.src1
+			}
+			if cV >= 0
+			{
+				sv = int64(constValV[cV])
+				if sv > 0 and sv <= 511
+				{
+					stepIdx[v] = i
+					stepVal[v] = sv
+					continue
+				}
+			}
+		}
+		candOK[v] = false
+	}
+
+	// Validate all uses of each candidate IV across the entire function.
+	shiftK = makeSlice[int64](vc, 0)
+	shlCount = makeSlice[int64](vc, 0)
+	maxBound = makeSlice[int64](vc, 0)
+	hasCmp = makeSlice[bool](vc, false)
+	for v = 0; v < vc; v += 1
+	{
+		if candOK[v] and (initIdx[v] < 0 or stepIdx[v] < 0)
+		{
+			candOK[v] = false
+		}
+	}
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { candOK[inst.sretVreg] = false }
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { candOK[a] = false }
+		}
+		// Check src1 and src2.
+		for slot = 0; slot < 2; slot += 1
+		{
+			v = inst.src1
+			if slot == 1 { v = inst.src2 }
+			if v < 0 or v >= vc or !candOK[v] { continue }
+			if i == stepIdx[v]
+			{
+				continue
+			}
+			if inst.op == OpShl and !inst.isFloat and inst.size == 8 and slot == 0 and inst.src2 >= 0 and inst.src2 < vc and isConstV[inst.src2]
+			{
+				kv = int64(constValV[inst.src2])
+				if kv >= 1 and kv <= 3
+				{
+					if shiftK[v] == 0
+					{
+						shiftK[v] = kv
+					}
+					if shiftK[v] == kv
+					{
+						shlCount[v] += 1
+						continue
+					}
+				}
+			}
+			if !inst.isFloat and (inst.size == 4 or inst.size == 8) and (inst.op == OpCmpSLt or inst.op == OpCmpSLe or inst.op == OpCmpULt or inst.op == OpCmpULe) and slot == 0 and inst.src2 >= 0 and inst.src2 < vc and isConstV[inst.src2]
+			{
+				bv = int64(constValV[inst.src2])
+				if bv >= 0 and bv <= 0x0fffffff
+				{
+					if bv > maxBound[v] { maxBound[v] = bv }
+					hasCmp[v] = true
+					continue
+				}
+			}
+			candOK[v] = false
+		}
+	}
+
+	anyScale = false
+	for v = 0; v < vc; v += 1
+	{
+		if !candOK[v] { continue }
+		if shlCount[v] <= 0 or !hasCmp[v] or shiftK[v] < 1 or shiftK[v] > 3
+		{
+			candOK[v] = false
+			continue
+		}
+		k = shiftK[v]
+		if (stepVal[v] << k) > 4095
+		{
+			candOK[v] = false
+			continue
+		}
+		if ((maxBound[v] + stepVal[v]) << k) > 0x7fffffff
+		{
+			candOK[v] = false
+			continue
+		}
+		anyScale = true
+	}
+	if !anyScale { ret false }
+
+	// Check which OpShl results can be directly replaced by iv without leaving a copy.
+	shlAlias = makeSlice[int64](vc, -1)
+	shlDefIdx = makeSlice[int64](vc, -1)
+	shlMaxUse = makeSlice[int64](vc, -1)
+	shlMinUse = makeSlice[int64](vc, n)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpShl and inst.src1 >= 0 and inst.src1 < vc and candOK[inst.src1] and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.dst != inst.src1
+		{
+			v = inst.src1
+			if initIdx[v] < i and i < stepIdx[v]
+			{
+				shlAlias[inst.dst] = v
+				shlDefIdx[inst.dst] = i
+			}
+		}
+		if inst.src1 >= 0 and inst.src1 < vc
+		{
+			if i < shlMinUse[inst.src1] { shlMinUse[inst.src1] = i }
+			if i > shlMaxUse[inst.src1] { shlMaxUse[inst.src1] = i }
+		}
+		if inst.src2 >= 0 and inst.src2 < vc
+		{
+			if i < shlMinUse[inst.src2] { shlMinUse[inst.src2] = i }
+			if i > shlMaxUse[inst.src2] { shlMaxUse[inst.src2] = i }
+		}
+		if inst.sretVreg >= 0 and inst.sretVreg < vc
+		{
+			if i < shlMinUse[inst.sretVreg] { shlMinUse[inst.sretVreg] = i }
+			if i > shlMaxUse[inst.sretVreg] { shlMaxUse[inst.sretVreg] = i }
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < vc
+			{
+				if i < shlMinUse[a] { shlMinUse[a] = i }
+				if i > shlMaxUse[a] { shlMaxUse[a] = i }
+			}
+		}
+	}
+	for d = 0; d < vc; d += 1
+	{
+		v = shlAlias[d]
+		if v < 0 { continue }
+		if shlMaxUse[d] >= 0 and !(shlMinUse[d] > shlDefIdx[d] and shlMaxUse[d] < stepIdx[v])
+		{
+			shlAlias[d] = -1
+		}
+	}
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc and candOK[inst.dst]
+		{
+			v = inst.dst
+			k = shiftK[v]
+			if i == initIdx[v]
+			{
+				inst.imm = uint64(int64(inst.imm) << k)
+				append(out, inst)
+				continue
+			}
+			if i == stepIdx[v]
+			{
+				scV = f.newVreg()
+				cInst = new Inst(OpConst)
+				cInst.dst = scV
+				cInst.size = 8
+				cInst.imm = uint64(stepVal[v] << k)
+				append(out, cInst)
+				inst.src1 = v
+				inst.src2 = scV
+				append(out, inst)
+				continue
+			}
+		}
+		if inst.src1 >= 0 and inst.src1 < vc and candOK[inst.src1]
+		{
+			v = inst.src1
+			k = shiftK[v]
+			if inst.op == OpShl
+			{
+				if inst.dst >= 0 and inst.dst < vc and shlAlias[inst.dst] == v
+				{
+					continue
+				}
+				inst.op = OpZeroExt
+				inst.fromSize = 8
+				inst.size = 8
+				inst.src2 = -1
+				append(out, inst)
+				continue
+			}
+			if inst.op == OpCmpSLt or inst.op == OpCmpSLe or inst.op == OpCmpULt or inst.op == OpCmpULe
+			{
+				bv = int64(constValV[inst.src2])
+				bcV = f.newVreg()
+				cInst = new Inst(OpConst)
+				cInst.dst = bcV
+				cInst.size = inst.size
+				cInst.imm = uint64(bv << k)
+				append(out, cInst)
+				inst.src2 = bcV
+				append(out, inst)
+				continue
+			}
+		}
+		if inst.src1 >= 0 and inst.src1 < vc and shlAlias[inst.src1] >= 0
+		{
+			inst.src1 = shlAlias[inst.src1]
+		}
+		if inst.src2 >= 0 and inst.src2 < vc and shlAlias[inst.src2] >= 0
+		{
+			inst.src2 = shlAlias[inst.src2]
+		}
+		if inst.sretVreg >= 0 and inst.sretVreg < vc and shlAlias[inst.sretVreg] >= 0
+		{
+			inst.sretVreg = shlAlias[inst.sretVreg]
+		}
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			a = inst.args[ai]
+			if a >= 0 and a < vc and shlAlias[a] >= 0
+			{
+				inst.args[ai] = shlAlias[a]
+			}
+		}
+		append(out, inst)
+	}
+	f.insts = out
+	ret true
+}
+
+// reassocAddrConstAdd reassociates (base + constOff) + dynOff -> (base + dynOff) + constOff
+// when the inner sum has a single use and the outer sum is used solely as a memory address
+// whose access sizes accept constOff as a folded load/store immediate offset.
+fn reassocAddrConstAdd(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 4 or vc <= 0 { ret false }
+
+	defCount = makeSlice[int64](vc, 0)
+	useCount = makeSlice[int64](vc, 0)
+	isConstV = makeSlice[bool](vc, false)
+	constValV = makeSlice[uint64](vc, 0)
+	memOnly = makeSlice[bool](vc, true)
+	memMinAlign = makeSlice[int64](vc, 1)
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCount[inst.dst] += 1
+			if inst.op == OpConst and !inst.isFloat
+			{
+				isConstV[inst.dst] = true
+				constValV[inst.dst] = inst.imm
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCount[inst.dst2] += 1 }
+		if inst.src1 >= 0 and inst.src1 < vc
+		{
+			useCount[inst.src1] += 1
+			if inst.op == OpLoadMem or (inst.op == OpStoreMem and inst.src2 != inst.src1)
+			{
+				sz = inst.size
+				if sz > memMinAlign[inst.src1] { memMinAlign[inst.src1] = sz }
+			}
+			else
+			{
+				memOnly[inst.src1] = false
+			}
+		}
+		if inst.src2 >= 0 and inst.src2 < vc
+		{
+			useCount[inst.src2] += 1
+			memOnly[inst.src2] = false
+		}
+		if inst.sretVreg >= 0 and inst.sretVreg < vc
+		{
+			useCount[inst.sretVreg] += 1
+			memOnly[inst.sretVreg] = false
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < vc
+			{
+				useCount[a] += 1
+				memOnly[a] = false
+			}
+		}
+	}
+	for v = 0; v < vc; v += 1
+	{
+		if defCount[v] != 1 { isConstV[v] = false }
+		if useCount[v] <= 0 { memOnly[v] = false }
+	}
+
+	// Track per-block p1 = base + constOff candidates.
+	p1Base = makeSlice[int64](vc, -1)
+	p1Off = makeSlice[int64](vc, 0)
+	p1Idx = makeSlice[int64](vc, -1)
+	p1Block = makeSlice[int64](vc, -1)
+	curBlock:int64 = 0
+
+	dead = makeSlice[bool](n, false)
+	reassocBase = makeSlice[int64](n, -1)
+	reassocDyn = makeSlice[int64](n, -1)
+	reassocOff = makeSlice[int64](n, 0)
+	changed = false
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel
+		{
+			curBlock += 1
+			continue
+		}
+		if inst.op == OpAdd and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			s1 = inst.src1
+			s2 = inst.src2
+			// Check if this is p2 = p1 + dynOff (or dynOff + p1).
+			if memOnly[inst.dst] and s1 >= 0 and s1 < vc and s2 >= 0 and s2 < vc and s1 != s2
+			{
+				p1V:int64 = -1
+				dynV:int64 = -1
+				if p1Idx[s1] >= 0 and p1Block[s1] == curBlock and !isConstV[s2]
+				{
+					p1V = s1
+					dynV = s2
+				}
+				else if p1Idx[s2] >= 0 and p1Block[s2] == curBlock and !isConstV[s1]
+				{
+					p1V = s2
+					dynV = s1
+				}
+				if p1V >= 0 and dynV != p1V and dynV != inst.dst
+				{
+					baseV = p1Base[p1V]
+					off = p1Off[p1V]
+					al = memMinAlign[inst.dst]
+					offOk = (off >= -256 and off <= 255) or (off >= 0 and off <= 32760 and al > 0 and (off % al) == 0)
+					if offOk and baseV >= 0 and baseV < vc and baseV != inst.dst
+					{
+						// Verify baseV is not redefined between p1Idx[p1V] and i.
+						baseSafe = true
+						for k = p1Idx[p1V] + 1; k < i; k += 1
+						{
+							if f.insts[k].dst == baseV or f.insts[k].dst2 == baseV
+							{
+								baseSafe = false
+								break
+							}
+						}
+						if baseSafe
+						{
+							dead[p1Idx[p1V]] = true
+							reassocBase[i] = baseV
+							reassocDyn[i] = dynV
+							reassocOff[i] = off
+							p1Idx[p1V] = -1
+							changed = true
+							continue
+						}
+					}
+				}
+			}
+			// Record p1 = base + constOff when p1 has a single use.
+			if useCount[inst.dst] == 1 and s1 >= 0 and s1 < vc and s2 >= 0 and s2 < vc and s1 != s2
+			{
+				baseV:int64 = -1
+				cV:int64 = -1
+				if isConstV[s2] and !isConstV[s1]
+				{
+					baseV = s1
+					cV = s2
+				}
+				else if isConstV[s1] and !isConstV[s2]
+				{
+					baseV = s2
+					cV = s1
+				}
+				if baseV >= 0 and cV >= 0 and baseV != inst.dst
+				{
+					off = int64(constValV[cV])
+					if off != 0 and off >= -256 and off <= 32760
+					{
+						p1Base[inst.dst] = baseV
+						p1Off[inst.dst] = off
+						p1Idx[inst.dst] = i
+						p1Block[inst.dst] = curBlock
+					}
+				}
+			}
+		}
+	}
+
+	if !changed { ret false }
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if dead[i] { continue }
+		if reassocBase[i] >= 0
+		{
+			orig = f.insts[i]
+			t1 = f.newVreg()
+			a1 = new Inst(OpAdd)
+			a1.dst = t1
+			a1.size = 8
+			a1.src1 = reassocBase[i]
+			a1.src2 = reassocDyn[i]
+			append(out, a1)
+
+			c2 = f.newVreg()
+			ci = new Inst(OpConst)
+			ci.dst = c2
+			ci.size = 8
+			ci.imm = uint64(reassocOff[i])
+			append(out, ci)
+
+			orig.src1 = t1
+			orig.src2 = c2
+			append(out, orig)
+			continue
+		}
+		append(out, f.insts[i])
+	}
+	f.insts = out
+	ret true
+}

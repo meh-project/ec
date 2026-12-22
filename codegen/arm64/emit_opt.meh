@@ -474,6 +474,63 @@ fn tryFoldIntraBlockAddrARM64(em:emitter, insts:[]ir.Inst, ra:regAllocResult, i:
 	ret true
 }
 
+// tryFoldSelfAddrARM64 folds (base + dyn) + constOff directly into dstV by
+// writing (base + dyn) into dstV's own allocated register/slot and recording
+// bbAddrBase[dstV] = dstV, bbAddrOff[dstV] = off. Because dstV is already live
+// across all its uses in this block, its register cannot be clobbered by them.
+fn tryFoldSelfAddrARM64(em:emitter, insts:[]ir.Inst, ra:regAllocResult, startIdx:int64, off:int64, dstV:int64) bool
+{
+	if !ra.hasLiveness or dstV < 0 or startIdx <= 0 or startIdx >= len(insts)
+	{
+		ret false
+	}
+	if dstV < len(ra.excluded) and ra.excluded[dstV]
+	{
+		ret false
+	}
+	b = ra.instToBB[startIdx - 1]
+	end = ra.bbEnd[b]
+	lastUseK:int64 = -1
+	redefined = false
+	for k = startIdx; k < end; k += 1
+	{
+		ins = insts[k]
+		if instUsesVreg(ins, dstV)
+		{
+			okU = false
+			if ins.op == ir.OpLoadMem and ins.src1 == dstV and arm64ValidMemOff(off, ins.size)
+			{
+				okU = true
+			}
+			else if ins.op == ir.OpStoreMem and ins.src1 == dstV and ins.src2 != dstV and arm64ValidMemOff(off, ins.size)
+			{
+				okU = true
+			}
+			if !okU { ret false }
+			lastUseK = k
+		}
+		if instDefinesVreg(ins, dstV)
+		{
+			redefined = true
+			break
+		}
+	}
+	if lastUseK < startIdx { ret false }
+	if !redefined
+	{
+		if dstV >= len(ra.vregReg) { ret false }
+		if (ra.bbLiveOut[b * ra.liveWords + dstV / 64] & (uint64(1) << uint64(dstV % 64))) != uint64(0)
+		{
+			ret false
+		}
+	}
+	_, hadAddr = em.bbAddrBase[dstV]
+	if !hadAddr { append(em.bbAddrKeys, dstV) }
+	em.bbAddrBase[dstV] = dstV
+	em.bbAddrOff[dstV] = off
+	ret true
+}
+
 // mulPow2Plus1Shift returns k (1..6) if imm == (1 << k) + 1 (3, 5, 9, 17, 33, 65), or 0 otherwise.
 fn mulPow2Plus1Shift(imm:uint64) int64
 {
@@ -2157,8 +2214,13 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 										}
 										if ji.src1 == aInst.dst or ji.src2 == aInst.dst { break }
 										if ji.dst == baseV or ji.dst == otherSrc or ji.dst2 == baseV or ji.dst2 == otherSrc { break }
-										if ji.dst >= 0 and ji.dst < len(ra.vregReg) and (ra.vregReg[ji.dst] == basePhys or ra.vregReg[ji.dst] == idxPhys) { break }
-										if ji.dst2 >= 0 and ji.dst2 < len(ra.vregReg) and (ra.vregReg[ji.dst2] == basePhys or ra.vregReg[ji.dst2] == idxPhys) { break }
+										// Folded imm12 OpConst does not materialize into its allocated register.
+										constFolded = ji.op == ir.OpConst and !ji.isFloat and j + 1 < limJ and (f.insts[j + 1].op == ir.OpAdd or f.insts[j + 1].op == ir.OpSub) and (f.insts[j + 1].src1 == ji.dst or f.insts[j + 1].src2 == ji.dst) and isDeadAfter(f.insts, ra, j + 1, ji.dst, vregUses) and splitImm12(ji.imm, widthBits(f.insts[j + 1].size)) >= 0
+										if !constFolded
+										{
+											if ji.dst >= 0 and ji.dst < len(ra.vregReg) and (ra.vregReg[ji.dst] == basePhys or ra.vregReg[ji.dst] == idxPhys) { break }
+											if ji.dst2 >= 0 and ji.dst2 < len(ra.vregReg) and (ra.vregReg[ji.dst2] == basePhys or ra.vregReg[ji.dst2] == idxPhys) { break }
+										}
 										if ji.op == ir.OpLabel or ji.op == ir.OpBr or ji.op == ir.OpCondBr or ji.op == ir.OpSwitch or ji.op == ir.OpRet or ji.op == ir.OpCall or ji.op == ir.OpCallIndirect or ji.op == ir.OpStoreMem or ji.op == ir.OpInlineAsm or ji.isVolatile { break }
 									}
 									if matchStore >= 0
@@ -2320,6 +2382,25 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 									rm = em.loadVregReg(otherSrc, 10)
 									finalDst = aInst.dst
 									step:int64 = 3
+									// Fold (base + (idx << k)) + constOff -> emit base + (idx << k) into p2 and fold constOff into load/store.
+									if aop == ir.OpAdd and aInst.size == 8 and i + 4 < n
+									{
+										cOff = f.insts[i + 3]
+										p2 = f.insts[i + 4]
+										if cOff.op == ir.OpConst and !cOff.isFloat and p2.op == ir.OpAdd and !p2.isFloat and p2.size == 8 and p2.dst >= 0 and p2.dst < f.vregCount and ((p2.src1 == aInst.dst and p2.src2 == cOff.dst) or (p2.src2 == aInst.dst and p2.src1 == cOff.dst)) and isDeadAfter(f.insts, ra, i + 4, aInst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, cOff.dst, vregUses)
+										{
+											fOff = int64(cOff.imm)
+											if fOff >= -256 and fOff <= 32760 and tryFoldSelfAddrARM64(em, f.insts, ra, i + 5, fOff, p2.dst)
+											{
+												rd = em.dstVregReg(p2.dst, 9)
+												em.emitShiftedRegALU(aop, rd, rn, rm, shiftType, k, w)
+												em.commitVreg(rd, p2.dst)
+												justFolded = true
+												i += 5
+												continue
+											}
+										}
+									}
 									zDst = trailingZeroExt32Dst(f, ra, vregUses, i + 3, aInst.dst, aInst.size)
 									if zDst >= 0
 									{
@@ -2866,6 +2947,28 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 				if emitConstDivRem(em, inst, divBBVal[inst.src2])
 				{
 					i += 1
+					continue
+				}
+			}
+		}
+
+		// Fold (base + dynOff) + constOff -> emit base + dynOff into p2 and fold constOff into load/store.
+		if op == ir.OpAdd and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and i + 2 < n
+		{
+			cOff = f.insts[i + 1]
+			p2 = f.insts[i + 2]
+			if cOff.op == ir.OpConst and !cOff.isFloat and p2.op == ir.OpAdd and !p2.isFloat and p2.size == 8 and p2.dst >= 0 and p2.dst < f.vregCount and ((p2.src1 == inst.dst and p2.src2 == cOff.dst) or (p2.src2 == inst.dst and p2.src1 == cOff.dst)) and isDeadAfter(f.insts, ra, i + 2, inst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 2, cOff.dst, vregUses)
+			{
+				fOff = int64(cOff.imm)
+				if fOff >= -256 and fOff <= 32760 and tryFoldSelfAddrARM64(em, f.insts, ra, i + 3, fOff, p2.dst)
+				{
+					r1 = em.loadVregReg(inst.src1, 9)
+					r2 = em.loadVregReg(inst.src2, 10)
+					rd = em.dstVregReg(p2.dst, 9)
+					em.emitShiftedRegALU(ir.OpAdd, rd, r1, r2, 0, 0, 64)
+					em.commitVreg(rd, p2.dst)
+					justFolded = true
+					i += 3
 					continue
 				}
 			}

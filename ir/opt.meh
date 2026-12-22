@@ -633,7 +633,16 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		if len(f.ehPads) == 0 and !optSize
 		{
 			widenSignedLoopIVs(f, sc)
+			if scaleShiftedLoopIVs(f, sc)
+			{
+				foldAndSimplify(f, mod, constGlobals, sc)
+				eliminateDeadCodeWithScratch(f, sc)
+			}
 			mergeExtendedNarrowLiveRanges(f, sc)
+			if reassocAddrConstAdd(f, sc)
+			{
+				eliminateDeadCodeWithScratch(f, sc)
+			}
 		}
 		if len(f.ehPads) == 0 and !optSize and hoistReadOnlyLoopLoads(f, sc)
 		{
@@ -7563,17 +7572,35 @@ fn rotateLoopsWithScratch(f:Function, sc:optScratch) bool
 			continue
 		}
 		exitIdx = sc.labelPos[exitLbl]
-		if exitIdx < 0 or exitIdx <= condIdx + 2
+		backIdx:int64 = -1
+		if exitIdx > condIdx + 2
 		{
-			continue
+			cand = exitIdx - 1
+			if !claimedBack[cand] and f.insts[cand].op == OpBr and f.insts[cand].labelId == hdrLbl
+			{
+				backIdx = cand
+			}
 		}
-		backIdx = exitIdx - 1
-		if claimedBack[backIdx]
+		if backIdx < 0
 		{
-			continue
+			scanEnd = n
+			if exitIdx > condIdx + 2 and exitIdx < scanEnd
+			{
+				scanEnd = exitIdx
+			}
+			for k = scanEnd - 1; k >= condIdx + 2; k -= 1
+			{
+				if f.insts[k].op == OpBr and f.insts[k].labelId == hdrLbl
+				{
+					if !claimedBack[k]
+					{
+						backIdx = k
+					}
+					break
+				}
+			}
 		}
-		backInst = f.insts[backIdx]
-		if backInst.op != OpBr or backInst.labelId != hdrLbl
+		if backIdx < 0
 		{
 			continue
 		}
