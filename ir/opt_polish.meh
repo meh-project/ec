@@ -1366,16 +1366,32 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 		}
 		seenDef = new(map[int64]bool)
 		useBeforeDef = new(map[int64]bool)
+		bodyDefCount = new(map[int64]int64)
+		hasDst2 = new(map[int64]bool)
 		for k = hdr + 1; k < tail; k += 1
 		{
 			ki = f.insts[k]
 			if ki.src1 >= 0 and !seenDef[ki.src1] { useBeforeDef[ki.src1] = true }
 			if ki.src2 >= 0 and !seenDef[ki.src2] { useBeforeDef[ki.src2] = true }
 			if ki.sretVreg >= 0 and !seenDef[ki.sretVreg] { useBeforeDef[ki.sretVreg] = true }
-			if ki.dst >= 0 { seenDef[ki.dst] = true }
-			if ki.dst2 >= 0 { seenDef[ki.dst2] = true }
+			for a = ki.args
+			{
+				if a >= 0 and !seenDef[a] { useBeforeDef[a] = true }
+			}
+			if ki.dst >= 0
+			{
+				seenDef[ki.dst] = true
+				bodyDefCount[ki.dst] += 1
+			}
+			if ki.dst2 >= 0
+			{
+				seenDef[ki.dst2] = true
+				bodyDefCount[ki.dst2] += 1
+				hasDst2[ki.dst2] = true
+			}
 		}
 		localDefs = new([]int64)
+		carryDef = new(map[int64]bool)
 		for k = hdr + 1; k < tail; k += 1
 		{
 			ki = f.insts[k]
@@ -1383,19 +1399,24 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 			{
 				append(localDefs, ki.dst)
 			}
+			else if ki.dst >= 0 and ki.dst != iv and useBeforeDef[ki.dst] and bodyDefCount[ki.dst] == 1 and !hasDst2[ki.dst]
+			{
+				carryDef[ki.dst] = true
+			}
 			if ki.dst2 >= 0 and ki.dst2 != iv and !outsideUse[ki.dst2] and !useBeforeDef[ki.dst2]
 			{
 				append(localDefs, ki.dst2)
 			}
 		}
 		cmpIsLocal = f.insts[cmpIdx].dst >= 0 and f.insts[cmpIdx].dst != iv and !outsideUse[f.insts[cmpIdx].dst] and !useBeforeDef[f.insts[cmpIdx].dst]
-		stepAddIsLocal = stepAddIdx != stepIdx and f.insts[stepAddIdx].dst >= 0 and !outsideUse[f.insts[stepAddIdx].dst] and !useBeforeDef[f.insts[stepAddIdx].dst]
+		stepAddIsLocal = stepAddIdx != stepIdx and f.insts[stepAddIdx].dst >= 0 and f.insts[stepAddIdx].dst != iv and !outsideUse[f.insts[stepAddIdx].dst] and !useBeforeDef[f.insts[stepAddIdx].dst]
 
 		// Keep entry label only if a preheader branch still targets it.
 		if !unrollDropHdr[hdr]
 		{
 			append(out, f.insts[hdr])
 		}
+		carryCur = new(map[int64]int64)
 		for it:int64 = 0; it < trips; it += 1
 		{
 			nxtVal = curVal + stepVal
@@ -1436,6 +1457,44 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 				}
 				orig = f.insts[k]
 				ci = cloneInstRemapVregs(orig, vmap)
+				if orig.src1 >= 0
+				{
+					cv1, has1 = carryCur[orig.src1]
+					if has1 { ci.src1 = cv1 }
+				}
+				if orig.src2 >= 0
+				{
+					cv2, has2 = carryCur[orig.src2]
+					if has2 { ci.src2 = cv2 }
+				}
+				if orig.sretVreg >= 0
+				{
+					cvs, hass = carryCur[orig.sretVreg]
+					if hass { ci.sretVreg = cvs }
+				}
+				for ai = 0; ai < len(orig.args); ai += 1
+				{
+					oa = orig.args[ai]
+					if oa >= 0
+					{
+						cva, hasa = carryCur[oa]
+						if hasa { ci.args[ai] = cva }
+					}
+				}
+				if orig.dst >= 0 and carryDef[orig.dst]
+				{
+					if it < trips - 1 or !outsideUse[orig.dst]
+					{
+						nv = f.newVreg()
+						ci.dst = nv
+						carryCur[orig.dst] = nv
+					}
+					else
+					{
+						ci.dst = orig.dst
+						carryCur[orig.dst] = orig.dst
+					}
+				}
 				if orig.src1 == iv or orig.src2 == iv
 				{
 					vImm = f.newVreg()
