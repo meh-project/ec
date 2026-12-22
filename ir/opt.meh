@@ -6671,6 +6671,7 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 		hasNoreturnBB = false
 		noreturnBB = new(map[int64]bool)
 		nonDirectMemUse = new(map[int64]bool)
+		globalCounts = new(map[string]int64)
 		curBB = hdrIdx
 		for i = hdrIdx; i <= loopEnd; i += 1
 		{
@@ -6707,6 +6708,10 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 				if op == OpCall or op == OpCallIndirect or op == OpInlineAsm
 				{
 					hasCall = true
+				}
+				if op == OpAddrGlobal and inst.globalName != ""
+				{
+					globalCounts[inst.globalName] = globalCounts[inst.globalName] + 1
 				}
 				if op != OpLoadMem and op != OpStoreMem
 				{
@@ -6925,11 +6930,11 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 				changed = true
 				continue
 			}
-			// Tier 1b: Unconditional pure-op hoisting for OpAddrGlobal in call-free loops.
-			// Avoid hoisting OpAddrString (typically cold error/format strings), globals across calls,
-			// or globals in large high-pressure loops (where spilling an OpAddrGlobal costs more than
-			// rematerialising adrp+add/ldr), and cap at 5 in loops with stores/barriers.
-			if op == OpAddrGlobal and !hasCall and loopEnd - hdrIdx <= 140 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+			// Tier 1b: Pure-op hoisting for OpAddrGlobal in call-free loops (up to 5 with barriers),
+			// and for multi-use (>= 2) globals in call-bearing loops (up to 2, e.g. lookup tables
+			// like kSLog2Table around a cold slow-path call).
+			allowGlobalHoist = (!hasCall and loopEnd - hdrIdx <= 140) or (globalCounts[inst.globalName] >= 2 and loopEnd - hdrIdx <= 260)
+			if op == OpAddrGlobal and allowGlobalHoist and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
 			{
 				pureKey = "AG:" + inst.globalName
 				prevV, hasPrev = hoistedKeyToVreg[pureKey]
@@ -6941,7 +6946,7 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 					changed = true
 					continue
 				}
-				if !hasOpaqueBarrier or hoistedGlobals < 5
+				if (!hasCall and (!hasOpaqueBarrier or hoistedGlobals < 5)) or (hasCall and hoistedGlobals < 2)
 				{
 					hoistedGlobals += 1
 					hoistedKeyToVreg[pureKey] = inst.dst

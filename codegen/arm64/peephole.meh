@@ -377,6 +377,57 @@ fn mcIsControlOrBarrier(op:int64) bool
 	ret op == arm64.B or op == arm64.BCond or op == arm64.BL or op == arm64.BLR or op == arm64.BR or op == arm64.CBZ or op == arm64.CBNZ or op == arm64.TBZ or op == arm64.TBNZ or op == arm64.RET
 }
 
+fn mcMayReadGPR(ins:arm64.Instruction, reg:arm64.Register) bool
+{
+	if ins == nil or !mcIsGPR(reg)
+	{
+		ret true
+	}
+	if mcIsControlOrBarrier(ins.opcode)
+	{
+		ret true
+	}
+	if ins.rn != nil and mcSameRegAnyWidth(ins.rn, reg) { ret true }
+	if ins.rm != nil and mcSameRegAnyWidth(ins.rm, reg) { ret true }
+	if ins.ra != nil and mcSameRegAnyWidth(ins.ra, reg) { ret true }
+	if ins.memory != nil
+	{
+		if ins.memory.base != nil and mcSameRegAnyWidth(ins.memory.base, reg) { ret true }
+		if ins.memory.index != nil and mcSameRegAnyWidth(ins.memory.index, reg) { ret true }
+	}
+	op = ins.opcode
+	if op == arm64.STR or op == arm64.STRB or op == arm64.STRH or op == arm64.STP
+	{
+		if ins.rd != nil and mcSameRegAnyWidth(ins.rd, reg) { ret true }
+		if ins.rt2 != nil and mcSameRegAnyWidth(ins.rt2, reg) { ret true }
+	}
+	ret false
+}
+
+fn mcRegDeadSoon(items:[]mcItem, start:int64, reg:arm64.Register) bool
+{
+	n = len(items)
+	limit = start + 16
+	if limit > n { limit = n }
+	for k = start; k < limit; k += 1
+	{
+		if !mcIsPlainInst(items[k])
+		{
+			ret false
+		}
+		ins = items[k].ins
+		if mcClobbersWithoutReading(ins, reg)
+		{
+			ret true
+		}
+		if mcMayReadGPR(ins, reg)
+		{
+			ret false
+		}
+	}
+	ret false
+}
+
 class arm64PeepScratch
 {
 	buf:[]mcItem
@@ -1613,6 +1664,28 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 					}
 					outN = peepPushItem(outBuf, outN, it)
 					outN = peepPushItem(outBuf, outN, mv)
+					changed = true
+					i += 2
+					continue
+				}
+			}
+
+			// Rule 2b: Fuse UBFX + SXTB/SXTH -> single SBFX:
+			//   ubfm wT, wS, #immr, #imms ; sbfm rD, rT, #0, #(imms-immr)
+			//   -> sbfm rD, rS, #immr, #imms (when rT == rD or rT is dead soon).
+			if a.opcode == arm64.UBFM and b.opcode == arm64.SBFM and a.bit >= a.shift and b.shift == 0 and b.bit == a.bit - a.shift and mcIsGPR(a.rd) and mcIsGPR(a.rn) and mcIsGPR(b.rd) and mcIsGPR(b.rn) and mcSameRegAnyWidth(b.rn, a.rd) and (a.rd.width == 32 or b.rd.width == 64)
+			{
+				if mcSameRegAnyWidth(b.rd, a.rd) or mcRegDeadSoon(items, i + 2, a.rd)
+				{
+					sb = new arm64.Instruction
+					sb.opcode = arm64.SBFM
+					sb.rd = b.rd
+					sb.rn = cgGPR(a.rn.number, b.rd.width)
+					sb.shift = a.shift
+					sb.bit = a.bit
+					sbItem = new mcItem(mcKindInst, it2.origOff)
+					sbItem.ins = sb
+					outN = peepPushItem(outBuf, outN, sbItem)
 					changed = true
 					i += 2
 					continue
