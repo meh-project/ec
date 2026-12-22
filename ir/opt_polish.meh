@@ -3401,3 +3401,166 @@ fn reassocAddrConstAdd(f:Function, sc:optScratch) bool
 	f.insts = out
 	ret true
 }
+
+// unshareScaledIndexShift duplicates a multi-use OpShl(8, idx, k) (k in 1..3)
+// immediately before each OpAdd(8, base, sh) + OpLoadMem/OpStoreMem(size == 1<<k)
+// when every use of sh in the function is such a folded scaled memory access.
+// Both ARM64 ([base, idx, lsl #k]) and AMD64 ([base + idx*(1<<k)]) fold the shift
+// for free, eliminating the standalone shift instruction and freeing a register.
+fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 5 or vc <= 0 { ret false }
+
+	defCount = makeSlice[int64](vc, 0)
+	useCount = makeSlice[int64](vc, 0)
+	isConstV = makeSlice[bool](vc, false)
+	constValV = makeSlice[uint64](vc, 0)
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCount[inst.dst] += 1
+			if inst.op == OpConst and !inst.isFloat
+			{
+				isConstV[inst.dst] = true
+				constValV[inst.dst] = inst.imm
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCount[inst.dst2] += 1 }
+		if inst.src1 >= 0 and inst.src1 < vc { useCount[inst.src1] += 1 }
+		if inst.src2 >= 0 and inst.src2 < vc { useCount[inst.src2] += 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { useCount[inst.sretVreg] += 1 }
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { useCount[a] += 1 }
+		}
+	}
+	for v = 0; v < vc; v += 1
+	{
+		if defCount[v] != 1 { isConstV[v] = false }
+	}
+
+	shIdx = makeSlice[int64](vc, -1)
+	shSrc = makeSlice[int64](vc, -1)
+	shK = makeSlice[int64](vc, 0)
+	shBlock = makeSlice[int64](vc, -1)
+	shOK = makeSlice[bool](vc, false)
+
+	curBlock:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel { curBlock += 1; continue }
+		if inst.op == OpShl and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and useCount[inst.dst] >= 2 and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc and isConstV[inst.src2] and inst.src1 != inst.dst
+		{
+			kv = int64(constValV[inst.src2])
+			if kv >= 1 and kv <= 3
+			{
+				shIdx[inst.dst] = i
+				shSrc[inst.dst] = inst.src1
+				shK[inst.dst] = kv
+				shBlock[inst.dst] = curBlock
+				shOK[inst.dst] = true
+			}
+		}
+	}
+
+	// Verify every use of each candidate sh is a same-block OpAdd(8, base, sh) + OpLoadMem/OpStoreMem(size == 1<<k)
+	// and that shSrc is not redefined between shIdx and the use.
+	curBlock = 0
+	addUnshare = makeSlice[int64](n, -1)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel { curBlock += 1; continue }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { shOK[inst.sretVreg] = false }
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { shOK[a] = false }
+		}
+		for slot = 0; slot < 2; slot += 1
+		{
+			v = inst.src1
+			if slot == 1 { v = inst.src2 }
+			if v < 0 or v >= vc or !shOK[v] { continue }
+			okUse = false
+			if inst.op == OpAdd and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and useCount[inst.dst] == 1 and inst.src1 != inst.src2 and curBlock == shBlock[v] and i > shIdx[v] and i + 1 < n
+			{
+				mInst = f.insts[i + 1]
+				wantSz = int64(1) << shK[v]
+				if mInst.size == wantSz and ((mInst.op == OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
+				{
+					// Verify shSrc[v] is not redefined between shIdx[v] and i.
+					srcSafe = true
+					sv = shSrc[v]
+					for k = shIdx[v] + 1; k < i; k += 1
+					{
+						if f.insts[k].dst == sv or f.insts[k].dst2 == sv
+						{
+							srcSafe = false
+							break
+						}
+					}
+					if srcSafe
+					{
+						okUse = true
+						addUnshare[i] = v
+					}
+				}
+			}
+			if !okUse
+			{
+				shOK[v] = false
+			}
+		}
+	}
+
+	anyChanged = false
+	dead = makeSlice[bool](n, false)
+	for v = 0; v < vc; v += 1
+	{
+		if shOK[v]
+		{
+			dead[shIdx[v]] = true
+			anyChanged = true
+		}
+	}
+	if !anyChanged { ret false }
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if dead[i] { continue }
+		v = addUnshare[i]
+		if v >= 0 and shOK[v]
+		{
+			orig = f.insts[i]
+			cV = f.newVreg()
+			cInst = new Inst(OpConst)
+			cInst.dst = cV
+			cInst.size = 8
+			cInst.imm = uint64(shK[v])
+			append(out, cInst)
+
+			sV = f.newVreg()
+			sInst = new Inst(OpShl)
+			sInst.dst = sV
+			sInst.size = 8
+			sInst.src1 = shSrc[v]
+			sInst.src2 = cV
+			append(out, sInst)
+
+			if orig.src1 == v { orig.src1 = sV }
+			if orig.src2 == v { orig.src2 = sV }
+			append(out, orig)
+			continue
+		}
+		append(out, f.insts[i])
+	}
+	f.insts = out
+	ret true
+}
