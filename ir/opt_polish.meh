@@ -971,6 +971,9 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 	unrollStepVal = new(map[int64]uint64)
 	unrollStepOp = new(map[int64]int64)
 	unrollStepSize = new(map[int64]int64)
+	unrollDropHdr = new(map[int64]bool)
+	unrollDropGuard = new(map[int64]bool)
+	unrollDropExitBonus = new(map[int64]int64)
 	foundAny = false
 
 	i = 0
@@ -988,10 +991,10 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 			i += 1
 			continue
 		}
-		// Scan forward to end of this basic block (max 65 instructions).
+		// Scan forward to end of this basic block (max 140 instructions).
 		tail:int64 = -1
 		bodyOk = true
-		limit = hdr + 66
+		limit = hdr + 141
 		if limit > n { limit = n }
 		for j = hdr + 1; j < limit; j += 1
 		{
@@ -1176,15 +1179,18 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 		// Find constant initial value of iv in the immediately preceding basic block.
 		foundStart = false
 		startVal:uint64 = 0
+		preBBStart:int64 = 0
 		for j = hdr - 1; j >= 0; j -= 1
 		{
 			ji = f.insts[j]
 			if ji.op == OpLabel
 			{
+				preBBStart = j + 1
 				break
 			}
 			if j < hdr - 1 and optIsTerminatorOp(ji.op)
 			{
+				preBBStart = j + 1
 				break
 			}
 			if ji.dst2 == iv
@@ -1231,10 +1237,55 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 			cur = nxt
 		}
 		bodyLen = tail - (hdr + 1)
-		if !exact or trips < 2 or trips * bodyLen > 260
+		if !exact or trips < 1 or trips * bodyLen > 520
 		{
 			i = tail + 1
 			continue
+		}
+
+		// Check if preheader guard at hdr - 1 is a statically-true entry into bodyLbl.
+		dropGuard = false
+		guardExit:int64 = -1
+		if hdr > 0 and f.insts[hdr - 1].op == OpCondBr and expectedRefs == 2
+		{
+			gBr = f.insts[hdr - 1]
+			gTrueEnters = gBr.labelId == bodyLbl
+			if gTrueEnters { guardExit = gBr.falseLabel } else { guardExit = gBr.labelId }
+			gCmpIdx:int64 = -1
+			for j = hdr - 2; j >= preBBStart; j -= 1
+			{
+				if f.insts[j].dst == gBr.src1
+				{
+					gCmpIdx = j
+					break
+				}
+			}
+			if gCmpIdx >= 0
+			{
+				gCmp = f.insts[gCmpIdx]
+				if gCmp.op >= OpCmpEq and gCmp.op <= OpCmpUGe and (gCmp.size == 4 or gCmp.size == 8)
+				{
+					gOp = gCmp.op
+					if !gTrueEnters { gOp = optInvertCmpOp(gOp) }
+					gOk = false
+					gLim:uint64 = 0
+					if gCmp.src1 == iv and gCmp.src2 >= 0 and gCmp.src2 < vc and isConstV[gCmp.src2]
+					{
+						gLim = constValV[gCmp.src2]
+						gOk = true
+					}
+					else if gCmp.src2 == iv and gCmp.src1 >= 0 and gCmp.src1 < vc and isConstV[gCmp.src1]
+					{
+						gLim = constValV[gCmp.src1]
+						gOp = optSwapCmpOp(gOp)
+						gOk = true
+					}
+					if gOk and optEvalLoopCmp(gOp, startVal, gLim, gCmp.size)
+					{
+						dropGuard = true
+					}
+				}
+			}
 		}
 
 		unrollEnd[hdr] = tail
@@ -1248,6 +1299,15 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 		unrollStepVal[hdr] = stepVal
 		unrollStepOp[hdr] = stepOp
 		unrollStepSize[hdr] = stepSize
+		unrollDropHdr[hdr] = expectedRefs == 1 or dropGuard
+		if dropGuard
+		{
+			unrollDropGuard[hdr - 1] = true
+			if guardExit == exitLbl
+			{
+				unrollDropExitBonus[hdr] = 1
+			}
+		}
 		foundAny = true
 		i = tail + 1
 	}
@@ -1262,6 +1322,11 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 	i = 0
 	for i < n
 	{
+		if unrollDropGuard[i]
+		{
+			i += 1
+			continue
+		}
 		tail, ok = unrollEnd[i]
 		if !ok
 		{
@@ -1326,8 +1391,11 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 		cmpIsLocal = f.insts[cmpIdx].dst >= 0 and f.insts[cmpIdx].dst != iv and !outsideUse[f.insts[cmpIdx].dst] and !useBeforeDef[f.insts[cmpIdx].dst]
 		stepAddIsLocal = stepAddIdx != stepIdx and f.insts[stepAddIdx].dst >= 0 and !outsideUse[f.insts[stepAddIdx].dst] and !useBeforeDef[f.insts[stepAddIdx].dst]
 
-		// Keep entry label so preheader guard (if any) still lands here.
-		append(out, f.insts[hdr])
+		// Keep entry label only if a preheader branch still targets it.
+		if !unrollDropHdr[hdr]
+		{
+			append(out, f.insts[hdr])
+		}
 		for it:int64 = 0; it < trips; it += 1
 		{
 			nxtVal = curVal + stepVal
@@ -1391,16 +1459,445 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 			cEnd.size = 8
 			append(out, cEnd)
 		}
-		// Jump to exitLbl if it does not immediately follow tail.
+		// Jump to exitLbl if it does not immediately follow tail; if exitLbl
+		// immediately follows and had only this back-edge exiting to it, drop it
+		// so the unrolled body merges cleanly into the surrounding basic block.
 		if tail + 1 >= n or f.insts[tail + 1].op != OpLabel or f.insts[tail + 1].labelId != exitLbl
 		{
 			brExit = new Inst(OpBr)
 			brExit.labelId = exitLbl
 			append(out, brExit)
+			i = tail + 1
 		}
-		i = tail + 1
+		else if exitLbl >= 0 and exitLbl < lc and sc.labelPreds[exitLbl] == 1 + unrollDropExitBonus[hdr] and sc.lblMark[exitLbl] != pinGen
+		{
+			i = tail + 2
+		}
+		else
+		{
+			i = tail + 1
+		}
 	}
 
+	f.insts = out
+	ret true
+}
+
+// eliminateSingleTripLoopsWithScratch eliminates the back-edge (and constant
+// preheader guard, if any) of bottom-tested loops—including multi-block loops—
+// whose induction variable proves an exact trip count of 1.
+fn eliminateSingleTripLoopsWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 6 or vc <= 0
+	{
+		ret false
+	}
+
+	lc = optMaxLabel(f)
+	sc.ensureLabelCap(lc)
+	for li = 0; li < lc; li += 1
+	{
+		sc.labelPreds[li] = 0
+	}
+	sc.lblGen += 1
+	pinGen = sc.lblGen
+
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpConst and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			isConstV[inst.dst] = true
+			constValV[inst.dst] = inst.imm
+		}
+		else if op == OpLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc and len(inst.globalName) > 0
+			{
+				sc.lblMark[inst.labelId] = pinGen
+			}
+		}
+		else if op == OpBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+		}
+		else if op == OpCondBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+			if inst.falseLabel >= 0 and inst.falseLabel < lc { sc.labelPreds[inst.falseLabel] += 1 }
+		}
+		else if op == OpAddrLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+		}
+		else if op == OpSwitch
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+			for sl = inst.switchLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+		else if op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for sl = inst.asmLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+	}
+
+	dropInst = new([]bool)
+	for i = 0; i < n; i += 1 { append(dropInst, false) }
+	replaceBr = new(map[int64]int64)
+	foundAny = false
+
+	for hdr = 0; hdr < n; hdr += 1
+	{
+		if f.insts[hdr].op != OpLabel
+		{
+			continue
+		}
+		bodyLbl = f.insts[hdr].labelId
+		if bodyLbl < 0 or bodyLbl >= lc or sc.lblMark[bodyLbl] == pinGen
+		{
+			continue
+		}
+		expectedRefs:int64 = 1
+		hasGuard = false
+		if hdr > 0
+		{
+			prevOp = f.insts[hdr - 1].op
+			if prevOp == OpCondBr
+			{
+				if f.insts[hdr - 1].labelId == bodyLbl or f.insts[hdr - 1].falseLabel == bodyLbl
+				{
+					expectedRefs = 2
+					hasGuard = true
+				}
+				else
+				{
+					continue
+				}
+			}
+			else if prevOp == OpBr
+			{
+				if f.insts[hdr - 1].labelId == bodyLbl
+				{
+					expectedRefs = 2
+				}
+				else
+				{
+					continue
+				}
+			}
+			else if optIsTerminatorOp(prevOp)
+			{
+				continue
+			}
+		}
+		if sc.labelPreds[bodyLbl] != expectedRefs
+		{
+			continue
+		}
+
+		// Find the single back-edge OpCondBr targeting bodyLbl after hdr.
+		tail:int64 = -1
+		limit = hdr + 256
+		if limit > n { limit = n }
+		for j = hdr + 1; j < limit; j += 1
+		{
+			ji = f.insts[j]
+			if ji.op == OpCondBr and (ji.labelId == bodyLbl or ji.falseLabel == bodyLbl)
+			{
+				tail = j
+				break
+			}
+		}
+		if tail < hdr + 3
+		{
+			continue
+		}
+		condBr = f.insts[tail]
+		condTrueCont = false
+		exitLbl:int64 = -1
+		if condBr.labelId == bodyLbl and condBr.falseLabel != bodyLbl
+		{
+			condTrueCont = true
+			exitLbl = condBr.falseLabel
+		}
+		else if condBr.falseLabel == bodyLbl and condBr.labelId != bodyLbl
+		{
+			condTrueCont = false
+			exitLbl = condBr.labelId
+		}
+		else
+		{
+			continue
+		}
+
+		// Locate latch basic block start and latch comparison defining condBr.src1.
+		latchBBStart = hdr + 1
+		for j = tail - 1; j > hdr; j -= 1
+		{
+			jop = f.insts[j].op
+			if jop == OpLabel or optIsTerminatorOp(jop)
+			{
+				latchBBStart = j + 1
+				break
+			}
+		}
+		cmpV = condBr.src1
+		cmpIdx:int64 = -1
+		for j = tail - 1; j >= latchBBStart; j -= 1
+		{
+			if f.insts[j].dst == cmpV
+			{
+				cmpIdx = j
+				break
+			}
+		}
+		if cmpIdx < 0
+		{
+			continue
+		}
+		cmpInst = f.insts[cmpIdx]
+		if cmpInst.op < OpCmpEq or cmpInst.op > OpCmpUGe or (cmpInst.size != 4 and cmpInst.size != 8)
+		{
+			continue
+		}
+		iv:int64 = -1
+		limVal:uint64 = 0
+		cmpOp = cmpInst.op
+		s1 = cmpInst.src1
+		s2 = cmpInst.src2
+		s1Const = s1 >= 0 and s1 < vc and isConstV[s1]
+		s2Const = s2 >= 0 and s2 < vc and isConstV[s2]
+		if s2Const and !s1Const and s1 >= 0 and s1 < vc
+		{
+			iv = s1
+			limVal = constValV[s2]
+		}
+		else if s1Const and !s2Const and s2 >= 0 and s2 < vc
+		{
+			iv = s2
+			limVal = constValV[s1]
+			cmpOp = optSwapCmpOp(cmpOp)
+		}
+		else
+		{
+			continue
+		}
+		if !condTrueCont
+		{
+			cmpOp = optInvertCmpOp(cmpOp)
+		}
+
+		// Verify iv has exactly one definition in [hdr+1 .. tail-1], located in the latch block
+		// before cmpIdx, of the form iv = iv +/- constStep (optionally sign/zero-extended).
+		ivDefs:int64 = 0
+		stepIdx:int64 = -1
+		stepAddIdx:int64 = -1
+		stepOp:int64 = -1
+		stepVal:uint64 = 0
+		stepSize:int64 = 0
+		for j = hdr + 1; j < tail; j += 1
+		{
+			ji = f.insts[j]
+			if ji.dst2 == iv
+			{
+				ivDefs += 2
+				break
+			}
+			if ji.dst == iv
+			{
+				ivDefs += 1
+				if ivDefs > 1 { break }
+				if j >= latchBBStart and j < cmpIdx
+				{
+					if (ji.op == OpAdd or ji.op == OpSub) and !ji.isFloat and ji.src1 == iv and ji.src2 >= 0 and ji.src2 < vc and isConstV[ji.src2]
+					{
+						stepIdx = j
+						stepAddIdx = j
+						stepOp = ji.op
+						stepVal = constValV[ji.src2]
+						stepSize = ji.size
+					}
+					else if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.fromSize == 4 and ji.size == 8 and j > latchBBStart
+					{
+						prev = f.insts[j - 1]
+						if prev.dst == ji.src1 and (prev.op == OpAdd or prev.op == OpSub) and !prev.isFloat and prev.src1 == iv and prev.src2 >= 0 and prev.src2 < vc and isConstV[prev.src2]
+						{
+							stepIdx = j
+							stepAddIdx = j - 1
+							stepOp = prev.op
+							stepVal = constValV[prev.src2]
+							stepSize = prev.size
+						}
+					}
+				}
+			}
+		}
+		if ivDefs != 1 or stepIdx < 0 or stepAddIdx < latchBBStart or stepVal == 0 or stepSize != cmpInst.size
+		{
+			continue
+		}
+
+		// Find constant initial value of iv in the immediately preceding basic block.
+		foundStart = false
+		startVal:uint64 = 0
+		preBBStart:int64 = 0
+		for j = hdr - 1; j >= 0; j -= 1
+		{
+			ji = f.insts[j]
+			if ji.op == OpLabel
+			{
+				preBBStart = j + 1
+				break
+			}
+			if j < hdr - 1 and optIsTerminatorOp(ji.op)
+			{
+				preBBStart = j + 1
+				break
+			}
+			if ji.dst2 == iv
+			{
+				break
+			}
+			if ji.dst == iv
+			{
+				if ji.op == OpConst
+				{
+					startVal = ji.imm
+					foundStart = true
+				}
+				break
+			}
+		}
+		if !foundStart
+		{
+			continue
+		}
+
+		// Verify exact trip count == 1.
+		nxt = startVal + stepVal
+		if stepOp == OpSub
+		{
+			nxt = startVal - stepVal
+		}
+		if stepSize <= 4
+		{
+			nxt = uint64(uint32(nxt))
+		}
+		if optEvalLoopCmp(cmpOp, nxt, limVal, cmpInst.size)
+		{
+			continue
+		}
+
+		// Check if preheader guard at hdr - 1 is a statically-true entry into bodyLbl.
+		droppedGuard = false
+		guardExitLbl:int64 = -1
+		if hasGuard
+		{
+			gBr = f.insts[hdr - 1]
+			gTrueEnters = gBr.labelId == bodyLbl
+			if gTrueEnters { guardExitLbl = gBr.falseLabel } else { guardExitLbl = gBr.labelId }
+			gCmpIdx:int64 = -1
+			for j = hdr - 2; j >= preBBStart; j -= 1
+			{
+				if f.insts[j].dst == gBr.src1
+				{
+					gCmpIdx = j
+					break
+				}
+			}
+			if gCmpIdx >= 0
+			{
+				gCmp = f.insts[gCmpIdx]
+				if gCmp.op >= OpCmpEq and gCmp.op <= OpCmpUGe and (gCmp.size == 4 or gCmp.size == 8)
+				{
+					gOp = gCmp.op
+					if !gTrueEnters { gOp = optInvertCmpOp(gOp) }
+					gOk = false
+					gLim:uint64 = 0
+					if gCmp.src1 == iv and gCmp.src2 >= 0 and gCmp.src2 < vc and isConstV[gCmp.src2]
+					{
+						gLim = constValV[gCmp.src2]
+						gOk = true
+					}
+					else if gCmp.src2 == iv and gCmp.src1 >= 0 and gCmp.src1 < vc and isConstV[gCmp.src1]
+					{
+						gLim = constValV[gCmp.src1]
+						gOp = optSwapCmpOp(gOp)
+						gOk = true
+					}
+					if gOk and optEvalLoopCmp(gOp, startVal, gLim, gCmp.size)
+					{
+						dropInst[hdr - 1] = true
+						droppedGuard = true
+					}
+				}
+			}
+		}
+
+		// Drop bodyLbl if no remaining branch targets it.
+		if expectedRefs == 1 or droppedGuard
+		{
+			dropInst[hdr] = true
+		}
+
+		// Replace latch back-edge OpCondBr with fallthrough (if exitLbl follows) or OpBr(exitLbl).
+		if tail + 1 < n and f.insts[tail + 1].op == OpLabel and f.insts[tail + 1].labelId == exitLbl
+		{
+			dropInst[tail] = true
+			removedExitRefs:int64 = 1
+			if droppedGuard and guardExitLbl == exitLbl
+			{
+				removedExitRefs += 1
+			}
+			if exitLbl >= 0 and exitLbl < lc and sc.labelPreds[exitLbl] == removedExitRefs and sc.lblMark[exitLbl] != pinGen
+			{
+				dropInst[tail + 1] = true
+			}
+		}
+		else
+		{
+			replaceBr[tail] = exitLbl
+		}
+		foundAny = true
+	}
+
+	if !foundAny
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if dropInst[i]
+		{
+			continue
+		}
+		tgt, isRep = replaceBr[i]
+		if isRep
+		{
+			br = new Inst(OpBr)
+			br.labelId = tgt
+			append(out, br)
+			continue
+		}
+		append(out, f.insts[i])
+	}
 	f.insts = out
 	ret true
 }

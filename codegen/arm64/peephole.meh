@@ -1108,6 +1108,80 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 				}
 			}
 
+			// Two-sided diamond sibling of the above:
+			//   def(wS/xS) ; cmp wS, #0 ; cset wC, lt ; cbz rC, Lelse ; [Lfall:] neg wD, wS ; b Ljoin ; Lelse: mov wD/xD, wS/xS ; Ljoin:
+			//   -> csneg wD, wS, wS, ge ; [Ljoin:]
+			if it.ins.opcode == arm64.CBZ and i >= 3 and tIdx + 4 < n and labelRefs[targetLbl] == 1 and mcIsPlainInst(items[tIdx]) and mcIsPlainInst(items[tIdx + 3]) and mcIsPlainInst(items[i - 1])
+			{
+				brJ = items[tIdx + 1]
+				lblF = items[tIdx + 2]
+				lblJ = items[tIdx + 4]
+				if brJ.kind == mcKindInst and brJ.ins != nil and brJ.ins.opcode == arm64.B and brJ.expr != nil and brJ.expr.addend == 0 and lblF.kind == mcKindLabel and lblF.label == targetLbl and lblJ.kind == mcKindLabel and lblJ.label == brJ.expr.symbol
+				{
+					aNeg = items[tIdx].ins
+					aMov = items[tIdx + 3].ins
+					if aNeg.opcode == arm64.SUBReg and aNeg.shift == 0 and mcIsGPR(aNeg.rd) and aNeg.rd.width == 32 and mcIsZR(aNeg.rn) and mcIsGPR(aNeg.rm) and aNeg.rm.width == 32 and mcIsMovReg(aMov) and mcIsGPR(aMov.rd) and aMov.rd.number == aNeg.rd.number and mcIsGPR(aMov.rm) and aMov.rm.number == aNeg.rm.number
+					{
+						pCset = items[i - 1].ins
+						csetOK = pCset.opcode == arm64.CSINC and mcIsGPR(pCset.rd) and pCset.rd.number == rTest.number and mcIsZR(pCset.rn) and mcIsZR(pCset.rm) and pCset.condition == condGE
+						cmpOK = false
+						cmpIt = items[i - 2]
+						if mcIsPlainInst(cmpIt)
+						{
+							pCmp = cmpIt.ins
+							cmpOK = pCmp.opcode == arm64.SUBSImm and mcIsZR(pCmp.rd) and pCmp.rd.width == 32 and mcIsGPR(pCmp.rn) and pCmp.rn.width == 32 and pCmp.rn.number == aNeg.rm.number and pCmp.immediate == 0 and pCmp.shift == 0
+						}
+						else if cmpIt != nil and cmpIt.kind == mcKindRaw and len(cmpIt.raw) == 4
+						{
+							cw = uint32(cmpIt.raw[0]) | (uint32(cmpIt.raw[1]) << 8) | (uint32(cmpIt.raw[2]) << 16) | (uint32(cmpIt.raw[3]) << 24)
+							cmpOK = (cw & uint32(0xfffffc1f)) == uint32(0x7100001f) and int64((cw >> 5) & uint32(31)) == aNeg.rm.number
+						}
+						defOK = aMov.rd.width == 32
+						if !defOK
+						{
+							defIt = items[i - 3]
+							if mcIsPlainInst(defIt)
+							{
+								pDef = defIt.ins
+								defOK = mcIsGPR(pDef.rd) and pDef.rd.number == aNeg.rm.number and (mcWritesSignExt32(pDef) or mcWritesZeroExt32(pDef))
+							}
+							else if defIt != nil and defIt.kind == mcKindRaw and len(defIt.raw) == 4
+							{
+								rw = uint32(defIt.raw[0]) | (uint32(defIt.raw[1]) << 8) | (uint32(defIt.raw[2]) << 16) | (uint32(defIt.raw[3]) << 24)
+								if (rw & uint32(0x3b200c00)) == uint32(0x38200800) and int64(rw & uint32(31)) == aNeg.rm.number
+								{
+									sz = (rw >> 30) & uint32(3)
+									opc = (rw >> 22) & uint32(3)
+									defOK = sz <= uint32(2) and (opc == uint32(1) or opc == uint32(2))
+								}
+							}
+						}
+						if csetOK and cmpOK and defOK
+						{
+							cn = new arm64.Instruction
+							cn.opcode = arm64.CSNEG
+							cn.rd = aNeg.rd
+							cn.rn = aNeg.rm
+							cn.rm = aNeg.rm
+							cn.condition = condGE
+							cnItem = new mcItem(mcKindInst, it.origOff)
+							cnItem.ins = cn
+							outN = peepPushItem(outBuf, outN, cnItem)
+							changed = true
+							if labelRefs[lblJ.label] == 1
+							{
+								i = tIdx + 5
+							}
+							else
+							{
+								i = tIdx + 4
+							}
+							continue
+						}
+					}
+				}
+			}
+
 			// Rule 20c: One-sided if-then 32-bit NEG + SXTW on CBZ/CBNZ:
 			//   cbz/cbnz rTest, Lskip ; [Lfall:] sub wTmp, wzr, wD ; sxtw xD, wTmp ; Lskip: ; <clobbers wTmp without reading>
 			//   -> cmp rTest, #0 ; sub wTmp, wzr, wD ; sxtw xTmp, wTmp ; csel xD, xD, xTmp, eq/ne ; Lskip:
