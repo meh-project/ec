@@ -1542,6 +1542,28 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 			continue
 		}
 
+		// Rule 1b: Fuse SXTW + register-offset LDR when the extended index is immediately overwritten:
+		//   sxtw xD, wI ; ldr* rD, [xB, xD, lsl #k] (xB != xD) -> ldr* rD, [xB, wI, sxtw #k]
+		if i + 1 < n and a.opcode == arm64.SBFM and mcIsGPR(a.rd) and a.rd.width == 64 and a.shift == 0 and a.bit == 31 and mcIsGPR(a.rn) and items[i + 1].kind == mcKindRaw and len(items[i + 1].raw) == 4
+		{
+			it2 = items[i + 1]
+			w = uint32(it2.raw[0]) | (uint32(it2.raw[1]) << 8) | (uint32(it2.raw[2]) << 16) | (uint32(it2.raw[3]) << 24)
+			if (w & uint32(0x3f200c00)) == uint32(0x38200800) and ((w >> 22) & uint32(3)) != uint32(0) and ((w >> 13) & uint32(7)) == uint32(3)
+			{
+				rm = int64((w >> 16) & uint32(31))
+				rn = int64((w >> 5) & uint32(31))
+				rt = int64(w & uint32(31))
+				if rm == a.rd.number and rt == a.rd.number and rn != a.rd.number
+				{
+					newW = (w & uint32(0xffe01fff)) | (uint32(a.rn.number) << 16) | (uint32(6) << 13)
+					outN = peepPushItem(outBuf, outN, mcMakeRaw32(newW, it2.origOff))
+					changed = true
+					i += 2
+					continue
+				}
+			}
+		}
+
 		if i + 1 < n and mcIsPlainInst(items[i + 1])
 		{
 			it2 = items[i + 1]
