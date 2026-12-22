@@ -1483,6 +1483,139 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 	ret true
 }
 
+// hoistDiamondConsts hoists single-def OpConst instructions out of 2-instruction
+// diamond arms (e.g. `cond ? v : (256 - v)`) to before the branch/compare, reducing
+// the arm to a single ALU instruction so backend CSEL if-conversion eliminates the branch.
+fn hoistDiamondConsts(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 7 or vc <= 0
+	{
+		ret false
+	}
+	defCount = optComputeDefCountsInto(f, sc)
+	moveTo = new(map[int64][]Inst)
+	dropPos = new(map[int64]bool)
+	changed = false
+	for i = 0; i + 6 < n; i += 1
+	{
+		br = f.insts[i]
+		if br.op != OpCondBr
+		{
+			continue
+		}
+		// Match fallthrough true label right after OpCondBr.
+		tStart = i + 1
+		if f.insts[tStart].op == OpLabel and f.insts[tStart].labelId == br.labelId
+		{
+			tStart += 1
+		}
+		// True arm: 1 or 2 insts followed by OpBr Ljoin.
+		brJoinIdx:int64 = -1
+		if tStart + 1 < n and f.insts[tStart + 1].op == OpBr
+		{
+			brJoinIdx = tStart + 1
+		}
+		else if tStart + 2 < n and f.insts[tStart + 2].op == OpBr
+		{
+			brJoinIdx = tStart + 2
+		}
+		if brJoinIdx < 0 or brJoinIdx + 3 >= n
+		{
+			continue
+		}
+		joinLbl = f.insts[brJoinIdx].labelId
+		lblF = f.insts[brJoinIdx + 1]
+		if lblF.op != OpLabel or lblF.labelId != br.falseLabel
+		{
+			continue
+		}
+		fStart = brJoinIdx + 2
+		// False arm: 1 or 2 insts followed by OpLabel joinLbl.
+		joinIdx:int64 = -1
+		if fStart + 1 < n and f.insts[fStart + 1].op == OpLabel and f.insts[fStart + 1].labelId == joinLbl
+		{
+			joinIdx = fStart + 1
+		}
+		else if fStart + 2 < n and f.insts[fStart + 2].op == OpLabel and f.insts[fStart + 2].labelId == joinLbl
+		{
+			joinIdx = fStart + 2
+		}
+		if joinIdx < 0
+		{
+			continue
+		}
+		// Compute insertion point before OpCondBr (and before its feeding OpCmp so cmp+b.cc stays fused).
+		insPos = i
+		if insPos > 0
+		{
+			prev = f.insts[insPos - 1]
+			if prev.dst == br.src1 and prev.op >= OpCmpEq and prev.op <= OpFCmpGe
+			{
+				insPos -= 1
+				if insPos > 0 and f.insts[insPos - 1].op == OpConst and (f.insts[insPos - 1].dst == prev.src1 or f.insts[insPos - 1].dst == prev.src2)
+				{
+					insPos -= 1
+				}
+			}
+		}
+		// Check true arm for [OpConst c (defCount==1), pure ALU using c].
+		if brJoinIdx - tStart == 2 and !dropPos[tStart]
+		{
+			c0 = f.insts[tStart]
+			a0 = f.insts[tStart + 1]
+			if c0.op == OpConst and c0.dst >= 0 and c0.dst < vc and defCount[c0.dst] == 1 and (a0.op == OpAdd or a0.op == OpSub or a0.op == OpAnd or a0.op == OpOr or a0.op == OpXor) and (a0.src1 == c0.dst or a0.src2 == c0.dst)
+			{
+				dropPos[tStart] = true
+				list = moveTo[insPos]
+				if list == nil { list = new([]Inst) }
+				append(list, c0)
+				moveTo[insPos] = list
+				changed = true
+			}
+		}
+		// Check false arm for [OpConst c (defCount==1), pure ALU using c].
+		if joinIdx - fStart == 2 and !dropPos[fStart]
+		{
+			c1 = f.insts[fStart]
+			a1 = f.insts[fStart + 1]
+			if c1.op == OpConst and c1.dst >= 0 and c1.dst < vc and defCount[c1.dst] == 1 and (a1.op == OpAdd or a1.op == OpSub or a1.op == OpAnd or a1.op == OpOr or a1.op == OpXor) and (a1.src1 == c1.dst or a1.src2 == c1.dst)
+			{
+				dropPos[fStart] = true
+				list = moveTo[insPos]
+				if list == nil { list = new([]Inst) }
+				append(list, c1)
+				moveTo[insPos] = list
+				changed = true
+			}
+		}
+	}
+	if !changed
+	{
+		ret false
+	}
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if dropPos[i]
+		{
+			continue
+		}
+		ml, hasM = moveTo[i]
+		if hasM
+		{
+			for mi = ml
+			{
+				append(out, mi)
+			}
+		}
+		append(out, f.insts[i])
+	}
+	f.insts = out
+	ret true
+}
+
 // eliminateSingleTripLoopsWithScratch eliminates the back-edge (and constant
 // preheader guard, if any) of bottom-tested loops—including multi-block loops—
 // whose induction variable proves an exact trip count of 1.
