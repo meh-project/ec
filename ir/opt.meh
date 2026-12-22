@@ -1203,6 +1203,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 	hasCmpDef = oscr.hasCmpDef
 	oscr.cmpDefInst = optEnsureInst(oscr.cmpDefInst, vc)
 	cmpDefInst = oscr.cmpDefInst
+	nonNullAddr = bytes(vc)
 	oscr.hasAddBase = optEnsureBytes(oscr.hasAddBase, vc)
 	hasAddBase = oscr.hasAddBase
 	activeAddBases = oscr.activeAddBases
@@ -1403,6 +1404,14 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 			changed = true
 			continue
 		}
+		if op == OpCondBr and inst.src1 >= 0 and inst.src1 < vc and nonNullAddr[inst.src1] != byte(0)
+		{
+			br = new Inst(OpBr)
+			br.labelId = inst.labelId
+			outN = optPushInst(outBuf, outN, br)
+			changed = true
+			continue
+		}
 		if op == OpSwitch and inst.src1 >= 0 and isConst[inst.src1]
 		{
 			cv = constVal[inst.src1]
@@ -1518,6 +1527,18 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 		}
 
 		// Fold OpLogNot(OpLogNot(b)) -> b for 0/1 booleans, and OpLogNot(OpCmp*) -> inverted OpCmp*.
+		if op == OpLogNot and inst.dst >= 0 and inst.src1 >= 0 and inst.src1 < vc and nonNullAddr[inst.src1] != byte(0)
+		{
+			c = makeConstInst(inst.dst, uint64(0), 4)
+			if dstSingle
+			{
+				isConst[c.dst] = true
+				constVal[c.dst] = uint64(0)
+			}
+			outN = optPushInst(outBuf, outN, c)
+			changed = true
+			continue
+		}
 		if op == OpLogNot and inst.dst >= 0 and inst.src1 >= 0 and defCount[inst.src1] == 1
 		{
 			if hasNot[inst.src1] != byte(0)
@@ -1589,6 +1610,20 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 		{
 			lc = inst.src1 >= 0 and isConst[inst.src1]
 			rc = inst.src2 >= 0 and isConst[inst.src2]
+			if (op == OpCmpEq or op == OpCmpNe) and inst.dst >= 0 and ((rc and constVal[inst.src2] == uint64(0) and inst.src1 >= 0 and inst.src1 < vc and nonNullAddr[inst.src1] != byte(0)) or (lc and constVal[inst.src1] == uint64(0) and inst.src2 >= 0 and inst.src2 < vc and nonNullAddr[inst.src2] != byte(0)))
+			{
+				resV:uint64 = 0
+				if op == OpCmpNe { resV = 1 }
+				c = makeConstInst(inst.dst, resV, 4)
+				if dstSingle
+				{
+					isConst[c.dst] = true
+					constVal[c.dst] = resV
+				}
+				outN = optPushInst(outBuf, outN, c)
+				changed = true
+				continue
+			}
 			if lc and rc and inst.dst >= 0
 			{
 				folded, ok = foldConstBinOp(op, constVal[inst.src1], constVal[inst.src2], inst.size)
@@ -2168,6 +2203,14 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 						}
 					}
 				}
+			}
+			else if op == OpAddrLocal or op == OpAddrString
+			{
+				nonNullAddr[inst.dst] = byte(1)
+			}
+			else if (op == OpZeroExt or op == OpSignExt) and inst.fromSize == 8 and inst.size == 8 and inst.src1 >= 0 and inst.src1 < vc and nonNullAddr[inst.src1] != byte(0)
+			{
+				nonNullAddr[inst.dst] = byte(1)
 			}
 			else if op == OpLShr and inst.size == 4 and inst.src2 >= 0 and isConst[inst.src2]
 			{
