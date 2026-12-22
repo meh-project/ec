@@ -6241,6 +6241,7 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 		// Scan loop body for loop-invariant pure ops (Tier 1) and OpLoadMem (Tier 2).
 		hoisted = new([]Inst)
 		hoistedKeyToVreg = new(map[string]int64)
+		hoistedGlobals:int64 = 0
 		sc.bbGen += 1
 		bg = sc.bbGen
 		for i = hdrIdx; i <= loopEnd; i += 1
@@ -6283,31 +6284,37 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 				changed = true
 				continue
 			}
-			// Tier 1b: Unconditional pure-op hoisting for OpAddrGlobal in call/barrier-free loops.
+			// Tier 1b: Unconditional pure-op hoisting for OpAddrGlobal in call-free loops.
 			// Avoid hoisting OpAddrString (typically cold error/format strings) or globals across calls,
-			// which otherwise bloat preheaders and increase spill pressure on register-constrained targets.
-			if op == OpAddrGlobal and !hasOpaqueBarrier and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+			// and cap at 2 in loops with stores/barriers so register pressure stays low.
+			if op == OpAddrGlobal and !hasCall and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
 			{
 				pureKey = "AG:" + inst.globalName
 				prevV, hasPrev = hoistedKeyToVreg[pureKey]
 				if hasPrev
 				{
 					hoistAlias[inst.dst] = prevV
+					sc.vregMark[inst.dst] = 0
 					removeIdx[i] = true
 					changed = true
 					continue
 				}
-				hoistedKeyToVreg[pureKey] = inst.dst
-				pInst = new Inst(op)
-				pInst.dst = inst.dst
-				pInst.globalName = inst.globalName
-				pInst.strIndex = inst.strIndex
-				pInst.size = inst.size
-				pInst.line = inst.line
-				append(hoisted, pInst)
-				removeIdx[i] = true
-				changed = true
-				continue
+				if !hasOpaqueBarrier or hoistedGlobals < 2
+				{
+					hoistedGlobals += 1
+					hoistedKeyToVreg[pureKey] = inst.dst
+					pInst = new Inst(op)
+					pInst.dst = inst.dst
+					pInst.globalName = inst.globalName
+					pInst.strIndex = inst.strIndex
+					pInst.size = inst.size
+					pInst.line = inst.line
+					append(hoisted, pInst)
+					sc.vregMark[inst.dst] = 0
+					removeIdx[i] = true
+					changed = true
+					continue
+				}
 			}
 			if op == OpConst and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
 			{

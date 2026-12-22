@@ -875,6 +875,41 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 				}
 			}
 
+			// Rule 20e: Two-instruction one-sided 64-bit if-then CSEL:
+			//   b.cc Lskip ; [Lfall:] mov xD1, xS1/#0 ; mov xD2, xS2/#0 ; (Lskip: | b Lskip)
+			//   -> csel xD1, xD1, xS1/xzr, cc ; csel xD2, xD2, xS2/xzr, cc ; (Lskip: | b Lskip)
+			if tIdx + 2 < n and mcIsPlainInst(items[tIdx]) and mcIsPlainInst(items[tIdx + 1])
+			{
+				endMatch2 = (items[tIdx + 2].kind == mcKindLabel and items[tIdx + 2].label == targetLbl) or (items[tIdx + 2].kind == mcKindInst and items[tIdx + 2].ins != nil and items[tIdx + 2].ins.opcode == arm64.B and items[tIdx + 2].expr != nil and items[tIdx + 2].expr.addend == 0 and items[tIdx + 2].expr.symbol == targetLbl)
+				a1 = items[tIdx].ins
+				a2 = items[tIdx + 1].ins
+				if endMatch2 and (mcIsMovReg(a1) or mcIsMovZero(a1)) and (mcIsMovReg(a2) or mcIsMovZero(a2)) and mcIsGPR(a1.rd) and a1.rd.width == 64 and mcIsGPR(a2.rd) and a2.rd.width == 64 and a1.rd.number != a2.rd.number and (mcIsMovZero(a2) or a2.rm.number != a1.rd.number)
+				{
+					cs1 = new arm64.Instruction
+					cs1.opcode = arm64.CSEL
+					cs1.rd = a1.rd
+					cs1.rn = a1.rd
+					if mcIsMovZero(a1) { cs1.rm = cgZR(64) } else { cs1.rm = a1.rm }
+					cs1.condition = it.ins.condition
+					cs1Item = new mcItem(mcKindInst, it.origOff)
+					cs1Item.ins = cs1
+					outN = peepPushItem(outBuf, outN, cs1Item)
+
+					cs2 = new arm64.Instruction
+					cs2.opcode = arm64.CSEL
+					cs2.rd = a2.rd
+					cs2.rn = a2.rd
+					if mcIsMovZero(a2) { cs2.rm = cgZR(64) } else { cs2.rm = a2.rm }
+					cs2.condition = it.ins.condition
+					cs2Item = new mcItem(mcKindInst, items[tIdx + 1].origOff)
+					cs2Item.ins = cs2
+					outN = peepPushItem(outBuf, outN, cs2Item)
+					changed = true
+					i = tIdx + 2
+					continue
+				}
+			}
+
 			// Rule 21: Two-arm diamond CSEL:
 			//   b.cc Lfalse ; [Lfall:] <pure ALU/mov rD, ...> ; b Ljoin ; Lfalse: mov rD, rAlt/#0 ; Ljoin:
 			//   -> [<pure ALU>] ; csel rD, rAlt/zr, rD, cc ; Ljoin:
@@ -1203,6 +1238,109 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 				}
 			}
 		}
+		// Rule 21c: Branchless abs-pattern on TBZ wR, #31:
+		//   tbz wR, #31, Lelse ; [Lfall:] neg wD, wR ; b Ljoin ; Lelse: (mov xD/wD, xR/wR | same pure 32-bit op as items[i-1]) ; Ljoin:
+		//   -> cmp wR, #0 ; csneg wD, wR, wR, ge ; Ljoin:
+		if it.kind == mcKindInst and it.ins != nil and it.ins.opcode == arm64.TBZ and it.ins.bit == 31 and it.expr != nil and it.expr.addend == 0 and mcIsGPR(it.ins.rd)
+		{
+			targetLbl = it.expr.symbol
+			tIdx = i + 1
+			if tIdx < n and items[tIdx].kind == mcKindLabel and labelRefs[items[tIdx].label] == 0
+			{
+				tIdx += 1
+			}
+			rTest = it.ins.rd
+			if tIdx + 4 < n and labelRefs[targetLbl] == 1 and mcIsPlainInst(items[tIdx]) and mcIsPlainInst(items[tIdx + 3])
+			{
+				brJ = items[tIdx + 1]
+				lblF = items[tIdx + 2]
+				lblJ = items[tIdx + 4]
+				if brJ.kind == mcKindInst and brJ.ins != nil and brJ.ins.opcode == arm64.B and brJ.expr != nil and brJ.expr.addend == 0 and lblF.kind == mcKindLabel and lblF.label == targetLbl and lblJ.kind == mcKindLabel and lblJ.label == brJ.expr.symbol
+				{
+					arm1 = items[tIdx].ins
+					arm2 = items[tIdx + 3].ins
+					isNeg = arm1.opcode == arm64.SUBReg and arm1.shift == 0 and mcIsGPR(arm1.rd) and arm1.rd.width == 32 and mcIsZR(arm1.rn) and mcIsGPR(arm1.rm) and arm1.rm.width == 32 and arm1.rm.number == rTest.number
+					if isNeg
+					{
+						arm2OK = false
+						if mcIsMovReg(arm2) and mcIsGPR(arm2.rd) and arm2.rd.number == arm1.rd.number and mcIsGPR(arm2.rm) and arm2.rm.number == rTest.number
+						{
+							if arm2.rd.width == 32
+							{
+								arm2OK = true
+							}
+							else
+							{
+								// 64-bit mov xD, xR: verify rTest's defining write in this block (in outBuf) zero-extended upper 32 bits.
+								k = outN - 1
+								for k >= 0
+								{
+									pk = outBuf[k]
+									if pk.kind != mcKindInst or pk.ins == nil or mcIsControlOrBarrier(pk.ins.opcode)
+									{
+										break
+									}
+									if (pk.ins.opcode == arm64.LDP and pk.ins.rt2 != nil and mcIsGPR(pk.ins.rt2) and pk.ins.rt2.number == rTest.number)
+									{
+										break
+									}
+									if pk.ins.rd != nil and mcIsGPR(pk.ins.rd) and pk.ins.rd.number == rTest.number and pk.ins.opcode != arm64.STR and pk.ins.opcode != arm64.STRB and pk.ins.opcode != arm64.STRH and pk.ins.opcode != arm64.STP
+									{
+										if mcWritesZeroExt32(pk.ins)
+										{
+											arm2OK = true
+										}
+										break
+									}
+									k -= 1
+								}
+							}
+						}
+						else if i >= 1 and mcIsPlainInst(items[i - 1]) and arm1.rd.number == rTest.number and mcIsGPR(arm2.rd) and arm2.rd.width == 32 and arm2.rd.number == rTest.number
+						{
+							// Lelse repeats the exact 32-bit ADD/SUB that produced wR right before tbz.
+							prev = items[i - 1].ins
+							if prev.opcode == arm2.opcode and (prev.opcode == arm64.ADDReg or prev.opcode == arm64.SUBReg or prev.opcode == arm64.ADDImm or prev.opcode == arm64.SUBImm) and mcSameReg(prev.rd, arm2.rd) and mcSameReg(prev.rn, arm2.rn) and prev.shift == arm2.shift and prev.immediate == arm2.immediate and ((prev.rm == nil and arm2.rm == nil) or (prev.rm != nil and arm2.rm != nil and mcSameReg(prev.rm, arm2.rm)))
+							{
+								arm2OK = true
+							}
+						}
+						if arm2OK
+						{
+							rW = cgGPR(rTest.number, 32)
+							cmp = new arm64.Instruction
+							cmp.opcode = arm64.SUBSImm
+							cmp.rd = cgZR(32)
+							cmp.rn = rW
+							cmp.immediate = 0
+							cmpItem = new mcItem(mcKindInst, it.origOff)
+							cmpItem.ins = cmp
+							outN = peepPushItem(outBuf, outN, cmpItem)
+
+							cn = new arm64.Instruction
+							cn.opcode = arm64.CSNEG
+							cn.rd = arm1.rd
+							cn.rn = rW
+							cn.rm = rW
+							cn.condition = condGE
+							cnItem = new mcItem(mcKindInst, it.origOff)
+							cnItem.ins = cn
+							outN = peepPushItem(outBuf, outN, cnItem)
+							changed = true
+							if labelRefs[lblJ.label] == 1
+							{
+								i = tIdx + 5
+							}
+							else
+							{
+								i = tIdx + 4
+							}
+							continue
+						}
+					}
+				}
+			}
+		}
 		outN = peepPushItem(outBuf, outN, it)
 		i += 1
 	}
@@ -1262,6 +1400,81 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 		{
 			it2 = items[i + 1]
 			b = it2.ins
+
+			// Rule 2b: Adjacent store-to-load forwarding on any base GPR:
+			//   str rS, [xB, #off] ; ldr rD, [xB, #off] -> str rS, [xB, #off] ; [mov rD, rS]
+			if mcIsPlainMem(a, arm64.STR) and mcIsPlainMem(b, arm64.LDR) and mcIsGPR(a.rd) and mcIsGPR(b.rd) and a.rd.width == b.rd.width and mcIsGPR(a.memory.base) and mcIsGPR(b.memory.base) and a.memory.base.number == b.memory.base.number and a.memory.offset == b.memory.offset
+			{
+				outN = peepPushItem(outBuf, outN, it)
+				if !(a.rd.width == 64 and a.rd.number == b.rd.number)
+				{
+					mv = new mcItem(mcKindInst, it2.origOff)
+					mv.ins = mcMakeMovReg(b.rd, a.rd)
+					outN = peepPushItem(outBuf, outN, mv)
+				}
+				changed = true
+				i += 2
+				continue
+			}
+
+			// Rule 2c: Signed division by constant power of 2 (2..4096):
+			//   movz rK, #(2^k) ; sdiv rD, rN, rK -> [movz rK, #(2^k) if rD != rK] ; add r16, rN, #(2^k - 1) ; cmp rN, #0 ; csel r16, r16, rN, lt ; asr rD, r16, #k
+			if a.opcode == arm64.MOVZ and a.shift == 0 and a.immediate >= 2 and a.immediate <= 4096 and (a.immediate & (a.immediate - 1)) == 0 and mcIsGPR(a.rd) and b.opcode == arm64.SDIV and mcIsGPR(b.rd) and mcIsGPR(b.rn) and mcIsGPR(b.rm) and b.rm.number == a.rd.number and b.rn.number != a.rd.number and b.rn.number != 16 and a.rd.number != 16
+			{
+				k:int64 = 0
+				tmpImm = a.immediate
+				for tmpImm > 1
+				{
+					tmpImm >>= 1
+					k += 1
+				}
+				w = b.rd.width
+				r16 = cgGPR(16, w)
+				if b.rd.number != a.rd.number
+				{
+					outN = peepPushItem(outBuf, outN, it)
+				}
+				addBias = new arm64.Instruction
+				addBias.opcode = arm64.ADDImm
+				addBias.rd = r16
+				addBias.rn = b.rn
+				addBias.immediate = a.immediate - 1
+				addItem = new mcItem(mcKindInst, it2.origOff)
+				addItem.ins = addBias
+				outN = peepPushItem(outBuf, outN, addItem)
+
+				cmp0 = new arm64.Instruction
+				cmp0.opcode = arm64.SUBSImm
+				cmp0.rd = cgZR(w)
+				cmp0.rn = b.rn
+				cmp0.immediate = 0
+				cmpItem = new mcItem(mcKindInst, it2.origOff)
+				cmpItem.ins = cmp0
+				outN = peepPushItem(outBuf, outN, cmpItem)
+
+				cs = new arm64.Instruction
+				cs.opcode = arm64.CSEL
+				cs.rd = r16
+				cs.rn = r16
+				cs.rm = b.rn
+				cs.condition = condLT
+				csItem = new mcItem(mcKindInst, it2.origOff)
+				csItem.ins = cs
+				outN = peepPushItem(outBuf, outN, csItem)
+
+				asr = new arm64.Instruction
+				asr.opcode = arm64.SBFM
+				asr.rd = b.rd
+				asr.rn = r16
+				asr.shift = k
+				asr.bit = w - 1
+				asrItem = new mcItem(mcKindInst, it2.origOff)
+				asrItem.ins = asr
+				outN = peepPushItem(outBuf, outN, asrItem)
+				changed = true
+				i += 2
+				continue
+			}
 
 			// Rule 2: Back-to-back move cancellation / duplicate move / overwritten move.
 			if mcIsMovReg(a) and mcIsMovReg(b)
