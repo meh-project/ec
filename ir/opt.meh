@@ -2111,6 +2111,20 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 				changed = true
 			}
 		}
+		// Strip redundant 32->64 sign/zero extensions feeding 32-bit integer ops (low 32 bits are identical).
+		if !inst.isFloat and inst.size == 4 and (op == OpAdd or op == OpSub or op == OpMul or op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpNeg or op == OpAbs or op == OpBitNot or op == OpClz or op == OpCtz or op == OpCmpEq or op == OpCmpNe or op == OpCmpSLt or op == OpCmpSLe or op == OpCmpSGt or op == OpCmpSGe or op == OpCmpULt or op == OpCmpULe or op == OpCmpUGt or op == OpCmpUGe)
+		{
+			if inst.src1 >= 0 and inst.src1 < vc and int64(truncSize[inst.src1]) >= 4
+			{
+				inst.src1 = truncSrc[inst.src1]
+				changed = true
+			}
+			if inst.src2 >= 0 and inst.src2 < vc and int64(truncSize[inst.src2]) >= 4
+			{
+				inst.src2 = truncSrc[inst.src2]
+				changed = true
+			}
+		}
 		if op == OpCall and inst.landingPad < 0 and len(inst.args) == 3
 		{
 			cn = inst.callee
@@ -5436,6 +5450,180 @@ fn cseCanonConst(sc:optScratch, g:int64, v:int64) int64
 	ret v
 }
 
+fn computeNonEscapingLocals(f:Function, defCount:[]int64) []int64, []bool
+{
+	nLoc = len(f.locals)
+	vc = f.vregCount
+	if nLoc == 0 or vc <= 0
+	{
+		ret new([]int64), new([]bool)
+	}
+	hasAddrLocal = false
+	for inst = f.insts
+	{
+		if inst.op == OpAddrLocal
+		{
+			hasAddrLocal = true
+			break
+		}
+	}
+	if !hasAddrLocal
+	{
+		ret new([]int64), new([]bool)
+	}
+	vregLocal = optMakeIntSlice(vc, -1)
+	escaped = optMakeBoolSlice(nLoc)
+	for li = 0; li < nLoc; li += 1
+	{
+		if li < f.paramCount or f.locals[li].isVolatile
+		{
+			escaped[li] = true
+		}
+	}
+	for inst = f.insts
+	{
+		if (inst.op == OpLoadLocal or inst.op == OpStoreLocal) and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			escaped[inst.localIndex] = true
+		}
+	}
+	// Propagate OpAddrLocal provenance through single-def pointer arithmetic and 64-bit copies.
+	for pass = 0; pass < 2; pass += 1
+	{
+		for inst = f.insts
+		{
+			op = inst.op
+			if op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+			{
+				if inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+				{
+					vregLocal[inst.dst] = inst.localIndex
+				}
+				else
+				{
+					escaped[inst.localIndex] = true
+				}
+			}
+			else if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+			{
+				l1:int64 = -1
+				if inst.src1 >= 0 and inst.src1 < vc { l1 = vregLocal[inst.src1] }
+				l2:int64 = -1
+				if inst.src2 >= 0 and inst.src2 < vc { l2 = vregLocal[inst.src2] }
+				if l1 >= 0 and l2 < 0
+				{
+					vregLocal[inst.dst] = l1
+				}
+				else if op == OpAdd and l2 >= 0 and l1 < 0
+				{
+					vregLocal[inst.dst] = l2
+				}
+				else if l1 >= 0 and l2 >= 0
+				{
+					escaped[l1] = true
+					escaped[l2] = true
+				}
+			}
+			else if (op == OpSignExt or op == OpZeroExt) and inst.fromSize == 8 and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+			{
+				if inst.src1 >= 0 and inst.src1 < vc and vregLocal[inst.src1] >= 0
+				{
+					vregLocal[inst.dst] = vregLocal[inst.src1]
+				}
+			}
+		}
+	}
+	// Mark a local as escaped if any derived address is used outside direct load/store/pointer-arith.
+	for inst = f.insts
+	{
+		op = inst.op
+		if op == OpLoadMem
+		{
+			if inst.isVolatile and inst.src1 >= 0 and inst.src1 < vc and vregLocal[inst.src1] >= 0
+			{
+				escaped[vregLocal[inst.src1]] = true
+			}
+			continue
+		}
+		if op == OpStoreMem
+		{
+			if inst.isVolatile and inst.src1 >= 0 and inst.src1 < vc and vregLocal[inst.src1] >= 0
+			{
+				escaped[vregLocal[inst.src1]] = true
+			}
+			if inst.src2 >= 0 and inst.src2 < vc and vregLocal[inst.src2] >= 0
+			{
+				escaped[vregLocal[inst.src2]] = true
+			}
+			continue
+		}
+		if (op == OpAdd or op == OpSub) and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			if op == OpSub and inst.src2 >= 0 and inst.src2 < vc and vregLocal[inst.src2] >= 0
+			{
+				escaped[vregLocal[inst.src2]] = true
+			}
+			continue
+		}
+		if (op == OpSignExt or op == OpZeroExt) and inst.fromSize == 8 and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			continue
+		}
+		if inst.src1 >= 0 and inst.src1 < vc and vregLocal[inst.src1] >= 0
+		{
+			escaped[vregLocal[inst.src1]] = true
+		}
+		if inst.src2 >= 0 and inst.src2 < vc and vregLocal[inst.src2] >= 0
+		{
+			escaped[vregLocal[inst.src2]] = true
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < vc and vregLocal[a] >= 0
+			{
+				escaped[vregLocal[a]] = true
+			}
+		}
+	}
+	nonEscaping = optMakeBoolSlice(nLoc)
+	anyNE = false
+	for li = 0; li < nLoc; li += 1
+	{
+		if !escaped[li]
+		{
+			nonEscaping[li] = true
+			anyNE = true
+		}
+	}
+	if !anyNE
+	{
+		ret new([]int64), new([]bool)
+	}
+	ret vregLocal, nonEscaping
+}
+
+fn optBasesCanAlias(b1:int64, b2:int64, vregLocal:[]int64, nonEscaping:[]bool, anyNE:bool) bool
+{
+	if !anyNE
+	{
+		ret true
+	}
+	nvl = len(vregLocal)
+	l1:int64 = -1
+	if b1 >= 0 and b1 < nvl { l1 = vregLocal[b1] }
+	l2:int64 = -1
+	if b2 >= 0 and b2 < nvl { l2 = vregLocal[b2] }
+	if l1 >= 0 and nonEscaping[l1] and l2 != l1
+	{
+		ret false
+	}
+	if l2 >= 0 and nonEscaping[l2] and l1 != l2
+	{
+		ret false
+	}
+	ret true
+}
+
 fn cseIntraBlock(f:Function, sc:optScratch) bool
 {
 	vc = f.vregCount
@@ -5444,6 +5632,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 		ret false
 	}
 	defCount = optComputeDefCountsInto(f, sc)
+	vregLocal, nonEscaping = computeNonEscapingLocals(f, defCount)
+	anyNonEscaping = len(nonEscaping) > 0
 	lc = optMaxLabel(f)
 	sc.ensureVregCap(vc)
 	sc.ensureLabelCap(lc)
@@ -5606,7 +5796,6 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 
 		if op == OpStoreMem and !inst.isVolatile
 		{
-			sc.cseNarrowLen = 0
 			stBase = inst.src1
 			stOff:int64 = 0
 			if inst.src1 >= 0 and inst.src1 < vc and sc.bbAddrGen[inst.src1] == g
@@ -5614,7 +5803,30 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 				stBase = sc.bbAddrBase[inst.src1]
 				stOff = sc.bbAddrOff[inst.src1]
 			}
-			if stBase >= 0 and stBase < vc and defCount[stBase] == 1 and sc.cseLoadLen > 0
+			if sc.cseNarrowLen > 0
+			{
+				wn:int64 = 0
+				for ni = 0; ni < sc.cseNarrowLen; ni += 1
+				{
+					nb = sc.cseNarrowBase[ni]
+					no = sc.cseNarrowOff[ni]
+					ns = sc.cseNarrowSz[ni]
+					disjoint = !optBasesCanAlias(nb, stBase, vregLocal, nonEscaping, anyNonEscaping) or (stBase >= 0 and stBase < vc and defCount[stBase] == 1 and nb == stBase and (no + ns <= stOff or stOff + inst.size <= no))
+					if disjoint
+					{
+						if wn != ni
+						{
+							sc.cseNarrowBase[wn] = nb
+							sc.cseNarrowOff[wn] = no
+							sc.cseNarrowSz[wn] = ns
+							sc.cseNarrowVal[wn] = sc.cseNarrowVal[ni]
+						}
+						wn += 1
+					}
+				}
+				sc.cseNarrowLen = wn
+			}
+			if sc.cseLoadLen > 0
 			{
 				w:int64 = 0
 				for li = 0; li < sc.cseLoadLen; li += 1
@@ -5622,7 +5834,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 					lb = sc.cseLoadBase[li]
 					lo = sc.cseLoadOff[li]
 					ls = sc.cseLoadSz[li]
-					if lb == stBase and (lo + ls <= stOff or stOff + inst.size <= lo)
+					disjoint = !optBasesCanAlias(lb, stBase, vregLocal, nonEscaping, anyNonEscaping) or (stBase >= 0 and stBase < vc and defCount[stBase] == 1 and lb == stBase and (lo + ls <= stOff or stOff + inst.size <= lo))
+					if disjoint
 					{
 						if w != li
 						{
@@ -5636,10 +5849,6 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 					}
 				}
 				sc.cseLoadLen = w
-			}
-			else
-			{
-				sc.cseLoadLen = 0
 			}
 			// Store-to-load forwarding: record stored value when upper-bit width matches.
 			if stBase >= 0 and stBase < vc and defCount[stBase] == 1 and inst.src2 >= 0 and inst.src2 < vc and defCount[inst.src2] == 1
@@ -5694,8 +5903,16 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 						optPushInt(sc.cseLoadFlags, ln, 0)
 						sc.cseLoadLen = optPushInt(sc.cseLoadVal, ln, valV)
 					}
+					if sc.cseNarrowLen < 64
+					{
+						nn = sc.cseNarrowLen
+						optPushInt(sc.cseNarrowBase, nn, stBase)
+						optPushInt(sc.cseNarrowOff, nn, stOff)
+						optPushInt(sc.cseNarrowSz, nn, 4)
+						sc.cseNarrowLen = optPushInt(sc.cseNarrowVal, nn, valV)
+					}
 				}
-				else if inst.size == 1 or inst.size == 2
+				else if (inst.size == 1 or inst.size == 2) and sc.cseNarrowLen < 64
 				{
 					nn = sc.cseNarrowLen
 					optPushInt(sc.cseNarrowBase, nn, stBase)
@@ -5722,37 +5939,6 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 			}
 			if baseV >= 0 and baseV < vc
 			{
-				if defCount[inst.dst] == 1 and !inst.isFloat and (inst.size == 1 or inst.size == 2) and defCount[baseV] == 1 and sc.cseNarrowLen > 0
-				{
-					hasN = false
-					nval:int64 = 0
-					for ni = 0; ni < sc.cseNarrowLen; ni += 1
-					{
-						if sc.cseNarrowBase[ni] == baseV and sc.cseNarrowOff[ni] == off and sc.cseNarrowSz[ni] == inst.size
-						{
-							hasN = true
-							nval = sc.cseNarrowVal[ni]
-							break
-						}
-					}
-					if hasN
-					{
-						if inst.isUnsigned
-						{
-							inst.op = OpZeroExt
-						}
-						else
-						{
-							inst.op = OpSignExt
-						}
-						inst.src1 = nval
-						inst.fromSize = inst.size
-						inst.size = 8
-						changed = true
-						outN = optPushInst(sc.instBuf, outN, inst)
-						continue
-					}
-				}
 				flags:int64 = 0
 				if inst.isUnsigned { flags = flags | 1 }
 				if inst.isFloat { flags = flags | 2 }
@@ -5783,6 +5969,46 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 					inst.size = 8
 					op = OpSignExt
 					changed = true
+				}
+				else if defCount[inst.dst] == 1 and !inst.isFloat and (inst.size == 1 or inst.size == 2 or inst.size == 4) and defCount[baseV] == 1 and sc.cseNarrowLen > 0
+				{
+					hasN = false
+					nval:int64 = 0
+					for ni = 0; ni < sc.cseNarrowLen; ni += 1
+					{
+						if sc.cseNarrowBase[ni] == baseV and sc.cseNarrowOff[ni] == off and sc.cseNarrowSz[ni] == inst.size
+						{
+							hasN = true
+							nval = sc.cseNarrowVal[ni]
+							break
+						}
+					}
+					if hasN
+					{
+						if inst.isUnsigned
+						{
+							inst.op = OpZeroExt
+						}
+						else
+						{
+							inst.op = OpSignExt
+						}
+						inst.src1 = nval
+						inst.fromSize = inst.size
+						inst.size = 8
+						changed = true
+						outN = optPushInst(sc.instBuf, outN, inst)
+						continue
+					}
+					if sc.cseLoadLen < 128
+					{
+						ln = sc.cseLoadLen
+						optPushInt(sc.cseLoadBase, ln, baseV)
+						optPushInt(sc.cseLoadOff, ln, off)
+						optPushInt(sc.cseLoadSz, ln, inst.size)
+						optPushInt(sc.cseLoadFlags, ln, flags)
+						sc.cseLoadLen = optPushInt(sc.cseLoadVal, ln, inst.dst)
+					}
 				}
 				else if defCount[inst.dst] == 1 and sc.cseLoadLen < 128
 				{
@@ -6031,6 +6257,49 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 	if changed
 	{
 		f.insts = sc.instBuf[:outN]
+	}
+	if anyNonEscaping
+	{
+		nLoc = len(f.locals)
+		localLoaded = optMakeBoolSlice(nLoc)
+		for inst = f.insts
+		{
+			if inst.op == OpLoadMem and inst.src1 >= 0 and inst.src1 < vc
+			{
+				li = vregLocal[inst.src1]
+				if li >= 0
+				{
+					localLoaded[li] = true
+				}
+			}
+		}
+		hasDeadLocal = false
+		for li = 0; li < nLoc; li += 1
+		{
+			if nonEscaping[li] and !localLoaded[li]
+			{
+				hasDeadLocal = true
+				break
+			}
+		}
+		if hasDeadLocal
+		{
+			filtered = new([]Inst)
+			for inst = f.insts
+			{
+				if inst.op == OpStoreMem and !inst.isVolatile and inst.src1 >= 0 and inst.src1 < vc
+				{
+					li = vregLocal[inst.src1]
+					if li >= 0 and nonEscaping[li] and !localLoaded[li]
+					{
+						changed = true
+						continue
+					}
+				}
+				append(filtered, inst)
+			}
+			f.insts = filtered
+		}
 	}
 	ret changed
 }
