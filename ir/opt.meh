@@ -621,6 +621,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[11] += t1 - t0; if r1 > r0 { passKb[11] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if cseIntraBlock(f, sc)
 		{
+			eliminateUnreachableWithScratch(f, sc)
 			foldAndSimplify(f, mod, constGlobals, sc)
 			eliminateDeadCodeWithScratch(f, sc)
 		}
@@ -1696,6 +1697,29 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 					outN = optPushInst(outBuf, outN, c)
 					changed = true
 					continue
+				}
+				// Redundant bitmask elimination: (x & mask) == x when all possible set bits of x are within mask.
+				if rc and dstSingle and inst.src1 >= 0 and inst.src1 < vc and defCount[inst.src1] == 1
+				{
+					m = maskToSize(constVal[inst.src2], inst.size)
+					zw = zextWidth[inst.src1]
+					if (hasBits[inst.src1] and (maskToSize(posBits[inst.src1], inst.size) & (~m)) == uint64(0)) or (zw == byte(1) and (m & uint64(0xff)) == uint64(0xff)) or (zw == byte(2) and (m & uint64(0xffff)) == uint64(0xffff))
+					{
+						alias[inst.dst] = inst.src1
+						changed = true
+						continue
+					}
+				}
+				if lc and dstSingle and inst.src2 >= 0 and inst.src2 < vc and defCount[inst.src2] == 1
+				{
+					m = maskToSize(constVal[inst.src1], inst.size)
+					zw = zextWidth[inst.src2]
+					if (hasBits[inst.src2] and (maskToSize(posBits[inst.src2], inst.size) & (~m)) == uint64(0)) or (zw == byte(1) and (m & uint64(0xff)) == uint64(0xff)) or (zw == byte(2) and (m & uint64(0xffff)) == uint64(0xffff))
+					{
+						alias[inst.dst] = inst.src2
+						changed = true
+						continue
+					}
 				}
 			}
 			if op >= OpCmpEq and op <= OpCmpUGe and inst.dst >= 0 and (lc != rc)
@@ -5762,22 +5786,52 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 				outN = optPushInst(sc.instBuf, outN, inst)
 				continue
 			}
-			totalAvail = sc.cseLoadLen + sc.csePureLen
-			if curReachable and totalAvail > 0 and totalAvail <= 64
+			if curReachable and op == OpCondBr and inst.src1 >= 0 and inst.src1 < vc and sc.bbConstGen[inst.src1] == g
 			{
-				if op == OpBr and inst.labelId >= 0 and inst.labelId < lc and sc.labelPreds[inst.labelId] == 1 and sc.labelSeen[inst.labelId] != seenGen
+				if sc.bbConstVal[inst.src1] == uint64(0)
+				{
+					inst.labelId = inst.falseLabel
+				}
+				inst.op = OpBr
+				inst.src1 = -1
+				inst.falseLabel = -1
+				op = OpBr
+				changed = true
+			}
+			totalAvail = sc.cseLoadLen + sc.csePureLen + sc.cseConstLen
+			if curReachable and totalAvail <= 64
+			{
+				if op == OpBr and totalAvail > 0 and inst.labelId >= 0 and inst.labelId < lc and sc.labelPreds[inst.labelId] == 1 and sc.labelSeen[inst.labelId] != seenGen
 				{
 					savedState[inst.labelId] = cloneCseStateFromScratch(sc, vc, defCount)
 				}
 				else if op == OpCondBr
 				{
-					if inst.labelId >= 0 and inst.labelId < lc and sc.labelPreds[inst.labelId] == 1 and sc.labelSeen[inst.labelId] != seenGen
+					if totalAvail > 0 and inst.labelId >= 0 and inst.labelId < lc and sc.labelPreds[inst.labelId] == 1 and sc.labelSeen[inst.labelId] != seenGen
 					{
 						savedState[inst.labelId] = cloneCseStateFromScratch(sc, vc, defCount)
 					}
 					if inst.falseLabel >= 0 and inst.falseLabel < lc and sc.labelPreds[inst.falseLabel] == 1 and sc.labelSeen[inst.falseLabel] != seenGen
 					{
-						savedState[inst.falseLabel] = cloneCseStateFromScratch(sc, vc, defCount)
+						addedZero = false
+						oldCLen = sc.cseConstLen
+						cv = inst.src1
+						if cv >= 0 and cv < vc and defCount[cv] == 1 and sc.bbConstGen[cv] != g
+						{
+							sc.bbConstGen[cv] = g
+							sc.bbConstVal[cv] = uint64(0)
+							sc.cseConstLen = optPushInt(sc.cseConstKeys, sc.cseConstLen, cv)
+							addedZero = true
+						}
+						if totalAvail > 0 or addedZero
+						{
+							savedState[inst.falseLabel] = cloneCseStateFromScratch(sc, vc, defCount)
+						}
+						if addedZero
+						{
+							sc.bbConstGen[cv] = 0
+							sc.cseConstLen = oldCLen
+						}
 					}
 				}
 			}
