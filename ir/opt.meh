@@ -660,6 +660,10 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		{
 			eliminateDeadCodeWithScratch(f, sc)
 		}
+		if len(f.ehPads) == 0 and !optSize
+		{
+			sinkNoreturnBlocks(f)
+		}
 		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[13] += t1 - t0; if r1 > r0 { passKb[13] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if len(f.ehPads) == 0 and !optSize
 		{
@@ -5740,6 +5744,7 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 	seenGen = sc.lblGen
 
 	globalAlias = new(map[int64]int64)
+	vDefNarrow = bytes(vc)
 
 	// Pre-scan incoming control-flow predecessor counts per label so CSE state
 	// can propagate safely along single-predecessor dominating edges.
@@ -5747,6 +5752,13 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 	for inst = f.insts
 	{
 		op = inst.op
+		if inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			if (inst.size > 0 and inst.size <= 4) or ((op == OpZeroExt or op == OpSignExt) and inst.fromSize > 0 and inst.fromSize <= 4)
+			{
+				vDefNarrow[inst.dst] = 1
+			}
+		}
 		if op == OpLabel
 		{
 			if !prevTerminates and inst.labelId >= 0 and inst.labelId < lc
@@ -5824,7 +5836,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 	changed = false
 	lastCmpDst:int64 = -1
 	lastCmpSrc:int64 = -1
-	lastCmpIsEqZero = false
+	lastCmpIsEq = false
+	lastCmpVal:uint64 = 0
 
 	for ii = 0; ii < len(f.insts); ii += 1
 	{
@@ -5896,11 +5909,11 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 						addedZeroT = false
 						oldCLenT = sc.cseConstLen
 						zvT:int64 = -1
-						if inst.src1 == lastCmpDst and lastCmpIsEqZero and lastCmpSrc >= 0 and lastCmpSrc < vc and defCount[lastCmpSrc] == 1 and sc.bbConstGen[lastCmpSrc] != g
+						if inst.src1 == lastCmpDst and lastCmpIsEq and lastCmpSrc >= 0 and lastCmpSrc < vc and defCount[lastCmpSrc] == 1 and sc.bbConstGen[lastCmpSrc] != g
 						{
 							zvT = lastCmpSrc
 							sc.bbConstGen[zvT] = g
-							sc.bbConstVal[zvT] = uint64(0)
+							sc.bbConstVal[zvT] = lastCmpVal
 							sc.cseConstLen = optPushInt(sc.cseConstKeys, sc.cseConstLen, zvT)
 							addedZeroT = true
 						}
@@ -5928,11 +5941,11 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 							addedZero = true
 						}
 						zvF:int64 = -1
-						if inst.src1 == lastCmpDst and !lastCmpIsEqZero and lastCmpSrc >= 0 and lastCmpSrc < vc and defCount[lastCmpSrc] == 1 and sc.bbConstGen[lastCmpSrc] != g
+						if inst.src1 == lastCmpDst and !lastCmpIsEq and lastCmpSrc >= 0 and lastCmpSrc < vc and defCount[lastCmpSrc] == 1 and sc.bbConstGen[lastCmpSrc] != g
 						{
 							zvF = lastCmpSrc
 							sc.bbConstGen[zvF] = g
-							sc.bbConstVal[zvF] = uint64(0)
+							sc.bbConstVal[zvF] = lastCmpVal
 							sc.cseConstLen = optPushInt(sc.cseConstKeys, sc.cseConstLen, zvF)
 							addedZero2 = true
 						}
@@ -6290,17 +6303,27 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 				op = OpConst
 				changed = true
 			}
-			else if sc.bbConstGen[inst.src2] == g and maskToSize(sc.bbConstVal[inst.src2], inst.size) == uint64(0)
+			else if sc.bbConstGen[inst.src2] == g
 			{
-				lastCmpDst = inst.dst
-				lastCmpSrc = inst.src1
-				lastCmpIsEqZero = op == OpCmpEq
+				cVal = maskToSize(sc.bbConstVal[inst.src2], inst.size)
+				if cVal == uint64(0) or inst.size == 8 or (inst.size <= 4 and cVal < uint64(0x80000000) and vDefNarrow[inst.src1] != 0)
+				{
+					lastCmpDst = inst.dst
+					lastCmpSrc = inst.src1
+					lastCmpIsEq = op == OpCmpEq
+					lastCmpVal = cVal
+				}
 			}
-			else if sc.bbConstGen[inst.src1] == g and maskToSize(sc.bbConstVal[inst.src1], inst.size) == uint64(0)
+			else if sc.bbConstGen[inst.src1] == g
 			{
-				lastCmpDst = inst.dst
-				lastCmpSrc = inst.src2
-				lastCmpIsEqZero = op == OpCmpEq
+				cVal = maskToSize(sc.bbConstVal[inst.src1], inst.size)
+				if cVal == uint64(0) or inst.size == 8 or (inst.size <= 4 and cVal < uint64(0x80000000) and vDefNarrow[inst.src2] != 0)
+				{
+					lastCmpDst = inst.dst
+					lastCmpSrc = inst.src2
+					lastCmpIsEq = op == OpCmpEq
+					lastCmpVal = cVal
+				}
 			}
 		}
 		else if op == OpLogNot and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc
@@ -6324,7 +6347,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 			{
 				lastCmpDst = inst.dst
 				lastCmpSrc = inst.src1
-				lastCmpIsEqZero = true
+				lastCmpIsEq = true
+				lastCmpVal = uint64(0)
 			}
 		}
 

@@ -3823,3 +3823,176 @@ fn eliminateRedundantMasks(f:Function) bool
 	}
 	ret true
 }
+
+fn optInstTerminatesBlock(inst:Inst) bool
+{
+	op = inst.op
+	ret op == OpBr or op == OpCondBr or op == OpRet or op == OpSwitch or op == OpIndirectBr or (op == OpCall and inst.landingPad < 0 and optIsNoreturnCallee(inst.callee))
+}
+
+// sinkNoreturnBlocks moves cold basic blocks that unconditionally end in a
+// noreturn call (e.g. assert() failure blocks) to the end of the function so
+// hot paths fall through without taken branches over cold call setup code.
+fn sinkNoreturnBlocks(f:Function) bool
+{
+	n = len(f.insts)
+	if n < 6
+	{
+		ret false
+	}
+	hasNoreturn = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpIndirectBr or inst.op == OpAddrLabel
+		{
+			ret false
+		}
+		if inst.op == OpCall and inst.landingPad < 0 and optIsNoreturnCallee(inst.callee)
+		{
+			hasNoreturn = true
+		}
+	}
+	if !hasNoreturn
+	{
+		ret false
+	}
+
+	bbStart = new([]int64)
+	bbEnd = new([]int64)
+	bbCold = new([]bool)
+	curStart:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		if i > curStart and f.insts[i].op == OpLabel
+		{
+			append(bbStart, curStart)
+			append(bbEnd, i)
+			append(bbCold, false)
+			curStart = i
+		}
+		if optInstTerminatesBlock(f.insts[i])
+		{
+			// Include any unreachable trailing instructions before the next OpLabel
+			// inside this block so they stay attached (or get trimmed for cold blocks).
+			endI = i + 1
+			for endI < n and f.insts[endI].op != OpLabel
+			{
+				endI += 1
+			}
+			append(bbStart, curStart)
+			append(bbEnd, endI)
+			isNR = f.insts[i].op == OpCall and f.insts[i].landingPad < 0 and optIsNoreturnCallee(f.insts[i].callee)
+			append(bbCold, isNR)
+			curStart = endI
+			i = endI - 1
+		}
+	}
+	if curStart < n
+	{
+		append(bbStart, curStart)
+		append(bbEnd, n)
+		append(bbCold, false)
+	}
+
+	numBB = len(bbStart)
+	if numBB <= 2
+	{
+		ret false
+	}
+
+	// Only sink cold blocks that start with an explicit OpLabel and whose
+	// lexical predecessor ends with a terminator (no fallthrough into the cold block).
+	canSink = new([]bool)
+	lastNonCold:int64 = -1
+	anyToSink = false
+	for b = 0; b < numBB; b += 1
+	{
+		sink = false
+		if b > 0 and bbCold[b] and f.insts[bbStart[b]].op == OpLabel
+		{
+			prevLast = f.insts[bbEnd[b - 1] - 1]
+			// Check whether the previous block had a terminator before any dead tail.
+			prevTerm = optInstTerminatesBlock(prevLast)
+			if !prevTerm
+			{
+				for pi = bbStart[b - 1]; pi < bbEnd[b - 1]; pi += 1
+				{
+					if optInstTerminatesBlock(f.insts[pi])
+					{
+						prevTerm = true
+						break
+					}
+				}
+			}
+			if prevTerm
+			{
+				sink = true
+			}
+		}
+		append(canSink, sink)
+		if !sink
+		{
+			lastNonCold = b
+		}
+	}
+	if lastNonCold < 0
+	{
+		ret false
+	}
+	// Check that at least one sinkable cold block precedes a non-cold block.
+	for b = 0; b < lastNonCold; b += 1
+	{
+		if canSink[b]
+		{
+			anyToSink = true
+			break
+		}
+	}
+	if !anyToSink
+	{
+		ret false
+	}
+	// Ensure the final non-cold block terminates so it won't fall through into sunk cold blocks.
+	lastTerm = false
+	for pi = bbStart[lastNonCold]; pi < bbEnd[lastNonCold]; pi += 1
+	{
+		if optInstTerminatesBlock(f.insts[pi])
+		{
+			lastTerm = true
+			break
+		}
+	}
+	if !lastTerm
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for b = 0; b < numBB; b += 1
+	{
+		if !canSink[b]
+		{
+			for i = bbStart[b]; i < bbEnd[b]; i += 1
+			{
+				append(out, f.insts[i])
+			}
+		}
+	}
+	for b = 0; b < numBB; b += 1
+	{
+		if canSink[b]
+		{
+			for i = bbStart[b]; i < bbEnd[b]; i += 1
+			{
+				append(out, f.insts[i])
+				if f.insts[i].op == OpCall and f.insts[i].landingPad < 0 and optIsNoreturnCallee(f.insts[i].callee)
+				{
+					break
+				}
+			}
+		}
+	}
+	f.insts = out
+	ret true
+}
