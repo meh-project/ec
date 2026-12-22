@@ -1204,6 +1204,12 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 	oscr.cmpDefInst = optEnsureInst(oscr.cmpDefInst, vc)
 	cmpDefInst = oscr.cmpDefInst
 	nonNullAddr = bytes(vc)
+	hasAndConst = bytes(vc)
+	andConstSrc = new([]int64)
+	andConstMask = new([]uint64)
+	andConstSize = bytes(vc)
+	for len(andConstSrc) < vc { append(andConstSrc, -1) }
+	for len(andConstMask) < vc { append(andConstMask, uint64(0)) }
 	oscr.hasAddBase = optEnsureBytes(oscr.hasAddBase, vc)
 	hasAddBase = oscr.hasAddBase
 	activeAddBases = oscr.activeAddBases
@@ -1643,6 +1649,43 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 					outN = optPushInst(outBuf, outN, c)
 					changed = true
 					continue
+				}
+			}
+			// Fold (a & M) + C -> a | C when (M & C) == 0 and (M | C) == fullMask(size).
+			// E.g. 0x00ff00ffu + (a & 0xff00ff00u) -> a | 0x00ff00ffu.
+			if op == OpAdd and (inst.size == 4 or inst.size == 8) and inst.dst >= 0 and (lc != rc)
+			{
+				andV:int64 = -1
+				cV:int64 = -1
+				if lc
+				{
+					cV = inst.src1
+					andV = inst.src2
+				}
+				else
+				{
+					cV = inst.src2
+					andV = inst.src1
+				}
+				if andV >= 0 and andV < vc and hasAndConst[andV] != byte(0) and int64(andConstSize[andV]) == inst.size and defCount[andV] == 1
+				{
+					origA = andConstSrc[andV]
+					if origA >= 0 and origA < vc and defCount[origA] == 1
+					{
+						fullM = maskToSize(uint64(0xffffffffffffffff), inst.size)
+						mVal = maskToSize(andConstMask[andV], inst.size)
+						cVal = maskToSize(constVal[cV], inst.size)
+						if (mVal & cVal) == uint64(0) and (mVal | cVal) == fullM
+						{
+							inst.op = OpOr
+							inst.src1 = origA
+							inst.src2 = cV
+							op = OpOr
+							lc = false
+							rc = true
+							changed = true
+						}
+					}
 				}
 			}
 			// Fold chained 64-bit constant offset arithmetic: (base + c1) +/- c2 -> base +/- (c1 +/- c2).
@@ -2129,11 +2172,25 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 				{
 					hasMask = true
 					mval = maskToSize(constVal[inst.src2], inst.size)
+					if inst.src1 >= 0 and inst.src1 < vc and !isConst[inst.src1] and defCount[inst.src1] == 1
+					{
+						hasAndConst[inst.dst] = byte(1)
+						andConstSrc[inst.dst] = inst.src1
+						andConstMask[inst.dst] = mval
+						andConstSize[inst.dst] = byte(inst.size)
+					}
 				}
 				else if inst.src1 >= 0 and isConst[inst.src1]
 				{
 					hasMask = true
 					mval = maskToSize(constVal[inst.src1], inst.size)
+					if inst.src2 >= 0 and inst.src2 < vc and !isConst[inst.src2] and defCount[inst.src2] == 1
+					{
+						hasAndConst[inst.dst] = byte(1)
+						andConstSrc[inst.dst] = inst.src2
+						andConstMask[inst.dst] = mval
+						andConstSize[inst.dst] = byte(inst.size)
+					}
 				}
 				if hasMask
 				{
