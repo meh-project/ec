@@ -2093,3 +2093,448 @@ fn eliminateSingleTripLoopsWithScratch(f:Function, sc:optScratch) bool
 	f.insts = out
 	ret true
 }
+
+// splitCallFreeLoopInvariants splits call-crossing loop-invariant integer/pointer vregs
+// into loop-local copies at the preheader of call-free single-entry loops when the
+// function has callee-saved register pressure. The loop-local copy does not cross any
+// call, allowing regalloc to keep it in a caller-saved register instead of reloading
+// from a spill slot on every iteration.
+fn splitCallFreeLoopInvariants(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n == 0 or vc <= 0
+	{
+		ret false
+	}
+	lc = optMaxLabel(f)
+	sc.ensureLabelCap(lc)
+	for li = 0; li < lc; li += 1
+	{
+		sc.labelPos[li] = -1
+	}
+
+	// Find non-noreturn calls and label positions; bail on indirect branches.
+	callPos = new([]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpIndirectBr or op == OpAddrLabel
+		{
+			ret false
+		}
+		if op == OpLabel and inst.labelId >= 0 and inst.labelId < lc
+		{
+			sc.labelPos[inst.labelId] = i
+		}
+		else if op == OpCall
+		{
+			if !(inst.landingPad < 0 and optIsNoreturnCallee(inst.callee))
+			{
+				append(callPos, i)
+			}
+		}
+		else if op == OpCallIndirect or op == OpInlineAsm
+		{
+			append(callPos, i)
+		}
+	}
+	if len(callPos) == 0
+	{
+		ret false
+	}
+
+	// Find back-edge loop headers.
+	hdrN:int64 = 0
+	sc.cvFirstPos = optEnsureInt(sc.cvFirstPos, n, -1)
+	loopMaxEnd = sc.cvFirstPos
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr or inst.op == OpCondBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc
+			{
+				t1 = sc.labelPos[inst.labelId]
+				if t1 >= 0 and t1 < i
+				{
+					if loopMaxEnd[t1] < 0
+					{
+						hdrN = optPushInt(sc.hdrOrder, hdrN, t1)
+						loopMaxEnd[t1] = i
+					}
+					else if i > loopMaxEnd[t1]
+					{
+						loopMaxEnd[t1] = i
+					}
+				}
+			}
+			if inst.op == OpCondBr and inst.falseLabel >= 0 and inst.falseLabel < lc
+			{
+				t2 = sc.labelPos[inst.falseLabel]
+				if t2 >= 0 and t2 < i
+				{
+					if loopMaxEnd[t2] < 0
+					{
+						hdrN = optPushInt(sc.hdrOrder, hdrN, t2)
+						loopMaxEnd[t2] = i
+					}
+					else if i > loopMaxEnd[t2]
+					{
+						loopMaxEnd[t2] = i
+					}
+				}
+			}
+		}
+	}
+	if hdrN == 0
+	{
+		ret false
+	}
+
+	defCount = optComputeDefCountsInto(f, sc)
+	defPos = optMakeIntSlice(vc, -1)
+	maxUsePos = optMakeIntSlice(vc, -1)
+	ineligible = optMakeBoolSlice(vc)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defPos[inst.dst] = i
+			if op == OpConst or op == OpAddrLocal or op == OpAlloca or inst.isFloat or inst.size > 8 or inst.size <= 0 or op == OpFConst or (op >= OpFAdd and op <= OpFNeg) or op == OpIntToFloat or op == OpFloatToFloat
+			{
+				ineligible[inst.dst] = true
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc
+		{
+			ineligible[inst.dst2] = true
+		}
+		isFloatUse = (inst.isFloat and op != OpIntToFloat) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpFloatToInt or op == OpFloatToFloat
+		if inst.src1 >= 0 and inst.src1 < vc
+		{
+			if i > maxUsePos[inst.src1] { maxUsePos[inst.src1] = i }
+			if isFloatUse { ineligible[inst.src1] = true }
+		}
+		if inst.src2 >= 0 and inst.src2 < vc
+		{
+			if i > maxUsePos[inst.src2] { maxUsePos[inst.src2] = i }
+			if isFloatUse { ineligible[inst.src2] = true }
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < vc
+			{
+				if i > maxUsePos[a] { maxUsePos[a] = i }
+			}
+		}
+	}
+
+	// Count call-crossing single-def vregs; skip functions without callee-saved pressure.
+	crossesAnyCall = optMakeBoolSlice(vc)
+	numCallCrossing:int64 = 0
+	for v = 0; v < vc; v += 1
+	{
+		if defCount[v] != 1 or defPos[v] < 0 or maxUsePos[v] < 0
+		{
+			continue
+		}
+		dp = defPos[v]
+		mu = maxUsePos[v]
+		for ci = 0; ci < len(callPos); ci += 1
+		{
+			cp = callPos[ci]
+			if dp < cp and cp < mu
+			{
+				crossesAnyCall[v] = true
+				numCallCrossing += 1
+				break
+			}
+		}
+	}
+	if numCallCrossing < 6
+	{
+		ret false
+	}
+
+	preBefore = new(map[int64][]Inst)
+	preHdrOfHdr = new(map[int64]int64)
+	hdrLoopStart = new(map[int64]int64)
+	hdrLoopEnd = new(map[int64]int64)
+	sc.claimed = optEnsureBool(sc.claimed, n)
+	claimed = sc.claimed
+	changed = false
+
+	for hi = 0; hi < hdrN; hi += 1
+	{
+		hdrIdx = sc.hdrOrder[hi]
+		loopEnd = loopMaxEnd[hdrIdx]
+		if hdrIdx <= 0 or claimed[hdrIdx]
+		{
+			continue
+		}
+		// Require a call-free loop.
+		loopHasCall = false
+		for ci = 0; ci < len(callPos); ci += 1
+		{
+			cp = callPos[ci]
+			if cp >= hdrIdx and cp <= loopEnd
+			{
+				loopHasCall = true
+				break
+			}
+		}
+		if loopHasCall
+		{
+			continue
+		}
+
+		// Verify single-entry (no outside branch enters a strictly inner label).
+		sc.lblGen += 1
+		innerLblGen = sc.lblGen
+		for i = hdrIdx + 1; i <= loopEnd; i += 1
+		{
+			if f.insts[i].op == OpLabel and f.insts[i].labelId >= 0 and f.insts[i].labelId < lc
+			{
+				sc.lblMark[f.insts[i].labelId] = innerLblGen
+			}
+		}
+		singleEntry = true
+		for i = 0; i < n; i += 1
+		{
+			if i >= hdrIdx and i <= loopEnd
+			{
+				continue
+			}
+			inst = f.insts[i]
+			if inst.op == OpBr or inst.op == OpCondBr
+			{
+				if inst.labelId >= 0 and inst.labelId < lc and sc.lblMark[inst.labelId] == innerLblGen
+				{
+					singleEntry = false
+					break
+				}
+				if inst.op == OpCondBr and inst.falseLabel >= 0 and inst.falseLabel < lc and sc.lblMark[inst.falseLabel] == innerLblGen
+				{
+					singleEntry = false
+					break
+				}
+			}
+			else if inst.op == OpSwitch
+			{
+				if inst.labelId >= 0 and inst.labelId < lc and sc.lblMark[inst.labelId] == innerLblGen
+				{
+					singleEntry = false
+					break
+				}
+				for sl = inst.switchLabels
+				{
+					if sl >= 0 and sl < lc and sc.lblMark[sl] == innerLblGen
+					{
+						singleEntry = false
+						break
+					}
+				}
+				if !singleEntry
+				{
+					break
+				}
+			}
+			else if inst.op == OpInlineAsm and len(inst.asmLabels) > 0
+			{
+				for sl = inst.asmLabels
+				{
+					if sl >= 0 and sl < lc and sc.lblMark[sl] == innerLblGen
+					{
+						singleEntry = false
+						break
+					}
+				}
+				if !singleEntry
+				{
+					break
+				}
+			}
+		}
+		if !singleEntry
+		{
+			continue
+		}
+
+		// Collect loop-invariant call-crossing vregs used inside [hdrIdx..loopEnd].
+		useCounts = new(map[int64]int64)
+		candOrder = new([]int64)
+		for i = hdrIdx; i <= loopEnd; i += 1
+		{
+			inst = f.insts[i]
+			if inst.src1 >= 0 and inst.src1 < vc and defCount[inst.src1] == 1 and !ineligible[inst.src1] and crossesAnyCall[inst.src1] and defPos[inst.src1] >= 0 and defPos[inst.src1] < hdrIdx
+			{
+				if useCounts[inst.src1] == 0
+				{
+					append(candOrder, inst.src1)
+				}
+				useCounts[inst.src1] = useCounts[inst.src1] + 1
+			}
+			if inst.src2 >= 0 and inst.src2 < vc and defCount[inst.src2] == 1 and !ineligible[inst.src2] and crossesAnyCall[inst.src2] and defPos[inst.src2] >= 0 and defPos[inst.src2] < hdrIdx
+			{
+				if useCounts[inst.src2] == 0
+				{
+					append(candOrder, inst.src2)
+				}
+				useCounts[inst.src2] = useCounts[inst.src2] + 1
+			}
+			for a = inst.args
+			{
+				if a >= 0 and a < vc and defCount[a] == 1 and !ineligible[a] and crossesAnyCall[a] and defPos[a] >= 0 and defPos[a] < hdrIdx
+				{
+					if useCounts[a] == 0
+					{
+						append(candOrder, a)
+					}
+					useCounts[a] = useCounts[a] + 1
+				}
+			}
+		}
+		if len(candOrder) == 0
+		{
+			continue
+		}
+
+		// Pick up to 6 highest-use candidates to avoid over-pressuring caller-saved regs.
+		splitMap = new(map[int64]int64)
+		preInsts = new([]Inst)
+		preHdrLbl = f.labelCount
+		f.labelCount += 1
+		lblInst = new Inst(OpLabel)
+		lblInst.labelId = preHdrLbl
+		append(preInsts, lblInst)
+		maxSplits:int64 = 6
+		picked = new(map[int64]bool)
+		numPicked:int64 = 0
+		for numPicked < maxSplits and numPicked < len(candOrder)
+		{
+			bestV:int64 = -1
+			bestU:int64 = -1
+			for ci = 0; ci < len(candOrder); ci += 1
+			{
+				cv = candOrder[ci]
+				if picked[cv]
+				{
+					continue
+				}
+				if useCounts[cv] > bestU
+				{
+					bestU = useCounts[cv]
+					bestV = cv
+				}
+			}
+			if bestV < 0
+			{
+				break
+			}
+			picked[bestV] = true
+			nv = f.vregCount
+			f.vregCount += 1
+			splitMap[bestV] = nv
+			mv = new Inst(OpSignExt)
+			mv.dst = nv
+			mv.src1 = bestV
+			mv.fromSize = 8
+			mv.size = 8
+			append(preInsts, mv)
+			numPicked += 1
+		}
+
+		// Rewrite uses inside [hdrIdx..loopEnd].
+		for i = hdrIdx; i <= loopEnd; i += 1
+		{
+			inst = f.insts[i]
+			if inst.src1 >= 0
+			{
+				nv1, ok1 = splitMap[inst.src1]
+				if ok1 { inst.src1 = nv1 }
+			}
+			if inst.src2 >= 0
+			{
+				nv2, ok2 = splitMap[inst.src2]
+				if ok2 { inst.src2 = nv2 }
+			}
+			for ai = 0; ai < len(inst.args); ai += 1
+			{
+				nva, oka = splitMap[inst.args[ai]]
+				if oka { inst.args[ai] = nva }
+			}
+			claimed[i] = true
+		}
+
+		hdrLabel = f.insts[hdrIdx].labelId
+		preBefore[hdrIdx] = preInsts
+		preHdrOfHdr[hdrLabel] = preHdrLbl
+		hdrLoopStart[hdrLabel] = hdrIdx
+		hdrLoopEnd[hdrLabel] = loopEnd
+		changed = true
+	}
+
+	if !changed
+	{
+		ret false
+	}
+
+	// Redirect outside branches targeting a split loop header to its new preheader label.
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr or inst.op == OpCondBr
+		{
+			pl1, ok1 = preHdrOfHdr[inst.labelId]
+			if ok1 and (i < hdrLoopStart[inst.labelId] or i > hdrLoopEnd[inst.labelId])
+			{
+				inst.labelId = pl1
+			}
+			if inst.op == OpCondBr
+			{
+				pl2, ok2 = preHdrOfHdr[inst.falseLabel]
+				if ok2 and (i < hdrLoopStart[inst.falseLabel] or i > hdrLoopEnd[inst.falseLabel])
+				{
+					inst.falseLabel = pl2
+				}
+			}
+		}
+		else if inst.op == OpSwitch
+		{
+			pld, okd = preHdrOfHdr[inst.labelId]
+			if okd and (i < hdrLoopStart[inst.labelId] or i > hdrLoopEnd[inst.labelId])
+			{
+				inst.labelId = pld
+			}
+			for si = 0; si < len(inst.switchLabels); si += 1
+			{
+				sl = inst.switchLabels[si]
+				pls, oks = preHdrOfHdr[sl]
+				if oks and (i < hdrLoopStart[sl] or i > hdrLoopEnd[sl])
+				{
+					inst.switchLabels[si] = pls
+				}
+			}
+		}
+	}
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		pi, hasPre = preBefore[i]
+		if hasPre
+		{
+			for p = pi
+			{
+				append(out, p)
+			}
+		}
+		append(out, f.insts[i])
+	}
+	f.insts = out
+	ret true
+}
