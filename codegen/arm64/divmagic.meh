@@ -1,0 +1,417 @@
+@mod arm64cg
+@inc asm/arm64
+@inc ir
+
+// Hacker's Delight Chapter 10 magic-multiplier computation for constant
+// signed and unsigned division/remainder on ARM64 (32-bit and 64-bit).
+
+fn computeSignedDivMagic64(d:uint64) int64, int64
+{
+	two63:uint64 = uint64(1) << 63
+	anc = two63 - uint64(1) - (two63 % d)
+	p:int64 = 63
+	q1 = two63 / anc
+	r1 = two63 - q1 * anc
+	q2 = two63 / d
+	r2 = two63 - q2 * d
+	for true
+	{
+		p += 1
+		q1 = q1 << 1
+		r1 = r1 << 1
+		if r1 >= anc
+		{
+			q1 += 1
+			r1 -= anc
+		}
+		q2 = q2 << 1
+		r2 = r2 << 1
+		if r2 >= d
+		{
+			q2 += 1
+			r2 -= d
+		}
+		delta = d - r2
+		if !(q1 < delta or (q1 == delta and r1 == 0))
+		{
+			break
+		}
+	}
+	ret int64(q2 + uint64(1)), p - 64
+}
+
+fn computeSignedDivMagic32(d:uint64) int64, int64
+{
+	two31:uint64 = uint64(1) << 31
+	anc = two31 - uint64(1) - (two31 % d)
+	p:int64 = 31
+	q1 = two31 / anc
+	r1 = two31 - q1 * anc
+	q2 = two31 / d
+	r2 = two31 - q2 * d
+	for true
+	{
+		p += 1
+		q1 = q1 << 1
+		r1 = r1 << 1
+		if r1 >= anc
+		{
+			q1 += 1
+			r1 -= anc
+		}
+		q2 = q2 << 1
+		r2 = r2 << 1
+		if r2 >= d
+		{
+			q2 += 1
+			r2 -= d
+		}
+		delta = d - r2
+		if !(q1 < delta or (q1 == delta and r1 == 0))
+		{
+			break
+		}
+	}
+	m32 = int64(int32(uint32(q2 + uint64(1))))
+	ret m32, p - 32
+}
+
+fn computeUnsignedDivMagic64(d:uint64) uint64, int64, bool
+{
+	two63:uint64 = uint64(1) << 63
+	rem = (uint64(0) - d) % d
+	nc = uint64(0xffffffffffffffff) - rem
+	p:int64 = 63
+	q1 = two63 / nc
+	r1 = two63 - q1 * nc
+	q2 = (two63 - uint64(1)) / d
+	r2 = (two63 - uint64(1)) - q2 * d
+	addInd = false
+	for true
+	{
+		p += 1
+		if r1 >= nc - r1
+		{
+			q1 = (q1 << 1) + uint64(1)
+			r1 = (r1 << 1) - nc
+		}
+		else
+		{
+			q1 = q1 << 1
+			r1 = r1 << 1
+		}
+		if r2 + uint64(1) >= d - r2
+		{
+			if q2 >= two63 - uint64(1) { addInd = true }
+			q2 = (q2 << 1) + uint64(1)
+			r2 = (r2 << 1) + uint64(1) - d
+		}
+		else
+		{
+			if q2 >= two63 { addInd = true }
+			q2 = q2 << 1
+			r2 = (r2 << 1) + uint64(1)
+		}
+		delta = d - uint64(1) - r2
+		if !(p < 128 and (q1 < delta or (q1 == delta and r1 == 0)))
+		{
+			break
+		}
+	}
+	ret q2 + uint64(1), p - 64, addInd
+}
+
+fn computeUnsignedDivMagic32(d:uint64) uint64, int64, bool
+{
+	two31:uint64 = uint64(1) << 31
+	rem = (uint64(0x100000000) - d) % d
+	nc = uint64(0xffffffff) - rem
+	p:int64 = 31
+	q1 = two31 / nc
+	r1 = two31 - q1 * nc
+	q2 = (two31 - uint64(1)) / d
+	r2 = (two31 - uint64(1)) - q2 * d
+	addInd = false
+	for true
+	{
+		p += 1
+		if r1 >= nc - r1
+		{
+			q1 = (q1 << 1) + uint64(1)
+			r1 = (r1 << 1) - nc
+		}
+		else
+		{
+			q1 = q1 << 1
+			r1 = r1 << 1
+		}
+		if r2 + uint64(1) >= d - r2
+		{
+			if q2 >= two31 - uint64(1) { addInd = true }
+			q2 = (q2 << 1) + uint64(1)
+			r2 = (r2 << 1) + uint64(1) - d
+		}
+		else
+		{
+			if q2 >= two31 { addInd = true }
+			q2 = q2 << 1
+			r2 = (r2 << 1) + uint64(1)
+		}
+		delta = d - uint64(1) - r2
+		if !(p < 64 and (q1 < delta or (q1 == delta and r1 == 0)))
+		{
+			break
+		}
+	}
+	ret (q2 + uint64(1)) & uint64(0xffffffff), p - 32, addInd
+}
+
+// emitConstDivRem strength-reduces 32-bit and 64-bit signed/unsigned constant
+// division and remainder (for positive non-power-of-2 divisors d >= 3) into
+// SMULH/UMULH/SMULL/UMULL magic multiplication. Returns true if emitted.
+fn emitConstDivRem(em:emitter, inst:ir.Inst, rawDivisor:uint64) bool
+{
+	if inst.isFloat { ret false }
+	if inst.size != 4 and inst.size != 8 { ret false }
+	op = inst.op
+	isSigned = op == ir.OpSDiv or op == ir.OpSRem
+	isRem = op == ir.OpSRem or op == ir.OpURem
+	w = widthBits(inst.size)
+
+	d:uint64 = rawDivisor
+	if w == 32
+	{
+		if isSigned
+		{
+			sd = int64(int32(uint32(rawDivisor)))
+			if sd < 3 { ret false }
+			d = uint64(sd)
+		}
+		else
+		{
+			d = rawDivisor & uint64(0xffffffff)
+			if d < 3 { ret false }
+		}
+	}
+	else
+	{
+		if isSigned
+		{
+			sd = int64(rawDivisor)
+			if sd < 3 { ret false }
+			d = uint64(sd)
+		}
+		else
+		{
+			if d < 3 { ret false }
+		}
+	}
+	// Power-of-2 divisors are handled by shifts/masks.
+	if (d & (d - uint64(1))) == uint64(0) { ret false }
+
+	rN = em.loadVregReg(inst.src1, 9)
+	rd = em.dstVregReg(inst.dst, 9)
+	qDst = rd
+	if isRem { qDst = 17 }
+
+	if isSigned and w == 64
+	{
+		magic, shift = computeSignedDivMagic64(d)
+		em.emitMovImm64(16, uint64(magic))
+		// SMULH x17, xN, x16
+		em.emitRawInst(uint32(0x9b407c00) | (uint32(16) << 16) | (uint32(rN & 31) << 5) | uint32(17))
+		if magic < 0
+		{
+			addIns = new arm64.Instruction
+			addIns.opcode = arm64.ADDReg
+			addIns.rd = cgGPR(17, 64)
+			addIns.rn = cgGPR(17, 64)
+			addIns.rm = cgGPR(rN, 64)
+			em.emitInst(addIns)
+		}
+		if shift > 0
+		{
+			asrIns = new arm64.Instruction
+			asrIns.opcode = arm64.SBFM
+			asrIns.rd = cgGPR(17, 64)
+			asrIns.rn = cgGPR(17, 64)
+			asrIns.shift = shift
+			asrIns.bit = 63
+			em.emitInst(asrIns)
+		}
+		em.emitShiftedRegALU(ir.OpAdd, qDst, 17, 17, 1, 63, 64)
+	}
+	else if isSigned and w == 32
+	{
+		magic, shift = computeSignedDivMagic32(d)
+		em.emitMovImm64(16, uint64(uint32(magic)))
+		// SMULL x17, wN, w16
+		em.emitRawInst(uint32(0x9b207c00) | (uint32(16) << 16) | (uint32(rN & 31) << 5) | uint32(17))
+		if magic < 0
+		{
+			// x17 = (x17 >> 32) + sxtw(wN)
+			asr32 = new arm64.Instruction
+			asr32.opcode = arm64.SBFM
+			asr32.rd = cgGPR(17, 64)
+			asr32.rn = cgGPR(17, 64)
+			asr32.shift = 32
+			asr32.bit = 63
+			em.emitInst(asr32)
+
+			sx = new arm64.Instruction
+			sx.opcode = arm64.SBFM
+			sx.rd = cgGPR(16, 64)
+			sx.rn = cgGPR(rN, 64)
+			sx.shift = 0
+			sx.bit = 31
+			em.emitInst(sx)
+
+			addIns = new arm64.Instruction
+			addIns.opcode = arm64.ADDReg
+			addIns.rd = cgGPR(17, 64)
+			addIns.rn = cgGPR(17, 64)
+			addIns.rm = cgGPR(16, 64)
+			em.emitInst(addIns)
+
+			if shift > 0
+			{
+				asrIns = new arm64.Instruction
+				asrIns.opcode = arm64.SBFM
+				asrIns.rd = cgGPR(17, 64)
+				asrIns.rn = cgGPR(17, 64)
+				asrIns.shift = shift
+				asrIns.bit = 63
+				em.emitInst(asrIns)
+			}
+		}
+		else
+		{
+			asrIns = new arm64.Instruction
+			asrIns.opcode = arm64.SBFM
+			asrIns.rd = cgGPR(17, 64)
+			asrIns.rn = cgGPR(17, 64)
+			asrIns.shift = 32 + shift
+			asrIns.bit = 63
+			em.emitInst(asrIns)
+		}
+		em.emitShiftedRegALU(ir.OpAdd, qDst, 17, 17, 1, 31, 32)
+	}
+	else if !isSigned and w == 64
+	{
+		magic, shift, addInd = computeUnsignedDivMagic64(d)
+		em.emitMovImm64(16, magic)
+		// UMULH x17, xN, x16
+		em.emitRawInst(uint32(0x9bc07c00) | (uint32(16) << 16) | (uint32(rN & 31) << 5) | uint32(17))
+		if addInd
+		{
+			subIns = new arm64.Instruction
+			subIns.opcode = arm64.SUBReg
+			subIns.rd = cgGPR(16, 64)
+			subIns.rn = cgGPR(rN, 64)
+			subIns.rm = cgGPR(17, 64)
+			em.emitInst(subIns)
+			if shift > 1
+			{
+				em.emitShiftedRegALU(ir.OpAdd, 17, 17, 16, 1, 1, 64)
+				lsrIns = new arm64.Instruction
+				lsrIns.opcode = arm64.UBFM
+				lsrIns.rd = cgGPR(qDst, 64)
+				lsrIns.rn = cgGPR(17, 64)
+				lsrIns.shift = shift - 1
+				lsrIns.bit = 63
+				em.emitInst(lsrIns)
+			}
+			else
+			{
+				em.emitShiftedRegALU(ir.OpAdd, qDst, 17, 16, 1, 1, 64)
+			}
+		}
+		else if shift > 0
+		{
+			lsrIns = new arm64.Instruction
+			lsrIns.opcode = arm64.UBFM
+			lsrIns.rd = cgGPR(qDst, 64)
+			lsrIns.rn = cgGPR(17, 64)
+			lsrIns.shift = shift
+			lsrIns.bit = 63
+			em.emitInst(lsrIns)
+		}
+		else
+		{
+			if qDst != 17
+			{
+				mvIns = new arm64.Instruction
+				mvIns.opcode = arm64.ORRReg
+				mvIns.rd = cgGPR(qDst, 64)
+				mvIns.rn = arm64.ZR(64)
+				mvIns.rm = cgGPR(17, 64)
+				em.emitInst(mvIns)
+			}
+		}
+	}
+	else
+	{
+		magic, shift, addInd = computeUnsignedDivMagic32(d)
+		em.emitMovImm64(16, magic)
+		// UMULL x17, wN, w16
+		em.emitRawInst(uint32(0x9ba07c00) | (uint32(16) << 16) | (uint32(rN & 31) << 5) | uint32(17))
+		if addInd
+		{
+			lsr32 = new arm64.Instruction
+			lsr32.opcode = arm64.UBFM
+			lsr32.rd = cgGPR(17, 64)
+			lsr32.rn = cgGPR(17, 64)
+			lsr32.shift = 32
+			lsr32.bit = 63
+			em.emitInst(lsr32)
+
+			subIns = new arm64.Instruction
+			subIns.opcode = arm64.SUBReg
+			subIns.rd = cgGPR(16, 32)
+			subIns.rn = cgGPR(rN, 32)
+			subIns.rm = cgGPR(17, 32)
+			em.emitInst(subIns)
+
+			if shift > 1
+			{
+				em.emitShiftedRegALU(ir.OpAdd, 17, 17, 16, 1, 1, 32)
+				lsrIns = new arm64.Instruction
+				lsrIns.opcode = arm64.UBFM
+				lsrIns.rd = cgGPR(qDst, 32)
+				lsrIns.rn = cgGPR(17, 32)
+				lsrIns.shift = shift - 1
+				lsrIns.bit = 31
+				em.emitInst(lsrIns)
+			}
+			else
+			{
+				em.emitShiftedRegALU(ir.OpAdd, qDst, 17, 16, 1, 1, 32)
+			}
+		}
+		else
+		{
+			lsrIns = new arm64.Instruction
+			lsrIns.opcode = arm64.UBFM
+			lsrIns.rd = cgGPR(qDst, 64)
+			lsrIns.rn = cgGPR(17, 64)
+			lsrIns.shift = 32 + shift
+			lsrIns.bit = 63
+			em.emitInst(lsrIns)
+		}
+	}
+
+	if isRem
+	{
+		em.emitMovImm64(16, d)
+		msub = new arm64.Instruction
+		msub.opcode = arm64.MSUB
+		msub.rd = cgGPR(rd, w)
+		msub.rn = cgGPR(17, w)
+		msub.rm = cgGPR(16, w)
+		msub.ra = cgGPR(rN, w)
+		em.emitInst(msub)
+	}
+
+	em.commitVreg(rd, inst.dst)
+	ret true
+}

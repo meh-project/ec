@@ -1157,6 +1157,39 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 	}
 
 	em.clearFoldedAddrs()
+	// Track single-def integer OpConst values and per-BB OpConst values for constant div/rem.
+	divConstDef = new([]int64)
+	divConstVal = new([]uint64)
+	divBBGen = new([]int64)
+	divBBVal = new([]uint64)
+	for ci = 0; ci < f.vregCount; ci += 1
+	{
+		append(divConstDef, 0)
+		append(divConstVal, uint64(0))
+		append(divBBGen, 0)
+		append(divBBVal, uint64(0))
+	}
+	for ci = 0; ci < n; ci += 1
+	{
+		cinst = f.insts[ci]
+		if cinst.dst >= 0 and cinst.dst < f.vregCount
+		{
+			if cinst.op == ir.OpConst and !cinst.isFloat and divConstDef[cinst.dst] == 0
+			{
+				divConstDef[cinst.dst] = 1
+				divConstVal[cinst.dst] = cinst.imm
+			}
+			else
+			{
+				divConstDef[cinst.dst] = 2
+			}
+		}
+		if cinst.dst2 >= 0 and cinst.dst2 < f.vregCount
+		{
+			divConstDef[cinst.dst2] = 2
+		}
+	}
+	divCurGen:int64 = 1
 	prevBB:int64 = -1
 	prevI:int64 = 0
 	justFolded = false
@@ -1181,14 +1214,49 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			if curBB != prevBB
 			{
 				em.clearFoldedAddrs()
+				divCurGen += 1
 				prevBB = curBB
 			}
-			else if !justFolded and len(em.bbAddrBase) > 0 and i > prevI
+			else if i > prevI
 			{
 				for k = prevI; k < i; k += 1
 				{
-					em.invalidateFoldedAddr(f.insts[k].dst)
-					em.invalidateFoldedAddr(f.insts[k].dst2)
+					ki = f.insts[k]
+					if !justFolded and len(em.bbAddrBase) > 0
+					{
+						em.invalidateFoldedAddr(ki.dst)
+						em.invalidateFoldedAddr(ki.dst2)
+					}
+					if ki.dst >= 0 and ki.dst < f.vregCount
+					{
+						if ki.op == ir.OpConst and !ki.isFloat
+						{
+							divBBGen[ki.dst] = divCurGen
+							divBBVal[ki.dst] = ki.imm
+						}
+						else if isCopy64(ki) and ki.src1 >= 0 and ki.src1 < f.vregCount
+						{
+							if divConstDef[ki.src1] == 1
+							{
+								divBBGen[ki.dst] = divCurGen
+								divBBVal[ki.dst] = divConstVal[ki.src1]
+							}
+							else if divBBGen[ki.src1] == divCurGen
+							{
+								divBBGen[ki.dst] = divCurGen
+								divBBVal[ki.dst] = divBBVal[ki.src1]
+							}
+							else
+							{
+								divBBGen[ki.dst] = 0
+							}
+						}
+						else
+						{
+							divBBGen[ki.dst] = 0
+						}
+					}
+					if ki.dst2 >= 0 and ki.dst2 < f.vregCount { divBBGen[ki.dst2] = 0 }
 				}
 			}
 		}
@@ -2720,7 +2788,22 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 			{
 				savedDst = inst.dst
 				inst.dst = next.dst
-				emitIRInst(em, fnIdx, inst)
+				divEmitted = false
+				if (op == ir.OpSDiv or op == ir.OpUDiv or op == ir.OpSRem or op == ir.OpURem) and !inst.isFloat and inst.src2 >= 0 and inst.src2 < f.vregCount
+				{
+					if divConstDef[inst.src2] == 1
+					{
+						divEmitted = emitConstDivRem(em, inst, divConstVal[inst.src2])
+					}
+					else if divBBGen[inst.src2] == divCurGen
+					{
+						divEmitted = emitConstDivRem(em, inst, divBBVal[inst.src2])
+					}
+				}
+				if !divEmitted
+				{
+					emitIRInst(em, fnIdx, inst)
+				}
 				inst.dst = savedDst
 				i += 2
 				continue
@@ -2763,6 +2846,26 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 					emitCall(em, inst, false, false)
 					inst.dst = savedDst
 					i += 2
+					continue
+				}
+			}
+		}
+
+		if (op == ir.OpSDiv or op == ir.OpUDiv or op == ir.OpSRem or op == ir.OpURem) and !inst.isFloat and inst.src2 >= 0 and inst.src2 < f.vregCount
+		{
+			if divConstDef[inst.src2] == 1
+			{
+				if emitConstDivRem(em, inst, divConstVal[inst.src2])
+				{
+					i += 1
+					continue
+				}
+			}
+			else if divBBGen[inst.src2] == divCurGen
+			{
+				if emitConstDivRem(em, inst, divBBVal[inst.src2])
+				{
+					i += 1
 					continue
 				}
 			}
