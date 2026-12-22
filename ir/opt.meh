@@ -5743,6 +5743,9 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 
 	outN:int64 = 0
 	changed = false
+	lastCmpDst:int64 = -1
+	lastCmpSrc:int64 = -1
+	lastCmpIsEqZero = false
 
 	for inst = f.insts
 	{
@@ -5753,6 +5756,7 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 		{
 			if op == OpLabel
 			{
+				lastCmpDst = -1
 				lbl = inst.labelId
 				if lbl >= 0 and lbl < lc { sc.labelSeen[lbl] = seenGen }
 				if lbl >= 0 and lbl < lc and sc.labelPreds[lbl] == 1
@@ -5807,13 +5811,33 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 				}
 				else if op == OpCondBr
 				{
-					if totalAvail > 0 and inst.labelId >= 0 and inst.labelId < lc and sc.labelPreds[inst.labelId] == 1 and sc.labelSeen[inst.labelId] != seenGen
+					if inst.labelId >= 0 and inst.labelId < lc and sc.labelPreds[inst.labelId] == 1 and sc.labelSeen[inst.labelId] != seenGen
 					{
-						savedState[inst.labelId] = cloneCseStateFromScratch(sc, vc, defCount)
+						addedZeroT = false
+						oldCLenT = sc.cseConstLen
+						zvT:int64 = -1
+						if inst.src1 == lastCmpDst and lastCmpIsEqZero and lastCmpSrc >= 0 and lastCmpSrc < vc and defCount[lastCmpSrc] == 1 and sc.bbConstGen[lastCmpSrc] != g
+						{
+							zvT = lastCmpSrc
+							sc.bbConstGen[zvT] = g
+							sc.bbConstVal[zvT] = uint64(0)
+							sc.cseConstLen = optPushInt(sc.cseConstKeys, sc.cseConstLen, zvT)
+							addedZeroT = true
+						}
+						if totalAvail > 0 or addedZeroT
+						{
+							savedState[inst.labelId] = cloneCseStateFromScratch(sc, vc, defCount)
+						}
+						if addedZeroT
+						{
+							sc.bbConstGen[zvT] = 0
+							sc.cseConstLen = oldCLenT
+						}
 					}
 					if inst.falseLabel >= 0 and inst.falseLabel < lc and sc.labelPreds[inst.falseLabel] == 1 and sc.labelSeen[inst.falseLabel] != seenGen
 					{
 						addedZero = false
+						addedZero2 = false
 						oldCLen = sc.cseConstLen
 						cv = inst.src1
 						if cv >= 0 and cv < vc and defCount[cv] == 1 and sc.bbConstGen[cv] != g
@@ -5823,18 +5847,32 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 							sc.cseConstLen = optPushInt(sc.cseConstKeys, sc.cseConstLen, cv)
 							addedZero = true
 						}
-						if totalAvail > 0 or addedZero
+						zvF:int64 = -1
+						if inst.src1 == lastCmpDst and !lastCmpIsEqZero and lastCmpSrc >= 0 and lastCmpSrc < vc and defCount[lastCmpSrc] == 1 and sc.bbConstGen[lastCmpSrc] != g
+						{
+							zvF = lastCmpSrc
+							sc.bbConstGen[zvF] = g
+							sc.bbConstVal[zvF] = uint64(0)
+							sc.cseConstLen = optPushInt(sc.cseConstKeys, sc.cseConstLen, zvF)
+							addedZero2 = true
+						}
+						if totalAvail > 0 or addedZero or addedZero2
 						{
 							savedState[inst.falseLabel] = cloneCseStateFromScratch(sc, vc, defCount)
 						}
 						if addedZero
 						{
 							sc.bbConstGen[cv] = 0
-							sc.cseConstLen = oldCLen
 						}
+						if addedZero2
+						{
+							sc.bbConstGen[zvF] = 0
+						}
+						sc.cseConstLen = oldCLen
 					}
 				}
 			}
+			lastCmpDst = -1
 			g = cseResetScratch(sc)
 			curReachable = false
 			outN = optPushInst(sc.instBuf, outN, inst)
@@ -6147,6 +6185,62 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 					optPushInt(sc.csePureFrom, pn, inst.fromSize)
 					sc.csePureLen = optPushInt(sc.csePureVal, pn, inst.dst)
 				}
+			}
+		}
+		else if (op == OpCmpEq or op == OpCmpNe) and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
+		{
+			if sc.bbConstGen[inst.src1] == g and sc.bbConstGen[inst.src2] == g
+			{
+				v1 = maskToSize(sc.bbConstVal[inst.src1], inst.size)
+				v2 = maskToSize(sc.bbConstVal[inst.src2], inst.size)
+				resV:uint64 = 0
+				if (op == OpCmpEq and v1 == v2) or (op == OpCmpNe and v1 != v2)
+				{
+					resV = 1
+				}
+				inst.op = OpConst
+				inst.src1 = -1
+				inst.src2 = -1
+				inst.imm = resV
+				inst.size = 4
+				op = OpConst
+				changed = true
+			}
+			else if sc.bbConstGen[inst.src2] == g and maskToSize(sc.bbConstVal[inst.src2], inst.size) == uint64(0)
+			{
+				lastCmpDst = inst.dst
+				lastCmpSrc = inst.src1
+				lastCmpIsEqZero = op == OpCmpEq
+			}
+			else if sc.bbConstGen[inst.src1] == g and maskToSize(sc.bbConstVal[inst.src1], inst.size) == uint64(0)
+			{
+				lastCmpDst = inst.dst
+				lastCmpSrc = inst.src2
+				lastCmpIsEqZero = op == OpCmpEq
+			}
+		}
+		else if op == OpLogNot and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc
+		{
+			if sc.bbConstGen[inst.src1] == g
+			{
+				v1 = maskToSize(sc.bbConstVal[inst.src1], inst.size)
+				resV:uint64 = 0
+				if v1 == uint64(0)
+				{
+					resV = 1
+				}
+				inst.op = OpConst
+				inst.src1 = -1
+				inst.imm = resV
+				inst.size = 4
+				op = OpConst
+				changed = true
+			}
+			else
+			{
+				lastCmpDst = inst.dst
+				lastCmpSrc = inst.src1
+				lastCmpIsEqZero = true
 			}
 		}
 
