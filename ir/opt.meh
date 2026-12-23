@@ -7496,6 +7496,8 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 		// Scan loop body for loop-invariant pure ops (Tier 1) and OpLoadMem (Tier 2).
 		hoisted = new([]Inst)
 		hoistedKeyToVreg = new(map[string]int64)
+		loopAddBase = new(map[int64]int64)
+		loopAddIdx = new(map[int64]int64)
 		hoistedGlobals:int64 = 0
 		hoistedPure:int64 = 0
 		sc.bbGen += 1
@@ -7680,6 +7682,69 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 				}
 				if (op == OpAdd or op == OpSub or op == OpMul or op == OpShl) and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc
 				{
+					// Reassociate (invBase + idx) + constOff -> (invBase + constOff) + idx
+					// and hoist (invBase + constOff) so indexed struct-array loads fold into
+					// a single [base_off, idx, lsl #s] instruction inside the loop.
+					if op == OpAdd and inst.size == 8
+					{
+						inv1 = defCount[inst.src1] == 1 and sc.vregMark[inst.src1] != loopDefGen
+						inv2 = defCount[inst.src2] == 1 and sc.vregMark[inst.src2] != loopDefGen
+						c1 = sc.bbConstGen[inst.src1] == bg
+						c2 = sc.bbConstGen[inst.src2] == bg
+						if inv1 and !inv2 and !c2 and defCount[inst.src2] == 1
+						{
+							loopAddBase[inst.dst] = inst.src1
+							loopAddIdx[inst.dst] = inst.src2
+						}
+						else if inv2 and !inv1 and !c1 and defCount[inst.src1] == 1
+						{
+							loopAddBase[inst.dst] = inst.src2
+							loopAddIdx[inst.dst] = inst.src1
+						}
+						else if (c2 and sc.bbConstVal[inst.src2] != uint64(0)) or (c1 and sc.bbConstVal[inst.src1] != uint64(0))
+						{
+							aV = inst.src1
+							cv = sc.bbConstVal[inst.src2]
+							if c1 and !c2
+							{
+								aV = inst.src2
+								cv = sc.bbConstVal[inst.src1]
+							}
+							bV, hasB = loopAddBase[aV]
+							if hasB
+							{
+								idxV = loopAddIdx[aV]
+								bKey = "BINC:" + OpAdd.str() + ":" + bV.str() + ":" + int64(cv).str() + ":8"
+								hBase, hasPrev = hoistedKeyToVreg[bKey]
+								if !hasPrev
+								{
+									hoistedPure += 1
+									hc = f.vregCount
+									f.vregCount += 1
+									cInst = new Inst(OpConst)
+									cInst.dst = hc
+									cInst.imm = cv
+									cInst.size = 8
+									cInst.line = inst.line
+									append(hoisted, cInst)
+									hBase = f.vregCount
+									f.vregCount += 1
+									pInst = new Inst(OpAdd)
+									pInst.dst = hBase
+									pInst.src1 = bV
+									pInst.src2 = hc
+									pInst.size = 8
+									pInst.line = inst.line
+									append(hoisted, pInst)
+									hoistedKeyToVreg[bKey] = hBase
+								}
+								inst.src1 = hBase
+								inst.src2 = idxV
+								changed = true
+								continue
+							}
+						}
+					}
 					allowHoist = op == OpMul or op == OpShl or inst.size == 4 or nonDirectMemUse[inst.dst]
 					if allowHoist
 					{
