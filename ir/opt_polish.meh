@@ -594,6 +594,8 @@ fn threadConditionalJumps(f:Function) bool
 	vc = f.vregCount
 	useCnt = makeSlice[int64](vc, 0)
 	defCnt = makeSlice[int64](vc, 0)
+	isConstV = makeSlice[bool](vc, false)
+	constValV = makeSlice[uint64](vc, 0)
 	isZeroConst = makeSlice[bool](vc, false)
 	for i = 0; i < n; i += 1
 	{
@@ -601,18 +603,22 @@ fn threadConditionalJumps(f:Function) bool
 		if inst.dst >= 0 and inst.dst < vc
 		{
 			defCnt[inst.dst] += 1
-			if inst.op == OpConst and !inst.isFloat and inst.imm == uint64(0)
+			if inst.op == OpConst and !inst.isFloat
 			{
-				isZeroConst[inst.dst] = true
+				isConstV[inst.dst] = true
+				constValV[inst.dst] = inst.imm
+				isZeroConst[inst.dst] = inst.imm == uint64(0)
 			}
 			else
 			{
+				isConstV[inst.dst] = false
 				isZeroConst[inst.dst] = false
 			}
 		}
 		if inst.dst2 >= 0 and inst.dst2 < vc
 		{
 			defCnt[inst.dst2] += 1
+			isConstV[inst.dst2] = false
 			isZeroConst[inst.dst2] = false
 		}
 		if inst.src1 >= 0 and inst.src1 < vc { useCnt[inst.src1] += 1 }
@@ -824,14 +830,21 @@ fn threadConditionalJumps(f:Function) bool
 					hasConst = true
 					val = prev.imm
 				}
-				else if (prev.op == OpSignExt or prev.op == OpZeroExt) and !prev.isFloat and prev.dst == cv and i >= 2
+				else if (prev.op == OpSignExt or prev.op == OpZeroExt) and !prev.isFloat and prev.dst == cv
 				{
-					prev2 = f.insts[i - 2]
-					if prev2.op == OpConst and !prev2.isFloat and prev2.dst == prev.src1
+					if i >= 2 and f.insts[i - 2].op == OpConst and !f.insts[i - 2].isFloat and f.insts[i - 2].dst == prev.src1
 					{
 						hasConst = true
 						usedPrev2 = true
-						val = prev2.imm
+						val = f.insts[i - 2].imm
+					}
+					else if prev.src1 >= 0 and prev.src1 < vc and defCnt[prev.src1] == 1 and isConstV[prev.src1]
+					{
+						hasConst = true
+						val = constValV[prev.src1]
+					}
+					if hasConst
+					{
 						if prev.fromSize == 1 { val = val & uint64(0xff) }
 						else if prev.fromSize == 2 { val = val & uint64(0xffff) }
 						else if prev.fromSize == 4 { val = val & uint64(0xffffffff) }
@@ -855,8 +868,7 @@ fn threadConditionalJumps(f:Function) bool
 						// If origLbl is a forward-only merge (no backedges) and cv is only used
 						// in origLbl's test, prev (and prev2) are now dead along this threaded edge.
 						oIdx, okO = lblIdx[origLbl]
-						tIdx, okT = lblIdx[target]
-						if okO and okT and lblMaxPredIdx[origLbl] < oIdx and tIdx > oIdx and cv >= 0 and cv < vc and useCnt[cv] == 1
+						if okO and lblMaxPredIdx[origLbl] < oIdx and cv >= 0 and cv < vc and useCnt[cv] == 1
 						{
 							dead[i - 1] = true
 							anyDead = true
