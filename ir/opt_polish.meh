@@ -489,21 +489,124 @@ fn threadConditionalJumps(f:Function) bool
 	{
 		ret false
 	}
-	// Map labelId -> (condVreg, trueLbl, falseLbl) for blocks that immediately test condVreg.
+	vc = f.vregCount
+	useCnt = makeSlice[int64](vc, 0)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.src1 >= 0 and inst.src1 < vc { useCnt[inst.src1] += 1 }
+		if inst.src2 >= 0 and inst.src2 < vc { useCnt[inst.src2] += 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { useCnt[inst.sretVreg] += 1 }
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { useCnt[a] += 1 }
+		}
+	}
+	// Map labelId -> (condVreg, trueLbl, falseLbl, cmpSize) for blocks that immediately test condVreg
+	// or test (condVreg != 0) / (condVreg == 0).
 	lblCondV = new(map[int64]int64)
 	lblTrueT = new(map[int64]int64)
 	lblFalseT = new(map[int64]int64)
+	lblCmpSz = new(map[int64]int64)
 	for i = 0; i + 1 < n; i += 1
 	{
-		if f.insts[i].op == OpLabel and f.insts[i + 1].op == OpCondBr
+		if f.insts[i].op != OpLabel
 		{
-			lbl = f.insts[i].labelId
-			br = f.insts[i + 1]
+			continue
+		}
+		lbl = f.insts[i].labelId
+		p = i + 1
+		for p < n and f.insts[p].op == OpLabel
+		{
+			p += 1
+		}
+		condV:int64 = -1
+		curV:int64 = -1
+		cmpSz:int64 = 8
+		// Skip an optional single-use OpSignExt/OpZeroExt produced by promoteLocals on the join vreg.
+		if p < n and (f.insts[p].op == OpSignExt or f.insts[p].op == OpZeroExt) and !f.insts[p].isFloat and f.insts[p].dst >= 0 and f.insts[p].dst < vc and f.insts[p].src1 >= 0 and useCnt[f.insts[p].dst] == 1
+		{
+			condV = f.insts[p].src1
+			curV = f.insts[p].dst
+			if f.insts[p].fromSize == 4
+			{
+				cmpSz = 4
+			}
+			p += 1
+		}
+		if p < n and f.insts[p].op == OpCondBr
+		{
+			br = f.insts[p]
 			if br.src1 >= 0 and br.labelId != lbl and br.falseLabel != lbl
 			{
-				lblCondV[lbl] = br.src1
-				lblTrueT[lbl] = br.labelId
-				lblFalseT[lbl] = br.falseLabel
+				if curV < 0
+				{
+					lblCondV[lbl] = br.src1
+					lblTrueT[lbl] = br.labelId
+					lblFalseT[lbl] = br.falseLabel
+					lblCmpSz[lbl] = 8
+				}
+				else if br.src1 == curV
+				{
+					lblCondV[lbl] = condV
+					lblTrueT[lbl] = br.labelId
+					lblFalseT[lbl] = br.falseLabel
+					lblCmpSz[lbl] = cmpSz
+				}
+			}
+		}
+		else if p + 2 < n and f.insts[p].op == OpConst and !f.insts[p].isFloat and f.insts[p].imm == uint64(0) and (f.insts[p + 1].op == OpCmpNe or f.insts[p + 1].op == OpCmpEq) and !f.insts[p + 1].isFloat
+		{
+			zc = f.insts[p]
+			cmp = f.insts[p + 1]
+			if zc.dst >= 0 and zc.dst < vc and cmp.dst >= 0 and cmp.dst < vc and useCnt[zc.dst] == 1 and (cmp.size == 4 or cmp.size == 8)
+			{
+				cmpIn:int64 = -1
+				if cmp.src2 == zc.dst and cmp.src1 != zc.dst { cmpIn = cmp.src1 }
+				else if cmp.src1 == zc.dst and cmp.src2 != zc.dst { cmpIn = cmp.src2 }
+				if cmpIn >= 0 and (curV < 0 or cmpIn == curV)
+				{
+					if curV < 0 { condV = cmpIn }
+					q = p + 2
+					cmpOut = cmp.dst
+					// Optional single-use copy/ext of cmp result into outer join vreg (e.g. promoted __sc_ local).
+					if q < n and (f.insts[q].op == OpSignExt or f.insts[q].op == OpZeroExt) and !f.insts[q].isFloat and f.insts[q].src1 == cmpOut and f.insts[q].dst >= 0 and f.insts[q].dst < vc and useCnt[cmpOut] == 1
+					{
+						cmpOut = f.insts[q].dst
+						q += 1
+					}
+					// Optional fallthrough OpLabel(s) (e.g. outer short-circuit endLbl / inline retLbl).
+					for q < n and f.insts[q].op == OpLabel
+					{
+						q += 1
+					}
+					// Optional single-use ext right before OpCondBr.
+					if q < n and (f.insts[q].op == OpSignExt or f.insts[q].op == OpZeroExt) and !f.insts[q].isFloat and f.insts[q].src1 == cmpOut and f.insts[q].dst >= 0 and f.insts[q].dst < vc and useCnt[cmpOut] == 1
+					{
+						cmpOut = f.insts[q].dst
+						q += 1
+					}
+					if q < n and f.insts[q].op == OpCondBr
+					{
+						br = f.insts[q]
+						if br.src1 == cmpOut and useCnt[cmpOut] == 1 and br.labelId != lbl and br.falseLabel != lbl
+						{
+							lblCondV[lbl] = condV
+							if cmp.size < cmpSz { cmpSz = cmp.size }
+							lblCmpSz[lbl] = cmpSz
+							if cmp.op == OpCmpNe
+							{
+								lblTrueT[lbl] = br.labelId
+								lblFalseT[lbl] = br.falseLabel
+							}
+							else
+							{
+								lblTrueT[lbl] = br.falseLabel
+								lblFalseT[lbl] = br.labelId
+							}
+						}
+					}
+				}
 			}
 		}
 	}
@@ -519,7 +622,7 @@ fn threadConditionalJumps(f:Function) bool
 		if inst.op == OpCondBr and inst.src1 >= 0
 		{
 			cv1, ok1 = lblCondV[inst.labelId]
-			if ok1 and cv1 == inst.src1
+			if ok1 and cv1 == inst.src1 and lblCmpSz[inst.labelId] == 8
 			{
 				nt = lblTrueT[inst.labelId]
 				if nt != inst.labelId
@@ -529,7 +632,7 @@ fn threadConditionalJumps(f:Function) bool
 				}
 			}
 			cv2, ok2 = lblCondV[inst.falseLabel]
-			if ok2 and cv2 == inst.src1
+			if ok2 and cv2 == inst.src1 and lblCmpSz[inst.falseLabel] == 8
 			{
 				nf = lblFalseT[inst.falseLabel]
 				if nf != inst.falseLabel
@@ -545,10 +648,33 @@ fn threadConditionalJumps(f:Function) bool
 			if ok
 			{
 				prev = f.insts[i - 1]
-				if prev.op == OpConst and prev.dst == cv
+				hasConst = false
+				val:uint64 = 0
+				if prev.op == OpConst and !prev.isFloat and prev.dst == cv
 				{
+					hasConst = true
+					val = prev.imm
+				}
+				else if (prev.op == OpSignExt or prev.op == OpZeroExt) and !prev.isFloat and prev.dst == cv and i >= 2
+				{
+					prev2 = f.insts[i - 2]
+					if prev2.op == OpConst and !prev2.isFloat and prev2.dst == prev.src1
+					{
+						hasConst = true
+						val = prev2.imm
+						if prev.fromSize == 1 { val = val & uint64(0xff) }
+						else if prev.fromSize == 2 { val = val & uint64(0xffff) }
+						else if prev.fromSize == 4 { val = val & uint64(0xffffffff) }
+					}
+				}
+				if hasConst
+				{
+					if lblCmpSz[inst.labelId] == 4
+					{
+						val = val & uint64(0xffffffff)
+					}
 					target = lblFalseT[inst.labelId]
-					if prev.imm != uint64(0)
+					if val != uint64(0)
 					{
 						target = lblTrueT[inst.labelId]
 					}
@@ -3583,25 +3709,96 @@ fn lowerSmallCopyMem(f:Function) bool
 	}
 	if !hasSmall { ret false }
 
+	vc = f.vregCount
+	defCnt = makeSlice[int64](vc, 0)
+	addrLoc = makeSlice[int64](vc, -1)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCnt[inst.dst] += 1
+			if inst.op == OpAddrLocal and inst.localIndex >= 0
+			{
+				addrLoc[inst.dst] = inst.localIndex
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc
+		{
+			defCnt[inst.dst2] += 1
+		}
+	}
+	nLoc = len(f.locals)
+
 	out = new([]Inst)
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
 		if inst.op == OpCopyMem and !inst.isVolatile and (inst.size == 1 or inst.size == 2 or inst.size == 4 or inst.size == 8) and inst.src1 >= 0 and inst.src2 >= 0
 		{
-			tmp = f.newVreg()
-			ld = new Inst(OpLoadMem)
-			ld.dst = tmp
-			ld.src1 = inst.src2
-			ld.size = inst.size
-			ld.isUnsigned = true
-			append(out, ld)
+			dstSlot:int64 = -1
+			if inst.src1 < vc and defCnt[inst.src1] == 1 and addrLoc[inst.src1] >= 0 and addrLoc[inst.src1] < nLoc
+			{
+				dl = f.locals[addrLoc[inst.src1]]
+				if dl.size == inst.size and !dl.isVolatile and !dl.isFloat
+				{
+					dstSlot = addrLoc[inst.src1]
+				}
+			}
+			srcSlot:int64 = -1
+			if inst.src2 < vc and defCnt[inst.src2] == 1 and addrLoc[inst.src2] >= 0 and addrLoc[inst.src2] < nLoc
+			{
+				sl = f.locals[addrLoc[inst.src2]]
+				if sl.size == inst.size and !sl.isVolatile and !sl.isFloat
+				{
+					srcSlot = addrLoc[inst.src2]
+				}
+			}
 
-			st = new Inst(OpStoreMem)
-			st.src1 = inst.src1
-			st.src2 = tmp
-			st.size = inst.size
-			append(out, st)
+			tmp = f.newVreg()
+			if srcSlot >= 0
+			{
+				ld = new Inst(OpLoadLocal)
+				ld.dst = tmp
+				ld.localIndex = srcSlot
+				ld.size = inst.size
+				ld.isUnsigned = true
+				ld.line = inst.line
+				append(out, ld)
+			}
+			else
+			{
+				ld = new Inst(OpLoadMem)
+				ld.dst = tmp
+				ld.src1 = inst.src2
+				ld.size = inst.size
+				ld.isUnsigned = true
+				if dstSlot >= 0
+				{
+					ld.isUnsigned = f.locals[dstSlot].isUnsigned
+				}
+				ld.line = inst.line
+				append(out, ld)
+			}
+
+			if dstSlot >= 0
+			{
+				st = new Inst(OpStoreLocal)
+				st.localIndex = dstSlot
+				st.src1 = tmp
+				st.size = inst.size
+				st.line = inst.line
+				append(out, st)
+			}
+			else
+			{
+				st = new Inst(OpStoreMem)
+				st.src1 = inst.src1
+				st.src2 = tmp
+				st.size = inst.size
+				st.line = inst.line
+				append(out, st)
+			}
 			continue
 		}
 		append(out, inst)
