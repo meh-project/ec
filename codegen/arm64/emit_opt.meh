@@ -532,6 +532,62 @@ fn tryFoldSelfAddrARM64(em:emitter, insts:[]ir.Inst, ra:regAllocResult, startIdx
 }
 
 // mulPow2Plus1Shift returns k (1..6) if imm == (1 << k) + 1 (3, 5, 9, 17, 33, 65), or 0 otherwise.
+// mulNegShift checks if imm (at width w) is -2^k or -(2^k - 1) for 1 <= k < w.
+// Returns (k, useRn): if useRn is false, emit SUB rd, ZR, rn, LSL #k (-2^k);
+// if useRn is true, emit SUB rd, rn, rn, LSL #k (-(2^k - 1)).
+fn mulNegShift(imm:uint64, w:int64) int64, bool
+{
+	s:int64 = 0
+	if w <= 32
+	{
+		s = int64(int32(imm))
+	}
+	else
+	{
+		s = int64(imm)
+	}
+	if s >= -1
+	{
+		ret -1, false
+	}
+	// Guard against INT64_MIN negation overflow.
+	if s < -0x4000000000000000
+	{
+		ret -1, false
+	}
+	u = uint64(-s)
+	if (u & (u - uint64(1))) == uint64(0)
+	{
+		k:int64 = 0
+		t = u
+		for t > uint64(1)
+		{
+			t = t >> 1
+			k += 1
+		}
+		if k >= 1 and k < w
+		{
+			ret k, false
+		}
+	}
+	up1 = u + uint64(1)
+	if (up1 & u) == uint64(0)
+	{
+		k:int64 = 0
+		t = up1
+		for t > uint64(1)
+		{
+			t = t >> 1
+			k += 1
+		}
+		if k >= 2 and k < w
+		{
+			ret k, true
+		}
+	}
+	ret -1, false
+}
+
 fn mulPow2Plus1Shift(imm:uint64) int64
 {
 	if imm == uint64(3)
@@ -2317,13 +2373,14 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						continue
 					}
 				}
-				// Strength-reduce multiply by (2^k + 1) -> single ADD rd, rn, rn, LSL #k.
+				// Strength-reduce multiply by (2^k + 1) -> single ADD rd, rn, rn, LSL #k,
+				// and multiply by -2^k / -(2^k - 1) -> single SUB rd, ZR/rn, rn, LSL #k.
 				if nop == ir.OpMul
 				{
+					w = widthBits(next.size)
 					mk = mulPow2Plus1Shift(inst.imm)
-					if mk >= 1
+					if mk >= 1 and mk < w
 					{
-						w = widthBits(next.size)
 						r1 = em.loadVregReg(otherSrc, 9)
 						finalDst = next.dst
 						step:int64 = 2
@@ -2335,6 +2392,26 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						}
 						rd = em.dstVregReg(finalDst, 9)
 						em.emitShiftedRegALU(ir.OpAdd, rd, r1, r1, 0, mk, w)
+						em.commitVreg(rd, finalDst)
+						i += step
+						continue
+					}
+					nk, useRn = mulNegShift(inst.imm, w)
+					if nk >= 1
+					{
+						r1 = em.loadVregReg(otherSrc, 9)
+						finalDst = next.dst
+						step:int64 = 2
+						zDst = trailingZeroExt32Dst(f, ra, vregUses, i + 2, next.dst, next.size)
+						if zDst >= 0
+						{
+							finalDst = zDst
+							step = 3
+						}
+						rd = em.dstVregReg(finalDst, 9)
+						rnReg:int64 = 31
+						if useRn { rnReg = r1 }
+						em.emitShiftedRegALU(ir.OpSub, rd, rnReg, r1, 0, nk, w)
 						em.commitVreg(rd, finalDst)
 						i += step
 						continue
