@@ -2496,18 +2496,133 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 					continue
 				}
 			}
-			else if (cn == "memset" or cn == "__builtin_memset") and a0 >= 0 and a1 >= 0 and a1 < vc and a2 >= 0 and a2 < vc and isConst[a1] and isConst[a2] and (constVal[a1] & uint64(0xff)) == uint64(0)
+			else if (cn == "memset" or cn == "__builtin_memset") and a0 >= 0 and a1 >= 0 and a1 < vc and a2 >= 0 and a2 < vc and isConst[a2]
 			{
 				zSz = int64(constVal[a2])
-				if zSz >= 1 and zSz <= 64
+				isConstByte = isConst[a1]
+				maxSz:int64 = 32
+				if isConstByte { maxSz = 64 }
+				if zSz >= 1 and zSz <= maxSz
 				{
-					zConstV = f.vregCount
-					f.vregCount += 1
-					zc = new Inst(OpConst)
-					zc.dst = zConstV
-					zc.imm = 0
-					zc.size = 8
-					outN = optPushInst(outBuf, outN, zc)
+					valV:int64 = -1
+					if isConstByte
+					{
+						b8 = constVal[a1] & uint64(0xff)
+						splat = b8 | (b8 << uint64(8))
+						splat = splat | (splat << uint64(16))
+						splat = splat | (splat << uint64(32))
+						valV = f.vregCount
+						f.vregCount += 1
+						zc = new Inst(OpConst)
+						zc.dst = valV
+						zc.imm = splat
+						zc.size = 8
+						outN = optPushInst(outBuf, outN, zc)
+					}
+					else if zSz == 1
+					{
+						valV = a1
+					}
+					else
+					{
+						// Splat low byte of a1 to 16/32/64 bits via shift+or (no multiply, no 64-bit const).
+						maskV = f.vregCount
+						f.vregCount += 1
+						mc = new Inst(OpConst)
+						mc.dst = maskV
+						mc.imm = uint64(0xff)
+						mc.size = 8
+						outN = optPushInst(outBuf, outN, mc)
+						bV = f.vregCount
+						f.vregCount += 1
+						ba = new Inst(OpAnd)
+						ba.dst = bV
+						ba.src1 = a1
+						ba.src2 = maskV
+						ba.size = 8
+						outN = optPushInst(outBuf, outN, ba)
+
+						s8V = f.vregCount
+						f.vregCount += 1
+						s8c = new Inst(OpConst)
+						s8c.dst = s8V
+						s8c.imm = uint64(8)
+						s8c.size = 8
+						outN = optPushInst(outBuf, outN, s8c)
+						sh8V = f.vregCount
+						f.vregCount += 1
+						sh8 = new Inst(OpShl)
+						sh8.dst = sh8V
+						sh8.src1 = bV
+						sh8.src2 = s8V
+						sh8.size = 8
+						outN = optPushInst(outBuf, outN, sh8)
+						w16V = f.vregCount
+						f.vregCount += 1
+						o16 = new Inst(OpOr)
+						o16.dst = w16V
+						o16.src1 = bV
+						o16.src2 = sh8V
+						o16.size = 8
+						outN = optPushInst(outBuf, outN, o16)
+						valV = w16V
+
+						if zSz >= 4
+						{
+							s16V = f.vregCount
+							f.vregCount += 1
+							s16c = new Inst(OpConst)
+							s16c.dst = s16V
+							s16c.imm = uint64(16)
+							s16c.size = 8
+							outN = optPushInst(outBuf, outN, s16c)
+							sh16V = f.vregCount
+							f.vregCount += 1
+							sh16 = new Inst(OpShl)
+							sh16.dst = sh16V
+							sh16.src1 = w16V
+							sh16.src2 = s16V
+							sh16.size = 8
+							outN = optPushInst(outBuf, outN, sh16)
+							w32V = f.vregCount
+							f.vregCount += 1
+							o32 = new Inst(OpOr)
+							o32.dst = w32V
+							o32.src1 = w16V
+							o32.src2 = sh16V
+							o32.size = 8
+							outN = optPushInst(outBuf, outN, o32)
+							valV = w32V
+
+							if zSz >= 8
+							{
+								s32V = f.vregCount
+								f.vregCount += 1
+								s32c = new Inst(OpConst)
+								s32c.dst = s32V
+								s32c.imm = uint64(32)
+								s32c.size = 8
+								outN = optPushInst(outBuf, outN, s32c)
+								sh32V = f.vregCount
+								f.vregCount += 1
+								sh32 = new Inst(OpShl)
+								sh32.dst = sh32V
+								sh32.src1 = w32V
+								sh32.src2 = s32V
+								sh32.size = 8
+								outN = optPushInst(outBuf, outN, sh32)
+								w64V = f.vregCount
+								f.vregCount += 1
+								o64 = new Inst(OpOr)
+								o64.dst = w64V
+								o64.src1 = w32V
+								o64.src2 = sh32V
+								o64.size = 8
+								outN = optPushInst(outBuf, outN, o64)
+								valV = w64V
+							}
+						}
+					}
 					off:int64 = 0
 					for off < zSz
 					{
@@ -2537,7 +2652,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 						}
 						st = new Inst(OpStoreMem)
 						st.src1 = addrV
-						st.src2 = zConstV
+						st.src2 = valV
 						st.size = step
 						outN = optPushInst(outBuf, outN, st)
 						off += step
