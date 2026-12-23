@@ -911,6 +911,14 @@ fn mcIsPureNonFlagGPRALU(ins:arm64.Instruction) bool
 fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64) []mcItem, bool
 {
 	n = len(items)
+	labelPos = new(map[string]int64)
+	for li = 0; li < n; li += 1
+	{
+		if items[li] != nil and items[li].kind == mcKindLabel
+		{
+			labelPos[items[li].label] = li
+		}
+	}
 	outN:int64 = 0
 	changed = false
 	i:int64 = 0
@@ -1129,6 +1137,54 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 					changed = true
 					i = tIdx + 1
 					continue
+				}
+			}
+
+			// Rule 20b-remote: Remote single-inst 64-bit if-then CSEL on CBZ/CBNZ:
+			//   cbz/cbnz rTest, Lthen ; b Ljoin
+			// where Lthen has labelRefs == 1, is not fallthrough-reachable, and holds
+			//   Lthen: mov xD, xS/#0 ; Ljoin:
+			// -> cmp rTest, #0 ; csel xD, xS/xzr, xD, eq/ne ; b Ljoin
+			if i + 1 < n and items[i + 1] != nil and items[i + 1].kind == mcKindInst and items[i + 1].ins != nil and items[i + 1].ins.opcode == arm64.B and items[i + 1].expr != nil and items[i + 1].expr.addend == 0 and items[i + 1].expr.symbol != targetLbl and labelRefs[targetLbl] == 1
+			{
+				joinLbl = items[i + 1].expr.symbol
+				tPos, okTP = labelPos[targetLbl]
+				if okTP and tPos + 2 < n and mcIsPlainInst(items[tPos + 1]) and items[tPos + 2] != nil and items[tPos + 2].kind == mcKindLabel and items[tPos + 2].label == joinLbl
+				{
+					noFallthrough = tPos == 0
+					if !noFallthrough and items[tPos - 1] != nil and items[tPos - 1].kind == mcKindInst and items[tPos - 1].ins != nil
+					{
+						pop = items[tPos - 1].ins.opcode
+						noFallthrough = pop == arm64.B or pop == arm64.RET or pop == arm64.BR
+					}
+					a1 = items[tPos + 1].ins
+					if noFallthrough and (mcIsMovReg(a1) or mcIsMovZero(a1)) and mcIsGPR(a1.rd) and a1.rd.width == 64
+					{
+						cmp = new arm64.Instruction
+						cmp.opcode = arm64.SUBSImm
+						cmp.rd = cgZR(rTest.width)
+						cmp.rn = rTest
+						cmp.immediate = 0
+						cmpItem = new mcItem(mcKindInst, it.origOff)
+						cmpItem.ins = cmp
+						outN = peepPushItem(outBuf, outN, cmpItem)
+
+						cs = new arm64.Instruction
+						cs.opcode = arm64.CSEL
+						cs.rd = a1.rd
+						if mcIsMovZero(a1) { cs.rn = cgZR(64) } else { cs.rn = a1.rm }
+						cs.rm = a1.rd
+						cs.condition = cbCond
+						csItem = new mcItem(mcKindInst, it.origOff)
+						csItem.ins = cs
+						outN = peepPushItem(outBuf, outN, csItem)
+
+						outN = peepPushItem(outBuf, outN, items[i + 1])
+						labelRefs[targetLbl] = 0
+						changed = true
+						i += 2
+						continue
+					}
 				}
 			}
 

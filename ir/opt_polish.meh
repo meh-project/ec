@@ -3734,16 +3734,22 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 	if n < 5 or vc <= 0 { ret false }
 
 	defCount = makeSlice[int64](vc, 0)
+	defIdx = makeSlice[int64](vc, -1)
+	defBlock = makeSlice[int64](vc, -1)
 	useCount = makeSlice[int64](vc, 0)
 	isConstV = makeSlice[bool](vc, false)
 	constValV = makeSlice[uint64](vc, 0)
 
+	curDefBlk:int64 = 0
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
+		if inst.op == OpLabel { curDefBlk += 1 }
 		if inst.dst >= 0 and inst.dst < vc
 		{
 			defCount[inst.dst] += 1
+			defIdx[inst.dst] = i
+			defBlock[inst.dst] = curDefBlk
 			if inst.op == OpConst and !inst.isFloat
 			{
 				isConstV[inst.dst] = true
@@ -3808,27 +3814,35 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 			if slot == 1 { v = inst.src2 }
 			if v < 0 or v >= vc or !shOK[v] { continue }
 			okUse = false
-			if inst.op == OpAdd and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and useCount[inst.dst] == 1 and inst.src1 != inst.src2 and curBlock == shBlock[v] and i > shIdx[v] and i + 1 < n
+			if inst.op == OpAdd and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and useCount[inst.dst] == 1 and inst.src1 != inst.src2 and i > shIdx[v] and i + 1 < n
 			{
-				mInst = f.insts[i + 1]
-				wantSz = int64(1) << shK[v]
-				if mInst.size == wantSz and ((mInst.op == OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
+				sv = shSrc[v]
+				sameBlk = curBlock == shBlock[v]
+				invariantDef = defCount[sv] == 1 and defBlock[sv] == shBlock[v] and defIdx[sv] < shIdx[v]
+				if sameBlk or invariantDef
 				{
-					// Verify shSrc[v] is not redefined between shIdx[v] and i.
-					srcSafe = true
-					sv = shSrc[v]
-					for k = shIdx[v] + 1; k < i; k += 1
+					mInst = f.insts[i + 1]
+					wantSz = int64(1) << shK[v]
+					if mInst.size == wantSz and ((mInst.op == OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
 					{
-						if f.insts[k].dst == sv or f.insts[k].dst2 == sv
+						// Verify shSrc[v] is not redefined between shIdx[v] and i.
+						srcSafe = true
+						if !invariantDef
 						{
-							srcSafe = false
-							break
+							for k = shIdx[v] + 1; k < i; k += 1
+							{
+								if f.insts[k].dst == sv or f.insts[k].dst2 == sv
+								{
+									srcSafe = false
+									break
+								}
+							}
 						}
-					}
-					if srcSafe
-					{
-						okUse = true
-						addUnshare[i] = v
+						if srcSafe
+						{
+							okUse = true
+							addUnshare[i] = v
+						}
 					}
 				}
 			}
@@ -8508,4 +8522,120 @@ fn preHotLoadsWithScratch(f:Function, sc:optScratch) bool
 	}
 	f.insts = out
 	ret true
+}
+
+// isPureNoSideEffectForSink returns true for pure register ALU/const/extend ops
+// that cannot trap, touch memory, or alter control flow.
+fn isPureNoSideEffectForSink(op:int64) bool
+{
+	ret op == OpConst or op == OpAdd or op == OpSub or op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpAShr or op == OpLShr or op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt or op == OpAbs or op == OpClz or op == OpCtz or op == OpBswap
+}
+
+// sinkCmpBeforeSelect sinks a single-use integer OpCmp* (and its optional immediately
+// preceding single-use OpConst operand) across 1..8 pure ALU instructions so it sits
+// directly before its consuming OpSelect, letting backends fuse CMP + CSEL with no CSET.
+fn sinkCmpBeforeSelect(f:Function) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 3 or vc <= 0 { ret false }
+
+	useCnt = makeSlice[int64](vc, 0)
+	defCnt = makeSlice[int64](vc, 0)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc { defCnt[inst.dst] += 1 }
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCnt[inst.dst2] += 1 }
+		if inst.src1 >= 0 and inst.src1 < vc { useCnt[inst.src1] += 1 }
+		if inst.src2 >= 0 and inst.src2 < vc { useCnt[inst.src2] += 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { useCnt[inst.sretVreg] += 1 }
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { useCnt[a] += 1 }
+		}
+	}
+
+	changed = false
+	insts = f.insts
+	for i = 0; i + 2 < n; i += 1
+	{
+		cmp = insts[i]
+		if !(cmp.op >= OpCmpEq and cmp.op <= OpCmpUGe) or cmp.isFloat or cmp.dst < 0 or cmp.dst >= vc
+		{
+			continue
+		}
+		if defCnt[cmp.dst] != 1 or useCnt[cmp.dst] != 1
+		{
+			continue
+		}
+		// Scan forward 1..8 pure instructions for the consuming OpSelect.
+		selIdx:int64 = -1
+		lim = i + 9
+		if lim > n { lim = n }
+		ok = true
+		for j = i + 1; j < lim; j += 1
+		{
+			cur = insts[j]
+			if cur.op == OpSelect and cur.src1 == cmp.dst and cur.src2 != cmp.dst and (len(cur.args) == 0 or cur.args[0] != cmp.dst)
+			{
+				if j > i + 1
+				{
+					selIdx = j
+				}
+				break
+			}
+			if !isPureNoSideEffectForSink(cur.op) or cur.isFloat
+			{
+				ok = false
+				break
+			}
+			// Intervening instruction must not read cmp.dst or overwrite cmp's operands.
+			if cur.src1 == cmp.dst or cur.src2 == cmp.dst
+			{
+				ok = false
+				break
+			}
+			if cur.dst >= 0 and (cur.dst == cmp.src1 or cur.dst == cmp.src2)
+			{
+				ok = false
+				break
+			}
+		}
+		if !ok or selIdx < 0
+		{
+			continue
+		}
+		// Check if insts[i - 1] is a single-use OpConst feeding cmp; sink it alongside cmp
+		// so backends also match OpConst(imm) + OpCmp + OpSelect!
+		sinkStart = i
+		if i > 0
+		{
+			prev = insts[i - 1]
+			if prev.op == OpConst and !prev.isFloat and prev.dst >= 0 and prev.dst < vc and defCnt[prev.dst] == 1 and useCnt[prev.dst] == 1 and (prev.dst == cmp.src1 or prev.dst == cmp.src2)
+			{
+				sinkStart = i - 1
+			}
+		}
+		if sinkStart == i - 1
+		{
+			cInst = insts[i - 1]
+			for k = i - 1; k + 2 < selIdx; k += 1
+			{
+				insts[k] = insts[k + 2]
+			}
+			insts[selIdx - 2] = cInst
+			insts[selIdx - 1] = cmp
+		}
+		else
+		{
+			for k = i; k + 1 < selIdx; k += 1
+			{
+				insts[k] = insts[k + 1]
+			}
+			insts[selIdx - 1] = cmp
+		}
+		changed = true
+	}
+	ret changed
 }
