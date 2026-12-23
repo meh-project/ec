@@ -4298,6 +4298,225 @@ fn sinkNoreturnBlocks(f:Function) bool
 	ret true
 }
 
+// sinkColdCallBlocks moves single-block cold call arms (e.g. slow-path table fallback
+// calls in diamonds or in-loop refill checks like VP8LoadNewBytes / FastSLog2Slow)
+// to the end of the function so the fast path falls through with zero unconditional jump.
+fn sinkColdCallBlocks(f:Function) bool
+{
+	n = len(f.insts)
+	if n < 8
+	{
+		ret false
+	}
+	hasCall = false
+	for i = 0; i < n; i += 1
+	{
+		op = f.insts[i].op
+		if op == OpIndirectBr or op == OpAddrLabel
+		{
+			ret false
+		}
+		if op == OpCall or op == OpCallIndirect
+		{
+			hasCall = true
+		}
+	}
+	if !hasCall
+	{
+		ret false
+	}
+
+	bbStart = new([]int64)
+	bbEnd = new([]int64)
+	bbHasCall = new([]bool)
+	bbHasTerm = new([]bool)
+	bbLabel = new([]int64)
+	curStart:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		if i > curStart and f.insts[i].op == OpLabel
+		{
+			append(bbStart, curStart)
+			append(bbEnd, i)
+			curStart = i
+		}
+		if optInstTerminatesBlock(f.insts[i])
+		{
+			endI = i + 1
+			for endI < n and f.insts[endI].op != OpLabel
+			{
+				endI += 1
+			}
+			append(bbStart, curStart)
+			append(bbEnd, endI)
+			curStart = endI
+			i = endI - 1
+		}
+	}
+	if curStart < n
+	{
+		append(bbStart, curStart)
+		append(bbEnd, n)
+	}
+	numBB = len(bbStart)
+	if numBB <= 3
+	{
+		ret false
+	}
+
+	labelToBB = new(map[int64]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		lbl:int64 = -1
+		if f.insts[bbStart[b]].op == OpLabel
+		{
+			lbl = f.insts[bbStart[b]].labelId
+			labelToBB[lbl] = b
+		}
+		append(bbLabel, lbl)
+		hc = false
+		ht = false
+		for i = bbStart[b]; i < bbEnd[b]; i += 1
+		{
+			op = f.insts[i].op
+			if op == OpCall or op == OpCallIndirect
+			{
+				hc = true
+			}
+			if optInstTerminatesBlock(f.insts[i])
+			{
+				ht = true
+			}
+		}
+		append(bbHasCall, hc)
+		append(bbHasTerm, ht)
+	}
+
+	// Mark loop-header blocks and blocks inside any natural back-edge span.
+	isBackTarget = makeSlice[bool](numBB, false)
+	inLoopBB = makeSlice[bool](numBB, false)
+	for b = 0; b < numBB; b += 1
+	{
+		last = f.insts[bbEnd[b] - 1]
+		if last.op == OpBr or last.op == OpCondBr
+		{
+			tb1, ok1 = labelToBB[last.labelId]
+			if ok1 and tb1 <= b
+			{
+				isBackTarget[tb1] = true
+				for lb = tb1; lb <= b; lb += 1 { inLoopBB[lb] = true }
+			}
+			if last.op == OpCondBr
+			{
+				tb2, ok2 = labelToBB[last.falseLabel]
+				if ok2 and tb2 <= b
+				{
+					isBackTarget[tb2] = true
+					for lb = tb2; lb <= b; lb += 1 { inLoopBB[lb] = true }
+				}
+			}
+		}
+	}
+
+	canSink = makeSlice[bool](numBB, false)
+	needBrLbl = makeSlice[int64](numBB, -1)
+	lastNonCold:int64 = -1
+	for b = 0; b < numBB; b += 1
+	{
+		sink = false
+		if b > 0 and bbLabel[b] >= 0 and bbHasCall[b] and bbHasTerm[b - 1] and !isBackTarget[b] and b + 1 < numBB and bbLabel[b + 1] >= 0
+		{
+			nextLbl = bbLabel[b + 1]
+			bLast = f.insts[bbEnd[b] - 1]
+			bMergesToNext = !bbHasTerm[b] or (bLast.op == OpBr and bLast.labelId == nextLbl)
+			if bMergesToNext
+			{
+				// Case 1: diamond if (cond) { fast } else { slow_call } -> merge(b+1)
+				if b >= 2 and !bbHasCall[b - 1] and bbLabel[b - 1] >= 0
+				{
+					p1Last = f.insts[bbEnd[b - 1] - 1]
+					p2Last = f.insts[bbEnd[b - 2] - 1]
+					if p1Last.op == OpBr and p1Last.labelId == nextLbl and p2Last.op == OpCondBr
+					{
+						if (p2Last.labelId == bbLabel[b - 1] and p2Last.falseLabel == bbLabel[b]) or (p2Last.labelId == bbLabel[b] and p2Last.falseLabel == bbLabel[b - 1])
+						{
+							sink = true
+						}
+					}
+				}
+				// Case 2: in-loop one-sided cold call check: if (rare) { slow_call } -> next(b+1)
+				if !sink and inLoopBB[b]
+				{
+					p1Last = f.insts[bbEnd[b - 1] - 1]
+					if p1Last.op == OpCondBr
+					{
+						if (p1Last.labelId == bbLabel[b] and p1Last.falseLabel == nextLbl) or (p1Last.labelId == nextLbl and p1Last.falseLabel == bbLabel[b])
+						{
+							sink = true
+						}
+					}
+				}
+			}
+			if sink and !bbHasTerm[b]
+			{
+				needBrLbl[b] = nextLbl
+			}
+		}
+		canSink[b] = sink
+		if !sink
+		{
+			lastNonCold = b
+		}
+	}
+	if lastNonCold < 0 or !bbHasTerm[lastNonCold]
+	{
+		ret false
+	}
+	anyToSink = false
+	for b = 0; b < lastNonCold; b += 1
+	{
+		if canSink[b]
+		{
+			anyToSink = true
+			break
+		}
+	}
+	if !anyToSink
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for b = 0; b < numBB; b += 1
+	{
+		if !canSink[b]
+		{
+			for i = bbStart[b]; i < bbEnd[b]; i += 1
+			{
+				append(out, f.insts[i])
+			}
+		}
+	}
+	for b = 0; b < numBB; b += 1
+	{
+		if canSink[b]
+		{
+			for i = bbStart[b]; i < bbEnd[b]; i += 1
+			{
+				append(out, f.insts[i])
+			}
+			if needBrLbl[b] >= 0
+			{
+				brInst = new Inst(OpBr)
+				brInst.labelId = needBrLbl[b]
+				append(out, brInst)
+			}
+		}
+	}
+	f.insts = out
+	ret true
+}
+
 fn optIsPureSelectArmOp(op:int64) bool
 {
 	if op == OpConst or op == OpAdd or op == OpSub or op == OpMul or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpAShr or op == OpLShr or op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt or op == OpAbs or op == OpClz or op == OpCtz or op == OpBswap or op == OpSelect
