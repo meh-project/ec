@@ -487,6 +487,7 @@ fn buildCorePasses(mod:Module, constGlobals:map[string]GlobalVar, sc:optScratch)
 		new fnPass("fold", fn(fnObj:Function) bool { ret foldAndSimplify(fnObj, mod, constGlobals, sc) }),
 		new fnPass("addr", foldAddrLocalMem),
 		new fnPass("sroa", sroaSmallStructs),
+		new fnPass("sroa_packed", sroaPackedSmallStructs),
 		new fnPass("prom", fn(fnObj:Function) bool { ret promoteLocalsWithScratch(fnObj, sc) }),
 		new fnPass("zero", fn(fnObj:Function) bool { ret pruneDeadZeroBranchesWithScratch(fnObj, sc) }),
 		new fnPass("thr", fn(fnObj:Function) bool {
@@ -625,7 +626,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		if len(f.ehPads) == 0 and !optSize and unrollSmallLoopsWithScratch(f, sc)
 		{
 			foldAndSimplify(f, mod, constGlobals, sc)
-			if sroaSmallStructs(f)
+			if sroaSmallStructs(f) or sroaPackedSmallStructs(f)
 			{
 				foldAndSimplify(f, mod, constGlobals, sc)
 				promoteLocalsToVregsWithScratch(f, sc)
@@ -635,7 +636,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 			if unrollSmallLoopsWithScratch(f, sc)
 			{
 				foldAndSimplify(f, mod, constGlobals, sc)
-				if sroaSmallStructs(f)
+				if sroaSmallStructs(f) or sroaPackedSmallStructs(f)
 				{
 					foldAndSimplify(f, mod, constGlobals, sc)
 					promoteLocalsToVregsWithScratch(f, sc)
@@ -643,6 +644,10 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 				eliminateRedundantExtendsAndMasksWithScratch(f, sc)
 				eliminateDeadCodeWithScratch(f, sc)
 			}
+		}
+		if recognizeBswapWithScratch(f, sc)
+		{
+			eliminateDeadCodeWithScratch(f, sc)
 		}
 		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[10] += t1 - t0; if r1 > r0 { passKb[10] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if len(f.ehPads) == 0 and cseCrossBlockDominator(f, sc)
@@ -696,6 +701,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		{
 			splitCallFreeLoopInvariants(f, sc)
 			rotateStepBlocks(f)
+			sinkSingleUseConstsWithScratch(f, sc)
 		}
 	}
 	if mergeReturnTails(f)
@@ -2738,6 +2744,311 @@ fn foldAddrLocalMem(f:Function) bool
 		f.insts = out
 	}
 	ret changed
+}
+
+// sroaPackedSmallStructs eliminates address-taken small (2/4/8-byte) local structs
+// that are only written as whole values (OpStoreLocal or 0-offset whole OpStoreMem)
+// and read via fixed-offset scalar OpLoadMem (e.g. HuffmanCode32 { int bits; uint32_t value; }),
+// replacing field loads with OpLoadLocal + shift + extend so the struct promotes to a register.
+fn sroaPackedSmallStructs(f:Function) bool
+{
+	n = len(f.insts)
+	nLoc = len(f.locals)
+	if n == 0 or nLoc == 0 or f.vregCount <= 0
+	{
+		ret false
+	}
+	hasCand = false
+	for li = 0; li < nLoc; li += 1
+	{
+		loc = f.locals[li]
+		if (loc.size == 2 or loc.size == 4 or loc.size == 8) and !loc.isFloat and !loc.isVolatile
+		{
+			hasCand = true
+			break
+		}
+	}
+	if !hasCand
+	{
+		ret false
+	}
+
+	defCount = optComputeDefCounts(f)
+	constVal = new(map[int64]uint64)
+	hasAddr = new(map[int64]bool)
+	for ii = 0; ii < n; ii += 1
+	{
+		inst = f.insts[ii]
+		if inst.op == OpConst and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			constVal[inst.dst] = inst.imm
+		}
+		else if inst.op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			loc = f.locals[inst.localIndex]
+			if (loc.size == 2 or loc.size == 4 or loc.size == 8) and !loc.isFloat and !loc.isVolatile
+			{
+				hasAddr[inst.localIndex] = true
+			}
+		}
+	}
+	if len(hasAddr) == 0
+	{
+		ret false
+	}
+
+	addrBase = new(map[int64]int64)
+	addrOff = new(map[int64]int64)
+	escaped = new(map[int64]bool)
+	memLi = new(map[int64]int64)
+	memOff = new(map[int64]int64)
+	memCnt = new(map[int64]int64)
+
+	for ii = 0; ii < n; ii += 1
+	{
+		inst = f.insts[ii]
+		op = inst.op
+		if (op == OpLoadLocal or op == OpStoreLocal) and inst.localIndex >= 0 and inst.localIndex < nLoc
+		{
+			if hasAddr[inst.localIndex]
+			{
+				loc = f.locals[inst.localIndex]
+				if inst.isFloat or inst.isVolatile or inst.size != loc.size
+				{
+					escaped[inst.localIndex] = true
+				}
+			}
+			if op == OpStoreLocal and inst.src1 >= 0
+			{
+				li, ok = addrBase[inst.src1]
+				if ok { escaped[li] = true }
+			}
+			continue
+		}
+		if op == OpAddrLocal and inst.localIndex >= 0 and inst.localIndex < nLoc and hasAddr[inst.localIndex]
+		{
+			if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+			{
+				addrBase[inst.dst] = inst.localIndex
+				addrOff[inst.dst] = 0
+			}
+			else
+			{
+				escaped[inst.localIndex] = true
+			}
+			continue
+		}
+		if (op == OpSignExt or op == OpZeroExt) and inst.fromSize == 8 and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				addrBase[inst.dst] = li
+				addrOff[inst.dst] = addrOff[inst.src1]
+				continue
+			}
+		}
+		if op == OpAdd and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		{
+			li1, ok1 = addrBase[inst.src1]
+			c2, hasC2 = constVal[inst.src2]
+			if ok1 and hasC2
+			{
+				newOff = addrOff[inst.src1] + int64(c2)
+				if newOff >= 0 and newOff <= f.locals[li1].size
+				{
+					addrBase[inst.dst] = li1
+					addrOff[inst.dst] = newOff
+					continue
+				}
+				escaped[li1] = true
+				continue
+			}
+			li2, ok2 = addrBase[inst.src2]
+			c1, hasC1 = constVal[inst.src1]
+			if ok2 and hasC1
+			{
+				newOff = addrOff[inst.src2] + int64(c1)
+				if newOff >= 0 and newOff <= f.locals[li2].size
+				{
+					addrBase[inst.dst] = li2
+					addrOff[inst.dst] = newOff
+					continue
+				}
+				escaped[li2] = true
+				continue
+			}
+		}
+		if op == OpLoadMem
+		{
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				off = addrOff[inst.src1]
+				sz = inst.size
+				loc = f.locals[li]
+				if inst.isVolatile or inst.isFloat or (sz != 1 and sz != 2 and sz != 4 and sz != 8) or off < 0 or off + sz > loc.size
+				{
+					escaped[li] = true
+				}
+				else
+				{
+					memLi[ii] = li
+					memOff[ii] = off
+					memCnt[li] = memCnt[li] + 1
+				}
+				continue
+			}
+		}
+		if op == OpStoreMem
+		{
+			li2, ok2 = addrBase[inst.src2]
+			if ok2 { escaped[li2] = true }
+			li, ok = addrBase[inst.src1]
+			if ok
+			{
+				off = addrOff[inst.src1]
+				loc = f.locals[li]
+				if !inst.isVolatile and !inst.isFloat and off == 0 and inst.size == loc.size
+				{
+					memLi[ii] = li
+					memOff[ii] = 0
+					memCnt[li] = memCnt[li] + 1
+				}
+				else
+				{
+					escaped[li] = true
+				}
+				continue
+			}
+		}
+		if inst.src1 >= 0
+		{
+			li, ok = addrBase[inst.src1]
+			if ok { escaped[li] = true }
+		}
+		if inst.src2 >= 0
+		{
+			li, ok = addrBase[inst.src2]
+			if ok { escaped[li] = true }
+		}
+		if inst.sretVreg >= 0
+		{
+			li, ok = addrBase[inst.sretVreg]
+			if ok { escaped[li] = true }
+		}
+		for a = inst.args
+		{
+			if a >= 0
+			{
+				li, ok = addrBase[a]
+				if ok { escaped[li] = true }
+			}
+		}
+	}
+
+	canRewrite = new(map[int64]bool)
+	for li, cnt = memCnt
+	{
+		if cnt > 0 and !escaped[li]
+		{
+			canRewrite[li] = true
+		}
+	}
+	if len(canRewrite) == 0
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for ii = 0; ii < n; ii += 1
+	{
+		inst = f.insts[ii]
+		li, ok = memLi[ii]
+		if ok and canRewrite[li]
+		{
+			loc = f.locals[li]
+			off = memOff[ii]
+			if inst.op == OpStoreMem
+			{
+				inst.op = OpStoreLocal
+				inst.localIndex = li
+				inst.src1 = inst.src2
+				inst.src2 = -1
+				append(out, inst)
+				continue
+			}
+			if inst.op == OpLoadMem
+			{
+				sz = inst.size
+				fullV = f.newVreg()
+				ld = new Inst(OpLoadLocal)
+				ld.dst = fullV
+				ld.localIndex = li
+				ld.size = loc.size
+				ld.isUnsigned = true
+				ld.line = inst.line
+				append(out, ld)
+
+				curV = fullV
+				if off > 0
+				{
+					cSh = f.newVreg()
+					ci = new Inst(OpConst)
+					ci.dst = cSh
+					ci.imm = uint64(off * 8)
+					ci.size = 8
+					ci.line = inst.line
+					append(out, ci)
+
+					shV = f.newVreg()
+					sh = new Inst(OpLShr)
+					sh.dst = shV
+					sh.src1 = curV
+					sh.src2 = cSh
+					if loc.size == 8 { sh.size = 8 } else { sh.size = 4 }
+					sh.isUnsigned = true
+					sh.line = inst.line
+					append(out, sh)
+					curV = shV
+				}
+				if sz == 8
+				{
+					ext = new Inst(OpZeroExt)
+					ext.dst = inst.dst
+					ext.src1 = curV
+					ext.fromSize = 8
+					ext.size = 8
+					ext.line = inst.line
+					append(out, ext)
+				}
+				else if inst.isUnsigned
+				{
+					ext = new Inst(OpZeroExt)
+					ext.dst = inst.dst
+					ext.src1 = curV
+					ext.fromSize = sz
+					ext.size = 8
+					ext.line = inst.line
+					append(out, ext)
+				}
+				else
+				{
+					ext = new Inst(OpSignExt)
+					ext.dst = inst.dst
+					ext.src1 = curV
+					ext.fromSize = sz
+					ext.size = 8
+					ext.line = inst.line
+					append(out, ext)
+				}
+				continue
+			}
+		}
+		append(out, inst)
+	}
+	f.insts = out
+	ret true
 }
 
 // sroaSmallStructs splits non-escaping local structs (8 < size <= 64, e.g.

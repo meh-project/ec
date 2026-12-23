@@ -177,10 +177,15 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 	needsHigh32 = sc.preIsConst
 	sc.vLoadIdx = optEnsureInt(sc.vLoadIdx, nV, 0)
 	useCount = sc.vLoadIdx
+	sc.vSelfOrIdx = optEnsureInt(sc.vSelfOrIdx, nV, -1)
+	defIdx = sc.vSelfOrIdx
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
-		op = inst.op
+		if inst.dst >= 0 and inst.dst < nV and defCount[inst.dst] == 1
+		{
+			defIdx[inst.dst] = i
+		}
 		s1 = inst.src1
 		s2 = inst.src2
 		if s1 >= 0 and s1 < nV { useCount[s1] += 1 }
@@ -190,6 +195,23 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 		{
 			av = inst.args[ai]
 			if av >= 0 and av < nV { useCount[av] += 1 }
+		}
+	}
+	for i = n - 1; i >= 0; i -= 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		s1 = inst.src1
+		s2 = inst.src2
+		if op == OpSelect
+		{
+			if s1 >= 0 and s1 < nV { needsHigh32[s1] = 1 }
+			if inst.dst >= 0 and inst.dst < nV and needsHigh32[inst.dst] != 0
+			{
+				if s2 >= 0 and s2 < nV { needsHigh32[s2] = 1 }
+				if inst.sretVreg >= 0 and inst.sretVreg < nV { needsHigh32[inst.sretVreg] = 1 }
+			}
+			continue
 		}
 		if (op == OpAdd or op == OpSub or op == OpMul or op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpLShr or op == OpAShr or op == OpNeg or op == OpBitNot) and inst.size <= 4 and !inst.isFloat
 		{
@@ -265,6 +287,29 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 		// Fold redundant narrow OpZeroExt into a 64-bit copy (OpZeroExt 8->8).
 		if op == OpZeroExt and inst.fromSize < 8 and inst.src1 >= 0 and inst.src1 < nV and inst.dst >= 0 and inst.dst < nV
 		{
+			if defCount[inst.src1] == 1 and useCount[inst.src1] == 1 and defIdx[inst.src1] >= 0
+			{
+				defI = f.insts[defIdx[inst.src1]]
+				if defI != nil and defI.op == OpLoadMem and !defI.isFloat and !defI.isUnsigned and defI.dst == inst.src1 and defI.size == inst.fromSize
+				{
+					defI.isUnsigned = true
+					zeroW[inst.dst] = defI.size
+					signW[inst.dst] = 8
+					if defIdx[inst.src1] == i - 1
+					{
+						defI.dst = inst.dst
+						f.insts[i] = nil
+						deletedAny = true
+					}
+					else
+					{
+						inst.fromSize = 8
+						inst.size = 8
+					}
+					changed = true
+					continue
+				}
+			}
 			if zeroW[inst.src1] <= inst.fromSize or (inst.fromSize == 4 and inst.size == 8 and !inst.isFloat and needsHigh32[inst.dst] == 0)
 			{
 				srcV = inst.src1
@@ -296,6 +341,30 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 		// Fold redundant narrow OpSignExt into a 64-bit copy (OpZeroExt 8->8).
 		if op == OpSignExt and inst.fromSize < 8 and inst.src1 >= 0 and inst.src1 < nV and inst.dst >= 0 and inst.dst < nV
 		{
+			if defCount[inst.src1] == 1 and useCount[inst.src1] == 1 and defIdx[inst.src1] >= 0
+			{
+				defI = f.insts[defIdx[inst.src1]]
+				if defI != nil and defI.op == OpLoadMem and !defI.isFloat and defI.isUnsigned and defI.dst == inst.src1 and defI.size == inst.fromSize
+				{
+					defI.isUnsigned = false
+					signW[inst.dst] = defI.size
+					zeroW[inst.dst] = 8
+					if defIdx[inst.src1] == i - 1
+					{
+						defI.dst = inst.dst
+						f.insts[i] = nil
+						deletedAny = true
+					}
+					else
+					{
+						inst.op = OpZeroExt
+						inst.fromSize = 8
+						inst.size = 8
+					}
+					changed = true
+					continue
+				}
+			}
 			if signW[inst.src1] <= inst.fromSize or (inst.fromSize == 4 and inst.size == 8 and !inst.isFloat and needsHigh32[inst.dst] == 0)
 			{
 				srcV = inst.src1
@@ -4582,4 +4651,196 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 		f.insts = clean
 	}
 	ret changed
+}
+
+fn optUnwrapMasked(f:Function, defIdx:[]int64, isConst:[]bool, constVal:[]uint64, v:int64, wantMask:uint64) int64, bool
+{
+	if v < 0 or v >= len(defIdx) { ret -1, false }
+	di = defIdx[v]
+	if di < 0 { ret -1, false }
+	inst = f.insts[di]
+	if inst.op != OpAnd or inst.src1 < 0 or inst.src2 < 0 { ret -1, false }
+	if inst.src2 < len(isConst) and isConst[inst.src2] and constVal[inst.src2] == wantMask
+	{
+		ret inst.src1, true
+	}
+	if inst.src1 < len(isConst) and isConst[inst.src1] and constVal[inst.src1] == wantMask
+	{
+		ret inst.src2, true
+	}
+	ret -1, false
+}
+
+fn optMatchSwapBranch(f:Function, defIdx:[]int64, isConst:[]bool, constVal:[]uint64, v:int64, wantOp:int64, wantShift:uint64, preMask:uint64, postMask:uint64, needMask:bool) int64, bool
+{
+	if v < 0 or v >= len(defIdx) { ret -1, false }
+	di = defIdx[v]
+	if di < 0 { ret -1, false }
+	inst = f.insts[di]
+	// Case 1: (x >> s) & postMask  or  (x << s) & postMask
+	if inst.op == OpAnd
+	{
+		inner, okM = optUnwrapMasked(f, defIdx, isConst, constVal, v, postMask)
+		if !okM { ret -1, false }
+		di2 = defIdx[inner]
+		if di2 < 0 { ret -1, false }
+		sh = f.insts[di2]
+		if sh.op == wantOp and sh.src1 >= 0 and sh.src2 >= 0 and sh.src2 < len(isConst) and isConst[sh.src2] and constVal[sh.src2] == wantShift
+		{
+			ret sh.src1, true
+		}
+		ret -1, false
+	}
+	// Case 2: (x & preMask) >> s  or  x >> s (when !needMask)
+	if inst.op == wantOp and inst.src1 >= 0 and inst.src2 >= 0 and inst.src2 < len(isConst) and isConst[inst.src2] and constVal[inst.src2] == wantShift
+	{
+		inner, okM = optUnwrapMasked(f, defIdx, isConst, constVal, inst.src1, preMask)
+		if okM { ret inner, true }
+		if !needMask { ret inst.src1, true }
+	}
+	ret -1, false
+}
+
+fn optMatchSwapStage64(f:Function, defIdx:[]int64, isConst:[]bool, constVal:[]uint64, v:int64, shiftAmt:uint64, hiMask:uint64, loMask:uint64, needMask:bool) int64, bool
+{
+	if v < 0 or v >= len(defIdx) { ret -1, false }
+	di = defIdx[v]
+	if di < 0 { ret -1, false }
+	inst = f.insts[di]
+	if inst.op != OpOr or inst.size != 8 or inst.src1 < 0 or inst.src2 < 0 { ret -1, false }
+	x1, ok1 = optMatchSwapBranch(f, defIdx, isConst, constVal, inst.src1, OpLShr, shiftAmt, hiMask, loMask, needMask)
+	x2, ok2 = optMatchSwapBranch(f, defIdx, isConst, constVal, inst.src2, OpShl, shiftAmt, loMask, hiMask, needMask)
+	if ok1 and ok2 and x1 == x2 { ret x1, true }
+	x1, ok1 = optMatchSwapBranch(f, defIdx, isConst, constVal, inst.src2, OpLShr, shiftAmt, hiMask, loMask, needMask)
+	x2, ok2 = optMatchSwapBranch(f, defIdx, isConst, constVal, inst.src1, OpShl, shiftAmt, loMask, hiMask, needMask)
+	if ok1 and ok2 and x1 == x2 { ret x1, true }
+	ret -1, false
+}
+
+// recognizeBswapWithScratch folds 3-stage software BSwap64 into a single OpBswap(size=8).
+fn recognizeBswapWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 8 or vc <= 0 { ret false }
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.vSelfOrIdx = optEnsureInt(sc.vSelfOrIdx, vc, -1)
+	defIdx = sc.vSelfOrIdx
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConst = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constVal = sc.constVal
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			defIdx[inst.dst] = i
+			if inst.op == OpConst
+			{
+				isConst[inst.dst] = true
+				constVal[inst.dst] = inst.imm
+			}
+		}
+	}
+	changed = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpOr and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			z, ok8 = optMatchSwapStage64(f, defIdx, isConst, constVal, inst.dst, uint64(8), uint64(0xff00ff00ff00ff00), uint64(0x00ff00ff00ff00ff), true)
+			if !ok8 { continue }
+			y, ok16 = optMatchSwapStage64(f, defIdx, isConst, constVal, z, uint64(16), uint64(0xffff0000ffff0000), uint64(0x0000ffff0000ffff), true)
+			if !ok16 { continue }
+			x, ok32 = optMatchSwapStage64(f, defIdx, isConst, constVal, y, uint64(32), uint64(0xffffffff00000000), uint64(0x00000000ffffffff), false)
+			if !ok32 { continue }
+			inst.op = OpBswap
+			inst.src1 = x
+			inst.src2 = -1
+			inst.size = 8
+			changed = true
+		}
+	}
+	ret changed
+}
+
+// sinkSingleUseConstsWithScratch moves single-def, single-use OpConst instructions
+// immediately before their single use within the same basic block so backend
+// immediate-folding patterns (e.g. 3 * (q0 - p0), C + expr, C & expr) fire.
+fn sinkSingleUseConstsWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 3 or vc <= 0 { ret false }
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.vLoadIdx = optEnsureInt(sc.vLoadIdx, vc, 0)
+	useCount = sc.vLoadIdx
+	sc.vSelfOrIdx = optEnsureInt(sc.vSelfOrIdx, vc, -1)
+	useIdx = sc.vSelfOrIdx
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.src1 >= 0 and inst.src1 < vc { useCount[inst.src1] += 1; useIdx[inst.src1] = i }
+		if inst.src2 >= 0 and inst.src2 < vc { useCount[inst.src2] += 1; useIdx[inst.src2] = i }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { useCount[inst.sretVreg] += 1; useIdx[inst.sretVreg] = i }
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			av = inst.args[ai]
+			if av >= 0 and av < vc { useCount[av] += 1; useIdx[av] = i }
+		}
+	}
+
+	sinkTarget = new(map[int64]int64)
+	sinkSrc = new(map[int64]int64)
+	bbStart:int64 = 0
+	for bbStart < n
+	{
+		bbEnd = bbStart + 1
+		for bbEnd < n and f.insts[bbEnd].op != OpLabel
+		{
+			bbEnd += 1
+		}
+		for i = bbStart; i < bbEnd; i += 1
+		{
+			inst = f.insts[i]
+			if inst.op == OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and useCount[inst.dst] == 1
+			{
+				ui = useIdx[inst.dst]
+				if ui > i + 1 and ui < bbEnd
+				{
+					uInst = f.insts[ui]
+					uop = uInst.op
+					canSink = uop == OpAdd or uop == OpSub or uop == OpMul or uop == OpAnd or uop == OpOr or uop == OpXor or uop == OpShl or uop == OpLShr or uop == OpAShr or (uop >= OpCmpEq and uop <= OpCmpUGe) or uop == OpRet or uop == OpStoreLocal
+					if canSink
+					{
+						_, already = sinkSrc[ui]
+						prevU = f.insts[ui - 1]
+						if !already and !(prevU.op == OpConst and (uInst.src1 == prevU.dst or uInst.src2 == prevU.dst))
+						{
+							sinkTarget[i] = ui
+							sinkSrc[ui] = i
+						}
+					}
+				}
+			}
+		}
+		bbStart = bbEnd
+	}
+	if len(sinkTarget) == 0 { ret false }
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		_, isMoved = sinkTarget[i]
+		if isMoved { continue }
+		ci, hasIncoming = sinkSrc[i]
+		if hasIncoming
+		{
+			append(out, f.insts[ci])
+		}
+		append(out, f.insts[i])
+	}
+	f.insts = out
+	ret true
 }
