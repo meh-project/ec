@@ -1721,6 +1721,12 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 											if wrd == cReg.number { foundClobber = true; break }
 											continue
 										}
+										if (ws & uint32(0x7f800000)) == uint32(0x71000000) or (ws & uint32(0x7f800000)) == uint32(0x31000000) or (ws & uint32(0x7f800000)) == uint32(0x72000000)
+										{
+											if wrn == cReg.number { break }
+											if wrd == cReg.number { foundClobber = true; break }
+											continue
+										}
 									}
 									break
 								}
@@ -3586,6 +3592,53 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 	ret out, true
 }
 
+// peepholeArm64PostBranch runs after the CSel/peephole fixpoint loop so it cannot
+// interfere with CBZ-based if-conversion (e.g. Rule 20d). It rewrites remaining
+// CMP + CSET rC, cond + CBZ/CBNZ rC, L into CMP + CSET rC, cond + B.(cond^1)/B.cond L,
+// breaking the 1-cycle CSET->CBZ dependency on branch resolution while keeping rC live.
+fn peepholeArm64PostBranch(items:[]mcItem) []mcItem
+{
+	n = len(items)
+	if n < 3 { ret items }
+	for i = 0; i + 2 < n; i += 1
+	{
+		if !mcIsPlainInst(items[i + 1]) { continue }
+		b = items[i + 1].ins
+		if !(b.opcode == arm64.CSINC and mcIsGPR(b.rd) and mcIsZR(b.rn) and mcIsZR(b.rm)) { continue }
+		brIt = items[i + 2]
+		if brIt == nil or brIt.kind != mcKindInst or brIt.ins == nil or brIt.expr == nil or brIt.expr.addend != 0 { continue }
+		if brIt.ins.opcode != arm64.CBZ and brIt.ins.opcode != arm64.CBNZ { continue }
+		if !mcIsGPR(brIt.ins.rd) or brIt.ins.rd.number != b.rd.number { continue }
+
+		it = items[i]
+		setsFlags = false
+		if mcIsPlainInst(it)
+		{
+			aop = it.ins.opcode
+			setsFlags = aop == arm64.SUBSImm or aop == arm64.SUBSReg or aop == arm64.ADDSImm or aop == arm64.ADDSReg or aop == arm64.ANDSImm or aop == arm64.ANDSReg
+		}
+		else if it != nil and it.kind == mcKindRaw and !it.isVolatile and len(it.raw) == 4
+		{
+			w32 = uint32(it.raw[0]) | (uint32(it.raw[1]) << 8) | (uint32(it.raw[2]) << 16) | (uint32(it.raw[3]) << 24)
+			opTop = w32 & uint32(0x7f800000)
+			setsFlags = opTop == uint32(0x71000000) or opTop == uint32(0x31000000) or opTop == uint32(0x72000000)
+		}
+		if !setsFlags { continue }
+
+		origCond = b.condition ^ 1
+		brCond = origCond
+		if brIt.ins.opcode == arm64.CBZ { brCond = origCond ^ 1 }
+		bc = new arm64.Instruction
+		bc.opcode = arm64.BCond
+		bc.condition = brCond
+		bcItem = new mcItem(mcKindInst, brIt.origOff)
+		bcItem.ins = bc
+		bcItem.expr = brIt.expr
+		items[i + 2] = bcItem
+	}
+	ret items
+}
+
 fn peepholeArm64Full(items:[]mcItem, optLevel:int64, allowNeon:bool, deadableSlots:map[int64]bool) []mcItem
 {
 	ret peepholeArm64FullWithScratch(items, new arm64PeepScratch, optLevel, allowNeon, deadableSlots)
@@ -3616,6 +3669,7 @@ fn peepholeArm64FullWithScratch(items:[]mcItem, ps:arm64PeepScratch, optLevel:in
 				break
 			}
 		}
+		cur = peepholeArm64PostBranch(cur)
 	}
 	if allowNeon
 	{
