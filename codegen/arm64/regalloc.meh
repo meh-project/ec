@@ -14,6 +14,42 @@ fn arm64CallerGPRPool() []int64
 	ret [0, 1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 15]
 }
 
+fn arm64LeafCallerGPRPool() []int64
+{
+	ret [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+}
+
+// canUseScratchLeaf returns true when f is a simple integer leaf function that
+// never executes any codegen path directly touching scratch GPRs x9, x10, x11
+// (as long as 0 integer vregs spill).
+fn canUseScratchLeaf(f:ir.Function) bool
+{
+	if f.retSize > 16 or f.retIsFloat or len(f.ehPads) > 0
+	{
+		ret false
+	}
+	for i = 0; i < f.paramCount; i += 1
+	{
+		if f.paramIsFloat[i] or f.paramSizes[i] > 8
+		{
+			ret false
+		}
+	}
+	for inst = f.insts
+	{
+		if inst.isFloat or inst.dst2 >= 0
+		{
+			ret false
+		}
+		op = inst.op
+		if (op >= ir.OpFConst and op <= ir.OpCrc32) or op == ir.OpCall or op == ir.OpCallIndirect or op == ir.OpCopyMem or op == ir.OpSRem or op == ir.OpURem
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
 class regAllocResult
 {
 	vregReg:[]int64       // physical register (0..8, 12..15 caller-saved, 19..28 callee-saved) or -1 if spilled
@@ -1085,175 +1121,207 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 	sc.hintNext = hintNext
 	sc.hintPartner = hintPartner
 
-	// 5. Chaitin-Briggs simplify + optimistic spill selection.
-	sc.active = raEnsureBool(sc.active, n)
-	active = sc.active
-	sc.degree = raEnsureInt(sc.degree, n, 0)
-	degree = sc.degree
-	activeCount:int64 = 0
-	for i = 0; i < n; i += 1
+	// 5-6. Chaitin-Briggs simplify + select colouring.
+	// For simple integer leaf functions, try including x9, x10, x11 in the caller-saved
+	// pool first; keep the result ONLY if 0 active GPRs spill (guaranteeing no spill
+	// reload/store ever clobbers x9..x11), otherwise retry with the standard 13-reg pool.
+	tryLeafScratch = canUseScratchLeaf(f)
+	usedMask:uint64 = 0
+	for attempt = 0; attempt < 2; attempt += 1
 	{
-		if !excluded[i] and weight[i] > 0
+		useLeaf = tryLeafScratch and attempt == 0
+		callerGPRPool = arm64CallerGPRPool()
+		if useLeaf
 		{
-			active[i] = true
-			activeCount += 1
+			callerGPRPool = arm64LeafCallerGPRPool()
 		}
-		deg:int64 = 0
-		iOff = i * words
-		for w = 0; w < words; w += 1
+		callerK = len(callerGPRPool)
+		if attempt > 0
 		{
-			m = adj[iOff + w]
-			for m != uint64(0)
+			for i = 0; i < n; i += 1
 			{
-				m = m & (m - uint64(1))
-				deg += 1
+				res.vregReg[i] = -1
 			}
 		}
-		degree[i] = deg
-	}
 
-	stack = sc.stack[:0]
-	for activeCount > 0
-	{
-		// Look for a trivially colourable node (degree < nodeK).
-		pick:int64 = -1
+		sc.active = raEnsureBool(sc.active, n)
+		active = sc.active
+		sc.degree = raEnsureInt(sc.degree, n, 0)
+		degree = sc.degree
+		activeCount:int64 = 0
 		for i = 0; i < n; i += 1
 		{
-			if active[i]
+			if !excluded[i] and weight[i] > 0
 			{
-				nodeK = k
-				if !crossesCall[i]
+				active[i] = true
+				activeCount += 1
+			}
+			deg:int64 = 0
+			iOff = i * words
+			for w = 0; w < words; w += 1
+			{
+				m = adj[iOff + w]
+				for m != uint64(0)
 				{
-					nodeK = k + 13
-				}
-				if degree[i] < nodeK
-				{
-					pick = i
-					break
+					m = m & (m - uint64(1))
+					deg += 1
 				}
 			}
+			degree[i] = deg
 		}
-		if pick < 0
+
+		stack = sc.stack[:0]
+		for activeCount > 0
 		{
-			// Pick lowest-priority spill candidate (minimise weight / (degree + 1)).
-			bestScore:int64 = 9223372036854775807
+			// Look for a trivially colourable node (degree < nodeK).
+			pick:int64 = -1
 			for i = 0; i < n; i += 1
 			{
 				if active[i]
 				{
-					score = (weight[i] * 1024) / (degree[i] + 1)
-					if score < bestScore
+					nodeK = k
+					if !crossesCall[i]
 					{
-						bestScore = score
+						nodeK = k + callerK
+					}
+					if degree[i] < nodeK
+					{
 						pick = i
+						break
 					}
 				}
 			}
-		}
-		active[pick] = false
-		activeCount -= 1
-		append(stack, pick)
-		pOff = pick * words
-		for w = 0; w < words; w += 1
-		{
-			m = adj[pOff + w]
-			for m != uint64(0)
+			if pick < 0
 			{
-				bitIdx = ctz64(m)
-				m = m & (m - uint64(1))
-				u = w * 64 + bitIdx
-				if u < n and active[u]
+				// Pick lowest-priority spill candidate (minimise weight / (degree + 1)).
+				bestScore:int64 = 9223372036854775807
+				for i = 0; i < n; i += 1
 				{
-					degree[u] -= 1
-				}
-			}
-		}
-	}
-	sc.stack = stack
-
-	// 6. Select phase: pop nodes and assign lowest available GPR.
-	// Non-call-crossing vregs prefer caller-saved x0..x8, x12..x15 (no prologue/epilogue cost)
-	// before falling back to callee-saved x19..x28.
-	callerGPRPool = arm64CallerGPRPool()
-	usedMask:uint64 = 0
-	for si = len(stack) - 1; si >= 0; si -= 1
-	{
-		v = stack[si]
-		taken:uint64 = 0
-		vOff = v * words
-		for w = 0; w < words; w += 1
-		{
-			m = adj[vOff + w]
-			for m != uint64(0)
-			{
-				bitIdx = ctz64(m)
-				m = m & (m - uint64(1))
-				u = w * 64 + bitIdx
-				if u < n and res.vregReg[u] >= 0
-				{
-					taken = taken | (uint64(1) << uint64(res.vregReg[u]))
-				}
-			}
-		}
-		assigned = false
-		// Biased colouring: prefer a move-hint partner's register to eliminate copies.
-		for hi = hintHead[v]; hi >= 0; hi = hintNext[hi]
-		{
-			h = hintPartner[hi]
-			hr = res.vregReg[h]
-			if hr >= 0 and (hr >= 19 or !crossesCall[v])
-			{
-				bit = uint64(1) << uint64(hr)
-				if (taken & bit) == uint64(0)
-				{
-					res.vregReg[v] = hr
-					if hr >= 19
+					if active[i]
 					{
-						usedMask = usedMask | bit
+						score = (weight[i] * 1024) / (degree[i] + 1)
+						if score < bestScore
+						{
+							bestScore = score
+							pick = i
+						}
 					}
-					assigned = true
-					break
+				}
+			}
+			active[pick] = false
+			activeCount -= 1
+			append(stack, pick)
+			pOff = pick * words
+			for w = 0; w < words; w += 1
+			{
+				m = adj[pOff + w]
+				for m != uint64(0)
+				{
+					bitIdx = ctz64(m)
+					m = m & (m - uint64(1))
+					u = w * 64 + bitIdx
+					if u < n and active[u]
+					{
+						degree[u] -= 1
+					}
 				}
 			}
 		}
-		if !assigned and !crossesCall[v]
+		sc.stack = stack
+
+		// 6. Select phase: pop nodes and assign lowest available GPR.
+		// Non-call-crossing vregs prefer caller-saved regs (no prologue/epilogue cost)
+		// before falling back to callee-saved x19..x28.
+		usedMask = 0
+		gprSpilled:int64 = 0
+		for si = len(stack) - 1; si >= 0; si -= 1
 		{
-			ah = abiHint[v]
-			if ah >= 0
+			v = stack[si]
+			taken:uint64 = 0
+			vOff = v * words
+			for w = 0; w < words; w += 1
 			{
-				bit = uint64(1) << uint64(ah)
-				if (taken & bit) == uint64(0)
+				m = adj[vOff + w]
+				for m != uint64(0)
 				{
-					res.vregReg[v] = ah
-					assigned = true
+					bitIdx = ctz64(m)
+					m = m & (m - uint64(1))
+					u = w * 64 + bitIdx
+					if u < n and res.vregReg[u] >= 0
+					{
+						taken = taken | (uint64(1) << uint64(res.vregReg[u]))
+					}
 				}
+			}
+			assigned = false
+			// Biased colouring: prefer a move-hint partner's register to eliminate copies.
+			for hi = hintHead[v]; hi >= 0; hi = hintNext[hi]
+			{
+				h = hintPartner[hi]
+				hr = res.vregReg[h]
+				if hr >= 0 and (hr >= 19 or !crossesCall[v])
+				{
+					bit = uint64(1) << uint64(hr)
+					if (taken & bit) == uint64(0)
+					{
+						res.vregReg[v] = hr
+						if hr >= 19
+						{
+							usedMask = usedMask | bit
+						}
+						assigned = true
+						break
+					}
+				}
+			}
+			if !assigned and !crossesCall[v]
+			{
+				ah = abiHint[v]
+				if ah >= 0
+				{
+					bit = uint64(1) << uint64(ah)
+					if (taken & bit) == uint64(0)
+					{
+						res.vregReg[v] = ah
+						assigned = true
+					}
+				}
+			}
+			if !assigned and !crossesCall[v]
+			{
+				for r = callerGPRPool
+				{
+					bit = uint64(1) << uint64(r)
+					if (taken & bit) == uint64(0)
+					{
+						res.vregReg[v] = r
+						assigned = true
+						break
+					}
+				}
+			}
+			if !assigned
+			{
+				for r = availRegs
+				{
+					bit = uint64(1) << uint64(r)
+					if (taken & bit) == uint64(0)
+					{
+						res.vregReg[v] = r
+						usedMask = usedMask | bit
+						assigned = true
+						break
+					}
+				}
+			}
+			if !assigned
+			{
+				gprSpilled += 1
 			}
 		}
-		if !assigned and !crossesCall[v]
+		if !useLeaf or gprSpilled == 0
 		{
-			for r = callerGPRPool
-			{
-				bit = uint64(1) << uint64(r)
-				if (taken & bit) == uint64(0)
-				{
-					res.vregReg[v] = r
-					assigned = true
-					break
-				}
-			}
-		}
-		if !assigned
-		{
-			for r = availRegs
-			{
-				bit = uint64(1) << uint64(r)
-				if (taken & bit) == uint64(0)
-				{
-					res.vregReg[v] = r
-					usedMask = usedMask | bit
-					break
-				}
-			}
+			break
 		}
 	}
 

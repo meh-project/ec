@@ -593,9 +593,28 @@ fn threadConditionalJumps(f:Function) bool
 	}
 	vc = f.vregCount
 	useCnt = makeSlice[int64](vc, 0)
+	defCnt = makeSlice[int64](vc, 0)
+	isZeroConst = makeSlice[bool](vc, false)
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCnt[inst.dst] += 1
+			if inst.op == OpConst and !inst.isFloat and inst.imm == uint64(0)
+			{
+				isZeroConst[inst.dst] = true
+			}
+			else
+			{
+				isZeroConst[inst.dst] = false
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc
+		{
+			defCnt[inst.dst2] += 1
+			isZeroConst[inst.dst2] = false
+		}
 		if inst.src1 >= 0 and inst.src1 < vc { useCnt[inst.src1] += 1 }
 		if inst.src2 >= 0 and inst.src2 < vc { useCnt[inst.src2] += 1 }
 		if inst.sretVreg >= 0 and inst.sretVreg < vc { useCnt[inst.sretVreg] += 1 }
@@ -684,19 +703,36 @@ fn threadConditionalJumps(f:Function) bool
 				}
 			}
 		}
-		else if p + 2 < n and f.insts[p].op == OpConst and !f.insts[p].isFloat and f.insts[p].imm == uint64(0) and (f.insts[p + 1].op == OpCmpNe or f.insts[p + 1].op == OpCmpEq) and !f.insts[p + 1].isFloat
+		else if (p + 2 < n and f.insts[p].op == OpConst and !f.insts[p].isFloat and f.insts[p].imm == uint64(0) and (f.insts[p + 1].op == OpCmpNe or f.insts[p + 1].op == OpCmpEq) and !f.insts[p + 1].isFloat) or (p + 1 < n and (f.insts[p].op == OpCmpNe or f.insts[p].op == OpCmpEq) and !f.insts[p].isFloat)
 		{
-			zc = f.insts[p]
-			cmp = f.insts[p + 1]
-			if zc.dst >= 0 and zc.dst < vc and cmp.dst >= 0 and cmp.dst < vc and useCnt[zc.dst] == 1 and (cmp.size == 4 or cmp.size == 8)
+			cmpIdx = p
+			hasInlineZero = f.insts[p].op == OpConst
+			if hasInlineZero
+			{
+				cmpIdx = p + 1
+			}
+			cmp = f.insts[cmpIdx]
+			if cmp.dst >= 0 and cmp.dst < vc and (cmp.size == 4 or cmp.size == 8)
 			{
 				cmpIn:int64 = -1
-				if cmp.src2 == zc.dst and cmp.src1 != zc.dst { cmpIn = cmp.src1 }
-				else if cmp.src1 == zc.dst and cmp.src2 != zc.dst { cmpIn = cmp.src2 }
+				if hasInlineZero
+				{
+					zc = f.insts[p]
+					if zc.dst >= 0 and zc.dst < vc and useCnt[zc.dst] == 1
+					{
+						if cmp.src2 == zc.dst and cmp.src1 != zc.dst { cmpIn = cmp.src1 }
+						else if cmp.src1 == zc.dst and cmp.src2 != zc.dst { cmpIn = cmp.src2 }
+					}
+				}
+				else
+				{
+					if cmp.src2 >= 0 and cmp.src2 < vc and defCnt[cmp.src2] == 1 and isZeroConst[cmp.src2] and cmp.src1 != cmp.src2 { cmpIn = cmp.src1 }
+					else if cmp.src1 >= 0 and cmp.src1 < vc and defCnt[cmp.src1] == 1 and isZeroConst[cmp.src1] and cmp.src2 != cmp.src1 { cmpIn = cmp.src2 }
+				}
 				if cmpIn >= 0 and (curV < 0 or cmpIn == curV)
 				{
 					if curV < 0 { condV = cmpIn }
-					q = p + 2
+					q = cmpIdx + 1
 					cmpOut = cmp.dst
 					// Optional single-use copy/ext of cmp result into outer join vreg (e.g. promoted __sc_ local).
 					if q < n and (f.insts[q].op == OpSignExt or f.insts[q].op == OpZeroExt) and !f.insts[q].isFloat and f.insts[q].src1 == cmpOut and f.insts[q].dst >= 0 and f.insts[q].dst < vc and useCnt[cmpOut] == 1
