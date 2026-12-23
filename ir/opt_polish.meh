@@ -606,6 +606,33 @@ fn threadConditionalJumps(f:Function) bool
 	}
 	// Map labelId -> (condVreg, trueLbl, falseLbl, cmpSize) for blocks that immediately test condVreg
 	// or test (condVreg != 0) / (condVreg == 0).
+	lblIdx = new(map[int64]int64)
+	lblMaxPredIdx = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel
+		{
+			lblIdx[inst.labelId] = i
+		}
+		else if inst.op == OpBr
+		{
+			if i > lblMaxPredIdx[inst.labelId] { lblMaxPredIdx[inst.labelId] = i }
+		}
+		else if inst.op == OpCondBr
+		{
+			if i > lblMaxPredIdx[inst.labelId] { lblMaxPredIdx[inst.labelId] = i }
+			if i > lblMaxPredIdx[inst.falseLabel] { lblMaxPredIdx[inst.falseLabel] = i }
+		}
+		else if inst.op == OpSwitch
+		{
+			if i > lblMaxPredIdx[inst.labelId] { lblMaxPredIdx[inst.labelId] = i }
+			for sl = inst.switchLabels
+			{
+				if i > lblMaxPredIdx[sl] { lblMaxPredIdx[sl] = i }
+			}
+		}
+	}
 	lblCondV = new(map[int64]int64)
 	lblTrueT = new(map[int64]int64)
 	lblFalseT = new(map[int64]int64)
@@ -718,6 +745,8 @@ fn threadConditionalJumps(f:Function) bool
 	}
 
 	changed = false
+	dead = makeSlice[bool](n, false)
+	anyDead = false
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
@@ -746,11 +775,13 @@ fn threadConditionalJumps(f:Function) bool
 		}
 		else if inst.op == OpBr and i > 0
 		{
-			cv, ok = lblCondV[inst.labelId]
+			origLbl = inst.labelId
+			cv, ok = lblCondV[origLbl]
 			if ok
 			{
 				prev = f.insts[i - 1]
 				hasConst = false
+				usedPrev2 = false
 				val:uint64 = 0
 				if prev.op == OpConst and !prev.isFloat and prev.dst == cv
 				{
@@ -763,6 +794,7 @@ fn threadConditionalJumps(f:Function) bool
 					if prev2.op == OpConst and !prev2.isFloat and prev2.dst == prev.src1
 					{
 						hasConst = true
+						usedPrev2 = true
 						val = prev2.imm
 						if prev.fromSize == 1 { val = val & uint64(0xff) }
 						else if prev.fromSize == 2 { val = val & uint64(0xffff) }
@@ -771,23 +803,45 @@ fn threadConditionalJumps(f:Function) bool
 				}
 				if hasConst
 				{
-					if lblCmpSz[inst.labelId] == 4
+					if lblCmpSz[origLbl] == 4
 					{
 						val = val & uint64(0xffffffff)
 					}
-					target = lblFalseT[inst.labelId]
+					target = lblFalseT[origLbl]
 					if val != uint64(0)
 					{
-						target = lblTrueT[inst.labelId]
+						target = lblTrueT[origLbl]
 					}
-					if target != inst.labelId
+					if target != origLbl
 					{
 						inst.labelId = target
 						changed = true
+						// If origLbl is a forward-only merge (no backedges) and cv is only used
+						// in origLbl's test, prev (and prev2) are now dead along this threaded edge.
+						oIdx, okO = lblIdx[origLbl]
+						tIdx, okT = lblIdx[target]
+						if okO and okT and lblMaxPredIdx[origLbl] < oIdx and tIdx > oIdx and cv >= 0 and cv < vc and useCnt[cv] == 1
+						{
+							dead[i - 1] = true
+							anyDead = true
+							if usedPrev2 and prev.src1 >= 0 and prev.src1 < vc and useCnt[prev.src1] == 1
+							{
+								dead[i - 2] = true
+							}
+						}
 					}
 				}
 			}
 		}
+	}
+	if anyDead
+	{
+		out = new([]Inst)
+		for i = 0; i < n; i += 1
+		{
+			if !dead[i] { append(out, f.insts[i]) }
+		}
+		f.insts = out
 	}
 	ret changed
 }

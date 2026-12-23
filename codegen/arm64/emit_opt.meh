@@ -2673,6 +2673,43 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						continue
 					}
 				}
+				// Fold OpConst(63/31) + OpAnd(cnt, 63/31) + [OpZeroExt(4->8)] + OpShl/OpLShr/OpAShr(val, masked)
+				// -> single variable shift (ARM64 LSLV/LSRV/ASRV masks shift count modulo width in hardware).
+				if nop == ir.OpAnd and (inst.imm == uint64(63) or inst.imm == uint64(31)) and next.dst >= 0 and next.dst < f.vregCount and i + 2 < n
+				{
+					shIdx = i + 2
+					cntV = next.dst
+					extDead = true
+					if f.insts[shIdx].op == ir.OpZeroExt and !f.insts[shIdx].isFloat and f.insts[shIdx].src1 == cntV and f.insts[shIdx].dst >= 0 and f.insts[shIdx].dst < f.vregCount and shIdx + 1 < n
+					{
+						extDead = isDeadAfter(f.insts, ra, shIdx, cntV, vregUses)
+						cntV = f.insts[shIdx].dst
+						shIdx += 1
+					}
+					shInst = f.insts[shIdx]
+					sop = shInst.op
+					wantMask:uint64 = 63
+					if shInst.size <= 4 { wantMask = 31 }
+					if extDead and (sop == ir.OpShl or sop == ir.OpLShr or sop == ir.OpAShr) and !shInst.isFloat and (shInst.size == 4 or shInst.size == 8) and inst.imm == wantMask and shInst.src2 == cntV and shInst.src1 != cntV and isDeadAfter(f.insts, ra, shIdx, cntV, vregUses)
+					{
+						sw = widthBits(shInst.size)
+						rVal = em.loadVregReg(shInst.src1, 9)
+						rCnt = em.loadVregReg(otherSrc, 10)
+						rd = em.dstVregReg(shInst.dst, 9)
+						shOp = arm64.LSLV
+						if sop == ir.OpLShr { shOp = arm64.LSRV }
+						else if sop == ir.OpAShr { shOp = arm64.ASRV }
+						ins = new arm64.Instruction
+						ins.opcode = shOp
+						ins.rd = cgGPR(rd, sw)
+						ins.rn = cgGPR(rVal, sw)
+						ins.rm = cgGPR(rCnt, sw)
+						em.emitInst(ins)
+						em.commitVreg(rd, shInst.dst)
+						i = shIdx + 1
+						continue
+					}
+				}
 				// Fold OpConst(bitmask) + OpAnd/OpOr/OpXor -> logical immediate or TST + B.cond.
 				if nop == ir.OpAnd or nop == ir.OpOr or nop == ir.OpXor
 				{
