@@ -1716,6 +1716,7 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 					origCond = b.condition ^ 1
 					csetReadMid = false
 					matchK:int64 = -1
+					csIdx:int64 = -1
 					limK = i + 7
 					if limK > n - 1 { limK = n - 1 }
 					for kk = i + 2; kk < limK; kk += 1
@@ -1734,12 +1735,24 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 								isCmpZero = true
 							}
 						}
-						if isCmpZero and mcIsPlainInst(items[kk + 1])
+						if isCmpZero
 						{
-							cs = items[kk + 1].ins
-							if (cs.opcode == arm64.CSEL or cs.opcode == arm64.CSINC or cs.opcode == arm64.CSINV or cs.opcode == arm64.CSNEG) and (cs.condition == condEQ or cs.condition == condNE)
+							// Allow 0..2 flag-preserving pure ALU/MOVZ/LDR insts between cmp rC, #0 and csel
+							// (e.g. rematerialising a constant arm via movz x9, #imm right before csel).
+							postLim = kk + 4
+							if postLim > n { postLim = n }
+							for pk = kk + 1; pk < postLim; pk += 1
 							{
-								matchK = kk
+								if !mcIsPlainInst(items[pk]) { break }
+								pi = items[pk].ins
+								if (pi.opcode == arm64.CSEL or pi.opcode == arm64.CSINC or pi.opcode == arm64.CSINV or pi.opcode == arm64.CSNEG) and (pi.condition == condEQ or pi.condition == condNE)
+								{
+									matchK = kk
+									csIdx = pk
+									break
+								}
+								if !mcIsPureNonFlagGPRALU(pi) { break }
+								if mcMayReadGPR(pi, cReg) { csetReadMid = true }
 							}
 							break
 						}
@@ -1754,16 +1767,24 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 							csetReadMid = true
 						}
 					}
-					if matchK >= 0
+					if matchK >= 0 and csIdx > matchK
 					{
-						csOrig = items[matchK + 1].ins
+						csOrig = items[csIdx].ins
 						csetDead = !csetReadMid and !mcMayReadGPR(csOrig, cReg)
 						if csetDead and !(mcIsGPR(csOrig.rd) and csOrig.rd.number == cReg.number)
 						{
 							foundClobber = false
-							scanLim = matchK + 18
+							for pk = matchK + 1; pk < csIdx; pk += 1
+							{
+								if mcClobbersWithoutReading(items[pk].ins, cReg)
+								{
+									foundClobber = true
+									break
+								}
+							}
+							scanLim = csIdx + 17
 							if scanLim > n { scanLim = n }
-							for sk = matchK + 2; sk < scanLim; sk += 1
+							for sk = csIdx + 1; !foundClobber and sk < scanLim; sk += 1
 							{
 								if !mcIsPlainInst(items[sk])
 								{
@@ -1825,6 +1846,10 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 						{
 							outN = peepPushItem(outBuf, outN, items[kk])
 						}
+						for pk = matchK + 1; pk < csIdx; pk += 1
+						{
+							outN = peepPushItem(outBuf, outN, items[pk])
+						}
 						newCs = new arm64.Instruction
 						newCs.opcode = csOrig.opcode
 						newCs.rd = csOrig.rd
@@ -1838,11 +1863,11 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 						{
 							newCs.condition = origCond ^ 1
 						}
-						newCsItem = new mcItem(mcKindInst, items[matchK + 1].origOff)
+						newCsItem = new mcItem(mcKindInst, items[csIdx].origOff)
 						newCsItem.ins = newCs
 						outN = peepPushItem(outBuf, outN, newCsItem)
 						changed = true
-						i = matchK + 2
+						i = csIdx + 1
 						continue
 					}
 				}
@@ -2629,6 +2654,32 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 							i += 4
 							continue
 						}
+					}
+				}
+				// Redundant SXTW across 1 non-clobbering instruction:
+				//   sxtw xR, wS ; <non-clobbering inst> ; sxtw xD, wR -> sxtw xR, wS ; <inst> [; mov xD, xR]
+				bNonClob = mcIsPureNonFlagGPRALU(b) or b.opcode == arm64.LDR or b.opcode == arm64.LDRB or b.opcode == arm64.LDRH or b.opcode == arm64.LDRSW or b.opcode == arm64.STR or b.opcode == arm64.STRB or b.opcode == arm64.STRH
+				if i + 2 < n and bNonClob and !(mcIsGPR(b.rd) and b.rd.number == a.rd.number) and mcIsPlainInst(items[i + 2])
+				{
+					c = items[i + 2].ins
+					if c.opcode == arm64.SBFM and mcIsGPR(c.rd) and c.rd.width == 64 and mcIsGPR(c.rn) and c.shift == 0 and c.bit == 31 and mcSameRegAnyWidth(a.rd, c.rn)
+					{
+						outN = peepPushItem(outBuf, outN, it)
+						outN = peepPushItem(outBuf, outN, it2)
+						if c.rd.number != a.rd.number
+						{
+							mv = new arm64.Instruction
+							mv.opcode = arm64.ORRReg
+							mv.rd = c.rd
+							mv.rn = cgZR(64)
+							mv.rm = cgGPR(a.rd.number, 64)
+							ni = new mcItem(mcKindInst, items[i + 2].origOff)
+							ni.ins = mv
+							outN = peepPushItem(outBuf, outN, ni)
+						}
+						changed = true
+						i += 3
+						continue
 					}
 				}
 			}
