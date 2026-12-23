@@ -6373,3 +6373,576 @@ fn eliminateDeadOverwritesWithScratch(f:Function, sc:optScratch) bool
 	f.insts = out
 	ret true
 }
+
+// strengthReduceLoopIVPtrsWithScratch replaces loop-variant address arithmetic
+// `invBase + iv * stride` (for non-power-of-2 strides like 24, or power-of-2
+// strides that cannot fold into ARM64 scaled load/store like `ldrb` with lsl #2)
+// with a pointer induction variable `p += step * stride`.
+fn strengthReduceLoopIVPtrsWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 8 or vc <= 0
+	{
+		ret false
+	}
+
+	lc = optMaxLabel(f)
+	sc.ensureLabelCap(lc)
+	for li = 0; li < lc; li += 1
+	{
+		sc.labelPreds[li] = 0
+	}
+	sc.lblGen += 1
+	pinGen = sc.lblGen
+
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.vLoadIdx = optEnsureInt(sc.vLoadIdx, vc, 0)
+	useCount = sc.vLoadIdx
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
+
+	firstUse = optMakeIntSlice(vc, -1)
+	defPos = optMakeIntSlice(vc, -1)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if inst.dst >= 0 and inst.dst < vc and defPos[inst.dst] < 0
+		{
+			defPos[inst.dst] = i
+		}
+		if inst.src1 >= 0 and inst.src1 < vc
+		{
+			useCount[inst.src1] += 1
+			if firstUse[inst.src1] < 0 { firstUse[inst.src1] = i }
+		}
+		if inst.src2 >= 0 and inst.src2 < vc
+		{
+			useCount[inst.src2] += 1
+			if firstUse[inst.src2] < 0 { firstUse[inst.src2] = i }
+		}
+		if inst.sretVreg >= 0 and inst.sretVreg < vc
+		{
+			useCount[inst.sretVreg] += 1
+			if firstUse[inst.sretVreg] < 0 { firstUse[inst.sretVreg] = i }
+		}
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			av = inst.args[ai]
+			if av >= 0 and av < vc
+			{
+				useCount[av] += 1
+				if firstUse[av] < 0 { firstUse[av] = i }
+			}
+		}
+		if op == OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			isConstV[inst.dst] = true
+			constValV[inst.dst] = inst.imm
+		}
+		else if op == OpLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc and len(inst.globalName) > 0
+			{
+				sc.lblMark[inst.labelId] = pinGen
+			}
+		}
+		else if op == OpBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+		}
+		else if op == OpCondBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+			if inst.falseLabel >= 0 and inst.falseLabel < lc { sc.labelPreds[inst.falseLabel] += 1 }
+		}
+		else if op == OpAddrLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+		}
+		else if op == OpSwitch
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+			for sl = inst.switchLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+		else if op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for sl = inst.asmLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+	}
+
+	preInserts = new(map[int64][]Inst)
+	tailInserts = new(map[int64][]Inst)
+	replaceWithCopy = optMakeIntSlice(n, -1)
+	changed = false
+
+	i = 0
+	for i < n
+	{
+		if f.insts[i].op != OpLabel
+		{
+			i += 1
+			continue
+		}
+		hdr = i
+		bodyLbl = f.insts[hdr].labelId
+		if bodyLbl < 0 or bodyLbl >= lc or sc.lblMark[bodyLbl] == pinGen
+		{
+			i += 1
+			continue
+		}
+		// Single-block loop scan (<= 140 insts, call-free).
+		tail:int64 = -1
+		bodyOk = true
+		limit = hdr + 141
+		if limit > n { limit = n }
+		for j = hdr + 1; j < limit; j += 1
+		{
+			ji = f.insts[j]
+			jop = ji.op
+			if jop == OpCondBr
+			{
+				tail = j
+				break
+			}
+			if !optIsUnrollableBodyOp(jop) or len(ji.args) > 0
+			{
+				bodyOk = false
+				break
+			}
+		}
+		if !bodyOk or tail < hdr + 3
+		{
+			i += 1
+			continue
+		}
+		condBr = f.insts[tail]
+		if !((condBr.labelId == bodyLbl and condBr.falseLabel != bodyLbl) or (condBr.falseLabel == bodyLbl and condBr.labelId != bodyLbl))
+		{
+			i = tail + 1
+			continue
+		}
+		expectedRefs:int64 = 1
+		insertPos = hdr
+		if hdr > 0
+		{
+			prevOp = f.insts[hdr - 1].op
+			if prevOp == OpCondBr
+			{
+				if f.insts[hdr - 1].labelId == bodyLbl or f.insts[hdr - 1].falseLabel == bodyLbl
+				{
+					expectedRefs = 2
+					insertPos = hdr - 1
+				}
+				else
+				{
+					i = tail + 1
+					continue
+				}
+			}
+			else if prevOp == OpBr
+			{
+				if f.insts[hdr - 1].labelId == bodyLbl
+				{
+					expectedRefs = 2
+					insertPos = hdr - 1
+				}
+				else
+				{
+					i = tail + 1
+					continue
+				}
+			}
+			else if optIsTerminatorOp(prevOp)
+			{
+				i = tail + 1
+				continue
+			}
+		}
+		if sc.labelPreds[bodyLbl] != expectedRefs
+		{
+			i = tail + 1
+			continue
+		}
+
+		// Find latch comparison and IV update `iv = iv + stepVal` (stepVal > 0).
+		cmpV = condBr.src1
+		cmpIdx:int64 = -1
+		for j = tail - 1; j > hdr; j -= 1
+		{
+			if f.insts[j].dst == cmpV
+			{
+				cmpIdx = j
+				break
+			}
+		}
+		if cmpIdx < 0
+		{
+			i = tail + 1
+			continue
+		}
+		cmpInst = f.insts[cmpIdx]
+		if cmpInst.op < OpCmpEq or cmpInst.op > OpCmpUGe or (cmpInst.size != 4 and cmpInst.size != 8)
+		{
+			i = tail + 1
+			continue
+		}
+		// Try both src1 and src2 of cmpInst as candidate IV.
+		iv:int64 = -1
+		ivPostV:int64 = -1
+		stepIdx:int64 = -1
+		stepAddIdx:int64 = -1
+		stepVal:uint64 = 0
+		stepSize:int64 = 0
+		for candIdx = 0; candIdx < 2; candIdx += 1
+		{
+			candV = cmpInst.src1
+			if candIdx == 1 { candV = cmpInst.src2 }
+			if candV < 0 or candV >= vc { continue }
+			ivDefs:int64 = 0
+			sIdx:int64 = -1
+			sAddIdx:int64 = -1
+			sPostV:int64 = -1
+			sVal:uint64 = 0
+			sSz:int64 = 0
+			for j = hdr + 1; j < tail; j += 1
+			{
+				ji = f.insts[j]
+				if ji.dst2 == candV { ivDefs += 2; break }
+				if ji.dst == candV
+				{
+					ivDefs += 1
+					if ivDefs > 1 { break }
+					if ji.op == OpAdd and !ji.isFloat and ji.src1 == candV and ji.src2 >= 0 and ji.src2 < vc and isConstV[ji.src2]
+					{
+						sIdx = j
+						sAddIdx = j
+						sVal = constValV[ji.src2]
+						sSz = ji.size
+					}
+					else if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.fromSize == 4 and ji.size == 8 and j > hdr + 1
+					{
+						prev = f.insts[j - 1]
+						if prev.dst == ji.src1 and prev.op == OpAdd and !prev.isFloat and prev.src1 == candV and prev.src2 >= 0 and prev.src2 < vc and isConstV[prev.src2]
+						{
+							sIdx = j
+							sAddIdx = j - 1
+							sVal = constValV[prev.src2]
+							sSz = prev.size
+						}
+						else if ji.src1 >= 0 and ji.src1 < vc and defCount[ji.src1] == 1
+						{
+							// Check separated post-step form:
+							//   t0 = OpAdd(iv, stepVal); t1 = OpSignExt(t0); ...; iv = OpSignExt(t1)
+							dp = defPos[ji.src1]
+							if dp > hdr and dp < j
+							{
+								di = f.insts[dp]
+								if (di.op == OpSignExt or di.op == OpZeroExt) and !di.isFloat and di.src1 >= 0 and di.src1 < vc and defCount[di.src1] == 1
+								{
+									ap = defPos[di.src1]
+									if ap > hdr and ap < dp
+									{
+										ai2 = f.insts[ap]
+										if ai2.op == OpAdd and !ai2.isFloat and ai2.src1 == candV and ai2.src2 >= 0 and ai2.src2 < vc and isConstV[ai2.src2]
+										{
+											sIdx = j
+											sAddIdx = ap
+											sPostV = ji.src1
+											sVal = constValV[ai2.src2]
+											sSz = ai2.size
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			if ivDefs == 1 and sIdx >= 0 and sIdx < cmpIdx and sVal > uint64(0) and sVal <= uint64(64)
+			{
+				iv = candV
+				ivPostV = sPostV
+				stepIdx = sIdx
+				stepAddIdx = sAddIdx
+				stepVal = sVal
+				stepSize = sSz
+				break
+			}
+		}
+		if iv < 0
+		{
+			i = tail + 1
+			continue
+		}
+
+		// Check if iv is initialized to constant 0 in the immediate preheader BB.
+		ivInitZero = false
+		for j = insertPos - 1; j >= 0; j -= 1
+		{
+			ji = f.insts[j]
+			if ji.op == OpLabel or optIsTerminatorOp(ji.op) { break }
+			if ji.dst2 == iv { break }
+			if ji.dst == iv
+			{
+				if ji.op == OpConst and !ji.isFloat and ji.imm == uint64(0)
+				{
+					ivInitZero = true
+				}
+				break
+			}
+		}
+
+		// Collect vregs defined inside [hdr+1..cmpIdx-1] and single-def extensions of iv (or ivPostV).
+		ivAlias = new(map[int64]bool)
+		ivAlias[iv] = true
+		ivIsPost = new(map[int64]bool)
+		if ivPostV >= 0
+		{
+			ivAlias[ivPostV] = true
+			ivIsPost[ivPostV] = true
+		}
+		scaledStride = new(map[int64]int64)
+		scaledIsPost = new(map[int64]bool)
+		scanLim = stepAddIdx
+		if ivPostV >= 0 { scanLim = stepIdx }
+		for j = hdr + 1; j < scanLim; j += 1
+		{
+			ji = f.insts[j]
+			if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.dst >= 0 and ji.dst < vc and defCount[ji.dst] == 1 and ji.src1 >= 0 and ivAlias[ji.src1]
+			{
+				ivAlias[ji.dst] = true
+				if ivIsPost[ji.src1] { ivIsPost[ji.dst] = true }
+			}
+			else if ji.op == OpMul and !ji.isFloat and ji.dst >= 0 and ji.dst < vc and defCount[ji.dst] == 1
+			{
+				if ji.src1 >= 0 and ivAlias[ji.src1] and ji.src2 >= 0 and ji.src2 < vc and isConstV[ji.src2]
+				{
+					sv = int64(constValV[ji.src2])
+					if sv > 1 and sv <= 4096 and sv != 2 and sv != 4 and sv != 8
+					{
+						scaledStride[ji.dst] = sv
+						if ivIsPost[ji.src1] { scaledIsPost[ji.dst] = true }
+					}
+				}
+				else if ji.src2 >= 0 and ivAlias[ji.src2] and ji.src1 >= 0 and ji.src1 < vc and isConstV[ji.src1]
+				{
+					sv = int64(constValV[ji.src1])
+					if sv > 1 and sv <= 4096 and sv != 2 and sv != 4 and sv != 8
+					{
+						scaledStride[ji.dst] = sv
+						if ivIsPost[ji.src2] { scaledIsPost[ji.dst] = true }
+					}
+				}
+			}
+		}
+		if len(scaledStride) == 0
+		{
+			i = tail + 1
+			continue
+		}
+
+		// Find `addr = OpAdd(invBase, scaledV)` candidates (max 2 per loop).
+		srCount:int64 = 0
+		for j = hdr + 1; j < scanLim and srCount < 2; j += 1
+		{
+			ji = f.insts[j]
+			if ji.op != OpAdd or ji.isFloat or ji.size != 8 or ji.dst < 0 or ji.dst >= vc or defCount[ji.dst] != 1
+			{
+				continue
+			}
+			invBase:int64 = -1
+			scV:int64 = -1
+			stride:int64 = 0
+			st1, ok1 = scaledStride[ji.src2]
+			if ok1 and ji.src1 >= 0 and ji.src1 < vc
+			{
+				invBase = ji.src1
+				scV = ji.src2
+				stride = st1
+			}
+			else
+			{
+				st2, ok2 = scaledStride[ji.src1]
+				if ok2 and ji.src2 >= 0 and ji.src2 < vc
+				{
+					invBase = ji.src2
+					scV = ji.src1
+					stride = st2
+				}
+			}
+			if invBase < 0 or stride <= 1
+			{
+				continue
+			}
+			// invBase must be loop-invariant (single-def, defined strictly before insertPos).
+			if defCount[invBase] != 1 or defPos[invBase] < 0 or defPos[invBase] >= insertPos
+			{
+				continue
+			}
+			// Ensure addr is only used inside [hdr+1..cmpIdx-1].
+			inUses = optCountVregUsesInRange(f.insts, hdr + 1, cmpIdx, ji.dst)
+			if inUses != useCount[ji.dst] or inUses == 0
+			{
+				continue
+			}
+
+			// Emit pointer IV `p` in preheader, rewrite uses of `ji.dst` to `p` and delete `ji`, and advance `p` before `cmpIdx`.
+			pV = f.newVreg()
+			preList = preInserts[insertPos]
+			if ivInitZero and !scaledIsPost[scV]
+			{
+				cpInit = new Inst(OpZeroExt)
+				cpInit.dst = pV
+				cpInit.src1 = invBase
+				cpInit.fromSize = 8
+				cpInit.size = 8
+				append(preList, cpInit)
+			}
+			else if ivInitZero and scaledIsPost[scV]
+			{
+				cOff0 = new Inst(OpConst)
+				cOff0.dst = f.newVreg()
+				cOff0.imm = stepVal * uint64(stride)
+				cOff0.size = 8
+				append(preList, cOff0)
+
+				addInit0 = new Inst(OpAdd)
+				addInit0.dst = pV
+				addInit0.src1 = invBase
+				addInit0.src2 = cOff0.dst
+				addInit0.size = 8
+				append(preList, addInit0)
+			}
+			else
+			{
+				iv64 = iv
+				if stepSize == 4
+				{
+					extV = f.newVreg()
+					extI = new Inst(OpSignExt)
+					extI.dst = extV
+					extI.src1 = iv
+					extI.fromSize = 4
+					extI.size = 8
+					append(preList, extI)
+					iv64 = extV
+				}
+				if scaledIsPost[scV]
+				{
+					cSt0 = new Inst(OpConst)
+					cSt0.dst = f.newVreg()
+					cSt0.imm = stepVal
+					cSt0.size = 8
+					append(preList, cSt0)
+
+					ivP = new Inst(OpAdd)
+					ivP.dst = f.newVreg()
+					ivP.src1 = iv64
+					ivP.src2 = cSt0.dst
+					ivP.size = 8
+					append(preList, ivP)
+					iv64 = ivP.dst
+				}
+				cStr = new Inst(OpConst)
+				cStr.dst = f.newVreg()
+				cStr.imm = uint64(stride)
+				cStr.size = 8
+				append(preList, cStr)
+
+				offI = new Inst(OpMul)
+				offI.dst = f.newVreg()
+				offI.src1 = iv64
+				offI.src2 = cStr.dst
+				offI.size = 8
+				append(preList, offI)
+
+				addInit = new Inst(OpAdd)
+				addInit.dst = pV
+				addInit.src1 = invBase
+				addInit.src2 = offI.dst
+				addInit.size = 8
+				append(preList, addInit)
+			}
+			preInserts[insertPos] = preList
+
+			// Rewrite all uses of `ji.dst` inside `[hdr+1..cmpIdx-1]` to `pV` and drop `ji`.
+			oldAddr = ji.dst
+			for uk = hdr + 1; uk < cmpIdx; uk += 1
+			{
+				uInst = f.insts[uk]
+				if uInst.src1 == oldAddr { uInst.src1 = pV }
+				if uInst.src2 == oldAddr { uInst.src2 = pV }
+				if len(uInst.args) > 0
+				{
+					for ak = 0; ak < len(uInst.args); ak += 1
+					{
+						if uInst.args[ak] == oldAddr { uInst.args[ak] = pV }
+					}
+				}
+			}
+			replaceWithCopy[j] = pV
+
+			tList = tailInserts[cmpIdx]
+			cDelta = new Inst(OpConst)
+			cDelta.dst = f.newVreg()
+			cDelta.imm = stepVal * uint64(stride)
+			cDelta.size = 8
+			append(tList, cDelta)
+
+			pStep = new Inst(OpAdd)
+			pStep.dst = pV
+			pStep.src1 = pV
+			pStep.src2 = cDelta.dst
+			pStep.size = 8
+			append(tList, pStep)
+			tailInserts[cmpIdx] = tList
+
+			srCount += 1
+			changed = true
+		}
+		i = tail + 1
+	}
+
+	if !changed
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for idx = 0; idx < n; idx += 1
+	{
+		pIns, hasPre = preInserts[idx]
+		if hasPre
+		{
+			for pi = 0; pi < len(pIns); pi += 1
+			{
+				append(out, pIns[pi])
+			}
+		}
+		tIns, hasTail = tailInserts[idx]
+		if hasTail
+		{
+			for ti = 0; ti < len(tIns); ti += 1
+			{
+				append(out, tIns[ti])
+			}
+		}
+		if replaceWithCopy[idx] >= 0
+		{
+			continue
+		}
+		append(out, f.insts[idx])
+	}
+	f.insts = out
+	ret true
+}
