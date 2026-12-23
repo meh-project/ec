@@ -7671,3 +7671,508 @@ fn unrollRuntimeInnerLoopsWithScratch(f:Function, sc:optScratch) bool
 	f.insts = out
 	ret true
 }
+
+// preHotLoadsWithScratch performs Partial Redundancy Elimination for loads at
+// merge blocks M whose hot fallthrough predecessor H already holds the value
+// in a register (e.g. `br->bits_` across `if (br->bits_ < 0) VP8LoadNewBytes(br)`),
+// hoisting the reload (or cold stored value) into the cold `OpBr M` predecessors.
+fn preHotLoadsWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 12 or vc <= 0
+	{
+		ret false
+	}
+
+	lc = optMaxLabel(f)
+	sc.ensureLabelCap(lc)
+	sc.lblGen += 1
+	pinGen = sc.lblGen
+
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
+	defInEntry = makeSlice[bool](vc, false)
+
+	// Build basic blocks and mark entry-block single-def vregs + pinned labels.
+	bbStart = new([]int64)
+	bbEnd = new([]int64)
+	bbLabel = new([]int64)
+	bbHasTerm = new([]bool)
+	curStart:int64 = 0
+	inEntry = true
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if i > curStart and op == OpLabel
+		{
+			append(bbStart, curStart)
+			append(bbEnd, i)
+			curStart = i
+			inEntry = false
+		}
+		if inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			if op == OpConst and !inst.isFloat
+			{
+				isConstV[inst.dst] = true
+				constValV[inst.dst] = inst.imm
+			}
+			if inEntry
+			{
+				defInEntry[inst.dst] = true
+			}
+		}
+		if op == OpLabel and inst.labelId >= 0 and inst.labelId < lc and len(inst.globalName) > 0
+		{
+			sc.lblMark[inst.labelId] = pinGen
+		}
+		else if op == OpAddrLabel and inst.labelId >= 0 and inst.labelId < lc
+		{
+			sc.lblMark[inst.labelId] = pinGen
+		}
+		else if op == OpSwitch
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+			for sl = inst.switchLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+		else if op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for sl = inst.asmLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+		if optInstTerminatesBlock(inst)
+		{
+			endI = i + 1
+			for endI < n and f.insts[endI].op != OpLabel
+			{
+				endI += 1
+			}
+			append(bbStart, curStart)
+			append(bbEnd, endI)
+			curStart = endI
+			i = endI - 1
+			inEntry = false
+		}
+	}
+	if curStart < n
+	{
+		append(bbStart, curStart)
+		append(bbEnd, n)
+	}
+	numBB = len(bbStart)
+	if numBB < 4
+	{
+		ret false
+	}
+
+	labelToBB = new(map[int64]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		lbl:int64 = -1
+		if f.insts[bbStart[b]].op == OpLabel
+		{
+			lbl = f.insts[bbStart[b]].labelId
+			labelToBB[lbl] = b
+		}
+		append(bbLabel, lbl)
+		ht = false
+		for i = bbStart[b]; i < bbEnd[b]; i += 1
+		{
+			if optInstTerminatesBlock(f.insts[i]) { ht = true; break }
+		}
+		append(bbHasTerm, ht)
+	}
+
+	// Build predecessor lists per basic block.
+	preds = new([][]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		append(preds, new([]int64))
+	}
+	for b = 0; b < numBB; b += 1
+	{
+		if !bbHasTerm[b] and b + 1 < numBB
+		{
+			append(preds[b + 1], b)
+		}
+		if bbEnd[b] > bbStart[b]
+		{
+			last = f.insts[bbEnd[b] - 1]
+			if last.op == OpBr or last.op == OpCondBr
+			{
+				t1, ok1 = labelToBB[last.labelId]
+				if ok1 { append(preds[t1], b) }
+				if last.op == OpCondBr
+				{
+					t2, ok2 = labelToBB[last.falseLabel]
+					if ok2 { append(preds[t2], b) }
+				}
+			}
+		}
+	}
+
+	// Map single-def `addr = OpAdd(base, constOff)` where base is in defInEntry.
+	addrBase = makeSlice[int64](vc, -1)
+	addrOff = makeSlice[int64](vc, 0)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpAdd and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			if inst.src1 >= 0 and inst.src1 < vc and defInEntry[inst.src1] and inst.src2 >= 0 and inst.src2 < vc and isConstV[inst.src2]
+			{
+				off = int64(constValV[inst.src2])
+				if off >= 0 and off <= 4095
+				{
+					addrBase[inst.dst] = inst.src1
+					addrOff[inst.dst] = off
+				}
+			}
+			else if inst.src2 >= 0 and inst.src2 < vc and defInEntry[inst.src2] and inst.src1 >= 0 and inst.src1 < vc and isConstV[inst.src1]
+			{
+				off = int64(constValV[inst.src1])
+				if off >= 0 and off <= 4095
+				{
+					addrBase[inst.dst] = inst.src2
+					addrOff[inst.dst] = off
+				}
+			}
+		}
+	}
+
+	// Collect insertions before terminators (keyed by terminator instruction index)
+	// and replacements for eliminated OpLoadMem instructions.
+	termInserts = new(map[int64][]Inst)
+	replaceLoadPhi = new(map[int64]int64) // loadInstIdx -> phiV
+	changed = false
+
+	for m = 1; m < numBB; m += 1
+	{
+		mLbl = bbLabel[m]
+		if mLbl < 0 or mLbl >= lc or sc.lblMark[mLbl] == pinGen { continue }
+		mPreds = preds[m]
+		if len(mPreds) < 2 or len(mPreds) > 4 { continue }
+
+		// Hot predecessor must be h = m - 1 ending in OpCondBr to mLbl.
+		h = m - 1
+		if bbEnd[h] <= bbStart[h] { continue }
+		hLast = f.insts[bbEnd[h] - 1]
+		if hLast.op != OpCondBr or (hLast.labelId != mLbl and hLast.falseLabel != mLbl) { continue }
+
+		// Every other predecessor of m must end in an unconditional OpBr mLbl.
+		coldPreds = new([]int64)
+		predsOk = true
+		sawH = false
+		for pi = 0; pi < len(mPreds); pi += 1
+		{
+			p = mPreds[pi]
+			if p == h
+			{
+				if sawH { predsOk = false; break }
+				sawH = true
+				continue
+			}
+			if bbEnd[p] <= bbStart[p] { predsOk = false; break }
+			pLast = f.insts[bbEnd[p] - 1]
+			if pLast.op != OpBr or pLast.labelId != mLbl { predsOk = false; break }
+			append(coldPreds, p)
+		}
+		if !predsOk or !sawH or len(coldPreds) == 0 { continue }
+
+		// Scan leading instructions of M (before any store/call/mem-barrier) for eligible loads.
+		preDone = 0
+		for mi = bbStart[m] + 1; mi < bbEnd[m] and preDone < 2; mi += 1
+		{
+			mInst = f.insts[mi]
+			mop = mInst.op
+			if optIsMemBarrier(mop) or mInst.isVolatile { break }
+			if mop != OpLoadMem or mInst.isFloat or (mInst.size != 4 and mInst.size != 8) or mInst.dst < 0 or mInst.dst >= vc { continue }
+
+			base = mInst.src1
+			off:int64 = 0
+			if base >= 0 and base < vc and addrBase[base] >= 0
+			{
+				off = addrOff[base]
+				base = addrBase[base]
+			}
+			if base < 0 or base >= vc or !defInEntry[base] { continue }
+
+			// Walk backwards from h through at most 2 single-pred predecessors to find
+			// a dominating store or load of (base, off, mInst.size) with no aliasing store/call.
+			hotVal:int64 = -1
+			hotFromLoad = false
+			hotLoadUns = false
+			curB = h
+			for step:int64 = 0; step < 3 and hotVal < 0; step += 1
+			{
+				blocked = false
+				for ki = bbEnd[curB] - 1; ki >= bbStart[curB]; ki -= 1
+				{
+					kInst = f.insts[ki]
+					kop = kInst.op
+					if kop == OpStoreMem and !kInst.isVolatile
+					{
+						kb = kInst.src1
+						ko:int64 = 0
+						if kb >= 0 and kb < vc and addrBase[kb] >= 0
+						{
+							ko = addrOff[kb]
+							kb = addrBase[kb]
+						}
+						if kb == base and ko == off and kInst.size == mInst.size and !kInst.isFloat and kInst.src2 >= 0 and kInst.src2 < vc and defCount[kInst.src2] == 1
+						{
+							hotVal = kInst.src2
+							hotFromLoad = false
+							break
+						}
+						// Disjoint offset on same base is safe; otherwise stop.
+						if !(kb == base and (ko + kInst.size <= off or off + mInst.size <= ko))
+						{
+							blocked = true
+							break
+						}
+					}
+					else if kop == OpLoadMem and !kInst.isVolatile and !kInst.isFloat and kInst.size == mInst.size and kInst.dst >= 0 and kInst.dst < vc and defCount[kInst.dst] == 1
+					{
+						kb = kInst.src1
+						ko:int64 = 0
+						if kb >= 0 and kb < vc and addrBase[kb] >= 0
+						{
+							ko = addrOff[kb]
+							kb = addrBase[kb]
+						}
+						if kb == base and ko == off
+						{
+							hotVal = kInst.dst
+							hotFromLoad = true
+							hotLoadUns = kInst.isUnsigned
+							break
+						}
+					}
+					else if optIsMemBarrier(kop) or kInst.isVolatile
+					{
+						blocked = true
+						break
+					}
+				}
+				if hotVal >= 0 or blocked { break }
+				if len(preds[curB]) == 1 and preds[curB][0] < curB
+				{
+					curB = preds[curB][0]
+				}
+				else
+				{
+					break
+				}
+			}
+			if hotVal < 0 { continue }
+
+			// Emit phiV = hotVal before h's compare+branch (preserving OpConst+OpCmp+OpCondBr fusion),
+			// and reload/forward into phiV before each cold pred's OpBr.
+			phiV = f.newVreg()
+			hInsIdx = bbEnd[h] - 1
+			if hInsIdx > bbStart[h] and f.insts[hInsIdx - 1].dst == hLast.src1
+			{
+				cmpI = f.insts[hInsIdx - 1]
+				hInsIdx -= 1
+				if hInsIdx > bbStart[h] and f.insts[hInsIdx - 1].op == OpConst and (f.insts[hInsIdx - 1].dst == cmpI.src1 or f.insts[hInsIdx - 1].dst == cmpI.src2)
+				{
+					hInsIdx -= 1
+				}
+			}
+			hList = termInserts[hInsIdx]
+			hCopy = new Inst(OpZeroExt)
+			hCopy.dst = phiV
+			hCopy.src1 = hotVal
+			if mInst.size == 8 or (hotFromLoad and hotLoadUns == mInst.isUnsigned)
+			{
+				hCopy.op = OpZeroExt
+				hCopy.fromSize = 8
+				hCopy.size = 8
+			}
+			else if mInst.isUnsigned
+			{
+				hCopy.op = OpZeroExt
+				hCopy.fromSize = 4
+				hCopy.size = 8
+			}
+			else
+			{
+				hCopy.op = OpSignExt
+				hCopy.fromSize = 4
+				hCopy.size = 8
+			}
+			append(hList, hCopy)
+			termInserts[hInsIdx] = hList
+
+			for ci = 0; ci < len(coldPreds); ci += 1
+			{
+				cp = coldPreds[ci]
+				cTermIdx = bbEnd[cp] - 1
+				cList = termInserts[cTermIdx]
+
+				// Check if cold pred just stored (base, off, mInst.size) with no intervening barrier.
+				coldVal:int64 = -1
+				for ki = cTermIdx - 1; ki >= bbStart[cp]; ki -= 1
+				{
+					kInst = f.insts[ki]
+					kop = kInst.op
+					if kop == OpStoreMem and !kInst.isVolatile
+					{
+						kb = kInst.src1
+						ko:int64 = 0
+						if kb >= 0 and kb < vc and addrBase[kb] >= 0
+						{
+							ko = addrOff[kb]
+							kb = addrBase[kb]
+						}
+						if kb == base and ko == off and kInst.size == mInst.size and !kInst.isFloat and kInst.src2 >= 0 and kInst.src2 < vc and defCount[kInst.src2] == 1
+						{
+							coldVal = kInst.src2
+							break
+						}
+						if !(kb == base and (ko + kInst.size <= off or off + mInst.size <= ko))
+						{
+							break
+						}
+					}
+					else if optIsMemBarrier(kop) or kInst.isVolatile
+					{
+						break
+					}
+				}
+
+				if coldVal >= 0
+				{
+					cCopy = new Inst(OpZeroExt)
+					cCopy.dst = phiV
+					cCopy.src1 = coldVal
+					if mInst.size == 8
+					{
+						cCopy.op = OpZeroExt
+						cCopy.fromSize = 8
+						cCopy.size = 8
+					}
+					else if mInst.isUnsigned
+					{
+						cCopy.op = OpZeroExt
+						cCopy.fromSize = 4
+						cCopy.size = 8
+					}
+					else
+					{
+						cCopy.op = OpSignExt
+						cCopy.fromSize = 4
+						cCopy.size = 8
+					}
+					append(cList, cCopy)
+				}
+				else
+				{
+					ptrV = base
+					if off != 0
+					{
+						cOffI = new Inst(OpConst)
+						cOffI.dst = f.newVreg()
+						cOffI.imm = uint64(off)
+						cOffI.size = 8
+						append(cList, cOffI)
+
+						addP = new Inst(OpAdd)
+						addP.dst = f.newVreg()
+						addP.src1 = base
+						addP.src2 = cOffI.dst
+						addP.size = 8
+						append(cList, addP)
+						ptrV = addP.dst
+					}
+					ldC = new Inst(OpLoadMem)
+					ldC.dst = phiV
+					ldC.src1 = ptrV
+					ldC.size = mInst.size
+					ldC.isUnsigned = mInst.isUnsigned
+					append(cList, ldC)
+				}
+				termInserts[cTermIdx] = cList
+			}
+
+			replaceLoadPhi[mi] = phiV
+			preDone += 1
+			changed = true
+		}
+	}
+
+	if !changed
+	{
+		ret false
+	}
+
+	// Rewrite uses of single-def replaced load dsts directly to phiV to avoid extra copies.
+	loadAlias = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		phiV, isRep = replaceLoadPhi[i]
+		if isRep and f.insts[i].dst >= 0 and f.insts[i].dst < vc and defCount[f.insts[i].dst] == 1
+		{
+			loadAlias[f.insts[i].dst] = phiV
+		}
+	}
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		insList, hasIns = termInserts[i]
+		if hasIns
+		{
+			for ii = 0; ii < len(insList); ii += 1
+			{
+				ins = insList[ii]
+				if len(loadAlias) > 0
+				{
+					if ins.src1 >= 0 { a1, ok1 = loadAlias[ins.src1]; if ok1 { ins.src1 = a1 } }
+					if ins.src2 >= 0 { a2, ok2 = loadAlias[ins.src2]; if ok2 { ins.src2 = a2 } }
+				}
+				append(out, ins)
+			}
+		}
+		phiV, isRep = replaceLoadPhi[i]
+		if isRep
+		{
+			_, aliased = loadAlias[f.insts[i].dst]
+			if aliased
+			{
+				continue
+			}
+			cp = new Inst(OpZeroExt)
+			cp.dst = f.insts[i].dst
+			cp.src1 = phiV
+			cp.fromSize = 8
+			cp.size = 8
+			append(out, cp)
+			continue
+		}
+		inst = f.insts[i]
+		if len(loadAlias) > 0
+		{
+			if inst.src1 >= 0 { a1, ok1 = loadAlias[inst.src1]; if ok1 { inst.src1 = a1 } }
+			if inst.src2 >= 0 { a2, ok2 = loadAlias[inst.src2]; if ok2 { inst.src2 = a2 } }
+			for ak = 0; ak < len(inst.args); ak += 1
+			{
+				if inst.args[ak] >= 0 { aa, oka = loadAlias[inst.args[ak]]; if oka { inst.args[ak] = aa } }
+			}
+		}
+		append(out, inst)
+	}
+	f.insts = out
+	ret true
+}
