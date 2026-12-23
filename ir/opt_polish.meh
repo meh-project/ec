@@ -4790,7 +4790,7 @@ fn optInstUsesVreg(inst:Inst, v:int64) bool
 	ret false
 }
 
-fn optCheckSelectArm(insts:[]Inst, start:int64, end:int64, condV:int64, dstV:int64, vc:int64, defCount:[]int64, useCount:[]int64, isFloatV:[]bool) bool
+fn optCheckSelectArmEx(insts:[]Inst, start:int64, end:int64, condV:int64, dstV:int64, vc:int64, defCount:[]int64, useCount:[]int64, isFloatV:[]bool, allowTailDiv:bool) bool
 {
 	if end <= start or end - start > 8
 	{
@@ -4799,7 +4799,8 @@ fn optCheckSelectArm(insts:[]Inst, start:int64, end:int64, condV:int64, dstV:int
 	for k = start; k < end; k += 1
 	{
 		ki = insts[k]
-		if !optIsPureSelectArmOp(ki.op) or ki.isFloat or ki.dst < 0 or ki.dst >= vc or ki.dst2 >= 0 or ki.dst == condV or isFloatV[ki.dst]
+		opOk = optIsPureSelectArmOp(ki.op) or (allowTailDiv and k == end - 1 and (ki.op == OpSDiv or ki.op == OpUDiv))
+		if !opOk or ki.isFloat or ki.dst < 0 or ki.dst >= vc or ki.dst2 >= 0 or ki.dst == condV or isFloatV[ki.dst]
 		{
 			ret false
 		}
@@ -4830,6 +4831,11 @@ fn optCheckSelectArm(insts:[]Inst, start:int64, end:int64, condV:int64, dstV:int
 	ret true
 }
 
+fn optCheckSelectArm(insts:[]Inst, start:int64, end:int64, condV:int64, dstV:int64, vc:int64, defCount:[]int64, useCount:[]int64, isFloatV:[]bool) bool
+{
+	ret optCheckSelectArmEx(insts, start, end, condV, dstV, vc, defCount, useCount, isFloatV, false)
+}
+
 // ifConvertDiamondsWithScratch converts short pure integer one-sided if-then and
 // two-arm diamond CFG patterns into branchless OpSelect instructions.
 fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
@@ -4854,6 +4860,10 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 	useCount = sc.vLoadIdx
 	sc.isConst = optEnsureBool(sc.isConst, vc)
 	isFloatV = sc.isConst
+	sc.zextWidth = optEnsureBytes(sc.zextWidth, vc)
+	isConstV = sc.zextWidth
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
 
 	for i = 0; i < n; i += 1
 	{
@@ -4870,6 +4880,11 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 		if inst.isFloat and inst.dst >= 0 and inst.dst < vc
 		{
 			isFloatV[inst.dst] = true
+		}
+		if op == OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			isConstV[inst.dst] = byte(1)
+			constValV[inst.dst] = inst.imm
 		}
 		if op == OpLabel
 		{
@@ -5001,11 +5016,18 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 					}
 				}
 
-				// Case B: Two-arm diamond: CondBr -> Larm1: [1..6 pure ops] -> Br(Ljoin) -> Lother: [1..6 pure ops] -> [Br(Ljoin)] -> Ljoin:
-				if arm1End > arm1Start and arm1End + 2 < n and f.insts[arm1End].op == OpBr and f.insts[arm1End + 1].op == OpLabel and f.insts[arm1End + 1].labelId == otherLbl and sc.labelPreds[otherLbl] == 1 and sc.lblMark[otherLbl] != pinGen
+				// Case B: Two-arm diamond: CondBr -> Larm1: [1..6 pure ops (+ optional matching const div)] -> Br(Ljoin) -> Lother: [1..6 pure ops (+ optional matching const div)] -> [Br(Ljoin)] -> Ljoin:
+				arm1EndB = arm1End
+				hasTailDiv = false
+				if arm1EndB < arm1Lim and (f.insts[arm1EndB].op == OpSDiv or f.insts[arm1EndB].op == OpUDiv) and !f.insts[arm1EndB].isFloat
 				{
-					joinLbl = f.insts[arm1End].labelId
-					arm2Start = arm1End + 2
+					arm1EndB += 1
+					hasTailDiv = true
+				}
+				if arm1EndB > arm1Start and arm1EndB + 2 < n and f.insts[arm1EndB].op == OpBr and f.insts[arm1EndB + 1].op == OpLabel and f.insts[arm1EndB + 1].labelId == otherLbl and sc.labelPreds[otherLbl] == 1 and sc.lblMark[otherLbl] != pinGen
+				{
+					joinLbl = f.insts[arm1EndB].labelId
+					arm2Start = arm1EndB + 2
 					arm2End = arm2Start
 					arm2Lim = arm2Start + 8
 					if arm2Lim > n { arm2Lim = n }
@@ -5013,15 +5035,42 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 					{
 						arm2End += 1
 					}
+					if hasTailDiv
+					{
+						if arm2End < arm2Lim and f.insts[arm2End].op == f.insts[arm1EndB - 1].op and !f.insts[arm2End].isFloat
+						{
+							arm2End += 1
+						}
+						else
+						{
+							hasTailDiv = false
+						}
+					}
 					nextIdx = arm2End
 					if nextIdx < n and f.insts[nextIdx].op == OpBr and f.insts[nextIdx].labelId == joinLbl
 					{
 						nextIdx += 1
 					}
-					if arm2End > arm2Start and nextIdx < n and f.insts[nextIdx].op == OpLabel and f.insts[nextIdx].labelId == joinLbl
+					tailDivOk = !hasTailDiv
+					tailDivVal:uint64 = uint64(0)
+					if hasTailDiv and arm2End > arm2Start
 					{
-						dstV = f.insts[arm1End - 1].dst
-						if dstV >= 0 and dstV < vc and dstV != condV and !isFloatV[dstV] and f.insts[arm2End - 1].dst == dstV and optCheckSelectArm(f.insts, arm1Start, arm1End, condV, dstV, vc, defCount, useCount, isFloatV) and optCheckSelectArm(f.insts, arm2Start, arm2End, condV, dstV, vc, defCount, useCount, isFloatV)
+						d1 = f.insts[arm1EndB - 1]
+						d2 = f.insts[arm2End - 1]
+						if d1.op == d2.op and d1.size == d2.size and d1.isUnsigned == d2.isUnsigned and d1.src1 >= 0 and d2.src1 >= 0 and d1.src2 >= 0 and d1.src2 < vc and d2.src2 >= 0 and d2.src2 < vc and isConstV[d1.src2] != byte(0) and isConstV[d2.src2] != byte(0) and constValV[d1.src2] == constValV[d2.src2]
+						{
+							cv = constValV[d1.src2]
+							if cv != uint64(0) and !(d1.op == OpSDiv and int64(cv) == -1)
+							{
+								tailDivOk = true
+								tailDivVal = cv
+							}
+						}
+					}
+					if tailDivOk and arm2End > arm2Start and nextIdx < n and f.insts[nextIdx].op == OpLabel and f.insts[nextIdx].labelId == joinLbl
+					{
+						dstV = f.insts[arm1EndB - 1].dst
+						if dstV >= 0 and dstV < vc and dstV != condV and !isFloatV[dstV] and f.insts[arm2End - 1].dst == dstV and optCheckSelectArmEx(f.insts, arm1Start, arm1EndB, condV, dstV, vc, defCount, useCount, isFloatV, hasTailDiv) and optCheckSelectArmEx(f.insts, arm2Start, arm2End, condV, dstV, vc, defCount, useCount, isFloatV, hasTailDiv)
 						{
 							hoistCnt:int64 = 0
 							outLen = len(out)
@@ -5048,23 +5097,74 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 								out = out[:outLen - hoistCnt]
 							}
 
-							last1 = f.insts[arm1End - 1]
+							last1 = f.insts[arm1EndB - 1]
+							last2 = f.insts[arm2End - 1]
 							val1:int64 = -1
+							val2:int64 = -1
+							if hasTailDiv
+							{
+								for k = arm1Start; k < arm1EndB - 1; k += 1
+								{
+									ki = f.insts[k]
+									if ki.op == OpConst and ki.dst == last1.src2 and useCount[ki.dst] == 1 { continue }
+									append(out, ki)
+								}
+								val1 = last1.src1
+								for k = arm2Start; k < arm2End - 1; k += 1
+								{
+									ki = f.insts[k]
+									if ki.op == OpConst and ki.dst == last2.src2 and useCount[ki.dst] == 1 { continue }
+									append(out, ki)
+								}
+								val2 = last2.src1
+								for hk = 0; hk < len(savedCond); hk += 1 { append(out, savedCond[hk]) }
+								selV = f.newVreg()
+								sel = new Inst(OpSelect)
+								sel.dst = selV
+								sel.src1 = condV
+								sel.size = last1.size
+								if sel.size <= 0 { sel.size = 8 }
+								if arm1IsTrue
+								{
+									sel.src2 = val1
+									sel.sretVreg = val2
+								}
+								else
+								{
+									sel.src2 = val2
+									sel.sretVreg = val1
+								}
+								append(out, sel)
+								cDiv = new Inst(OpConst)
+								cDiv.dst = f.newVreg()
+								cDiv.imm = tailDivVal
+								cDiv.size = 8
+								append(out, cDiv)
+								divOut = new Inst(last1.op)
+								divOut.dst = dstV
+								divOut.src1 = selV
+								divOut.src2 = cDiv.dst
+								divOut.size = last1.size
+								divOut.isUnsigned = last1.isUnsigned
+								append(out, divOut)
+								changed = true
+								i = nextIdx
+								continue
+							}
+
 							if last1.op == OpZeroExt and last1.fromSize == 8 and last1.size == 8 and last1.src1 >= 0 and last1.src1 != dstV
 							{
-								for k = arm1Start; k < arm1End - 1; k += 1 { append(out, f.insts[k]) }
+								for k = arm1Start; k < arm1EndB - 1; k += 1 { append(out, f.insts[k]) }
 								val1 = last1.src1
 							}
 							else
 							{
 								val1 = f.newVreg()
-								for k = arm1Start; k < arm1End - 1; k += 1 { append(out, f.insts[k]) }
+								for k = arm1Start; k < arm1EndB - 1; k += 1 { append(out, f.insts[k]) }
 								last1.dst = val1
 								append(out, last1)
 							}
 
-							last2 = f.insts[arm2End - 1]
-							val2:int64 = -1
 							if last2.op == OpZeroExt and last2.fromSize == 8 and last2.size == 8 and last2.src1 >= 0 and last2.src1 != dstV
 							{
 								for k = arm2Start; k < arm2End - 1; k += 1 { append(out, f.insts[k]) }
@@ -5428,6 +5528,756 @@ fn cseBlockMulConstsWithScratch(f:Function, sc:optScratch) bool
 		inst = f.insts[i]
 		rewriteInstUses(inst, alias)
 		append(out, inst)
+	}
+	f.insts = out
+	ret true
+}
+
+// unrollTinyOuterLoopsWithScratch fully unrolls small multi-block loops (e.g.
+// 4-channel/4-row outer loops containing an inner loop or guarded body) when
+// the constant trip count is 2..4 and the body is small (<= 60 IR insts).
+fn unrollTinyOuterLoopsWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 8 or vc <= 0
+	{
+		ret false
+	}
+
+	lc = optMaxLabel(f)
+	sc.ensureLabelCap(lc)
+	for li = 0; li < lc; li += 1
+	{
+		sc.labelPreds[li] = 0
+	}
+	sc.lblGen += 1
+	pinGen = sc.lblGen
+
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.vLoadIdx = optEnsureInt(sc.vLoadIdx, vc, 0)
+	useCount = sc.vLoadIdx
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
+
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if inst.src1 >= 0 and inst.src1 < vc { useCount[inst.src1] += 1 }
+		if inst.src2 >= 0 and inst.src2 < vc { useCount[inst.src2] += 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { useCount[inst.sretVreg] += 1 }
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			av = inst.args[ai]
+			if av >= 0 and av < vc { useCount[av] += 1 }
+		}
+		if op == OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			isConstV[inst.dst] = true
+			constValV[inst.dst] = inst.imm
+		}
+		else if op == OpLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc and len(inst.globalName) > 0
+			{
+				sc.lblMark[inst.labelId] = pinGen
+			}
+		}
+		else if op == OpBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+		}
+		else if op == OpCondBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+			if inst.falseLabel >= 0 and inst.falseLabel < lc { sc.labelPreds[inst.falseLabel] += 1 }
+		}
+		else if op == OpAddrLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+		}
+		else if op == OpSwitch
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+			for sl = inst.switchLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+		else if op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for sl = inst.asmLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+	}
+
+	changed = false
+	out = new([]Inst)
+	i = 0
+	for i < n
+	{
+		if f.insts[i].op != OpLabel
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		hdr = i
+		bodyLbl = f.insts[hdr].labelId
+		if bodyLbl < 0 or bodyLbl >= lc or sc.lblMark[bodyLbl] == pinGen
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		// Scan forward up to 64 instructions for the back-edge OpCondBr targeting bodyLbl.
+		tail:int64 = -1
+		bodyOk = true
+		hasInternalLbl = false
+		limit = hdr + 65
+		if limit > n { limit = n }
+		for j = hdr + 1; j < limit; j += 1
+		{
+			ji = f.insts[j]
+			jop = ji.op
+			if jop == OpCondBr and (ji.labelId == bodyLbl or ji.falseLabel == bodyLbl)
+			{
+				tail = j
+				break
+			}
+			if jop == OpLabel
+			{
+				if ji.labelId < 0 or ji.labelId >= lc or sc.lblMark[ji.labelId] == pinGen
+				{
+					bodyOk = false
+					break
+				}
+				hasInternalLbl = true
+			}
+			else if jop == OpCall or jop == OpCallIndirect or jop == OpAlloca or jop == OpInlineAsm or jop == OpRet or jop == OpSwitch or jop == OpAddrLabel or jop == OpIndirectBr or len(ji.args) > 0
+			{
+				bodyOk = false
+				break
+			}
+		}
+		if !bodyOk or !hasInternalLbl or tail < hdr + 4
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		condBr = f.insts[tail]
+		condTrueCont = false
+		exitLbl:int64 = -1
+		if condBr.labelId == bodyLbl and condBr.falseLabel != bodyLbl
+		{
+			condTrueCont = true
+			exitLbl = condBr.falseLabel
+		}
+		else if condBr.falseLabel == bodyLbl and condBr.labelId != bodyLbl
+		{
+			condTrueCont = false
+			exitLbl = condBr.labelId
+		}
+		else
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		// Verify bodyLbl has only the back-edge + at most one immediate preheader entry.
+		expectedRefs:int64 = 1
+		if hdr > 0
+		{
+			prevOp = f.insts[hdr - 1].op
+			if prevOp == OpCondBr
+			{
+				if f.insts[hdr - 1].labelId == bodyLbl or f.insts[hdr - 1].falseLabel == bodyLbl
+				{
+					expectedRefs = 2
+				}
+				else
+				{
+					append(out, f.insts[i])
+					i += 1
+					continue
+				}
+			}
+			else if prevOp == OpBr
+			{
+				if f.insts[hdr - 1].labelId == bodyLbl
+				{
+					expectedRefs = 2
+				}
+				else
+				{
+					append(out, f.insts[i])
+					i += 1
+					continue
+				}
+			}
+			else if optIsTerminatorOp(prevOp)
+			{
+				append(out, f.insts[i])
+				i += 1
+				continue
+			}
+		}
+		if sc.labelPreds[bodyLbl] != expectedRefs
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+
+		// Verify all internal labels are only targeted from inside [hdr..tail], and all
+		// internal branches target only internal labels or exitLbl (never bodyLbl before tail).
+		intLbls = new(map[int64]bool)
+		intLblRefs = new(map[int64]int64)
+		for j = hdr + 1; j < tail; j += 1
+		{
+			if f.insts[j].op == OpLabel
+			{
+				intLbls[f.insts[j].labelId] = true
+			}
+		}
+		cfgOk = true
+		for j = hdr + 1; j < tail; j += 1
+		{
+			ji = f.insts[j]
+			if ji.op == OpBr
+			{
+				_, isInt = intLbls[ji.labelId]
+				if isInt
+				{
+					intLblRefs[ji.labelId] = intLblRefs[ji.labelId] + 1
+				}
+				else if ji.labelId != exitLbl
+				{
+					cfgOk = false
+					break
+				}
+			}
+			else if ji.op == OpCondBr
+			{
+				_, isInt1 = intLbls[ji.labelId]
+				if isInt1
+				{
+					intLblRefs[ji.labelId] = intLblRefs[ji.labelId] + 1
+				}
+				else if ji.labelId != exitLbl
+				{
+					cfgOk = false
+					break
+				}
+				_, isInt2 = intLbls[ji.falseLabel]
+				if isInt2
+				{
+					intLblRefs[ji.falseLabel] = intLblRefs[ji.falseLabel] + 1
+				}
+				else if ji.falseLabel != exitLbl
+				{
+					cfgOk = false
+					break
+				}
+			}
+		}
+		if cfgOk
+		{
+			for lbl, _ = intLbls
+			{
+				if intLblRefs[lbl] != sc.labelPreds[lbl]
+				{
+					cfgOk = false
+					break
+				}
+			}
+		}
+		if !cfgOk
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+
+		// Find latch block start (last OpLabel before tail).
+		latchStart = hdr + 1
+		for j = tail - 1; j > hdr; j -= 1
+		{
+			if f.insts[j].op == OpLabel
+			{
+				latchStart = j + 1
+				break
+			}
+		}
+		// Locate latch comparison defining condBr.src1 inside [latchStart .. tail-1].
+		cmpV = condBr.src1
+		cmpIdx:int64 = -1
+		for j = tail - 1; j >= latchStart; j -= 1
+		{
+			if f.insts[j].dst == cmpV
+			{
+				cmpIdx = j
+				break
+			}
+		}
+		if cmpIdx < 0
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		cmpInst = f.insts[cmpIdx]
+		if cmpInst.op < OpCmpEq or cmpInst.op > OpCmpUGe or (cmpInst.size != 4 and cmpInst.size != 8)
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		iv:int64 = -1
+		limVal:uint64 = 0
+		cmpOp = cmpInst.op
+		s1 = cmpInst.src1
+		s2 = cmpInst.src2
+		s1Const = s1 >= 0 and s1 < vc and isConstV[s1]
+		s2Const = s2 >= 0 and s2 < vc and isConstV[s2]
+		if s2Const and !s1Const and s1 >= 0 and s1 < vc
+		{
+			iv = s1
+			limVal = constValV[s2]
+		}
+		else if s1Const and !s2Const and s2 >= 0 and s2 < vc
+		{
+			iv = s2
+			limVal = constValV[s1]
+			cmpOp = optSwapCmpOp(cmpOp)
+		}
+		else
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		if !condTrueCont
+		{
+			cmpOp = optInvertCmpOp(cmpOp)
+		}
+
+		// Find exact single update to iv inside [hdr+1 .. tail-1], located in [latchStart .. cmpIdx-1].
+		ivDefs:int64 = 0
+		stepIdx:int64 = -1
+		stepAddIdx:int64 = -1
+		stepOp:int64 = -1
+		stepVal:uint64 = 0
+		stepSize:int64 = 0
+		for j = hdr + 1; j < tail; j += 1
+		{
+			ji = f.insts[j]
+			if ji.dst2 == iv
+			{
+				ivDefs += 2
+				break
+			}
+			if ji.dst == iv
+			{
+				ivDefs += 1
+				if ivDefs > 1 or j < latchStart { break }
+				if (ji.op == OpAdd or ji.op == OpSub) and !ji.isFloat and ji.src1 == iv and ji.src2 >= 0 and ji.src2 < vc and isConstV[ji.src2]
+				{
+					stepIdx = j
+					stepAddIdx = j
+					stepOp = ji.op
+					stepVal = constValV[ji.src2]
+					stepSize = ji.size
+				}
+				else if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.fromSize == 4 and ji.size == 8 and j > latchStart
+				{
+					prev = f.insts[j - 1]
+					if prev.dst == ji.src1 and (prev.op == OpAdd or prev.op == OpSub) and !prev.isFloat and prev.src1 == iv and prev.src2 >= 0 and prev.src2 < vc and isConstV[prev.src2]
+					{
+						stepIdx = j
+						stepAddIdx = j - 1
+						stepOp = prev.op
+						stepVal = constValV[prev.src2]
+						stepSize = prev.size
+					}
+				}
+			}
+		}
+		if ivDefs != 1 or stepIdx < latchStart or stepIdx >= cmpIdx or stepVal == 0 or stepSize != cmpInst.size
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+		// Ensure no use of iv after stepAddIdx except stepIdx and cmpIdx.
+		ivUseOk = true
+		for j = stepAddIdx + 1; j < tail; j += 1
+		{
+			if j == stepIdx or j == cmpIdx { continue }
+			if optInstUsesVreg(f.insts[j], iv)
+			{
+				ivUseOk = false
+				break
+			}
+		}
+		if !ivUseOk
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+
+		// Find constant initial value of iv in the immediately preceding basic block.
+		foundStart = false
+		startVal:uint64 = 0
+		for j = hdr - 1; j >= 0; j -= 1
+		{
+			ji = f.insts[j]
+			if ji.op == OpLabel { break }
+			if j < hdr - 1 and optIsTerminatorOp(ji.op) { break }
+			if ji.dst2 == iv { break }
+			if ji.dst == iv
+			{
+				if ji.op == OpConst and !ji.isFloat
+				{
+					startVal = ji.imm
+					foundStart = true
+				}
+				break
+			}
+		}
+		if !foundStart
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+
+		// Simulate bottom-tested loop to get exact trip count (2..4).
+		cur = startVal
+		trips:int64 = 0
+		exact = false
+		finalVal:uint64 = startVal
+		for t:int64 = 1; t <= 4; t += 1
+		{
+			nxt = cur + stepVal
+			if stepOp == OpSub { nxt = cur - stepVal }
+			if stepSize == 4
+			{
+				nxt = uint64(uint32(nxt))
+			}
+			cont = optEvalLoopCmp(cmpOp, nxt, limVal, cmpInst.size)
+			if !cont
+			{
+				trips = t
+				finalVal = nxt
+				exact = true
+				break
+			}
+			cur = nxt
+		}
+		if !exact or trips < 2 or trips > 4
+		{
+			append(out, f.insts[i])
+			i += 1
+			continue
+		}
+
+		// Identify vregs purely local to [hdr+1 .. tail-1] (so each unrolled iteration gets fresh vregs).
+		inDefs = new(map[int64]int64)
+		inUses = new(map[int64]int64)
+		for j = hdr + 1; j < tail; j += 1
+		{
+			ji = f.insts[j]
+			if ji.dst >= 0 and ji.dst < vc { inDefs[ji.dst] = inDefs[ji.dst] + 1 }
+			if ji.dst2 >= 0 and ji.dst2 < vc { inDefs[ji.dst2] = inDefs[ji.dst2] + 1 }
+			if ji.src1 >= 0 and ji.src1 < vc { inUses[ji.src1] = inUses[ji.src1] + 1 }
+			if ji.src2 >= 0 and ji.src2 < vc { inUses[ji.src2] = inUses[ji.src2] + 1 }
+			if ji.sretVreg >= 0 and ji.sretVreg < vc { inUses[ji.sretVreg] = inUses[ji.sretVreg] + 1 }
+		}
+		localVregs = new(map[int64]bool)
+		for v, dc = inDefs
+		{
+			if v != iv and dc == defCount[v] and inUses[v] == useCount[v]
+			{
+				localVregs[v] = true
+			}
+		}
+
+		// Emit bodyLbl if the preheader branched to it, then emit `trips` unrolled copies.
+		if expectedRefs == 2
+		{
+			append(out, f.insts[hdr])
+		}
+		ivVal = startVal
+		for it:int64 = 0; it < trips; it += 1
+		{
+			lblMap = new(map[int64]int64)
+			for lbl, _ = intLbls
+			{
+				lblMap[lbl] = f.newLabel()
+			}
+			vMap = new(map[int64]int64)
+			for lv, _ = localVregs
+			{
+				vMap[lv] = f.newVreg()
+			}
+			cIv = new Inst(OpConst)
+			cIv.dst = f.newVreg()
+			cIv.imm = ivVal
+			cIv.size = 8
+			append(out, cIv)
+			vMap[iv] = cIv.dst
+
+			for j = hdr + 1; j < tail; j += 1
+			{
+				if j == stepAddIdx or j == stepIdx or j == cmpIdx
+				{
+					continue
+				}
+				cl = cloneInstRemapVregs(f.insts[j], vMap)
+				if cl.op == OpLabel
+				{
+					nl, okL = lblMap[cl.labelId]
+					if okL { cl.labelId = nl }
+				}
+				else if cl.op == OpBr
+				{
+					nl, okL = lblMap[cl.labelId]
+					if okL { cl.labelId = nl }
+				}
+				else if cl.op == OpCondBr
+				{
+					nl1, okL1 = lblMap[cl.labelId]
+					if okL1 { cl.labelId = nl1 }
+					nl2, okL2 = lblMap[cl.falseLabel]
+					if okL2 { cl.falseLabel = nl2 }
+				}
+				append(out, cl)
+			}
+
+			if stepOp == OpSub { ivVal = ivVal - stepVal } else { ivVal = ivVal + stepVal }
+			if stepSize == 4 { ivVal = uint64(uint32(ivVal)) }
+		}
+		// If iv is used outside the loop, set iv to its final post-loop value.
+		if inUses[iv] < useCount[iv]
+		{
+			cFin = new Inst(OpConst)
+			cFin.dst = iv
+			cFin.imm = finalVal
+			cFin.size = 8
+			append(out, cFin)
+		}
+		brExit = new Inst(OpBr)
+		brExit.labelId = exitLbl
+		append(out, brExit)
+
+		changed = true
+		i = tail + 1
+	}
+
+	if !changed
+	{
+		ret false
+	}
+	f.insts = out
+	ret true
+}
+
+// narrowByteLoadsWithScratch narrows single-use little-endian 32-bit memory
+// loads whose only consumer extracts a single byte via (val >> 8*k) & 0xff
+// (or (uint32)val >> 24) into a direct 1-byte unsigned load at ptr + k.
+fn narrowByteLoadsWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 3 or vc <= 0
+	{
+		ret false
+	}
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.vLoadIdx = optEnsureInt(sc.vLoadIdx, vc, 0)
+	useCount = sc.vLoadIdx
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
+
+	firstUse = optMakeIntSlice(vc, -1)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			isConstV[inst.dst] = true
+			constValV[inst.dst] = inst.imm
+		}
+		if inst.src1 >= 0 and inst.src1 < vc
+		{
+			useCount[inst.src1] += 1
+			if firstUse[inst.src1] < 0 { firstUse[inst.src1] = i }
+		}
+		if inst.src2 >= 0 and inst.src2 < vc
+		{
+			useCount[inst.src2] += 1
+			if firstUse[inst.src2] < 0 { firstUse[inst.src2] = i }
+		}
+		if inst.sretVreg >= 0 and inst.sretVreg < vc
+		{
+			useCount[inst.sretVreg] += 1
+			if firstUse[inst.sretVreg] < 0 { firstUse[inst.sretVreg] = i }
+		}
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			av = inst.args[ai]
+			if av >= 0 and av < vc
+			{
+				useCount[av] += 1
+				if firstUse[av] < 0 { firstUse[av] = i }
+			}
+		}
+	}
+
+	// Plan replacements:
+	//   loadOff[i] >= 0  -> rewrite OpLoadMem at i to size=1, unsigned=true, ptr + loadOff[i]
+	//   dropIdx[i]       -> drop intermediate shift
+	//   copySrc[i] >= 0  -> rewrite inst at i to copy copySrc[i] -> inst.dst
+	loadOff = optMakeIntSlice(n, -1)
+	dropIdx = optMakeBoolSlice(n)
+	copySrc = optMakeIntSlice(n, -1)
+	changed = false
+
+	for i = 0; i < n; i += 1
+	{
+		ld = f.insts[i]
+		if ld.op != OpLoadMem or ld.isVolatile or ld.isFloat or ld.size != 4 or ld.dst < 0 or ld.dst >= vc or ld.src1 < 0
+		{
+			continue
+		}
+		if defCount[ld.dst] != 1 or useCount[ld.dst] != 1
+		{
+			continue
+		}
+		ui = firstUse[ld.dst]
+		if ui <= i or ui >= n
+		{
+			continue
+		}
+		u = f.insts[ui]
+		// Case 1: OpAnd(ld.dst, 0xff) -> byte 0
+		if u.op == OpAnd and !u.isFloat and u.dst >= 0 and u.dst < vc
+		{
+			other = u.src2
+			if u.src2 == ld.dst { other = u.src1 }
+			if other >= 0 and other < vc and isConstV[other] and constValV[other] == uint64(255)
+			{
+				loadOff[i] = 0
+				copySrc[ui] = ld.dst
+				changed = true
+				continue
+			}
+		}
+		// Case 2: OpLShr / OpAShr by 8, 16, or 24
+		if (u.op == OpLShr or u.op == OpAShr) and !u.isFloat and u.src1 == ld.dst and u.src2 >= 0 and u.src2 < vc and isConstV[u.src2] and u.dst >= 0 and u.dst < vc
+		{
+			shAmt = constValV[u.src2]
+			if shAmt != uint64(8) and shAmt != uint64(16) and shAmt != uint64(24)
+			{
+				continue
+			}
+			// Subcase 2a: (uint32)ld >> 24 (no mask needed!)
+			if u.op == OpLShr and shAmt == uint64(24) and (u.size == 4 or (u.size == 8 and ld.isUnsigned))
+			{
+				loadOff[i] = 3
+				copySrc[ui] = ld.dst
+				changed = true
+				continue
+			}
+			// Subcase 2b: (ld >> (8|16|24)) & 0xff
+			if defCount[u.dst] == 1 and useCount[u.dst] == 1
+			{
+				ai = firstUse[u.dst]
+				if ai > ui and ai < n
+				{
+					an = f.insts[ai]
+					if an.op == OpAnd and !an.isFloat and an.dst >= 0 and an.dst < vc
+					{
+						other = an.src2
+						if an.src2 == u.dst { other = an.src1 }
+						if other >= 0 and other < vc and isConstV[other] and constValV[other] == uint64(255)
+						{
+							loadOff[i] = int64(shAmt) >> 3
+							dropIdx[ui] = true
+							copySrc[ai] = ld.dst
+							changed = true
+							continue
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !changed
+	{
+		ret false
+	}
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if dropIdx[i]
+		{
+			continue
+		}
+		if loadOff[i] >= 0
+		{
+			ld = f.insts[i]
+			off = loadOff[i]
+			ptrV = ld.src1
+			if off > 0
+			{
+				cOff = new Inst(OpConst)
+				cOff.dst = f.newVreg()
+				cOff.imm = uint64(off)
+				cOff.size = 8
+				append(out, cOff)
+
+				pAdd = new Inst(OpAdd)
+				pAdd.dst = f.newVreg()
+				pAdd.src1 = ptrV
+				pAdd.src2 = cOff.dst
+				pAdd.size = 8
+				append(out, pAdd)
+				ptrV = pAdd.dst
+			}
+			nld = new Inst(OpLoadMem)
+			nld.dst = ld.dst
+			nld.src1 = ptrV
+			nld.size = 1
+			nld.isUnsigned = true
+			nld.line = ld.line
+			append(out, nld)
+			continue
+		}
+		if copySrc[i] >= 0
+		{
+			orig = f.insts[i]
+			cp = new Inst(OpZeroExt)
+			cp.dst = orig.dst
+			cp.src1 = copySrc[i]
+			cp.fromSize = 8
+			cp.size = 8
+			append(out, cp)
+			continue
+		}
+		append(out, f.insts[i])
 	}
 	f.insts = out
 	ret true
