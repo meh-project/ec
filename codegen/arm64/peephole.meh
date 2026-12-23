@@ -3090,9 +3090,29 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 		}
 	}
 	ps.loadedSpLen = kLen
-	hasDead = false
+
+	// Build a 64-bit liveness bitmask over loaded deadable spill slots (up to 64 slots)
+	// so dead stores to reused spill slots (e.g. after peepholeSpForward) are eliminated
+	// even when another live range elsewhere in the function loads the same spill slot.
+	canLiveness = true
 	for it = items
 	{
+		if it.kind == mcKindInst and it.ins != nil
+		{
+			op = it.ins.opcode
+			if op == arm64.BR or (op == arm64.ADDImm and it.ins.rn != nil and mcIsSP(it.ins.rn) and it.ins.rd != nil and mcIsGPR(it.ins.rd) and it.ins.rd.number == 17)
+			{
+				canLiveness = false
+				break
+			}
+		}
+	}
+
+	deadIdx = new(map[int64]bool)
+	hasDead = false
+	for idx = 0; idx < len(items); idx += 1
+	{
+		it = items[idx]
 		if !it.isVolatile and mcIsPlainInst(it) and it.ins.memory != nil and it.ins.memory.mode == arm64.UnsignedOffset and mcIsSP(it.ins.memory.base)
 		{
 			op = it.ins.opcode
@@ -3101,32 +3121,257 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 				off = it.ins.memory.offset
 				if deadableSlots[off] and !loadedSp[off]
 				{
+					deadIdx[idx] = true
 					hasDead = true
-					break
 				}
 			}
 		}
 	}
+
+	if canLiveness
+	{
+		slotBit = new(map[int64]int64)
+		numSlots:int64 = 0
+		for off, ok = deadableSlots
+		{
+			if ok and loadedSp[off] and off >= 0 and off <= 32760 and numSlots < 64
+			{
+				slotBit[off] = numSlots
+				numSlots += 1
+			}
+		}
+		if numSlots > 0
+		{
+			n = len(items)
+			bbStart = new([]int64)
+			bbEnd = new([]int64)
+			labelToBB = new(map[string]int64)
+			curS:int64 = 0
+			for i:int64 = 0; i < n; i += 1
+			{
+				it = items[i]
+				if i > curS and it.kind == mcKindLabel
+				{
+					append(bbStart, curS)
+					append(bbEnd, i)
+					curS = i
+				}
+				if it.kind == mcKindInst and it.ins != nil
+				{
+					op = it.ins.opcode
+					if op == arm64.B or op == arm64.RET or op == arm64.BCond or op == arm64.CBZ or op == arm64.CBNZ or op == arm64.TBZ or op == arm64.TBNZ
+					{
+						append(bbStart, curS)
+						append(bbEnd, i + 1)
+						curS = i + 1
+					}
+				}
+			}
+			if curS < n
+			{
+				append(bbStart, curS)
+				append(bbEnd, n)
+			}
+			numBB = len(bbStart)
+			for b = 0; b < numBB; b += 1
+			{
+				for i = bbStart[b]; i < bbEnd[b] and items[i].kind == mcKindLabel; i += 1
+				{
+					labelToBB[items[i].label] = b
+				}
+			}
+
+			pinnedMask:uint64 = 0
+			useMask = new([]uint64)
+			defMask = new([]uint64)
+			liveIn = new([]uint64)
+			liveOut = new([]uint64)
+			succ1 = new([]int64)
+			succ2 = new([]int64)
+			for b = 0; b < numBB; b += 1
+			{
+				uM:uint64 = 0
+				dM:uint64 = 0
+				for i = bbStart[b]; i < bbEnd[b]; i += 1
+				{
+					it = items[i]
+					if it.kind != mcKindInst or it.ins == nil { continue }
+					ins = it.ins
+					op = ins.opcode
+					if ins.memory != nil and mcIsSP(ins.memory.base)
+					{
+						off = ins.memory.offset
+						if op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.LDRSW or op == arm64.LDRSB or op == arm64.LDRSH or op == arm64.LDUR or op == arm64.LDURB or op == arm64.LDURH or op == arm64.LDURSW or op == arm64.LDURSB or op == arm64.LDURSH
+						{
+							sb, ok1 = slotBit[off]
+							if ok1
+							{
+								m = uint64(1) << uint64(sb)
+								if (dM & m) == uint64(0) { uM = uM | m }
+							}
+							aligned = off - (off & 7)
+							if aligned != off
+							{
+								sb2, ok2 = slotBit[aligned]
+								if ok2
+								{
+									m = uint64(1) << uint64(sb2)
+									if (dM & m) == uint64(0) { uM = uM | m }
+								}
+							}
+						}
+						else if op == arm64.LDP
+						{
+							sb1, ok1 = slotBit[off]
+							if ok1 { pinnedMask = pinnedMask | (uint64(1) << uint64(sb1)) }
+							sb2, ok2 = slotBit[off + 8]
+							if ok2 { pinnedMask = pinnedMask | (uint64(1) << uint64(sb2)) }
+						}
+						else if op == arm64.STP
+						{
+							sb1, ok1 = slotBit[off]
+							if ok1 { pinnedMask = pinnedMask | (uint64(1) << uint64(sb1)) }
+							sb2, ok2 = slotBit[off + 8]
+							if ok2 { pinnedMask = pinnedMask | (uint64(1) << uint64(sb2)) }
+						}
+						else if op == arm64.STR and !it.isVolatile and ins.memory.mode == arm64.UnsignedOffset and ins.rd != nil and ins.rd.width == 64
+						{
+							sb, ok1 = slotBit[off]
+							if ok1
+							{
+								dM = dM | (uint64(1) << uint64(sb))
+							}
+						}
+					}
+				}
+				append(useMask, uM)
+				append(defMask, dM)
+				append(liveIn, uM)
+				append(liveOut, uint64(0))
+				s1:int64 = -1
+				s2:int64 = -1
+				last = items[bbEnd[b] - 1]
+				if last.kind == mcKindInst and last.ins != nil
+				{
+					lop = last.ins.opcode
+					if lop == arm64.RET
+					{
+						// No successors.
+					}
+					else if lop == arm64.B
+					{
+						if last.expr != nil and last.expr.addend == 0
+						{
+							tb, okT = labelToBB[last.expr.symbol]
+							if okT { s1 = tb }
+						}
+					}
+					else if lop == arm64.BCond or lop == arm64.CBZ or lop == arm64.CBNZ or lop == arm64.TBZ or lop == arm64.TBNZ
+					{
+						if b + 1 < numBB { s1 = b + 1 }
+						if last.expr != nil and last.expr.addend == 0
+						{
+							tb, okT = labelToBB[last.expr.symbol]
+							if okT { s2 = tb }
+							else { pinnedMask = uint64(0xffffffffffffffff) }
+						}
+						else
+						{
+							pinnedMask = uint64(0xffffffffffffffff)
+						}
+					}
+					else if b + 1 < numBB
+					{
+						s1 = b + 1
+					}
+				}
+				else if b + 1 < numBB
+				{
+					s1 = b + 1
+				}
+				append(succ1, s1)
+				append(succ2, s2)
+			}
+
+			for b = 0; b < numBB; b += 1
+			{
+				liveIn[b] = useMask[b] | pinnedMask
+				liveOut[b] = pinnedMask
+			}
+			for iter = 0; iter < 32; iter += 1
+			{
+				ch = false
+				for b = numBB - 1; b >= 0; b -= 1
+				{
+					lo = pinnedMask
+					if succ1[b] >= 0 { lo = lo | liveIn[succ1[b]] }
+					if succ2[b] >= 0 { lo = lo | liveIn[succ2[b]] }
+					li = useMask[b] | (lo & (defMask[b] ^ uint64(0xffffffffffffffff))) | pinnedMask
+					if lo != liveOut[b] or li != liveIn[b]
+					{
+						liveOut[b] = lo
+						liveIn[b] = li
+						ch = true
+					}
+				}
+				if !ch { break }
+			}
+
+			for b = 0; b < numBB; b += 1
+			{
+				live = liveOut[b]
+				for i = bbEnd[b] - 1; i >= bbStart[b]; i -= 1
+				{
+					it = items[i]
+					if it.kind != mcKindInst or it.ins == nil { continue }
+					ins = it.ins
+					op = ins.opcode
+					if ins.memory != nil and mcIsSP(ins.memory.base)
+					{
+						off = ins.memory.offset
+						if !it.isVolatile and mcIsPlainInst(it) and ins.memory.mode == arm64.UnsignedOffset and (op == arm64.STR or op == arm64.STRH or op == arm64.STRB)
+						{
+							sb, ok1 = slotBit[off]
+							if ok1
+							{
+								m = uint64(1) << uint64(sb)
+								if (live & m) == uint64(0)
+								{
+									deadIdx[i] = true
+									hasDead = true
+								}
+								else if op == arm64.STR and ins.rd != nil and ins.rd.width == 64
+								{
+									live = live & (m ^ uint64(0xffffffffffffffff))
+								}
+							}
+						}
+						else if op == arm64.LDR or op == arm64.LDRB or op == arm64.LDRH or op == arm64.LDRSW or op == arm64.LDRSB or op == arm64.LDRSH or op == arm64.LDUR or op == arm64.LDURB or op == arm64.LDURH or op == arm64.LDURSW or op == arm64.LDURSB or op == arm64.LDURSH
+						{
+							sb, ok1 = slotBit[off]
+							if ok1 { live = live | (uint64(1) << uint64(sb)) }
+							aligned = off - (off & 7)
+							if aligned != off
+							{
+								sb2, ok2 = slotBit[aligned]
+								if ok2 { live = live | (uint64(1) << uint64(sb2)) }
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
 	if !hasDead
 	{
 		ret items, false
 	}
 	out = new([]mcItem)
-	for it = items
+	for i = 0; i < len(items); i += 1
 	{
-		if !it.isVolatile and mcIsPlainInst(it) and it.ins.memory != nil and it.ins.memory.mode == arm64.UnsignedOffset and mcIsSP(it.ins.memory.base)
-		{
-			op = it.ins.opcode
-			if op == arm64.STR or op == arm64.STRH or op == arm64.STRB
-			{
-				off = it.ins.memory.offset
-				if deadableSlots[off] and !loadedSp[off]
-				{
-					continue
-				}
-			}
-		}
-		append(out, it)
+		if deadIdx[i] { continue }
+		append(out, items[i])
 	}
 	ret out, true
 }
