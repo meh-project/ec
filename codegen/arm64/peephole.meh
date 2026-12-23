@@ -1001,6 +1001,81 @@ fn peepholeArm64CSel(items:[]mcItem, outBuf:[]mcItem, labelRefs:map[string]int64
 				}
 			}
 
+			// Rule 20-remote: Remote 1-mov or 2-mov conditional update:
+			//   b.cc Lthen ; b Ljoin  where Lthen has labelRefs == 1, no fallthrough into Lthen,
+			//   Lthen: mov rD1, rS1/#0 [; mov rD2, rS2/#0] ; Ljoin:
+			//   -> csel rD1, rS1/zr, rD1, cc [; csel rD2, rS2/zr, rD2, cc] ; b Ljoin
+			if i + 1 < n and items[i + 1] != nil and items[i + 1].kind == mcKindInst and items[i + 1].ins != nil and items[i + 1].ins.opcode == arm64.B and items[i + 1].expr != nil and items[i + 1].expr.addend == 0 and items[i + 1].expr.symbol != targetLbl and labelRefs[targetLbl] == 1
+			{
+				joinLbl = items[i + 1].expr.symbol
+				tPos, okTP = labelPos[targetLbl]
+				if okTP and tPos + 2 < n and mcIsPlainInst(items[tPos + 1])
+				{
+					noFallthrough = tPos == 0
+					if !noFallthrough and items[tPos - 1] != nil and items[tPos - 1].kind == mcKindInst and items[tPos - 1].ins != nil
+					{
+						pop = items[tPos - 1].ins.opcode
+						noFallthrough = pop == arm64.B or pop == arm64.RET or pop == arm64.BR
+					}
+					if noFallthrough
+					{
+						a1 = items[tPos + 1].ins
+						isMov1 = (mcIsMovReg(a1) or mcIsMovZero(a1)) and mcIsGPR(a1.rd) and a1.rd.width == 64
+						// 1-mov remote: Lthen: mov rD1, rS1/#0 ; Ljoin:
+						if isMov1 and items[tPos + 2] != nil and items[tPos + 2].kind == mcKindLabel and items[tPos + 2].label == joinLbl
+						{
+							cs1 = new arm64.Instruction
+							cs1.opcode = arm64.CSEL
+							cs1.rd = a1.rd
+							if mcIsMovZero(a1) { cs1.rn = cgZR(64) } else { cs1.rn = a1.rm }
+							cs1.rm = a1.rd
+							cs1.condition = it.ins.condition
+							cs1Item = new mcItem(mcKindInst, it.origOff)
+							cs1Item.ins = cs1
+							outN = peepPushItem(outBuf, outN, cs1Item)
+							outN = peepPushItem(outBuf, outN, items[i + 1])
+							changed = true
+							i += 2
+							continue
+						}
+						// 2-mov remote: Lthen: mov rD1, rS1/#0 ; mov rD2, rS2/#0 ; Ljoin:
+						if isMov1 and tPos + 3 < n and mcIsPlainInst(items[tPos + 2]) and items[tPos + 3] != nil and items[tPos + 3].kind == mcKindLabel and items[tPos + 3].label == joinLbl
+						{
+							a2 = items[tPos + 2].ins
+							isMov2 = (mcIsMovReg(a2) or mcIsMovZero(a2)) and mcIsGPR(a2.rd) and a2.rd.width == 64
+							noInterfere = isMov2 and a1.rd.number != a2.rd.number and (mcIsMovZero(a2) or a2.rm.number != a1.rd.number)
+							if noInterfere
+							{
+								cs1 = new arm64.Instruction
+								cs1.opcode = arm64.CSEL
+								cs1.rd = a1.rd
+								if mcIsMovZero(a1) { cs1.rn = cgZR(64) } else { cs1.rn = a1.rm }
+								cs1.rm = a1.rd
+								cs1.condition = it.ins.condition
+								cs1Item = new mcItem(mcKindInst, it.origOff)
+								cs1Item.ins = cs1
+								outN = peepPushItem(outBuf, outN, cs1Item)
+
+								cs2 = new arm64.Instruction
+								cs2.opcode = arm64.CSEL
+								cs2.rd = a2.rd
+								if mcIsMovZero(a2) { cs2.rn = cgZR(64) } else { cs2.rn = a2.rm }
+								cs2.rm = a2.rd
+								cs2.condition = it.ins.condition
+								cs2Item = new mcItem(mcKindInst, items[tPos + 2].origOff)
+								cs2Item.ins = cs2
+								outN = peepPushItem(outBuf, outN, cs2Item)
+
+								outN = peepPushItem(outBuf, outN, items[i + 1])
+								changed = true
+								i += 2
+								continue
+							}
+						}
+					}
+				}
+			}
+
 			// Rule 21: Two-arm diamond CSEL:
 			//   b.cc Lfalse ; [Lfall:] <pure ALU/mov rD, ...> ; b Ljoin ; Lfalse: mov rD, rAlt/#0 ; Ljoin:
 			//   -> [<pure ALU>] ; csel rD, rAlt/zr, rD, cc ; Ljoin:
@@ -2574,6 +2649,61 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 				changed = true
 				i += 2
 				continue
+			}
+
+			// Rule 19-neg: Fold NEG rNeg, rX ; [MOV rY, rX ;] CMP rX, #0 ; CSEL rD, rNeg, rX/rY, LT (or reversed GE)
+			// into CMP rX, #0 ; CSNEG rD, rX, rX, GE (branchless abs; also exposes ADD/SUB + CMP to Rule 19).
+			if a.opcode == arm64.SUBReg and mcIsGPR(a.rd) and mcIsZR(a.rn) and mcIsGPR(a.rm) and a.rd.number != a.rm.number
+			{
+				cmpIdx:int64 = -1
+				copyRegNum:int64 = -1
+				if i + 2 < n and b.opcode == arm64.SUBSImm and mcIsZR(b.rd) and mcIsGPR(b.rn) and b.rn.number == a.rm.number and b.rn.width == a.rd.width and b.immediate == 0 and b.shift == 0 and mcIsPlainInst(items[i + 2])
+				{
+					cmpIdx = i + 1
+				}
+				else if i + 3 < n and mcIsMovReg(b) and mcIsGPR(b.rd) and b.rm.number == a.rm.number and b.rd.number != a.rd.number and b.rd.number != a.rm.number and mcIsPlainInst(items[i + 2]) and mcIsPlainInst(items[i + 3])
+				{
+					cCmp = items[i + 2].ins
+					if cCmp.opcode == arm64.SUBSImm and mcIsZR(cCmp.rd) and mcIsGPR(cCmp.rn) and cCmp.rn.number == a.rm.number and cCmp.rn.width == a.rd.width and cCmp.immediate == 0 and cCmp.shift == 0
+					{
+						cmpIdx = i + 2
+						copyRegNum = b.rd.number
+					}
+				}
+				if cmpIdx > 0
+				{
+					csIdx = cmpIdx + 1
+					cs = items[csIdx].ins
+					if cs.opcode == arm64.CSEL and mcIsGPR(cs.rd) and mcIsGPR(cs.rn) and mcIsGPR(cs.rm)
+					{
+						posRegNum = a.rm.number
+						if copyRegNum >= 0 { posRegNum = copyRegNum }
+						matchLT = cs.condition == condLT and cs.rn.number == a.rd.number and cs.rm.number == posRegNum
+						matchGE = cs.condition == condGE and cs.rn.number == posRegNum and cs.rm.number == a.rd.number
+						if matchLT or matchGE
+						{
+							negDead = a.rd.number == cs.rd.number or mcRegDeadSoon(items, csIdx + 1, a.rd)
+							copyDead = copyRegNum < 0 or copyRegNum == cs.rd.number or mcRegDeadSoon(items, csIdx + 1, b.rd)
+							if negDead and copyDead
+							{
+								w = a.rd.width
+								cn = new arm64.Instruction
+								cn.opcode = arm64.CSNEG
+								cn.rd = cgGPR(cs.rd.number, w)
+								cn.rn = cgGPR(a.rm.number, w)
+								cn.rm = cgGPR(a.rm.number, w)
+								cn.condition = condGE
+								cnItem = new mcItem(mcKindInst, items[csIdx].origOff)
+								cnItem.ins = cn
+								outN = peepPushItem(outBuf, outN, items[cmpIdx])
+								outN = peepPushItem(outBuf, outN, cnItem)
+								changed = true
+								i = csIdx + 1
+								continue
+							}
+						}
+					}
+				}
 			}
 
 			// Rule 19: Fuse ADD/SUB [+ optional flag-preserving STR*/ADD/SUB] + CMP rD, #0 + B.cond/CSNEG/CSEL/CSINC/CSINV (EQ/NE/LT/GE)
