@@ -5048,6 +5048,8 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 	isFloatV = sc.isConst
 	sc.zextWidth = optEnsureBytes(sc.zextWidth, vc)
 	isConstV = sc.zextWidth
+	sc.sextWidth = optEnsureBytes(sc.sextWidth, vc)
+	isBoolV = sc.sextWidth
 	sc.constVal = optEnsureUint(sc.constVal, vc)
 	constValV = sc.constVal
 
@@ -5071,6 +5073,10 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 		{
 			isConstV[inst.dst] = byte(1)
 			constValV[inst.dst] = inst.imm
+		}
+		if ((op >= OpCmpEq and op <= OpCmpUGe) or (op >= OpFCmpEq and op <= OpFCmpGe) or op == OpLogNot) and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			isBoolV[inst.dst] = byte(1)
 		}
 		if op == OpLabel
 		{
@@ -5167,6 +5173,46 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 						}
 
 						last1 = f.insts[arm1End - 1]
+						// Fold if (x < 0) x = -x (and signed <= 0 / >= 0 / > 0 variants) directly to OpAbs(x).
+						absFolded = false
+						if arm1End == arm1Start + 1 and last1.op == OpNeg and !last1.isFloat and (last1.size == 4 or last1.size == 8) and last1.src1 >= 0 and len(savedCond) >= 1
+						{
+							cCmp = savedCond[len(savedCond) - 1]
+							if cCmp.size == last1.size and cCmp.src1 >= 0 and cCmp.src1 < vc and cCmp.src2 >= 0 and cCmp.src2 < vc
+							{
+								absX:int64 = -1
+								if last1.src1 == dstV
+								{
+									// One-sided: if (dstV < 0) dstV = -dstV
+									if isConstV[cCmp.src2] != byte(0) and constValV[cCmp.src2] == uint64(0) and cCmp.src1 == dstV
+									{
+										if (arm1IsTrue and (cCmp.op == OpCmpSLt or cCmp.op == OpCmpSLe)) or (!arm1IsTrue and (cCmp.op == OpCmpSGe or cCmp.op == OpCmpSGt))
+										{
+											absX = dstV
+										}
+									}
+									else if isConstV[cCmp.src1] != byte(0) and constValV[cCmp.src1] == uint64(0) and cCmp.src2 == dstV
+									{
+										if (arm1IsTrue and (cCmp.op == OpCmpSGt or cCmp.op == OpCmpSGe)) or (!arm1IsTrue and (cCmp.op == OpCmpSLe or cCmp.op == OpCmpSLt))
+										{
+											absX = dstV
+										}
+									}
+								}
+								if absX >= 0
+								{
+									ai = new Inst(OpAbs)
+									ai.dst = dstV
+									ai.src1 = absX
+									ai.size = last1.size
+									append(out, ai)
+									changed = true
+									absFolded = true
+									i = arm1End
+								}
+							}
+						}
+						if absFolded { continue }
 						val1:int64 = -1
 						if last1.op == OpZeroExt and last1.fromSize == 8 and last1.size == 8 and last1.src1 >= 0 and last1.src1 != dstV
 						{
@@ -5338,6 +5384,60 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 								continue
 							}
 
+							// Fold two-arm ternary (x < 0 ? -x : x) and signed <=0 / >=0 / >0 variants directly to OpAbs(x).
+							if len(savedCond) >= 1 and arm1EndB == arm1Start + 1 and arm2End == arm2Start + 1
+							{
+								cCmp = savedCond[len(savedCond) - 1]
+								if cCmp.src1 >= 0 and cCmp.src1 < vc and cCmp.src2 >= 0 and cCmp.src2 < vc
+								{
+									negOnTrue = false
+									absX:int64 = -1
+									absSize:int64 = 0
+									// Check if arm1 is OpNeg(x) and arm2 is copy(x)
+									if last1.op == OpNeg and !last1.isFloat and (last1.size == 4 or last1.size == 8) and last1.src1 >= 0 and last2.op == OpZeroExt and last2.fromSize == 8 and last2.size == 8 and last2.src1 == last1.src1
+									{
+										absX = last1.src1
+										absSize = last1.size
+										negOnTrue = arm1IsTrue
+									}
+									else if last2.op == OpNeg and !last2.isFloat and (last2.size == 4 or last2.size == 8) and last2.src1 >= 0 and last1.op == OpZeroExt and last1.fromSize == 8 and last1.size == 8 and last1.src1 == last2.src1
+									{
+										absX = last2.src1
+										absSize = last2.size
+										negOnTrue = !arm1IsTrue
+									}
+									if absX >= 0 and cCmp.size == absSize
+									{
+										absOk = false
+										if isConstV[cCmp.src2] != byte(0) and constValV[cCmp.src2] == uint64(0) and cCmp.src1 == absX
+										{
+											if (negOnTrue and (cCmp.op == OpCmpSLt or cCmp.op == OpCmpSLe)) or (!negOnTrue and (cCmp.op == OpCmpSGe or cCmp.op == OpCmpSGt))
+											{
+												absOk = true
+											}
+										}
+										else if isConstV[cCmp.src1] != byte(0) and constValV[cCmp.src1] == uint64(0) and cCmp.src2 == absX
+										{
+											if (negOnTrue and (cCmp.op == OpCmpSGt or cCmp.op == OpCmpSGe)) or (!negOnTrue and (cCmp.op == OpCmpSLe or cCmp.op == OpCmpSLt))
+											{
+												absOk = true
+											}
+										}
+										if absOk
+										{
+											ai = new Inst(OpAbs)
+											ai.dst = dstV
+											ai.src1 = absX
+											ai.size = absSize
+											append(out, ai)
+											changed = true
+											i = nextIdx
+											continue
+										}
+									}
+								}
+							}
+
 							if last1.op == OpZeroExt and last1.fromSize == 8 and last1.size == 8 and last1.src1 >= 0 and last1.src1 != dstV
 							{
 								for k = arm1Start; k < arm1EndB - 1; k += 1 { append(out, f.insts[k]) }
@@ -5383,6 +5483,149 @@ fn ifConvertDiamondsWithScratch(f:Function, sc:optScratch) bool
 							changed = true
 							i = nextIdx
 							continue
+						}
+					}
+				}
+
+				// Case C: Two-branch short-circuit &&/|| one-sided or two-arm diamond:
+				//   CondBr(c1, L2, Lelse) -> L2: [0..3 pure ops] CondBr(c2, Ltrue, Lelse)
+				//   -> [optional Ltrue: [0..6 pure ops] Br(Ljoin)] -> Lelse: [1..6 pure ops] -> [Br(Ljoin)] -> Ljoin:
+				// (or mirrored polarity where Lelse is the true target of both CondBr1 and CondBr2)
+				if isBoolV[condV] != byte(0) and arm1End < n and f.insts[arm1End].op == OpCondBr and arm1End - arm1Start <= 3
+				{
+					br2 = f.insts[arm1End]
+					condV2 = br2.src1
+					if condV2 >= 0 and condV2 < vc and isBoolV[condV2] != byte(0) and br2.labelId != br2.falseLabel and br2.labelId >= 0 and br2.labelId < lc and br2.falseLabel >= 0 and br2.falseLabel < lc and (br2.labelId == otherLbl or br2.falseLabel == otherLbl) and sc.labelPreds[otherLbl] == 2 and sc.lblMark[otherLbl] != pinGen and arm1End + 2 < n
+					{
+						armOnC1True = !arm1IsTrue
+						armOnC2True = br2.labelId == otherLbl
+						otherTgt2 = br2.falseLabel
+						if !armOnC2True { otherTgt2 = br2.labelId }
+						if armOnC1True == armOnC2True
+						{
+							hasLTrue = false
+							lTrueStart:int64 = 0
+							lTrueEnd:int64 = 0
+							joinLblC = otherTgt2
+							cArmLblIdx = arm1End + 1
+							if f.insts[cArmLblIdx].op == OpLabel and f.insts[cArmLblIdx].labelId == otherTgt2 and sc.labelPreds[otherTgt2] == 1 and sc.lblMark[otherTgt2] != pinGen
+							{
+								lTrueStart = cArmLblIdx + 1
+								lTrueEnd = lTrueStart
+								lTrueLim = lTrueStart + 8
+								if lTrueLim > n { lTrueLim = n }
+								for lTrueEnd < lTrueLim and optIsPureSelectArmOp(f.insts[lTrueEnd].op)
+								{
+									lTrueEnd += 1
+								}
+								if lTrueEnd + 1 < n and f.insts[lTrueEnd].op == OpBr and f.insts[lTrueEnd + 1].op == OpLabel and f.insts[lTrueEnd + 1].labelId == otherLbl
+								{
+									hasLTrue = true
+									joinLblC = f.insts[lTrueEnd].labelId
+									cArmLblIdx = lTrueEnd + 1
+								}
+							}
+							if cArmLblIdx < n and f.insts[cArmLblIdx].op == OpLabel and f.insts[cArmLblIdx].labelId == otherLbl
+							{
+								cArmStart = cArmLblIdx + 1
+								cArmEnd = cArmStart
+								cArmLim = cArmStart + 8
+								if cArmLim > n { cArmLim = n }
+								for cArmEnd < cArmLim and optIsPureSelectArmOp(f.insts[cArmEnd].op)
+								{
+									cArmEnd += 1
+								}
+								cNextIdx = cArmEnd
+								if cNextIdx < n and f.insts[cNextIdx].op == OpBr and f.insts[cNextIdx].labelId == joinLblC
+								{
+									cNextIdx += 1
+								}
+								if cArmEnd > cArmStart and cNextIdx < n and f.insts[cNextIdx].op == OpLabel and f.insts[cNextIdx].labelId == joinLblC
+								{
+									dstV = f.insts[cArmEnd - 1].dst
+									l2Ok = dstV >= 0 and dstV < vc and dstV != condV and dstV != condV2 and !isFloatV[dstV]
+									for k = arm1Start; l2Ok and k < arm1End; k += 1
+									{
+										ki = f.insts[k]
+										if ki.isFloat or ki.dst < 0 or ki.dst >= vc or ki.dst2 >= 0 or ki.dst == dstV or ki.dst == condV or isFloatV[ki.dst] or defCount[ki.dst] != 1
+										{
+											l2Ok = false
+										}
+									}
+									lTrueOk = true
+									if hasLTrue and lTrueEnd > lTrueStart
+									{
+										lTrueOk = f.insts[lTrueEnd - 1].dst == dstV and optCheckSelectArm(f.insts, lTrueStart, lTrueEnd, condV, dstV, vc, defCount, useCount, isFloatV) and optCheckSelectArm(f.insts, lTrueStart, lTrueEnd, condV2, dstV, vc, defCount, useCount, isFloatV)
+									}
+									if l2Ok and lTrueOk and optCheckSelectArm(f.insts, cArmStart, cArmEnd, condV, dstV, vc, defCount, useCount, isFloatV) and optCheckSelectArm(f.insts, cArmStart, cArmEnd, condV2, dstV, vc, defCount, useCount, isFloatV)
+									{
+										// Emit L2's pure ops unconditionally.
+										for k = arm1Start; k < arm1End; k += 1
+										{
+											append(out, f.insts[k])
+										}
+										// Emit Ltrue's pure ops (if any) into valTrue (else dstV).
+										valTrue = dstV
+										if hasLTrue and lTrueEnd > lTrueStart
+										{
+											lastT = f.insts[lTrueEnd - 1]
+											if lastT.op == OpZeroExt and lastT.fromSize == 8 and lastT.size == 8 and lastT.src1 >= 0 and lastT.src1 != dstV
+											{
+												for k = lTrueStart; k < lTrueEnd - 1; k += 1 { append(out, f.insts[k]) }
+												valTrue = lastT.src1
+											}
+											else
+											{
+												valTrue = f.newVreg()
+												for k = lTrueStart; k < lTrueEnd - 1; k += 1 { append(out, f.insts[k]) }
+												lastT.dst = valTrue
+												append(out, lastT)
+											}
+										}
+										// Emit Lelse's pure ops into valC.
+										lastC = f.insts[cArmEnd - 1]
+										valC:int64 = -1
+										if lastC.op == OpZeroExt and lastC.fromSize == 8 and lastC.size == 8 and lastC.src1 >= 0 and lastC.src1 != dstV
+										{
+											for k = cArmStart; k < cArmEnd - 1; k += 1 { append(out, f.insts[k]) }
+											valC = lastC.src1
+										}
+										else
+										{
+											valC = f.newVreg()
+											for k = cArmStart; k < cArmEnd - 1; k += 1 { append(out, f.insts[k]) }
+											lastC.dst = valC
+											append(out, lastC)
+										}
+										combV = f.newVreg()
+										comb = new Inst(OpAnd)
+										if armOnC1True { comb.op = OpOr }
+										comb.dst = combV
+										comb.src1 = condV
+										comb.src2 = condV2
+										comb.size = 4
+										append(out, comb)
+										sel = new Inst(OpSelect)
+										sel.dst = dstV
+										sel.src1 = combV
+										sel.size = 8
+										if armOnC1True
+										{
+											sel.src2 = valC
+											sel.sretVreg = valTrue
+										}
+										else
+										{
+											sel.src2 = valTrue
+											sel.sretVreg = valC
+										}
+										append(out, sel)
+										changed = true
+										i = cNextIdx
+										continue
+									}
+								}
+							}
 						}
 					}
 				}
