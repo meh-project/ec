@@ -673,6 +673,11 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 			foldAndSimplify(f, mod, constGlobals, sc)
 			eliminateDeadCodeWithScratch(f, sc)
 		}
+		if eliminateDeadOverwritesWithScratch(f, sc)
+		{
+			foldAndSimplify(f, mod, constGlobals, sc)
+			eliminateDeadCodeWithScratch(f, sc)
+		}
 		if len(f.ehPads) == 0
 		{
 			hoistDiamondConsts(f, sc)
@@ -7512,6 +7517,7 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 		loopAddBase = new(map[int64]int64)
 		loopAddIdx = new(map[int64]int64)
 		hoistedGlobals:int64 = 0
+		hoistedLocals:int64 = 0
 		hoistedPure:int64 = 0
 		sc.bbGen += 1
 		bg = sc.bbGen
@@ -7593,6 +7599,36 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 					pInst.globalName = inst.globalName
 					pInst.strIndex = inst.strIndex
 					pInst.size = inst.size
+					pInst.line = inst.line
+					append(hoisted, pInst)
+					sc.vregMark[inst.dst] = 0
+					removeIdx[i] = true
+					changed = true
+					continue
+				}
+			}
+			// Tier 1b2: Hoist loop-invariant OpAddrLocal when used for indexed/pointer arithmetic
+			// (nonDirectMemUse), so ARM64 doesn't recompute `add x, sp, #imm` every iteration.
+			if op == OpAddrLocal and !hasCall and loopEnd - hdrIdx <= 200 and inst.localIndex >= 0 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and nonDirectMemUse[inst.dst]
+			{
+				alKey = "AL:" + inst.localIndex.str()
+				prevV, hasPrev = hoistedKeyToVreg[alKey]
+				if hasPrev
+				{
+					hoistAlias[inst.dst] = prevV
+					sc.vregMark[inst.dst] = 0
+					removeIdx[i] = true
+					changed = true
+					continue
+				}
+				if hoistedLocals < 3
+				{
+					hoistedLocals += 1
+					hoistedKeyToVreg[alKey] = inst.dst
+					pInst = new Inst(OpAddrLocal)
+					pInst.dst = inst.dst
+					pInst.localIndex = inst.localIndex
+					pInst.size = 8
 					pInst.line = inst.line
 					append(hoisted, pInst)
 					sc.vregMark[inst.dst] = 0

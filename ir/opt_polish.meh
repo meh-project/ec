@@ -6282,3 +6282,94 @@ fn narrowByteLoadsWithScratch(f:Function, sc:optScratch) bool
 	f.insts = out
 	ret true
 }
+
+// eliminateDeadOverwritesWithScratch removes pure single-destination instructions
+// whose destination vreg is unconditionally overwritten later in the same basic
+// block before any read (e.g. intermediate `*p++ = ...; *p++ = ...;` pointer stores).
+fn eliminateDeadOverwritesWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 2 or vc <= 0
+	{
+		ret false
+	}
+	sc.ensureVregCap(vc)
+	drop = optMakeBoolSlice(n)
+	changed = false
+
+	bbStart:int64 = 0
+	for bbStart < n
+	{
+		bbEnd = bbStart + 1
+		for bbEnd < n and f.insts[bbEnd].op != OpLabel
+		{
+			if optIsBlockBoundary(f.insts[bbEnd].op)
+			{
+				bbEnd += 1
+				break
+			}
+			bbEnd += 1
+		}
+		if bbEnd - bbStart >= 2
+		{
+			sc.bbGen += 1
+			deadGen = sc.bbGen
+			for i = bbEnd - 1; i >= bbStart; i -= 1
+			{
+				inst = f.insts[i]
+				op = inst.op
+				pure = optIsPureSelectArmOp(op) or op == OpAddrLocal or op == OpAddrGlobal
+				if pure and inst.dst >= 0 and inst.dst < vc and inst.dst2 < 0 and sc.vregMark[inst.dst] == deadGen
+				{
+					drop[i] = true
+					changed = true
+					continue
+				}
+				if inst.dst >= 0 and inst.dst < vc
+				{
+					sc.vregMark[inst.dst] = deadGen
+				}
+				if inst.dst2 >= 0 and inst.dst2 < vc
+				{
+					sc.vregMark[inst.dst2] = deadGen
+				}
+				if inst.src1 >= 0 and inst.src1 < vc
+				{
+					sc.vregMark[inst.src1] = 0
+				}
+				if inst.src2 >= 0 and inst.src2 < vc
+				{
+					sc.vregMark[inst.src2] = 0
+				}
+				if inst.sretVreg >= 0 and inst.sretVreg < vc
+				{
+					sc.vregMark[inst.sretVreg] = 0
+				}
+				for ai = 0; ai < len(inst.args); ai += 1
+				{
+					av = inst.args[ai]
+					if av >= 0 and av < vc
+					{
+						sc.vregMark[av] = 0
+					}
+				}
+			}
+		}
+		bbStart = bbEnd
+	}
+	if !changed
+	{
+		ret false
+	}
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if !drop[i]
+		{
+			append(out, f.insts[i])
+		}
+	}
+	f.insts = out
+	ret true
+}
