@@ -1343,15 +1343,17 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 	rmwStoreIdx:int64 = -1
 	rmwBaseV:int64 = -1
 	rmwIdxV:int64 = -1
+	rmwScaled:bool = false
 	i:int64 = 0
 	for i < n
 	{
 		if i == rmwStoreIdx
 		{
-			used = emitFoldedRegMem(em, f, ra, vregUses, i, rmwBaseV, rmwIdxV, 3, true)
+			used = emitFoldedRegMem(em, f, ra, vregUses, i, rmwBaseV, rmwIdxV, 3, rmwScaled)
 			rmwStoreIdx = -1
 			rmwBaseV = -1
 			rmwIdxV = -1
+			rmwScaled = false
 			i += used
 			continue
 		}
@@ -1933,14 +1935,63 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 		}
 
 		// Fold unscaled 64-bit register-offset load/store: OpAdd(base, idx) + OpLoadMem/OpStoreMem
-		if op == ir.OpAdd and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and inst.src1 >= 0 and inst.src2 >= 0 and i + 1 < n and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+		if op == ir.OpAdd and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and inst.src1 >= 0 and inst.src2 >= 0 and i + 1 < n
 		{
 			mInst = f.insts[i + 1]
-			if isValidRegMemSize(mInst.size, mInst.isFloat) and ((mInst.op == ir.OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
+			if isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses) and isValidRegMemSize(mInst.size, mInst.isFloat) and ((mInst.op == ir.OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == ir.OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
 			{
 				used = emitFoldedRegMem(em, f, ra, vregUses, i + 1, inst.src1, inst.src2, 3, false)
 				i += 1 + used
 				continue
+			}
+			// Unscaled RMW pair: OpAdd(base, idx) + OpLoadMem + 1..4 pure ALU + OpStoreMem(same ptr).
+			if rmwStoreIdx < 0 and inst.src1 < len(ra.vregReg) and inst.src2 < len(ra.vregReg) and ra.vregReg[inst.src1] >= 0 and ra.vregReg[inst.src2] >= 0 and mInst.op == ir.OpLoadMem and mInst.src1 == inst.dst and mInst.dst != inst.src1 and mInst.dst != inst.src2 and mInst.dst != inst.dst and isValidRegMemSize(mInst.size, mInst.isFloat)
+			{
+				basePhys = ra.vregReg[inst.src1]
+				idxPhys = ra.vregReg[inst.src2]
+				mDstPhys:int64 = -1
+				if mInst.dst >= 0 and mInst.dst < len(ra.vregReg) { mDstPhys = ra.vregReg[mInst.dst] }
+				if mDstPhys != basePhys and mDstPhys != idxPhys
+				{
+					matchStore:int64 = -1
+					limJ = i + 6
+					if limJ > n { limJ = n }
+					for j = i + 2; j < limJ; j += 1
+					{
+						ji = f.insts[j]
+						if ji.op == ir.OpStoreMem and ji.src1 == inst.dst and ji.src2 != inst.dst and ji.size == mInst.size and ji.isFloat == mInst.isFloat and isDeadAfter(f.insts, ra, j, inst.dst, vregUses)
+						{
+							prevSt = f.insts[j - 1]
+							if !(prevSt.op == ir.OpConst and prevSt.dst == ji.src2)
+							{
+								matchStore = j
+							}
+							break
+						}
+						if ji.src1 == inst.dst or ji.src2 == inst.dst { break }
+						if ji.dst == inst.src1 or ji.dst == inst.src2 or ji.dst2 == inst.src1 or ji.dst2 == inst.src2 { break }
+						constFolded = ji.op == ir.OpConst and !ji.isFloat and j + 1 < limJ and (f.insts[j + 1].op == ir.OpAdd or f.insts[j + 1].op == ir.OpSub) and (f.insts[j + 1].src1 == ji.dst or f.insts[j + 1].src2 == ji.dst) and isDeadAfter(f.insts, ra, j + 1, ji.dst, vregUses) and splitImm12(ji.imm, widthBits(f.insts[j + 1].size)) >= 0
+						if !constFolded
+						{
+							if ji.dst >= 0 and ji.dst < len(ra.vregReg) and (ra.vregReg[ji.dst] == basePhys or ra.vregReg[ji.dst] == idxPhys) { break }
+							if ji.dst2 >= 0 and ji.dst2 < len(ra.vregReg) and (ra.vregReg[ji.dst2] == basePhys or ra.vregReg[ji.dst2] == idxPhys) { break }
+						}
+						if ji.op == ir.OpLabel or ji.op == ir.OpBr or ji.op == ir.OpCondBr or ji.op == ir.OpSwitch or ji.op == ir.OpRet or ji.op == ir.OpCall or ji.op == ir.OpCallIndirect or ji.op == ir.OpStoreMem or ji.op == ir.OpInlineAsm or ji.isVolatile { break }
+					}
+					if matchStore >= 0
+					{
+						used = emitFoldedRegMem(em, f, ra, vregUses, i + 1, inst.src1, inst.src2, 3, false)
+						if i + 1 + used <= matchStore
+						{
+							rmwStoreIdx = matchStore
+							rmwBaseV = inst.src1
+							rmwIdxV = inst.src2
+							rmwScaled = false
+							i += 1 + used
+							continue
+						}
+					}
+				}
 			}
 		}
 
@@ -2353,6 +2404,7 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 											rmwStoreIdx = matchStore
 											rmwBaseV = baseV
 											rmwIdxV = otherSrc
+											rmwScaled = true
 											i += 3 + used
 											continue
 										}

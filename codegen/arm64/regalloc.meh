@@ -398,6 +398,92 @@ fn raEnsureUint(buf:[]uint64, n:int64) []uint64
 	ret buf
 }
 
+// collectRMWExtraUses scans for ARM64 read-modify-write patterns
+// (scaled OpConst+OpShl+OpAdd+OpLoadMem+...+OpStoreMem and unscaled
+// OpAdd+OpLoadMem+...+OpStoreMem) so regalloc keeps baseV and idxV live
+// until the matching OpStoreMem and emit_opt can fold both memory ops.
+fn collectRMWExtraUses(f:ir.Function) map[int64]int64, map[int64]int64
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	rmwBase = new(map[int64]int64)
+	rmwIdx = new(map[int64]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		// Scaled RMW: OpConst(1..3) + OpShl(idx, k) + OpAdd(base, sh) + OpLoadMem(ptr) + ... + OpStoreMem(ptr)
+		if op == ir.OpConst and !inst.isFloat and inst.imm >= uint64(1) and inst.imm <= uint64(3) and inst.dst >= 0 and inst.dst < vc and i + 4 < n
+		{
+			sh = f.insts[i + 1]
+			ad = f.insts[i + 2]
+			ld = f.insts[i + 3]
+			if sh.op == ir.OpShl and !sh.isFloat and sh.size == 8 and sh.src2 == inst.dst and sh.src1 >= 0 and sh.src1 < vc and sh.dst >= 0 and sh.dst < vc and ad.op == ir.OpAdd and !ad.isFloat and ad.size == 8 and ad.dst >= 0 and ad.dst < vc and (ad.src1 == sh.dst or ad.src2 == sh.dst) and ld.op == ir.OpLoadMem and ld.src1 == ad.dst and ld.size == (int64(1) << int64(inst.imm)) and isValidRegMemSize(ld.size, ld.isFloat)
+			{
+				baseV = ad.src1
+				if baseV == sh.dst { baseV = ad.src2 }
+				idxV = sh.src1
+				if baseV >= 0 and baseV < vc and baseV != inst.dst and baseV != sh.dst and ld.dst != baseV and ld.dst != idxV and ld.dst != ad.dst
+				{
+					limJ = i + 8
+					if limJ > n { limJ = n }
+					for j = i + 4; j < limJ; j += 1
+					{
+						ji = f.insts[j]
+						if ji.op == ir.OpStoreMem and ji.src1 == ad.dst and ji.src2 != ad.dst and ji.size == ld.size and ji.isFloat == ld.isFloat
+						{
+							prevSt = f.insts[j - 1]
+							if !(prevSt.op == ir.OpConst and prevSt.dst == ji.src2)
+							{
+								rmwBase[j] = baseV
+								rmwIdx[j] = idxV
+							}
+							break
+						}
+						if ji.src1 == ad.dst or ji.src2 == ad.dst { break }
+						if ji.dst == baseV or ji.dst == idxV or ji.dst2 == baseV or ji.dst2 == idxV { break }
+						if ji.op == ir.OpLabel or ji.op == ir.OpBr or ji.op == ir.OpCondBr or ji.op == ir.OpSwitch or ji.op == ir.OpRet or ji.op == ir.OpCall or ji.op == ir.OpCallIndirect or ji.op == ir.OpStoreMem or ji.op == ir.OpInlineAsm or ji.isVolatile { break }
+					}
+				}
+			}
+		}
+		// Unscaled RMW: OpAdd(base, idx) + OpLoadMem(ptr) + ... + OpStoreMem(ptr)
+		if op == ir.OpAdd and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc and i + 2 < n
+		{
+			ld = f.insts[i + 1]
+			if ld.op == ir.OpLoadMem and ld.src1 == inst.dst and isValidRegMemSize(ld.size, ld.isFloat) and ld.dst != inst.src1 and ld.dst != inst.src2 and ld.dst != inst.dst
+			{
+				baseV = inst.src1
+				idxV = inst.src2
+				limJ = i + 6
+				if limJ > n { limJ = n }
+				for j = i + 2; j < limJ; j += 1
+				{
+					ji = f.insts[j]
+					if ji.op == ir.OpStoreMem and ji.src1 == inst.dst and ji.src2 != inst.dst and ji.size == ld.size and ji.isFloat == ld.isFloat
+					{
+						prevSt = f.insts[j - 1]
+						if !(prevSt.op == ir.OpConst and prevSt.dst == ji.src2)
+						{
+							_, already = rmwBase[j]
+							if !already
+							{
+								rmwBase[j] = baseV
+								rmwIdx[j] = idxV
+							}
+						}
+						break
+					}
+					if ji.src1 == inst.dst or ji.src2 == inst.dst { break }
+					if ji.dst == baseV or ji.dst == idxV or ji.dst2 == baseV or ji.dst2 == idxV { break }
+					if ji.op == ir.OpLabel or ji.op == ir.OpBr or ji.op == ir.OpCondBr or ji.op == ir.OpSwitch or ji.op == ir.OpRet or ji.op == ir.OpCall or ji.op == ir.OpCallIndirect or ji.op == ir.OpStoreMem or ji.op == ir.OpInlineAsm or ji.isVolatile { break }
+				}
+			}
+		}
+	}
+	ret rmwBase, rmwIdx
+}
+
 fn raEnsureBool(buf:[]bool, n:int64) []bool
 {
 	cur = len(buf)
@@ -697,6 +783,7 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 		}
 	}
 
+	rmwBase, rmwIdx = collectRMWExtraUses(f)
 	tmpUses = sc.tmpUses
 	tmpDefs = sc.tmpDefs
 	for b = 0; b < numBB; b += 1
@@ -728,6 +815,15 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 		{
 			inst = f.insts[i]
 			nUses = regallocCollectUses(inst, tmpUses)
+			if len(rmwBase) > 0 and inst.op == ir.OpStoreMem
+			{
+				rb, okR = rmwBase[i]
+				if okR
+				{
+					nUses = raPushInt(tmpUses, nUses, rb)
+					nUses = raPushInt(tmpUses, nUses, rmwIdx[i])
+				}
+			}
 			nDefs = regallocCollectDefs(inst, tmpDefs)
 			for ui = 0; ui < nUses; ui += 1
 			{
@@ -822,7 +918,7 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 	{
 		sc.tmpUses = tmpUses
 		sc.tmpDefs = tmpDefs
-		ret allocateARM64RegsLinear(f, res, availRegs, excluded, bbStart, bbEnd, instToBB, liveIn, liveOut, words, weight, abiHint)
+		ret allocateARM64RegsLinear(f, res, availRegs, excluded, bbStart, bbEnd, instToBB, liveIn, liveOut, words, weight, abiHint, rmwBase, rmwIdx)
 	}
 
 	// 4. Build symmetric interference graph (flattened 1D adjacency bitset).
@@ -861,6 +957,15 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 			}
 			nDefs = regallocCollectDefs(inst, tmpDefs)
 			nUses = regallocCollectUses(inst, tmpUses)
+			if len(rmwBase) > 0 and inst.op == ir.OpStoreMem
+			{
+				rb, okR = rmwBase[i]
+				if okR
+				{
+					nUses = raPushInt(tmpUses, nUses, rb)
+					nUses = raPushInt(tmpUses, nUses, rmwIdx[i])
+				}
+			}
 
 			for di = 0; di < nDefs; di += 1
 			{
@@ -1385,7 +1490,7 @@ fn mergeSegmentsIntoList(hotS:[]int64, hotE:[]int64, addS:[]int64, addE:[]int64)
 
 // allocateARM64RegsLinear performs exact-CFG-liveness multi-segment linear-scan register
 // allocation + spill-slot colouring for giant functions (vregCount > 1536).
-fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64, excluded:[]bool, bbStart:[]int64, bbEnd:[]int64, instToBB:[]int64, liveIn:[]uint64, liveOut:[]uint64, words:int64, weight:[]int64, abiHint:[]int64) regAllocResult
+fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64, excluded:[]bool, bbStart:[]int64, bbEnd:[]int64, instToBB:[]int64, liveIn:[]uint64, liveOut:[]uint64, words:int64, weight:[]int64, abiHint:[]int64, rmwBase:map[int64]int64, rmwIdx:map[int64]int64) regAllocResult
 {
 	n = f.vregCount
 	numInsts = len(f.insts)
@@ -1452,6 +1557,15 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 			inst = f.insts[i]
 			op = inst.op
 			nUses = regallocCollectUses(inst, tmpUses)
+			if len(rmwBase) > 0 and op == ir.OpStoreMem
+			{
+				rb, okR = rmwBase[i]
+				if okR
+				{
+					nUses = raPushInt(tmpUses, nUses, rb)
+					nUses = raPushInt(tmpUses, nUses, rmwIdx[i])
+				}
+			}
 			nDefs = regallocCollectDefs(inst, tmpDefs)
 			for ui = 0; ui < nUses; ui += 1
 			{
