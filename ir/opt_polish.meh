@@ -4844,3 +4844,106 @@ fn sinkSingleUseConstsWithScratch(f:Function, sc:optScratch) bool
 	f.insts = out
 	ret true
 }
+
+// cseBlockMulConstsWithScratch deduplicates repeated non-zero OpConst values
+// within a single basic block when they are only consumed by register-only
+// operands (OpMul with non-shift-add multiplier, or OpSelect value operands).
+// This eliminates repeated materialisations of transform/YUV constants (e.g.
+// 0x8a9, 0x14e8, 0xff) across unrolled 4x4 butterflies and pixel pipelines.
+fn cseBlockMulConstsWithScratch(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 4 or vc <= 0 { ret false }
+	defCount = optComputeDefCountsInto(f, sc)
+	// Classify each single-def non-zero OpConst: true if all uses across the function
+	// are OpSelect value operands or non-shift-add OpMul operands.
+	isRegConst = optMakeBoolSlice(vc)
+	constImm = new([]uint64)
+	for v = 0; v < vc; v += 1 { append(constImm, uint64(0)) }
+	hasCand = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpConst and !inst.isFloat and inst.imm != uint64(0) and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			isRegConst[inst.dst] = true
+			constImm[inst.dst] = inst.imm
+			hasCand = true
+		}
+	}
+	if !hasCand { ret false }
+
+	useCnt = optMakeIntSlice(vc, 0)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if inst.src1 >= 0 and inst.src1 < vc and isRegConst[inst.src1]
+		{
+			cimm = constImm[inst.src1]
+			isShiftMul = (cimm & (cimm - uint64(1))) == uint64(0) or cimm == uint64(3) or cimm == uint64(5) or cimm == uint64(9)
+			if op == OpMul and !isShiftMul { useCnt[inst.src1] += 1 } else { isRegConst[inst.src1] = false }
+		}
+		if inst.src2 >= 0 and inst.src2 < vc and isRegConst[inst.src2]
+		{
+			cimm = constImm[inst.src2]
+			isShiftMul = (cimm & (cimm - uint64(1))) == uint64(0) or cimm == uint64(3) or cimm == uint64(5) or cimm == uint64(9)
+			if op == OpSelect or (op == OpMul and !isShiftMul) { useCnt[inst.src2] += 1 } else { isRegConst[inst.src2] = false }
+		}
+		if inst.sretVreg >= 0 and inst.sretVreg < vc and isRegConst[inst.sretVreg]
+		{
+			if op == OpSelect { useCnt[inst.sretVreg] += 1 } else { isRegConst[inst.sretVreg] = false }
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { isRegConst[a] = false }
+		}
+	}
+
+	alias = new(map[int64]int64)
+	drop = optMakeBoolSlice(n)
+	bbStart:int64 = 0
+	for bbStart < n
+	{
+		bbEnd = bbStart + 1
+		for bbEnd < n and f.insts[bbEnd].op != OpLabel
+		{
+			bbEnd += 1
+		}
+		// Count occurrences of each eligible constant in this BB.
+		immFirst = new(map[uint64]int64)
+		immDistinct:int64 = 0
+		for i = bbStart; i < bbEnd; i += 1
+		{
+			inst = f.insts[i]
+			if inst.op == OpConst and inst.dst >= 0 and inst.dst < vc and isRegConst[inst.dst] and useCnt[inst.dst] > 0
+			{
+				prevV, ok = immFirst[inst.imm]
+				if ok
+				{
+					alias[inst.dst] = prevV
+					drop[i] = true
+				}
+				else if immDistinct < 8
+				{
+					immFirst[inst.imm] = inst.dst
+					immDistinct += 1
+				}
+			}
+		}
+		bbStart = bbEnd
+	}
+	if len(alias) == 0 { ret false }
+
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		if drop[i] { continue }
+		inst = f.insts[i]
+		rewriteInstUses(inst, alias)
+		append(out, inst)
+	}
+	f.insts = out
+	ret true
+}

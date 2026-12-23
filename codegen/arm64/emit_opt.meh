@@ -1154,6 +1154,35 @@ fn tryFoldCondSelect(em:emitter, f:ir.Function, brIdx:int64, cond:int64, labelRe
 	ret 0
 }
 
+fn emitArm64Select(em:emitter, sel:ir.Inst, cond:int64, isZeroConst:[]bool)
+{
+	rd = em.dstVregReg(sel.dst, 9)
+	cs = new arm64.Instruction
+	cs.opcode = arm64.CSEL
+	cs.rd = cgGPR(rd, 64)
+	if sel.src2 >= 0 and sel.src2 < len(isZeroConst) and isZeroConst[sel.src2]
+	{
+		cs.rn = cgZR(64)
+	}
+	else
+	{
+		rt = em.loadVregReg(sel.src2, 9)
+		cs.rn = cgGPR(rt, 64)
+	}
+	if sel.sretVreg >= 0 and sel.sretVreg < len(isZeroConst) and isZeroConst[sel.sretVreg]
+	{
+		cs.rm = cgZR(64)
+	}
+	else
+	{
+		rf = em.loadVregReg(sel.sretVreg, 10)
+		cs.rm = cgGPR(rf, 64)
+	}
+	cs.condition = cond
+	em.emitInst(cs)
+	em.commitVreg(rd, sel.dst)
+}
+
 fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 {
 	n = len(f.insts)
@@ -1176,6 +1205,58 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 					vregUses[u] += 1
 				}
 			}
+		}
+	}
+
+	// Track single-def integer OpConst(0) vregs so OpSelect can use XZR directly
+	// without materialising #0 into a register.
+	zeroDefCnt = new([]int64)
+	isZeroConst = new([]bool)
+	zeroOnlySelect = new([]bool)
+	for v = 0; v < f.vregCount; v += 1
+	{
+		append(zeroDefCnt, 0)
+		append(isZeroConst, false)
+		append(zeroOnlySelect, false)
+	}
+	for zi = 0; zi < n; zi += 1
+	{
+		zinst = f.insts[zi]
+		if zinst.dst >= 0 and zinst.dst < f.vregCount
+		{
+			zeroDefCnt[zinst.dst] += 1
+			if zinst.op == ir.OpConst and !zinst.isFloat and zinst.imm == uint64(0)
+			{
+				isZeroConst[zinst.dst] = true
+			}
+		}
+		if zinst.dst2 >= 0 and zinst.dst2 < f.vregCount
+		{
+			zeroDefCnt[zinst.dst2] += 2
+		}
+		if zinst.op == ir.OpInlineAsm
+		{
+			for a = zinst.args
+			{
+				if a >= 0 and a < f.vregCount { zeroDefCnt[a] += 2 }
+			}
+		}
+	}
+	for v = 0; v < f.vregCount; v += 1
+	{
+		if zeroDefCnt[v] != 1 { isZeroConst[v] = false }
+		zeroOnlySelect[v] = isZeroConst[v]
+	}
+	for zi = 0; zi < n; zi += 1
+	{
+		zinst = f.insts[zi]
+		zop = zinst.op
+		if zinst.src1 >= 0 and zinst.src1 < f.vregCount { zeroOnlySelect[zinst.src1] = false }
+		if zinst.src2 >= 0 and zinst.src2 < f.vregCount and zop != ir.OpSelect { zeroOnlySelect[zinst.src2] = false }
+		if zinst.sretVreg >= 0 and zinst.sretVreg < f.vregCount and zop != ir.OpSelect { zeroOnlySelect[zinst.sretVreg] = false }
+		for a = zinst.args
+		{
+			if a >= 0 and a < f.vregCount { zeroOnlySelect[a] = false }
 		}
 	}
 
@@ -1332,6 +1413,26 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 		}
 
 		op = inst.op
+
+		if op == ir.OpConst and inst.dst >= 0 and inst.dst < len(zeroOnlySelect) and zeroOnlySelect[inst.dst]
+		{
+			i += 1
+			continue
+		}
+
+		if op == ir.OpSelect
+		{
+			rc = em.loadVregReg(inst.src1, 9)
+			cmp = new arm64.Instruction
+			cmp.opcode = arm64.SUBSImm
+			cmp.rd = cgZR(64)
+			cmp.rn = cgGPR(rc, 64)
+			cmp.immediate = 0
+			em.emitInst(cmp)
+			emitArm64Select(em, inst, condNE, isZeroConst)
+			i += 1
+			continue
+		}
 
 		// Fallthrough unconditional branch elision.
 		if op == ir.OpBr and nextLabelMatches(f.insts, i + 1, inst.labelId)
@@ -2537,17 +2638,9 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 							{
 								r1 = em.loadVregReg(otherSrc, 9)
 								em.emitLogicalImm(ir.OpAnd, true, 31, r1, immN, immr, imms, w)
-								rt = em.loadVregReg(br.src2, 9)
-								rf = em.loadVregReg(br.sretVreg, 10)
-								rd = em.dstVregReg(br.dst, 9)
-								cs = new arm64.Instruction
-								cs.opcode = arm64.CSEL
-								cs.rd = cgGPR(rd, 64)
-								cs.rn = cgGPR(rt, 64)
-								cs.rm = cgGPR(rf, 64)
-								if cmpInst.op == ir.OpCmpEq { cs.condition = condEQ } else { cs.condition = condNE }
-								em.emitInst(cs)
-								em.commitVreg(rd, br.dst)
+								scond = condNE
+								if cmpInst.op == ir.OpCmpEq { scond = condEQ }
+								emitArm64Select(em, br, scond, isZeroConst)
 								i += 5
 								continue
 							}
@@ -2676,18 +2769,7 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						}
 						if i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpSelect and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
 						{
-							sel = f.insts[i + 2]
-							rt = em.loadVregReg(sel.src2, 9)
-							rf = em.loadVregReg(sel.sretVreg, 10)
-							rd = em.dstVregReg(sel.dst, 9)
-							cs = new arm64.Instruction
-							cs.opcode = arm64.CSEL
-							cs.rd = cgGPR(rd, 64)
-							cs.rn = cgGPR(rt, 64)
-							cs.rm = cgGPR(rf, 64)
-							cs.condition = cond
-							em.emitInst(cs)
-							em.commitVreg(rd, sel.dst)
+							emitArm64Select(em, f.insts[i + 2], cond, isZeroConst)
 							i += 3
 							continue
 						}
@@ -2871,17 +2953,7 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 				cmp.rn = cgGPR(r1, w)
 				cmp.rm = cgGPR(r2, w)
 				em.emitInst(cmp)
-				rt = em.loadVregReg(next.src2, 9)
-				rf = em.loadVregReg(next.sretVreg, 10)
-				rd = em.dstVregReg(next.dst, 9)
-				cs = new arm64.Instruction
-				cs.opcode = arm64.CSEL
-				cs.rd = cgGPR(rd, 64)
-				cs.rn = cgGPR(rt, 64)
-				cs.rm = cgGPR(rf, 64)
-				cs.condition = mapCond(op)
-				em.emitInst(cs)
-				em.commitVreg(rd, next.dst)
+				emitArm64Select(em, next, mapCond(op), isZeroConst)
 				i += 2
 				continue
 			}

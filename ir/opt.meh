@@ -702,6 +702,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 			splitCallFreeLoopInvariants(f, sc)
 			rotateStepBlocks(f)
 			sinkSingleUseConstsWithScratch(f, sc)
+			cseBlockMulConstsWithScratch(f, sc)
 		}
 	}
 	if mergeReturnTails(f)
@@ -5326,7 +5327,10 @@ fn compactVregs(f:Function, sc:optScratch)
 		e = lastPos[v]
 		vcCls = vClass[v]
 		chosen:int64 = -1
-		if vcCls != 1
+		// Only merge disjoint live ranges on giant functions (> 1024 active vregs);
+		// on normal functions, keep distinct vregs separate so graph-colouring regalloc
+		// and spilled-vreg rematerialisation do not inherit unioned interference edges.
+		if vcCls != 1 and len(order) > 1024
 		{
 			for idx = 0; idx < len(slotEnd); idx += 1
 			{
@@ -7607,6 +7611,64 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 			{
 				sc.bbConstGen[inst.dst] = bg
 				sc.bbConstVal[inst.dst] = inst.imm
+				// Hoist non-zero constants in small call-free loops when they are only
+				// used by OpSelect (value operand) or non-shift-add OpMul, which always
+				// require a register operand on ARM64.
+				if !hasCall and loopEnd - hdrIdx <= 140 and hoistedPure < 6 and !inst.isFloat and inst.imm != uint64(0)
+				{
+					cv = inst.dst
+					cimm = inst.imm
+					isShiftMul = (cimm & (cimm - uint64(1))) == uint64(0) or cimm == uint64(3) or cimm == uint64(5) or cimm == uint64(9)
+					onlyRegUse = true
+					hasRegUse = false
+					for ui = hdrIdx; ui <= loopEnd; ui += 1
+					{
+						u = f.insts[ui]
+						uop = u.op
+						if u.src1 == cv
+						{
+							if uop == OpMul and !isShiftMul { hasRegUse = true } else { onlyRegUse = false; break }
+						}
+						if u.src2 == cv
+						{
+							if uop == OpSelect or (uop == OpMul and !isShiftMul) { hasRegUse = true } else { onlyRegUse = false; break }
+						}
+						if u.sretVreg == cv
+						{
+							if uop == OpSelect { hasRegUse = true } else { onlyRegUse = false; break }
+						}
+						for ua = u.args
+						{
+							if ua == cv { onlyRegUse = false; break }
+						}
+						if !onlyRegUse { break }
+					}
+					if onlyRegUse and hasRegUse
+					{
+						cKey = "C:" + cimm.str()
+						prevV, hasPrev = hoistedKeyToVreg[cKey]
+						if hasPrev
+						{
+							hoistAlias[cv] = prevV
+							sc.vregMark[cv] = 0
+							removeIdx[i] = true
+							changed = true
+							continue
+						}
+						hoistedPure += 1
+						hoistedKeyToVreg[cKey] = cv
+						pInst = new Inst(OpConst)
+						pInst.dst = cv
+						pInst.imm = cimm
+						pInst.size = inst.size
+						pInst.line = inst.line
+						append(hoisted, pInst)
+						sc.vregMark[cv] = 0
+						removeIdx[i] = true
+						changed = true
+						continue
+					}
+				}
 				continue
 			}
 			// Tier 1c: Pure loop-invariant unary/binary arithmetic in call-free loops (e.g. -stride, -2*stride, base+0xc0).
