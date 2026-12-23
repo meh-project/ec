@@ -2974,6 +2974,8 @@ fn sroaPackedSmallStructs(f:Function) bool
 	memLi = new(map[int64]int64)
 	memOff = new(map[int64]int64)
 	memCnt = new(map[int64]int64)
+	hasNarrowStore = new(map[int64]bool)
+	allWriteMask = new(map[int64]uint64)
 
 	for ii = 0; ii < n; ii += 1
 	{
@@ -3079,12 +3081,22 @@ fn sroaPackedSmallStructs(f:Function) bool
 			if ok
 			{
 				off = addrOff[inst.src1]
+				sz = inst.size
 				loc = f.locals[li]
-				if !inst.isVolatile and !inst.isFloat and off == 0 and inst.size == loc.size
+				if !inst.isVolatile and !inst.isFloat and (sz == 1 or sz == 2 or sz == 4 or sz == 8) and off >= 0 and off + sz <= loc.size
 				{
 					memLi[ii] = li
-					memOff[ii] = 0
+					memOff[ii] = off
 					memCnt[li] = memCnt[li] + 1
+					if sz < loc.size
+					{
+						hasNarrowStore[li] = true
+					}
+					fm:uint64 = uint64(0xff)
+					if sz == 2 { fm = uint64(0xffff) }
+					else if sz == 4 { fm = uint64(0xffffffff) }
+					else if sz == 8 { fm = uint64(0xffffffffffffffff) }
+					allWriteMask[li] = allWriteMask[li] | (fm << uint64(off * 8))
 				}
 				else
 				{
@@ -3118,10 +3130,66 @@ fn sroaPackedSmallStructs(f:Function) bool
 		}
 	}
 
+	// For locals with narrow stores, require freshPerBB: every read of li in any
+	// basic block must be preceded in the same BB by stores covering all bytes ever
+	// written to li. That guarantees li is never live across BB boundaries, needs no
+	// entry zero-init, and builds the packed scalar purely with shift+OR in registers.
+	notFresh = new(map[int64]bool)
+	if len(hasNarrowStore) > 0
+	{
+		bbMask = new(map[int64]uint64)
+		for ii = 0; ii < n; ii += 1
+		{
+			inst = f.insts[ii]
+			op = inst.op
+			if op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet
+			{
+				if len(bbMask) > 0 { bbMask = new(map[int64]uint64) }
+				continue
+			}
+			if op == OpLoadLocal and hasNarrowStore[inst.localIndex]
+			{
+				li = inst.localIndex
+				if (bbMask[li] & allWriteMask[li]) != allWriteMask[li]
+				{
+					notFresh[li] = true
+				}
+				continue
+			}
+			if op == OpStoreLocal and hasNarrowStore[inst.localIndex]
+			{
+				li = inst.localIndex
+				bbMask[li] = allWriteMask[li]
+				continue
+			}
+			li, ok = memLi[ii]
+			if ok and hasNarrowStore[li]
+			{
+				if op == OpLoadMem
+				{
+					if (bbMask[li] & allWriteMask[li]) != allWriteMask[li]
+					{
+						notFresh[li] = true
+					}
+				}
+				else if op == OpStoreMem
+				{
+					off = memOff[ii]
+					sz = inst.size
+					fm:uint64 = uint64(0xff)
+					if sz == 2 { fm = uint64(0xffff) }
+					else if sz == 4 { fm = uint64(0xffffffff) }
+					else if sz == 8 { fm = uint64(0xffffffffffffffff) }
+					bbMask[li] = bbMask[li] | (fm << uint64(off * 8))
+				}
+			}
+		}
+	}
+
 	canRewrite = new(map[int64]bool)
 	for li, cnt = memCnt
 	{
-		if cnt > 0 and !escaped[li]
+		if cnt > 0 and !escaped[li] and (!hasNarrowStore[li] or !notFresh[li])
 		{
 			canRewrite[li] = true
 		}
@@ -3132,9 +3200,17 @@ fn sroaPackedSmallStructs(f:Function) bool
 	}
 
 	out = new([]Inst)
+	bbWritten = new(map[int64]uint64)
 	for ii = 0; ii < n; ii += 1
 	{
 		inst = f.insts[ii]
+		op = inst.op
+		if op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet
+		{
+			if len(bbWritten) > 0 { bbWritten = new(map[int64]uint64) }
+			append(out, inst)
+			continue
+		}
 		li, ok = memLi[ii]
 		if ok and canRewrite[li]
 		{
@@ -3142,11 +3218,120 @@ fn sroaPackedSmallStructs(f:Function) bool
 			off = memOff[ii]
 			if inst.op == OpStoreMem
 			{
-				inst.op = OpStoreLocal
-				inst.localIndex = li
-				inst.src1 = inst.src2
-				inst.src2 = -1
-				append(out, inst)
+				sz = inst.size
+				if off == 0 and sz == loc.size
+				{
+					inst.op = OpStoreLocal
+					inst.localIndex = li
+					inst.src1 = inst.src2
+					inst.src2 = -1
+					append(out, inst)
+					bbWritten[li] = allWriteMask[li]
+					continue
+				}
+				aluSz:int64 = 4
+				if loc.size == 8 { aluSz = 8 }
+				fieldMask:uint64 = uint64(0xff)
+				if sz == 2 { fieldMask = uint64(0xffff) }
+				else if sz == 4 { fieldMask = uint64(0xffffffff) }
+				shiftBits = uint64(off * 8)
+				shiftedField = fieldMask << shiftBits
+
+				valV = f.newVreg()
+				ze = new Inst(OpZeroExt)
+				ze.dst = valV
+				ze.src1 = inst.src2
+				ze.fromSize = sz
+				ze.size = aluSz
+				ze.line = inst.line
+				append(out, ze)
+
+				if off > 0
+				{
+					cSh = f.newVreg()
+					cs = new Inst(OpConst)
+					cs.dst = cSh
+					cs.imm = shiftBits
+					cs.size = aluSz
+					cs.line = inst.line
+					append(out, cs)
+
+					shV = f.newVreg()
+					sh = new Inst(OpShl)
+					sh.dst = shV
+					sh.src1 = valV
+					sh.src2 = cSh
+					sh.size = aluSz
+					sh.isUnsigned = true
+					sh.line = inst.line
+					append(out, sh)
+					valV = shV
+				}
+
+				prevMask = bbWritten[li]
+				bbWritten[li] = prevMask | shiftedField
+				if prevMask == uint64(0)
+				{
+					// First write in this BB: prior bytes are dead (freshPerBB).
+					st = new Inst(OpStoreLocal)
+					st.localIndex = li
+					st.src1 = valV
+					st.size = loc.size
+					st.line = inst.line
+					append(out, st)
+					continue
+				}
+
+				oldV = f.newVreg()
+				ld = new Inst(OpLoadLocal)
+				ld.dst = oldV
+				ld.localIndex = li
+				ld.size = loc.size
+				ld.isUnsigned = true
+				ld.line = inst.line
+				append(out, ld)
+
+				baseV = oldV
+				if (prevMask & shiftedField) != uint64(0)
+				{
+					keepMask = uint64(0xffffffffffffffff) ^ shiftedField
+					if aluSz == 4 { keepMask = keepMask & uint64(0xffffffff) }
+					cKeep = f.newVreg()
+					ck = new Inst(OpConst)
+					ck.dst = cKeep
+					ck.imm = keepMask
+					ck.size = aluSz
+					ck.line = inst.line
+					append(out, ck)
+
+					clrV = f.newVreg()
+					an = new Inst(OpAnd)
+					an.dst = clrV
+					an.src1 = oldV
+					an.src2 = cKeep
+					an.size = aluSz
+					an.isUnsigned = true
+					an.line = inst.line
+					append(out, an)
+					baseV = clrV
+				}
+
+				newV = f.newVreg()
+				oi = new Inst(OpOr)
+				oi.dst = newV
+				oi.src1 = baseV
+				oi.src2 = valV
+				oi.size = aluSz
+				oi.isUnsigned = true
+				oi.line = inst.line
+				append(out, oi)
+
+				st = new Inst(OpStoreLocal)
+				st.localIndex = li
+				st.src1 = newV
+				st.size = loc.size
+				st.line = inst.line
+				append(out, st)
 				continue
 			}
 			if inst.op == OpLoadMem
