@@ -606,6 +606,12 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 				eliminateUnreachableWithScratch(f, sc)
 				eliminateDeadCodeWithScratch(f, sc)
 			}
+			for ifR:int64 = 0; ifR < 3; ifR += 1
+			{
+				if !ifConvertDiamondsWithScratch(f, sc) { break }
+				eliminateUnreachableWithScratch(f, sc)
+				eliminateDeadCodeWithScratch(f, sc)
+			}
 		}
 		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[9] += t1 - t0; if r1 > r0 { passKb[9] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if eliminateRedundantExtendsAndMasksWithScratch(f, sc)
@@ -619,11 +625,21 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		if len(f.ehPads) == 0 and !optSize and unrollSmallLoopsWithScratch(f, sc)
 		{
 			foldAndSimplify(f, mod, constGlobals, sc)
+			if sroaSmallStructs(f)
+			{
+				foldAndSimplify(f, mod, constGlobals, sc)
+				promoteLocalsToVregsWithScratch(f, sc)
+			}
 			eliminateRedundantExtendsAndMasksWithScratch(f, sc)
 			eliminateDeadCodeWithScratch(f, sc)
 			if unrollSmallLoopsWithScratch(f, sc)
 			{
 				foldAndSimplify(f, mod, constGlobals, sc)
+				if sroaSmallStructs(f)
+				{
+					foldAndSimplify(f, mod, constGlobals, sc)
+					promoteLocalsToVregsWithScratch(f, sc)
+				}
 				eliminateRedundantExtendsAndMasksWithScratch(f, sc)
 				eliminateDeadCodeWithScratch(f, sc)
 			}
@@ -2801,11 +2817,57 @@ fn sroaSmallStructs(f:Function) bool
 	structOffsets = new(map[int64][]int64)
 	memCount = new(map[int64]int64)
 	zeroStoreIndices = new(map[int64]bool)
+	memTargetLi = new(map[int64]int64)
+	memTargetOff = new(map[int64]int64)
+
+	// Track which multi-def vregs cross basic block boundaries.
+	vregDefBB = new([]int64)
+	vregCrossesBB = new([]bool)
+	for vi = 0; vi < f.vregCount; vi += 1
+	{
+		append(vregDefBB, -1)
+		append(vregCrossesBB, false)
+	}
+	curBB:int64 = 0
+	for ii = 0; ii < n; ii += 1
+	{
+		inst = f.insts[ii]
+		if inst.op == OpLabel
+		{
+			curBB += 1
+			continue
+		}
+		if inst.src1 >= 0 and inst.src1 < f.vregCount and vregDefBB[inst.src1] != curBB { vregCrossesBB[inst.src1] = true }
+		if inst.src2 >= 0 and inst.src2 < f.vregCount and vregDefBB[inst.src2] != curBB { vregCrossesBB[inst.src2] = true }
+		if inst.sretVreg >= 0 and inst.sretVreg < f.vregCount and vregDefBB[inst.sretVreg] != curBB { vregCrossesBB[inst.sretVreg] = true }
+		for ai = 0; ai < len(inst.args); ai += 1
+		{
+			av = inst.args[ai]
+			if av >= 0 and av < f.vregCount and vregDefBB[av] != curBB { vregCrossesBB[av] = true }
+		}
+		if inst.dst >= 0 and inst.dst < f.vregCount
+		{
+			if vregDefBB[inst.dst] >= 0 and vregDefBB[inst.dst] != curBB { vregCrossesBB[inst.dst] = true }
+			vregDefBB[inst.dst] = curBB
+		}
+	}
+	multiDefPtrs = new([]int64)
 
 	for ii = 0; ii < n; ii += 1
 	{
 		inst = f.insts[ii]
 		op = inst.op
+		if op == OpLabel
+		{
+			for mi = 0; mi < len(multiDefPtrs); mi += 1
+			{
+				mv = multiDefPtrs[mi]
+				delete(addrBase, mv)
+				delete(addrOff, mv)
+			}
+			multiDefPtrs = new([]int64)
+			continue
+		}
 		if op == OpLoadLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
 		{
 			loc = f.locals[inst.localIndex]
@@ -2813,13 +2875,19 @@ fn sroaSmallStructs(f:Function) bool
 			{
 				escaped[inst.localIndex] = true
 			}
-			else if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+			else if inst.dst >= 0 and inst.dst < f.vregCount and (defCount[inst.dst] == 1 or !vregCrossesBB[inst.dst])
 			{
 				sli, ok = slotAddrBase[inst.localIndex]
 				if ok
 				{
 					addrBase[inst.dst] = sli
 					addrOff[inst.dst] = slotAddrOff[inst.localIndex]
+					if defCount[inst.dst] > 1 { append(multiDefPtrs, inst.dst) }
+				}
+				else if defCount[inst.dst] > 1
+				{
+					delete(addrBase, inst.dst)
+					delete(addrOff, inst.dst)
 				}
 			}
 			continue
@@ -2852,39 +2920,47 @@ fn sroaSmallStructs(f:Function) bool
 			loc = f.locals[inst.localIndex]
 			if loc.size > 8 and loc.size <= 64 and !loc.isFloat and !loc.isVolatile
 			{
-				if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+				if inst.dst >= 0 and inst.dst < f.vregCount and (defCount[inst.dst] == 1 or !vregCrossesBB[inst.dst])
 				{
 					addrBase[inst.dst] = inst.localIndex
 					addrOff[inst.dst] = 0
+					if defCount[inst.dst] > 1 { append(multiDefPtrs, inst.dst) }
 				}
 				else
 				{
 					escaped[inst.localIndex] = true
 				}
 			}
+			else if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] > 1
+			{
+				delete(addrBase, inst.dst)
+				delete(addrOff, inst.dst)
+			}
 			continue
 		}
-		if (op == OpSignExt or op == OpZeroExt) and inst.fromSize == 8 and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		if (op == OpSignExt or op == OpZeroExt) and inst.fromSize == 8 and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and (defCount[inst.dst] == 1 or !vregCrossesBB[inst.dst])
 		{
 			li, ok = addrBase[inst.src1]
 			if ok
 			{
 				addrBase[inst.dst] = li
 				addrOff[inst.dst] = addrOff[inst.src1]
+				if defCount[inst.dst] > 1 { append(multiDefPtrs, inst.dst) }
 				continue
 			}
 		}
-		if op == OpAdd and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] == 1
+		if op == OpAdd and inst.size == 8 and inst.dst >= 0 and inst.dst < f.vregCount and (defCount[inst.dst] == 1 or !vregCrossesBB[inst.dst])
 		{
 			li1, ok1 = addrBase[inst.src1]
 			c2, hasC2 = constVal[inst.src2]
 			if ok1 and hasC2
 			{
 				newOff = addrOff[inst.src1] + int64(c2)
-				if newOff >= 0 and newOff < f.locals[li1].size
+				if newOff >= 0 and newOff <= f.locals[li1].size
 				{
 					addrBase[inst.dst] = li1
 					addrOff[inst.dst] = newOff
+					if defCount[inst.dst] > 1 { append(multiDefPtrs, inst.dst) }
 					continue
 				}
 				escaped[li1] = true
@@ -2895,10 +2971,11 @@ fn sroaSmallStructs(f:Function) bool
 			if ok2 and hasC1
 			{
 				newOff = addrOff[inst.src2] + int64(c1)
-				if newOff >= 0 and newOff < f.locals[li2].size
+				if newOff >= 0 and newOff <= f.locals[li2].size
 				{
 					addrBase[inst.dst] = li2
 					addrOff[inst.dst] = newOff
+					if defCount[inst.dst] > 1 { append(multiDefPtrs, inst.dst) }
 					continue
 				}
 				escaped[li2] = true
@@ -2918,6 +2995,8 @@ fn sroaSmallStructs(f:Function) bool
 				}
 				else
 				{
+					memTargetLi[ii] = li
+					memTargetOff[ii] = off
 					fkey = li * 64 + off
 					prevSz, seen = fieldSize[fkey]
 					if seen
@@ -2965,6 +3044,8 @@ fn sroaSmallStructs(f:Function) bool
 					escaped[li] = true
 					continue
 				}
+				memTargetLi[ii] = li
+				memTargetOff[ii] = off
 				cv, hasCv = constVal[inst.src2]
 				if hasCv and cv == uint64(0) and !inst.isFloat and (sz == 8 or sz == 1)
 				{
@@ -3019,6 +3100,11 @@ fn sroaSmallStructs(f:Function) bool
 				if ok { escaped[li] = true }
 			}
 		}
+		if inst.dst >= 0 and inst.dst < f.vregCount and defCount[inst.dst] > 1
+		{
+			delete(addrBase, inst.dst)
+			delete(addrOff, inst.dst)
+		}
 	}
 
 	// Validate non-overlapping fields and zero-init store containment.
@@ -3054,12 +3140,12 @@ fn sroaSmallStructs(f:Function) bool
 	for ii, _ = zeroStoreIndices
 	{
 		inst = f.insts[ii]
-		li = addrBase[inst.src1]
+		li = memTargetLi[ii]
 		if escaped[li]
 		{
 			continue
 		}
-		zOff = addrOff[inst.src1]
+		zOff = memTargetOff[ii]
 		zEnd = zOff + inst.size
 		for fOff = structOffsets[li]
 		{
@@ -3105,10 +3191,10 @@ fn sroaSmallStructs(f:Function) bool
 		inst = f.insts[ii]
 		if inst.op == OpLoadMem
 		{
-			li, ok = addrBase[inst.src1]
+			li, ok = memTargetLi[ii]
 			if ok and splitStructs[li]
 			{
-				fkey = li * 64 + addrOff[inst.src1]
+				fkey = li * 64 + memTargetOff[ii]
 				target = fieldSlot[fkey]
 				inst.op = OpLoadLocal
 				inst.localIndex = target
@@ -3123,12 +3209,12 @@ fn sroaSmallStructs(f:Function) bool
 		}
 		else if inst.op == OpStoreMem and !inst.isVolatile
 		{
-			li, ok = addrBase[inst.src1]
+			li, ok = memTargetLi[ii]
 			if ok and splitStructs[li]
 			{
 				if zeroStoreIndices[ii]
 				{
-					zOff = addrOff[inst.src1]
+					zOff = memTargetOff[ii]
 					zEnd = zOff + inst.size
 					for fOff = structOffsets[li]
 					{
@@ -3148,7 +3234,7 @@ fn sroaSmallStructs(f:Function) bool
 					changed = true
 					continue
 				}
-				fkey = li * 64 + addrOff[inst.src1]
+				fkey = li * 64 + memTargetOff[ii]
 				target = fieldSlot[fkey]
 				inst.op = OpStoreLocal
 				inst.localIndex = target

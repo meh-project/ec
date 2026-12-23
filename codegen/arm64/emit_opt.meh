@@ -2527,12 +2527,30 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 							i += 3
 							continue
 						}
-						// OpConst(bitmask) + OpAnd + OpConst(0) + OpCmpEq/OpCmpNe + OpCondBr -> TBZ/TBNZ or TST + B.cond
+						// OpConst(bitmask) + OpAnd + OpConst(0) + OpCmpEq/OpCmpNe + OpCondBr/OpSelect -> TBZ/TBNZ or TST + B.cond/CSEL
 						if nop == ir.OpAnd and next.dst >= 0 and next.dst < f.vregCount and i + 4 < n
 						{
 							zConst = f.insts[i + 2]
 							cmpInst = f.insts[i + 3]
 							br = f.insts[i + 4]
+							if zConst.op == ir.OpConst and zConst.imm == uint64(0) and zConst.dst >= 0 and zConst.dst < f.vregCount and zConst.dst != next.dst and (cmpInst.op == ir.OpCmpEq or cmpInst.op == ir.OpCmpNe) and cmpInst.size == next.size and ((cmpInst.src1 == next.dst and cmpInst.src2 == zConst.dst) or (cmpInst.src2 == next.dst and cmpInst.src1 == zConst.dst)) and br.op == ir.OpSelect and br.src1 == cmpInst.dst and isDeadAfter(f.insts, ra, i + 4, next.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, zConst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, cmpInst.dst, vregUses)
+							{
+								r1 = em.loadVregReg(otherSrc, 9)
+								em.emitLogicalImm(ir.OpAnd, true, 31, r1, immN, immr, imms, w)
+								rt = em.loadVregReg(br.src2, 9)
+								rf = em.loadVregReg(br.sretVreg, 10)
+								rd = em.dstVregReg(br.dst, 9)
+								cs = new arm64.Instruction
+								cs.opcode = arm64.CSEL
+								cs.rd = cgGPR(rd, 64)
+								cs.rn = cgGPR(rt, 64)
+								cs.rm = cgGPR(rf, 64)
+								if cmpInst.op == ir.OpCmpEq { cs.condition = condEQ } else { cs.condition = condNE }
+								em.emitInst(cs)
+								em.commitVreg(rd, br.dst)
+								i += 5
+								continue
+							}
 							if zConst.op == ir.OpConst and zConst.imm == uint64(0) and zConst.dst >= 0 and zConst.dst < f.vregCount and zConst.dst != next.dst and (cmpInst.op == ir.OpCmpEq or cmpInst.op == ir.OpCmpNe) and cmpInst.size == next.size and ((cmpInst.src1 == next.dst and cmpInst.src2 == zConst.dst) or (cmpInst.src2 == next.dst and cmpInst.src1 == zConst.dst)) and br.op == ir.OpCondBr and br.src1 == cmpInst.dst and isDeadAfter(f.insts, ra, i + 4, next.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, zConst.dst, vregUses) and isDeadAfter(f.insts, ra, i + 4, cmpInst.dst, vregUses) and !canFoldCondSelect(f, i + 4, labelRefs)
 							{
 								r1 = em.loadVregReg(otherSrc, 9)
@@ -2655,6 +2673,23 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 						if constOnLeft
 						{
 							cond = swapCmpCond(cond)
+						}
+						if i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpSelect and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
+						{
+							sel = f.insts[i + 2]
+							rt = em.loadVregReg(sel.src2, 9)
+							rf = em.loadVregReg(sel.sretVreg, 10)
+							rd = em.dstVregReg(sel.dst, 9)
+							cs = new arm64.Instruction
+							cs.opcode = arm64.CSEL
+							cs.rd = cgGPR(rd, 64)
+							cs.rn = cgGPR(rt, 64)
+							cs.rm = cgGPR(rf, 64)
+							cs.condition = cond
+							em.emitInst(cs)
+							em.commitVreg(rd, sel.dst)
+							i += 3
+							continue
 						}
 						if i + 2 < n and next.dst >= 0 and next.dst < f.vregCount and f.insts[i + 2].op == ir.OpCondBr and f.insts[i + 2].src1 == next.dst and isDeadAfter(f.insts, ra, i + 2, next.dst, vregUses)
 						{
@@ -2825,6 +2860,31 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 		if op >= ir.OpCmpEq and op <= ir.OpCmpUGe and inst.dst >= 0 and inst.dst < f.vregCount and i + 1 < n
 		{
 			next = f.insts[i + 1]
+			if next.op == ir.OpSelect and next.src1 == inst.dst and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
+			{
+				w = widthBits(inst.size)
+				r1 = em.loadVregReg(inst.src1, 9)
+				r2 = em.loadVregReg(inst.src2, 10)
+				cmp = new arm64.Instruction
+				cmp.opcode = arm64.SUBSReg
+				cmp.rd = cgZR(w)
+				cmp.rn = cgGPR(r1, w)
+				cmp.rm = cgGPR(r2, w)
+				em.emitInst(cmp)
+				rt = em.loadVregReg(next.src2, 9)
+				rf = em.loadVregReg(next.sretVreg, 10)
+				rd = em.dstVregReg(next.dst, 9)
+				cs = new arm64.Instruction
+				cs.opcode = arm64.CSEL
+				cs.rd = cgGPR(rd, 64)
+				cs.rn = cgGPR(rt, 64)
+				cs.rm = cgGPR(rf, 64)
+				cs.condition = mapCond(op)
+				em.emitInst(cs)
+				em.commitVreg(rd, next.dst)
+				i += 2
+				continue
+			}
 			if next.op == ir.OpCondBr and next.src1 == inst.dst and isDeadAfter(f.insts, ra, i + 1, inst.dst, vregUses)
 			{
 				w = widthBits(inst.size)
