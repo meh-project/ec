@@ -148,6 +148,151 @@ class condStack
 	}
 }
 
+fn ppRawAlloc(n:int64) uint64
+{
+	unsafe { ret rawAlloc(uint64(n)) }
+}
+
+fn ppRawAllocZero(n:int64) uint64
+{
+	unsafe
+	{
+		p = rawAlloc(uint64(n))
+		for zi:int64 = 0; zi < n; zi += 8
+		{
+			rawStore64(p, zi, 0)
+		}
+		ret p
+	}
+}
+
+fn ppRawFree(p:uint64)
+{
+	unsafe
+	{
+		if p != 0 { rawFree(p) }
+	}
+}
+
+fn ppRawLoad8(p:uint64, off:int64) int64
+{
+	unsafe { ret rawLoad8(p, off) }
+}
+
+fn ppRawStore8(p:uint64, off:int64, val:int64)
+{
+	unsafe { rawStore8(p, off, val) }
+}
+
+fn ppRawLoad64(p:uint64, off:int64) int64
+{
+	unsafe { ret rawLoad64(p, off) }
+}
+
+fn ppRawStore64(p:uint64, off:int64, val:int64)
+{
+	unsafe { rawStore64(p, off, val) }
+}
+
+fn ppRawCopyToBytes(src:uint64, dst:[]byte, n:int64)
+{
+	unsafe
+	{
+		for oi:int64 = 0; oi < n; oi += 1
+		{
+			dst[oi] = byte(rawLoad8(src, oi))
+		}
+	}
+}
+
+fn ppRawGrowBytes(oldBuf:uint64, outLen:int64, newCap:int64) uint64
+{
+	unsafe
+	{
+		nb = rawAlloc(uint64(newCap))
+		words = outLen & (~7)
+		for i:int64 = 0; i < words; i += 8
+		{
+			rawStore64(nb, i, rawLoad64(oldBuf, i))
+		}
+		for i = words; i < outLen; i += 1
+		{
+			rawStore8(nb, i, rawLoad8(oldBuf, i))
+		}
+		rawFree(oldBuf)
+		ret nb
+	}
+}
+
+fn ppRawWriteStr(outBuf:uint64, off:int64, s:string, n:int64, nl:bool)
+{
+	unsafe
+	{
+		for i:int64 = 0; i < n; i += 1
+		{
+			rawStore8(outBuf, off + i, int64(s[i]))
+		}
+		if nl { rawStore8(outBuf, off + n, 10) }
+	}
+}
+
+fn ppRawWriteBytesNL(outBuf:uint64, off:int64, buf:[]byte, s:int64, n:int64)
+{
+	unsafe
+	{
+		for i:int64 = 0; i < n; i += 1
+		{
+			rawStore8(outBuf, off + i, int64(buf[s + i]))
+		}
+		rawStore8(outBuf, off + n, 10)
+	}
+}
+
+fn ppRawFillByte(outBuf:uint64, off:int64, count:int64, val:int64)
+{
+	unsafe
+	{
+		for i:int64 = 0; i < count; i += 1
+		{
+			rawStore8(outBuf, off + i, val)
+		}
+	}
+}
+
+fn ppRawPushRange(rawRanges:uint64, lineCount:int64, lineStart:int64, bufLen:int64, pendingNewlines:int64) int64
+{
+	unsafe
+	{
+		rawStore64(rawRanges, lineCount << 3, lineStart | (bufLen << 32))
+		lineCount += 1
+		emptyPacked = bufLen | (bufLen << 32)
+		rem = pendingNewlines
+		for rem > 0
+		{
+			rawStore64(rawRanges, lineCount << 3, emptyPacked)
+			lineCount += 1
+			rem -= 1
+		}
+	}
+	ret lineCount
+}
+
+fn ppRawPushEmptyRanges(rawRanges:uint64, lineCount:int64, bufLen:int64, pendingNewlines:int64) int64
+{
+	unsafe
+	{
+		emptyPacked = bufLen | (bufLen << 32)
+		rem = pendingNewlines
+		for rem > 0
+		{
+			rawStore64(rawRanges, lineCount << 3, emptyPacked)
+			lineCount += 1
+			rem -= 1
+		}
+	}
+	ret lineCount
+}
+
 class engine
 {
 	opts:Options
@@ -208,14 +353,7 @@ class engine
 		trEnv, trOk = os.Getenv("ECP_TRACE_PREPROC")
 		self.trace = trOk and trEnv != ""
 		self.macros = new(map[string]macro)
-		unsafe
-		{
-			self.rawMacroHash = rawAlloc(65536)
-			for zi:int64 = 0; zi < 65536; zi += 8
-			{
-				rawStore64(self.rawMacroHash, zi, 0)
-			}
-		}
+		self.rawMacroHash = ppRawAllocZero(65536)
 		self.markMacroHash("__FILE__")
 		self.markMacroHash("__LINE__")
 		self.markMacroHash("__COUNTER__")
@@ -236,7 +374,7 @@ class engine
 		initOutCap:int64 = 262144
 		if opts.isCpp { initOutCap = 2097152 }
 		self.outCap = initOutCap
-		unsafe { self.rawOutBuf = rawAlloc(uint64(initOutCap)) }
+		self.rawOutBuf = ppRawAlloc(initOutCap)
 		self.outLen = 0
 		self.fileBufs = new([][]byte)
 		self.readChunk = bytes(65536)
@@ -269,21 +407,7 @@ class engine
 		for newCap < need { newCap = newCap * 2 }
 		oldBuf = self.rawOutBuf
 		outLen = self.outLen
-		unsafe
-		{
-			nb = rawAlloc(uint64(newCap))
-			words = outLen & (~7)
-			for i:int64 = 0; i < words; i += 8
-			{
-				rawStore64(nb, i, rawLoad64(oldBuf, i))
-			}
-			for i = words; i < outLen; i += 1
-			{
-				rawStore8(nb, i, rawLoad8(oldBuf, i))
-			}
-			rawFree(oldBuf)
-			self.rawOutBuf = nb
-		}
+		self.rawOutBuf = ppRawGrowBytes(oldBuf, outLen, newCap)
 		self.outCap = newCap
 	}
 
@@ -292,14 +416,7 @@ class engine
 		n = len(s)
 		self.ensureOutCap(n)
 		off = self.outLen
-		outBuf = self.rawOutBuf
-		unsafe
-		{
-			for i:int64 = 0; i < n; i += 1
-			{
-				rawStore8(outBuf, off + i, int64(s[i]))
-			}
-		}
+		ppRawWriteStr(self.rawOutBuf, off, s, n, false)
 		self.outLen = off + n
 	}
 
@@ -308,15 +425,7 @@ class engine
 		n = len(s)
 		self.ensureOutCap(n + 1)
 		off = self.outLen
-		outBuf = self.rawOutBuf
-		unsafe
-		{
-			for i:int64 = 0; i < n; i += 1
-			{
-				rawStore8(outBuf, off + i, int64(s[i]))
-			}
-			rawStore8(outBuf, off + n, 10)
-		}
+		ppRawWriteStr(self.rawOutBuf, off, s, n, true)
 		self.outLen = off + n + 1
 	}
 
@@ -324,15 +433,7 @@ class engine
 	{
 		self.ensureOutCap(n + 1)
 		off = self.outLen
-		outBuf = self.rawOutBuf
-		unsafe
-		{
-			for i:int64 = 0; i < n; i += 1
-			{
-				rawStore8(outBuf, off + i, int64(buf[s + i]))
-			}
-			rawStore8(outBuf, off + n, 10)
-		}
+		ppRawWriteBytesNL(self.rawOutBuf, off, buf, s, n)
 		self.outLen = off + n + 1
 	}
 
@@ -341,16 +442,7 @@ class engine
 		n = end - base
 		self.ensureOutCap(n + 1)
 		off = self.outLen
-		outBuf = self.rawOutBuf
-		sc = self.scratch
-		unsafe
-		{
-			for i:int64 = 0; i < n; i += 1
-			{
-				rawStore8(outBuf, off + i, int64(sc[base + i]))
-			}
-			rawStore8(outBuf, off + n, 10)
-		}
+		ppRawWriteBytesNL(self.rawOutBuf, off, self.scratch, base, n)
 		self.outLen = off + n + 1
 	}
 
@@ -533,8 +625,7 @@ class engine
 					}
 					break
 				}
-				mh:int64 = 0
-				unsafe { mh = rawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535) }
+				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535)
 				if mh != 0
 				{
 					ret true
@@ -588,8 +679,7 @@ class engine
 					}
 					break
 				}
-				mh:int64 = 0
-				unsafe { mh = rawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535) }
+				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535)
 				if mh != 0
 				{
 					ret true
@@ -606,14 +696,7 @@ class engine
 		if count <= 0 { ret }
 		self.ensureOutCap(count)
 		off = self.outLen
-		outBuf = self.rawOutBuf
-		unsafe
-		{
-			for i:int64 = 0; i < count; i += 1
-			{
-				rawStore8(outBuf, off + i, 10)
-			}
-		}
+		ppRawFillByte(self.rawOutBuf, off, count, 10)
 		self.outLen = off + count
 	}
 
@@ -635,17 +718,33 @@ class engine
 		else if flag == 2 { self.emitStrRaw(" 2") }
 		else if flag > 0 { self.emitStrRaw(" "); self.emitStrRaw(flag.str()) }
 		if isSys { self.emitStrRaw(" 3") }
-		unsafe { rawStore8(self.rawOutBuf, self.outLen, 10) }
+		ppRawStore8(self.rawOutBuf, self.outLen, 10)
 		self.outLen += 1
 	}
 
-	fn deinit()
+	fn close()
 	{
-		unsafe
+		ppRawFree(self.rawMacroHash)
+		self.rawMacroHash = 0
+		ppRawFree(self.rawOutBuf)
+		self.rawOutBuf = 0
+	}
+
+	fn takeOutput() string
+	{
+		if self.outLen == 0
 		{
-			if self.rawMacroHash != 0 { rawFree(self.rawMacroHash); self.rawMacroHash = 0 }
-			if self.rawOutBuf != 0 { rawFree(self.rawOutBuf); self.rawOutBuf = 0 }
+			ppRawFree(self.rawOutBuf)
+			self.rawOutBuf = 0
+			ret ""
 		}
+		resBuf = bytes(self.outLen)
+		rawOut = self.rawOutBuf
+		outLen = self.outLen
+		ppRawCopyToBytes(rawOut, resBuf, outLen)
+		ppRawFree(rawOut)
+		self.rawOutBuf = 0
+		ret str(resBuf)
 	}
 
 	fn markMacroHash(name:string)
@@ -657,7 +756,7 @@ class engine
 		{
 			h = (h ^ int64(name[i])) * 16777619
 		}
-		unsafe { rawStore8(self.rawMacroHash, (h ^ (h >> 16)) & 65535, 1) }
+		ppRawStore8(self.rawMacroHash, (h ^ (h >> 16)) & 65535, 1)
 	}
 
 	fn defineObject(name:string, val:string)
@@ -1123,8 +1222,7 @@ class engine
 		hasLineDir = false
 		for idx < numLines
 		{
-			rp:int64 = 0
-			unsafe { rp = rawLoad64(rawRanges, idx << 3) }
+			rp = ppRawLoad64(rawRanges, idx << 3)
 			ls = rp & 4294967295
 			le = (rp >> 32) & 4294967295
 			self.curLine = idx + 1
@@ -1422,8 +1520,7 @@ class engine
 					peek = idx + 1
 					for peek < numLines
 					{
-						prp:int64 = 0
-						unsafe { prp = rawLoad64(rawRanges, peek << 3) }
+						prp = ppRawLoad64(rawRanges, peek << 3)
 						ps = prp & 4294967295
 						pe = (prp >> 32) & 4294967295
 						pf = firstNonSpaceBuf(buf, ps, pe)
@@ -1443,8 +1540,7 @@ class engine
 				{
 					break
 				}
-				nrp:int64 = 0
-				unsafe { nrp = rawLoad64(rawRanges, (idx + 1) << 3) }
+				nrp = ppRawLoad64(rawRanges, (idx + 1) << 3)
 				ns = nrp & 4294967295
 				ne = (nrp >> 32) & 4294967295
 				nf = firstNonSpaceBuf(buf, ns, ne)
@@ -1620,8 +1716,7 @@ class engine
 					h = (h ^ int64(text[i])) * 16777619
 					i += 1
 				}
-				mh:int64 = 0
-				unsafe { mh = rawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535) }
+				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535)
 				if mh == 0
 				{
 					continue
@@ -1724,8 +1819,7 @@ class engine
 		{
 			h = (h ^ int64(text[hi])) * 16777619
 		}
-		mh:int64 = 0
-		unsafe { mh = rawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535) }
+		mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535)
 		if mh == 0
 		{
 			ret false
@@ -2550,6 +2644,49 @@ fn joinLines(lines:[]string) string
 	ret strings.Join(lines, "\n") + "\n"
 }
 
+fn dumpEngineMacros(eng:engine) string
+{
+	lines = new([]string)
+	for name, m = eng.macros
+	{
+		if m.isFunc
+		{
+			sig = "#define " + name + "("
+			for pi = 0; pi < len(m.params); pi += 1
+			{
+				if pi > 0
+				{
+					sig += ","
+				}
+				sig += m.params[pi]
+			}
+			if m.isVariadic
+			{
+				if len(m.params) > 0
+				{
+					sig += ","
+				}
+				sig += "..."
+			}
+			sig += ")"
+			if len(m.body) > 0
+			{
+				sig += " " + m.body
+			}
+			append(lines, sig)
+		}
+		else if len(m.body) > 0
+		{
+			append(lines, "#define " + name + " " + m.body)
+		}
+		else
+		{
+			append(lines, "#define " + name)
+		}
+	}
+	ret joinLines(lines)
+}
+
 fn Run(file:string, src:string, opts:Options, diags:diag.List) string
 {
 	if opts == nil
@@ -2562,66 +2699,17 @@ fn Run(file:string, src:string, opts:Options, diags:diag.List) string
 	{
 		println("ECP_PREPROC files=" + eng.nFiles.str() + " lines=" + eng.nLines.str() + " inact=" + eng.nInactive.str() + " dir=" + eng.nDir.str() + " pass=" + eng.nPass.str() + " exp=" + eng.nExpand.str() + " stripMs=" + eng.tStrip.str() + " ioMs=" + eng.tIO.str() + " dirMs=" + eng.tDir.str() + " scanMs=" + eng.tScan.str() + " expMs=" + eng.tExpand.str())
 	}
+	out = ""
 	if opts.dumpMacros
 	{
-		lines = new([]string)
-		for name, m = eng.macros
-		{
-			if m.isFunc
-			{
-				sig = "#define " + name + "("
-				for pi = 0; pi < len(m.params); pi += 1
-				{
-					if pi > 0
-					{
-						sig += ","
-					}
-					sig += m.params[pi]
-				}
-				if m.isVariadic
-				{
-					if len(m.params) > 0
-					{
-						sig += ","
-					}
-					sig += "..."
-				}
-				sig += ")"
-				if len(m.body) > 0
-				{
-					sig += " " + m.body
-				}
-				append(lines, sig)
-			}
-			else if len(m.body) > 0
-			{
-				append(lines, "#define " + name + " " + m.body)
-			}
-			else
-			{
-				append(lines, "#define " + name)
-			}
-		}
-		ret joinLines(lines)
+		out = dumpEngineMacros(eng)
 	}
-	if eng.outLen == 0
+	else
 	{
-		unsafe { if eng.rawOutBuf != 0 { rawFree(eng.rawOutBuf); eng.rawOutBuf = 0 } }
-		ret ""
+		out = eng.takeOutput()
 	}
-	resBuf = bytes(eng.outLen)
-	rawOut = eng.rawOutBuf
-	outLen = eng.outLen
-	unsafe
-	{
-		for oi:int64 = 0; oi < outLen; oi += 1
-		{
-			resBuf[oi] = byte(rawLoad8(rawOut, oi))
-		}
-		rawFree(rawOut)
-		eng.rawOutBuf = 0
-	}
-	ret str(resBuf)
+	eng.close()
+	ret out
 }
 
 fn firstNonSpaceIdx(s:string) int64

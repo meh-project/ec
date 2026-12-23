@@ -121,6 +121,91 @@ fn hexVal(ch:int64) int64
 	ret -1
 }
 
+fn lexRawAlloc(n:int64) uint64
+{
+	unsafe { ret rawAlloc(uint64(n)) }
+}
+
+fn lexRawAllocZero(n:int64) uint64
+{
+	unsafe
+	{
+		p = rawAlloc(uint64(n))
+		for zi:int64 = 0; zi < n; zi += 8
+		{
+			rawStore64(p, zi, 0)
+		}
+		ret p
+	}
+}
+
+fn lexRawFree(p:uint64)
+{
+	unsafe
+	{
+		if p != 0 { rawFree(p) }
+	}
+}
+
+fn lexRawLoad32(p:uint64, off:int64) int64
+{
+	unsafe { ret rawLoad32(p, off) }
+}
+
+fn lexRawStore32(p:uint64, off:int64, val:int64)
+{
+	unsafe { rawStore32(p, off, val) }
+}
+
+fn lexRawGrowBuf(oldPtr:uint64, oldBytes:int64, newBytes:int64) uint64
+{
+	unsafe
+	{
+		np = rawAlloc(uint64(newBytes))
+		for off:int64 = 0; off < oldBytes; off += 8
+		{
+			rawStore64(np, off, rawLoad64(oldPtr, off))
+		}
+		rawFree(oldPtr)
+		ret np
+	}
+}
+
+fn lexRawStoreTok(rawKinds:uint64, rawMeta:uint64, idx:int64, kind:int64, bo:int32, tl:int32, tc:int32, fid:int32, li1:int64)
+{
+	unsafe
+	{
+		rawStore32(rawKinds, idx << 2, kind)
+		mo = idx * 20
+		rawStore32(rawMeta, mo, int64(bo))
+		rawStore32(rawMeta, mo + 4, int64(tl))
+		rawStore32(rawMeta, mo + 8, int64(tc))
+		rawStore32(rawMeta, mo + 12, int64(fid))
+		rawStore32(rawMeta, mo + 16, li1)
+	}
+}
+
+fn lexRawShiftToks(rawKinds:uint64, rawMeta:uint64, drop:int64, rem:int64) bool
+{
+	hasLit = false
+	unsafe
+	{
+		for i = 0; i < rem; i += 1
+		{
+			src = drop + i
+			rawStore32(rawKinds, i << 2, rawLoad32(rawKinds, src << 2))
+			dm = i * 20
+			sm = src * 20
+			rawStore64(rawMeta, dm, rawLoad64(rawMeta, sm))
+			rawStore64(rawMeta, dm + 8, rawLoad64(rawMeta, sm + 8))
+			li1 = rawLoad32(rawMeta, sm + 16)
+			rawStore32(rawMeta, dm + 16, li1)
+			if li1 > 0 { hasLit = true }
+		}
+	}
+	ret hasLit
+}
+
 class scanner
 {
 	file:string
@@ -166,24 +251,15 @@ class scanner
 
 	fn deinit()
 	{
-		unsafe
-		{
-			if self.rawIdCacheKind != 0 { rawFree(self.rawIdCacheKind); self.rawIdCacheKind = 0 }
-		}
+		lexRawFree(self.rawIdCacheKind)
+		self.rawIdCacheKind = 0
 	}
 
 	fn initIdCache()
 	{
 		if self.idCacheStr != nil { ret }
 		self.idCacheStr = new([]string)
-		unsafe
-		{
-			self.rawIdCacheKind = rawAlloc(4096 * 4)
-			for zi:int64 = 0; zi < 4096 * 4; zi += 8
-			{
-				rawStore64(self.rawIdCacheKind, zi, 0)
-			}
-		}
+		self.rawIdCacheKind = lexRawAllocZero(4096 * 4)
 		for ci = 0; ci < 4096; ci += 1
 		{
 			append(self.idCacheStr, "")
@@ -1225,21 +1301,21 @@ class scanner
 			if ok
 			{
 				self.idCacheStr[slot] = raw
-				unsafe { rawStore32(self.rawIdCacheKind, slot << 2, kw) }
+				lexRawStore32(self.rawIdCacheKind, slot << 2, kw)
 				st.pushSimple(kw, bo, tl, tc, fid)
 				ret kw
 			}
 			if raw == "__inline__" or raw == "__inline"
 			{
 				self.idCacheStr[slot] = raw
-				unsafe { rawStore32(self.rawIdCacheKind, slot << 2, TokInline) }
+				lexRawStore32(self.rawIdCacheKind, slot << 2, TokInline)
 				st.pushSimple(TokInline, bo, tl, tc, fid)
 				ret TokInline
 			}
 		}
 		text = self.internIdent(raw)
 		self.idCacheStr[slot] = text
-		unsafe { rawStore32(self.rawIdCacheKind, slot << 2, TokIdent) }
+		lexRawStore32(self.rawIdCacheKind, slot << 2, TokIdent)
 		st.pushText(TokIdent, text, bo, tl, tc, fid)
 		ret TokIdent
 	}
@@ -1399,8 +1475,7 @@ class scanner
 					}
 					if same
 					{
-						ck:int64 = 0
-						unsafe { ck = rawLoad32(self.rawIdCacheKind, slot << 2) }
+						ck = lexRawLoad32(self.rawIdCacheKind, slot << 2)
 						if ck == TokIdent
 						{
 							st.pushText(TokIdent, cached, bo, tl, tc, fid)
@@ -1623,11 +1698,8 @@ class Stream
 		self.sc.initIdCache()
 		initCap:int64 = 1024
 		self.cap = initCap
-		unsafe
-		{
-			self.rawKinds = rawAlloc(uint64(initCap * 4))
-			self.rawMeta = rawAlloc(uint64(initCap * 20))
-		}
+		self.rawKinds = lexRawAlloc(initCap * 4)
+		self.rawMeta = lexRawAlloc(initCap * 20)
 		self.texts = new([]string)
 		for i = 0; i < initCap; i += 1
 		{
@@ -1644,36 +1716,18 @@ class Stream
 
 	fn deinit()
 	{
-		unsafe
-		{
-			if self.rawKinds != 0 { rawFree(self.rawKinds); self.rawKinds = 0 }
-			if self.rawMeta != 0 { rawFree(self.rawMeta); self.rawMeta = 0 }
-		}
+		lexRawFree(self.rawKinds)
+		self.rawKinds = 0
+		lexRawFree(self.rawMeta)
+		self.rawMeta = 0
 	}
 
 	fn grow(minCap:int64)
 	{
 		newCap = self.cap * 2
 		for newCap < minCap { newCap = newCap * 2 }
-		unsafe
-		{
-			nk = rawAlloc(uint64(newCap * 4))
-			nm = rawAlloc(uint64(newCap * 20))
-			kBytes = self.cap * 4
-			for off:int64 = 0; off < kBytes; off += 8
-			{
-				rawStore64(nk, off, rawLoad64(self.rawKinds, off))
-			}
-			mBytes = self.cap * 20
-			for moff:int64 = 0; moff < mBytes; moff += 8
-			{
-				rawStore64(nm, moff, rawLoad64(self.rawMeta, moff))
-			}
-			rawFree(self.rawKinds)
-			rawFree(self.rawMeta)
-			self.rawKinds = nk
-			self.rawMeta = nm
-		}
+		self.rawKinds = lexRawGrowBuf(self.rawKinds, self.cap * 4, newCap * 4)
+		self.rawMeta = lexRawGrowBuf(self.rawMeta, self.cap * 20, newCap * 20)
 		for i = self.cap; i < newCap; i += 1
 		{
 			append(self.texts, "")
@@ -1685,16 +1739,7 @@ class Stream
 	{
 		idx = self.count
 		if idx >= self.cap { self.grow(idx + 1) }
-		unsafe
-		{
-			rawStore32(self.rawKinds, idx << 2, kind)
-			mo = idx * 20
-			rawStore32(self.rawMeta, mo, int64(bo))
-			rawStore32(self.rawMeta, mo + 4, int64(tl))
-			rawStore32(self.rawMeta, mo + 8, int64(tc))
-			rawStore32(self.rawMeta, mo + 12, int64(fid))
-			rawStore32(self.rawMeta, mo + 16, 0)
-		}
+		lexRawStoreTok(self.rawKinds, self.rawMeta, idx, kind, bo, tl, tc, fid, 0)
 		if len(self.texts[idx]) > 0 { self.texts[idx] = "" }
 		self.count = idx + 1
 	}
@@ -1703,16 +1748,7 @@ class Stream
 	{
 		idx = self.count
 		if idx >= self.cap { self.grow(idx + 1) }
-		unsafe
-		{
-			rawStore32(self.rawKinds, idx << 2, kind)
-			mo = idx * 20
-			rawStore32(self.rawMeta, mo, int64(bo))
-			rawStore32(self.rawMeta, mo + 4, int64(tl))
-			rawStore32(self.rawMeta, mo + 8, int64(tc))
-			rawStore32(self.rawMeta, mo + 12, int64(fid))
-			rawStore32(self.rawMeta, mo + 16, 0)
-		}
+		lexRawStoreTok(self.rawKinds, self.rawMeta, idx, kind, bo, tl, tc, fid, 0)
 		self.texts[idx] = text
 		self.count = idx + 1
 	}
@@ -1740,16 +1776,7 @@ class Stream
 		self.litCount = li + 1
 		idx = self.count
 		if idx >= self.cap { self.grow(idx + 1) }
-		unsafe
-		{
-			rawStore32(self.rawKinds, idx << 2, t.kind)
-			mo = idx * 20
-			rawStore32(self.rawMeta, mo, int64(bo))
-			rawStore32(self.rawMeta, mo + 4, int64(tl))
-			rawStore32(self.rawMeta, mo + 8, int64(tc))
-			rawStore32(self.rawMeta, mo + 12, int64(fid))
-			rawStore32(self.rawMeta, mo + 16, li + 1)
-		}
+		lexRawStoreTok(self.rawKinds, self.rawMeta, idx, t.kind, bo, tl, tc, fid, li + 1)
 		self.texts[idx] = t.text
 		self.count = idx + 1
 	}
@@ -1760,8 +1787,7 @@ class Stream
 		if self.basePos + self.count > absIdx
 		{
 			if self.count == 0 { ret }
-			lastK:int64 = 0
-			unsafe { lastK = rawLoad32(self.rawKinds, (self.count - 1) << 2) }
+			lastK = lexRawLoad32(self.rawKinds, (self.count - 1) << 2)
 			if lastK != TokStringLit { ret }
 		}
 		target = absIdx + 256
@@ -1770,15 +1796,13 @@ class Stream
 			if self.basePos + self.count > target
 			{
 				if self.count == 0 { break }
-				lastK:int64 = 0
-				unsafe { lastK = rawLoad32(self.rawKinds, (self.count - 1) << 2) }
+				lastK = lexRawLoad32(self.rawKinds, (self.count - 1) << 2)
 				if lastK != TokStringLit { break }
 			}
 			k = self.sc.scanInto(self)
 			if k == TokStringLit and self.count >= 2
 			{
-				prevK:int64 = 0
-				unsafe { prevK = rawLoad32(self.rawKinds, (self.count - 2) << 2) }
+				prevK = lexRawLoad32(self.rawKinds, (self.count - 2) << 2)
 				if prevK == TokStringLit
 				{
 					self.texts[self.count - 2] = self.texts[self.count - 2] + self.texts[self.count - 1]
@@ -1807,15 +1831,14 @@ class Stream
 	fn kindAt(absIdx:int64) int64
 	{
 		rel = self.slotFor(absIdx)
-		unsafe { ret rawLoad32(self.rawKinds, rel << 2) }
+		ret lexRawLoad32(self.rawKinds, rel << 2)
 	}
 
 	fn textAt(absIdx:int64) string
 	{
 		rel = self.slotFor(absIdx)
 		s = self.texts[rel]
-		k:int64 = 0
-		unsafe { k = rawLoad32(self.rawKinds, rel << 2) }
+		k = lexRawLoad32(self.rawKinds, rel << 2)
 		if len(s) > 0 or k == TokStringLit or k == TokEOF
 		{
 			ret s
@@ -1826,48 +1849,38 @@ class Stream
 	fn byteOffAt(absIdx:int64) int64
 	{
 		rel = self.slotFor(absIdx)
-		unsafe { ret rawLoad32(self.rawMeta, rel * 20) }
+		ret lexRawLoad32(self.rawMeta, rel * 20)
 	}
 
 	fn fileAt(absIdx:int64) string
 	{
 		rel = self.slotFor(absIdx)
-		fid:int64 = 0
-		unsafe { fid = rawLoad32(self.rawMeta, rel * 20 + 12) }
+		fid = lexRawLoad32(self.rawMeta, rel * 20 + 12)
 		ret self.sc.files[fid]
 	}
 
 	fn lineAt(absIdx:int64) int32
 	{
 		rel = self.slotFor(absIdx)
-		unsafe { ret int32(rawLoad32(self.rawMeta, rel * 20 + 4)) }
+		ret int32(lexRawLoad32(self.rawMeta, rel * 20 + 4))
 	}
 
 	fn colAt(absIdx:int64) int32
 	{
 		rel = self.slotFor(absIdx)
-		unsafe { ret int32(rawLoad32(self.rawMeta, rel * 20 + 8)) }
+		ret int32(lexRawLoad32(self.rawMeta, rel * 20 + 8))
 	}
 
 	fn tokenAt(absIdx:int64) Token
 	{
 		rel = self.slotFor(absIdx)
-		k:int64 = 0
-		bo:int64 = 0
-		tl:int64 = 0
-		tc:int64 = 0
-		fid:int64 = 0
-		li1:int64 = 0
-		unsafe
-		{
-			k = rawLoad32(self.rawKinds, rel << 2)
-			mo = rel * 20
-			bo = rawLoad32(self.rawMeta, mo)
-			tl = rawLoad32(self.rawMeta, mo + 4)
-			tc = rawLoad32(self.rawMeta, mo + 8)
-			fid = rawLoad32(self.rawMeta, mo + 12)
-			li1 = rawLoad32(self.rawMeta, mo + 16)
-		}
+		k = lexRawLoad32(self.rawKinds, rel << 2)
+		mo = rel * 20
+		bo = lexRawLoad32(self.rawMeta, mo)
+		tl = lexRawLoad32(self.rawMeta, mo + 4)
+		tc = lexRawLoad32(self.rawMeta, mo + 8)
+		fid = lexRawLoad32(self.rawMeta, mo + 12)
+		li1 = lexRawLoad32(self.rawMeta, mo + 16)
 		s = self.texts[rel]
 		if len(s) == 0 and k != TokStringLit and k != TokEOF
 		{
@@ -1894,22 +1907,19 @@ class Stream
 	fn skipBraces(absIdx:int64) int64, int64
 	{
 		rel = self.slotFor(absIdx)
-		k0:int64 = 0
-		unsafe { k0 = rawLoad32(self.rawKinds, rel << 2) }
+		k0 = lexRawLoad32(self.rawKinds, rel << 2)
 		if k0 != TokLBrace { ret -1, absIdx }
 		depth:int64 = 1
 		for i = rel + 1; i < self.count; i += 1
 		{
-			k:int64 = 0
-			unsafe { k = rawLoad32(self.rawKinds, i << 2) }
+			k = lexRawLoad32(self.rawKinds, i << 2)
 			if k == TokLBrace { depth += 1 }
 			else if k == TokRBrace
 			{
 				depth -= 1
 				if depth == 0
 				{
-					bo:int64 = 0
-					unsafe { bo = rawLoad32(self.rawMeta, i * 20) }
+					bo = lexRawLoad32(self.rawMeta, i * 20)
 					ret bo + 1, self.basePos + i + 1
 				}
 			}
@@ -1938,22 +1948,7 @@ class Stream
 		if drop < 512 { ret }
 		rem = self.count - drop
 		if rem < 0 { rem = 0 }
-		hasLit = false
-		unsafe
-		{
-			for i = 0; i < rem; i += 1
-			{
-				src = drop + i
-				rawStore32(self.rawKinds, i << 2, rawLoad32(self.rawKinds, src << 2))
-				dm = i * 20
-				sm = src * 20
-				rawStore64(self.rawMeta, dm, rawLoad64(self.rawMeta, sm))
-				rawStore64(self.rawMeta, dm + 8, rawLoad64(self.rawMeta, sm + 8))
-				li1 = rawLoad32(self.rawMeta, sm + 16)
-				rawStore32(self.rawMeta, dm + 16, li1)
-				if li1 > 0 { hasLit = true }
-			}
-		}
+		hasLit = lexRawShiftToks(self.rawKinds, self.rawMeta, drop, rem)
 		for i = 0; i < rem; i += 1
 		{
 			self.texts[i] = self.texts[drop + i]
