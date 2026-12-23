@@ -1614,6 +1614,160 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 			}
 		}
 
+		// Rule 18: Eliminate redundant CSET + CMP rC, #0 across 0..4 flag-preserving ALU insts
+		// before CSEL/CSINC/CSINV/CSNEG (handles both mcKindInst and raw CMP/ADDS/SUBS/ANDS):
+		//   cmp/adds/subs/ands ... ; cset rC, cond ; <0..4 pure ALU not writing rC> ; cmp rC, #0 ; csel rD, rN, rM, eq/ne
+		//   -> cmp/adds/subs/ands ... ; [cset if live] ; <pure ALU> ; csel rD, rN, rM, cond/cond^1
+		if i + 3 < n and mcIsPlainInst(items[i + 1])
+		{
+			b = items[i + 1].ins
+			if b.opcode == arm64.CSINC and mcIsGPR(b.rd) and mcIsZR(b.rn) and mcIsZR(b.rm)
+			{
+				setsFlags = false
+				if mcIsPlainInst(it)
+				{
+					aop = it.ins.opcode
+					setsFlags = aop == arm64.SUBSImm or aop == arm64.SUBSReg or aop == arm64.ADDSImm or aop == arm64.ADDSReg or aop == arm64.ANDSImm or aop == arm64.ANDSReg
+				}
+				else if it.kind == mcKindRaw and !it.isVolatile and len(it.raw) == 4
+				{
+					w32 = uint32(it.raw[0]) | (uint32(it.raw[1]) << 8) | (uint32(it.raw[2]) << 16) | (uint32(it.raw[3]) << 24)
+					opTop = w32 & uint32(0x7f800000)
+					setsFlags = opTop == uint32(0x71000000) or opTop == uint32(0x31000000) or opTop == uint32(0x72000000)
+				}
+				if setsFlags
+				{
+					cReg = b.rd
+					origCond = b.condition ^ 1
+					csetReadMid = false
+					matchK:int64 = -1
+					limK = i + 7
+					if limK > n - 1 { limK = n - 1 }
+					for kk = i + 2; kk < limK; kk += 1
+					{
+						isCmpZero = false
+						if mcIsPlainInst(items[kk])
+						{
+							ki = items[kk].ins
+							isCmpZero = ki.opcode == arm64.SUBSImm and mcIsZR(ki.rd) and mcIsGPR(ki.rn) and ki.rn.number == cReg.number and ki.immediate == 0 and ki.shift == 0
+						}
+						else if items[kk] != nil and items[kk].kind == mcKindRaw and !items[kk].isVolatile and len(items[kk].raw) == 4
+						{
+							wk = uint32(items[kk].raw[0]) | (uint32(items[kk].raw[1]) << 8) | (uint32(items[kk].raw[2]) << 16) | (uint32(items[kk].raw[3]) << 24)
+							if (wk & uint32(0x7ffffc1f)) == uint32(0x7100001f) and int64((wk >> 5) & uint32(31)) == cReg.number
+							{
+								isCmpZero = true
+							}
+						}
+						if isCmpZero and mcIsPlainInst(items[kk + 1])
+						{
+							cs = items[kk + 1].ins
+							if (cs.opcode == arm64.CSEL or cs.opcode == arm64.CSINC or cs.opcode == arm64.CSINV or cs.opcode == arm64.CSNEG) and (cs.condition == condEQ or cs.condition == condNE)
+							{
+								matchK = kk
+							}
+							break
+						}
+						if !mcIsPlainInst(items[kk]) { break }
+						ki = items[kk].ins
+						if !mcIsPureNonFlagGPRALU(ki) or ki.rd.number == cReg.number
+						{
+							break
+						}
+						if mcMayReadGPR(ki, cReg)
+						{
+							csetReadMid = true
+						}
+					}
+					if matchK >= 0
+					{
+						csOrig = items[matchK + 1].ins
+						csetDead = !csetReadMid and !mcMayReadGPR(csOrig, cReg)
+						if csetDead and !(mcIsGPR(csOrig.rd) and csOrig.rd.number == cReg.number)
+						{
+							foundClobber = false
+							scanLim = matchK + 18
+							if scanLim > n { scanLim = n }
+							for sk = matchK + 2; sk < scanLim; sk += 1
+							{
+								if !mcIsPlainInst(items[sk])
+								{
+									// Allow raw CMP/MOVK/SMULH/etc. if they do not read cReg; stop on unknown.
+									if items[sk] != nil and items[sk].kind == mcKindRaw and !items[sk].isVolatile and len(items[sk].raw) == 4
+									{
+										ws = uint32(items[sk].raw[0]) | (uint32(items[sk].raw[1]) << 8) | (uint32(items[sk].raw[2]) << 16) | (uint32(items[sk].raw[3]) << 24)
+										// MOVZ/MOVK/MOVN or SMULH or shifted ADD/ASR (common in magic div right after CSEL)
+										wrd = int64(ws & uint32(31))
+										wrn = int64((ws >> 5) & uint32(31))
+										wrm = int64((ws >> 16) & uint32(31))
+										if (ws & uint32(0x7f800000)) == uint32(0x52800000) or (ws & uint32(0x7f800000)) == uint32(0x72800000) or (ws & uint32(0x7f800000)) == uint32(0x12800000)
+										{
+											if wrd == cReg.number
+											{
+												if (ws & uint32(0x7f800000)) != uint32(0x72800000) { foundClobber = true }
+												break
+											}
+											continue
+										}
+										if (ws & uint32(0xffe0fc00)) == uint32(0x9b407c00)
+										{
+											if wrn == cReg.number or wrm == cReg.number { break }
+											if wrd == cReg.number { foundClobber = true; break }
+											continue
+										}
+										if (ws & uint32(0x7f000000)) == uint32(0x0b000000) or (ws & uint32(0x7f000000)) == uint32(0x4b000000) or (ws & uint32(0x7f800000)) == uint32(0x13000000) or (ws & uint32(0x7f800000)) == uint32(0x53000000)
+										{
+											if wrn == cReg.number or ((ws & uint32(0x10000000)) == uint32(0) and wrm == cReg.number) { break }
+											if wrd == cReg.number { foundClobber = true; break }
+											continue
+										}
+									}
+									break
+								}
+								si = items[sk].ins
+								if mcIsControlOrBarrier(si.opcode) { break }
+								if mcClobbersWithoutReading(si, cReg)
+								{
+									foundClobber = true
+									break
+								}
+								if mcMayReadGPR(si, cReg) { break }
+							}
+							csetDead = foundClobber
+						}
+						outN = peepPushItem(outBuf, outN, it)
+						if !csetDead
+						{
+							outN = peepPushItem(outBuf, outN, items[i + 1])
+						}
+						for kk = i + 2; kk < matchK; kk += 1
+						{
+							outN = peepPushItem(outBuf, outN, items[kk])
+						}
+						newCs = new arm64.Instruction
+						newCs.opcode = csOrig.opcode
+						newCs.rd = csOrig.rd
+						newCs.rn = csOrig.rn
+						newCs.rm = csOrig.rm
+						if csOrig.condition == condNE
+						{
+							newCs.condition = origCond
+						}
+						else
+						{
+							newCs.condition = origCond ^ 1
+						}
+						newCsItem = new mcItem(mcKindInst, items[matchK + 1].origOff)
+						newCsItem.ins = newCs
+						outN = peepPushItem(outBuf, outN, newCsItem)
+						changed = true
+						i = matchK + 2
+						continue
+					}
+				}
+			}
+		}
+
 		if !mcIsPlainInst(it)
 		{
 			outN = peepPushItem(outBuf, outN, it)
