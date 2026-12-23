@@ -127,6 +127,8 @@ class emitter
 	vregOffsets:[]int64
 	vregRegs:[]int64
 	vregFloatRegs:[]int64
+	vregRemat:[]int64
+	curInsts:[]ir.Inst
 	skipEntryInst:[]bool
 	isTailCall:[]bool
 	epilogueUsedRegs:[]int64
@@ -202,6 +204,7 @@ class emitter
 		self.vregOffsets = new([]int64)
 		self.vregRegs = new([]int64)
 		self.vregFloatRegs = new([]int64)
+		self.vregRemat = new([]int64)
 		self.skipEntryInst = new([]bool)
 		self.volatileSlots = new(map[int64]bool)
 		self.ehFuncs = new([]backend.EHFunc)
@@ -945,6 +948,40 @@ class emitter
 		ret -1
 	}
 
+	fn emitRematVreg(dstReg:int64, vreg:int64)
+	{
+		dIdx = self.vregRemat[vreg]
+		inst = self.curInsts[dIdx]
+		op = inst.op
+		if op == ir.OpConst
+		{
+			self.emitMovImm64(dstReg, inst.imm)
+			ret
+		}
+		if op == ir.OpAddrString
+		{
+			emitAddrSymbolReg(self, self.strLabel(inst.strIndex), dstReg)
+			ret
+		}
+		if op == ir.OpAddrGlobal
+		{
+			if self.tgt.os == target.OSDarwin and self.externSet[inst.globalName]
+			{
+				emitGOTAddrSymbolReg(self, self.tgt.mangle(inst.globalName), dstReg)
+			}
+			else
+			{
+				emitAddrSymbolReg(self, self.tgt.mangle(inst.globalName), dstReg)
+			}
+			ret
+		}
+		if op == ir.OpAddrLocal
+		{
+			self.emitSlotAddr(dstReg, self.localOffsets[inst.localIndex])
+			ret
+		}
+	}
+
 	fn loadVregReg(vreg:int64, scratchReg:int64) int64
 	{
 		if vreg < 0 or vreg >= len(self.vregOffsets)
@@ -956,6 +993,11 @@ class emitter
 		if r >= 0
 		{
 			ret r
+		}
+		if vreg < len(self.vregRemat) and self.vregRemat[vreg] >= 0
+		{
+			self.emitRematVreg(scratchReg, vreg)
+			ret scratchReg
 		}
 		self.emitLoadSlot64(scratchReg, self.vregOffsets[vreg])
 		ret scratchReg
@@ -988,6 +1030,11 @@ class emitter
 		if r >= 0
 		{
 			self.emitMovReg64(dstReg, r)
+			ret
+		}
+		if vreg >= 0 and vreg < len(self.vregRemat) and self.vregRemat[vreg] >= 0
+		{
+			self.emitRematVreg(dstReg, vreg)
 			ret
 		}
 		self.emitLoadSlot64(dstReg, self.vregOffsets[vreg])
@@ -2529,6 +2576,10 @@ class emitter
 			{
 				vregReads[inst.src2] += 1
 			}
+			if inst.sretVreg >= 0 and inst.sretVreg < len(vregReads)
+			{
+				vregReads[inst.sretVreg] += 1
+			}
 			for a = inst.args
 			{
 				if a >= 0 and a < len(vregReads)
@@ -2645,12 +2696,70 @@ class emitter
 			}
 			cursor += sz
 		}
+		// Identify spilled single-def constants/addresses to rematerialise at use sites.
+		self.curInsts = f.insts
+		self.vregRemat = new([]int64)
+		rematCnt = new([]int64)
+		rematIdx = new([]int64)
+		usedInAsm = new([]bool)
+		for i = 0; i < f.vregCount; i += 1
+		{
+			append(self.vregRemat, -1)
+			append(rematCnt, 0)
+			append(rematIdx, -1)
+			append(usedInAsm, false)
+		}
+		for ii = 0; ii < len(f.insts); ii += 1
+		{
+			inst = f.insts[ii]
+			if inst.dst >= 0 and inst.dst < f.vregCount
+			{
+				rematCnt[inst.dst] += 1
+				rematIdx[inst.dst] = ii
+			}
+			if inst.dst2 >= 0 and inst.dst2 < f.vregCount
+			{
+				rematCnt[inst.dst2] += 2
+			}
+			if inst.op == ir.OpInlineAsm
+			{
+				for a = inst.args
+				{
+					if a >= 0 and a < f.vregCount
+					{
+						usedInAsm[a] = true
+						rematCnt[a] += 2
+					}
+				}
+			}
+		}
+		for i = 0; i < f.vregCount; i += 1
+		{
+			if self.vregRegs[i] < 0 and self.vregFloatRegs[i] < 0 and rematCnt[i] == 1 and !usedInAsm[i] and rematIdx[i] >= 0
+			{
+				dInst = f.insts[rematIdx[i]]
+				dop = dInst.op
+				if dop == ir.OpConst or dop == ir.OpAddrGlobal or dop == ir.OpAddrString
+				{
+					self.vregRemat[i] = rematIdx[i]
+				}
+				else if dop == ir.OpAddrLocal and !fnHasAlloca and dInst.localIndex >= 0 and dInst.localIndex < len(self.localOffsets)
+				{
+					loff = self.localOffsets[dInst.localIndex]
+					if loff >= 0 and loff <= 4095
+					{
+						self.vregRemat[i] = rematIdx[i]
+					}
+				}
+			}
+		}
+
 		self.vregOffsets = new([]int64)
 		spillBase = cursor
 		cursor += ra.numSpillSlots * 8
 		for i = 0; i < f.vregCount; i += 1
 		{
-			if self.vregRegs[i] >= 0 or self.vregFloatRegs[i] >= 0
+			if self.vregRegs[i] >= 0 or self.vregFloatRegs[i] >= 0 or self.vregRemat[i] >= 0
 			{
 				append(self.vregOffsets, -1)
 			}
