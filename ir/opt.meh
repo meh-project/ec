@@ -727,6 +727,10 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 				eliminateDeadCodeWithScratch(f, sc)
 			}
 		}
+		if len(f.ehPads) == 0 and !optSize and lowerLoopConstDiv64(f, sc)
+		{
+			eliminateDeadCodeWithScratch(f, sc)
+		}
 		if len(f.ehPads) == 0 and !optSize and hoistReadOnlyLoopLoads(f, mod, sc)
 		{
 			eliminateDeadCodeWithScratch(f, sc)
@@ -7488,6 +7492,408 @@ fn optIsNoreturnCallee(name:string) bool
 	ret name == "abort" or name == "_abort" or name == "exit" or name == "_exit" or name == "_Exit" or name == "quick_exit" or name == "__assert_rtn" or name == "__assert_fail" or name == "_wassert" or name == "__stack_chk_fail" or name == "__cxa_throw" or name == "__cxa_rethrow" or name == "_Unwind_Resume" or name == "longjmp" or name == "_longjmp" or name == "siglongjmp"
 }
 
+fn irComputeSignedDivMagic64(d:uint64) int64, int64
+{
+	two63:uint64 = uint64(1) << 63
+	anc = two63 - uint64(1) - (two63 % d)
+	p:int64 = 63
+	q1 = two63 / anc
+	r1 = two63 - q1 * anc
+	q2 = two63 / d
+	r2 = two63 - q2 * d
+	for true
+	{
+		p += 1
+		q1 = q1 << 1
+		r1 = r1 << 1
+		if r1 >= anc
+		{
+			q1 += 1
+			r1 -= anc
+		}
+		q2 = q2 << 1
+		r2 = r2 << 1
+		if r2 >= d
+		{
+			q2 += 1
+			r2 -= d
+		}
+		delta = d - r2
+		if !(q1 < delta or (q1 == delta and r1 == 0))
+		{
+			break
+		}
+	}
+	ret int64(q2 + uint64(1)), p - 64
+}
+
+fn irComputeUnsignedDivMagic64(d:uint64) uint64, int64, bool
+{
+	two63:uint64 = uint64(1) << 63
+	rem = (uint64(0) - d) % d
+	nc = uint64(0xffffffffffffffff) - rem
+	p:int64 = 63
+	q1 = two63 / nc
+	r1 = two63 - q1 * nc
+	q2 = (two63 - uint64(1)) / d
+	r2 = (two63 - uint64(1)) - q2 * d
+	addInd = false
+	for true
+	{
+		p += 1
+		if r1 >= nc - r1
+		{
+			q1 = (q1 << 1) + uint64(1)
+			r1 = (r1 << 1) - nc
+		}
+		else
+		{
+			q1 = q1 << 1
+			r1 = r1 << 1
+		}
+		if r2 + uint64(1) >= d - r2
+		{
+			if q2 >= two63 - uint64(1) { addInd = true }
+			q2 = (q2 << 1) + uint64(1)
+			r2 = (r2 << 1) + uint64(1) - d
+		}
+		else
+		{
+			if q2 >= two63 { addInd = true }
+			q2 = q2 << 1
+			r2 = (r2 << 1) + uint64(1)
+		}
+		delta = d - uint64(1) - r2
+		if !(p < 128 and (q1 < delta or (q1 == delta and r1 == 0)))
+		{
+			break
+		}
+	}
+	ret q2 + uint64(1), p - 64, addInd
+}
+
+// lowerLoopConstDiv64 lowers 64-bit integer constant non-power-of-2 divisions and
+// remainders inside loops into OpConst(magic) + OpSMulHi/OpUMulHi + shifts/adds,
+// allowing hoistReadOnlyLoopLoads to hoist and deduplicate the 64-bit magic
+// multiplier out of the loop instead of rematerialising 4 mov/movk per iteration.
+fn lowerLoopConstDiv64(f:Function, sc:optScratch) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n == 0 or vc <= 0 { ret false }
+	hasCand = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if !inst.isFloat and inst.size == 8 and (op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem)
+		{
+			hasCand = true
+			break
+		}
+	}
+	if !hasCand { ret false }
+
+	lc = optMaxLabel(f)
+	sc.ensureLabelCap(lc)
+	for li = 0; li < lc; li += 1 { sc.labelPos[li] = -1 }
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpLabel and inst.labelId >= 0 and inst.labelId < lc
+		{
+			sc.labelPos[inst.labelId] = i
+		}
+	}
+	inLoop = bytes(n)
+	hasLoop = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr or inst.op == OpCondBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc
+			{
+				t = sc.labelPos[inst.labelId]
+				if t >= 0 and t < i and i - t <= 140
+				{
+					loopHasCall = false
+					for k = t; k <= i; k += 1
+					{
+						kop = f.insts[k].op
+						if kop == OpCall or kop == OpCallIndirect
+						{
+							loopHasCall = true
+							break
+						}
+					}
+					if !loopHasCall
+					{
+						hasLoop = true
+						for k = t; k <= i; k += 1 { inLoop[k] = byte(1) }
+					}
+				}
+			}
+			if inst.op == OpCondBr and inst.falseLabel >= 0 and inst.falseLabel < lc
+			{
+				t = sc.labelPos[inst.falseLabel]
+				if t >= 0 and t < i and i - t <= 140
+				{
+					loopHasCall = false
+					for k = t; k <= i; k += 1
+					{
+						kop = f.insts[k].op
+						if kop == OpCall or kop == OpCallIndirect
+						{
+							loopHasCall = true
+							break
+						}
+					}
+					if !loopHasCall
+					{
+						hasLoop = true
+						for k = t; k <= i; k += 1 { inLoop[k] = byte(1) }
+					}
+				}
+			}
+		}
+	}
+	if !hasLoop { ret false }
+
+	sc.ensureVregCap(vc)
+	defCount = optEnsureInt(sc.defCount, vc, 0)
+	sc.defCount = defCount
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc { defCount[inst.dst] += 1 }
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCount[inst.dst2] += 1 }
+	}
+	constValid = bytes(vc)
+	constVal = sc.bbConstVal
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			constValid[inst.dst] = byte(1)
+			constVal[inst.dst] = inst.imm
+		}
+	}
+
+	// Track intra-BB OpConst overrides for multi-def vregs.
+	bbValid = bytes(vc)
+	bbVal = new([]uint64)
+	for v = 0; v < vc; v += 1 { append(bbVal, uint64(0)) }
+	bbGen:int64 = 1
+	bbMark = optEnsureInt(sc.vregMark, vc, 0)
+	sc.vregMark = bbMark
+
+	// First check if any loop div/rem actually matches before allocating out.
+	matched = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpLabel { bbGen += 1; continue }
+		if op == OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < vc
+		{
+			bbMark[inst.dst] = bbGen
+			bbVal[inst.dst] = inst.imm
+			bbValid[inst.dst] = byte(1)
+		}
+		else if inst.dst >= 0 and inst.dst < vc and bbMark[inst.dst] == bbGen
+		{
+			bbValid[inst.dst] = byte(0)
+		}
+		if inLoop[i] == byte(1) and !inst.isFloat and inst.size == 8 and (op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem) and inst.src1 >= 0 and inst.src2 >= 0 and inst.src2 < vc and inst.dst >= 0
+		{
+			hasC = false
+			rawD:uint64 = uint64(0)
+			if constValid[inst.src2] == byte(1) { hasC = true; rawD = constVal[inst.src2] }
+			else if bbMark[inst.src2] == bbGen and bbValid[inst.src2] == byte(1) { hasC = true; rawD = bbVal[inst.src2] }
+			if hasC
+			{
+				isSigned = op == OpSDiv or op == OpSRem
+				d = rawD
+				ok = false
+				if isSigned
+				{
+					sd = int64(rawD)
+					if sd >= 3 { d = uint64(sd); ok = (d & (d - uint64(1))) != uint64(0) }
+				}
+				else
+				{
+					if d >= uint64(3) { ok = (d & (d - uint64(1))) != uint64(0) }
+				}
+				if ok { matched = true; break }
+			}
+		}
+	}
+	if !matched { ret false }
+
+	out = new([]Inst)
+	bbGen += 1
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpLabel
+		{
+			bbGen += 1
+			append(out, inst)
+			continue
+		}
+		if op == OpConst and !inst.isFloat and inst.dst >= 0 and inst.dst < vc
+		{
+			bbMark[inst.dst] = bbGen
+			bbVal[inst.dst] = inst.imm
+			bbValid[inst.dst] = byte(1)
+			append(out, inst)
+			continue
+		}
+		if inLoop[i] == byte(1) and !inst.isFloat and inst.size == 8 and (op == OpSDiv or op == OpUDiv or op == OpSRem or op == OpURem) and inst.src1 >= 0 and inst.src2 >= 0 and inst.src2 < vc and inst.dst >= 0
+		{
+			hasC = false
+			rawD:uint64 = uint64(0)
+			if constValid[inst.src2] == byte(1) { hasC = true; rawD = constVal[inst.src2] }
+			else if bbMark[inst.src2] == bbGen and bbValid[inst.src2] == byte(1) { hasC = true; rawD = bbVal[inst.src2] }
+			if hasC
+			{
+				isSigned = op == OpSDiv or op == OpSRem
+				isRem = op == OpSRem or op == OpURem
+				d = rawD
+				ok = false
+				if isSigned
+				{
+					sd = int64(rawD)
+					if sd >= 3 { d = uint64(sd); ok = (d & (d - uint64(1))) != uint64(0) }
+				}
+				else
+				{
+					if d >= uint64(3) { ok = (d & (d - uint64(1))) != uint64(0) }
+				}
+				if ok
+				{
+					xV = inst.src1
+					qDst = inst.dst
+					if isRem { qDst = f.newVreg() }
+					if isSigned
+					{
+						magic, shift = irComputeSignedDivMagic64(d)
+						vM = f.newVreg()
+						cm = new Inst(OpConst); cm.dst = vM; cm.imm = uint64(magic); cm.size = 8; cm.line = inst.line
+						append(out, cm)
+						vHi = f.newVreg()
+						hm = new Inst(OpSMulHi); hm.dst = vHi; hm.src1 = xV; hm.src2 = vM; hm.size = 8; hm.line = inst.line
+						append(out, hm)
+						cur = vHi
+						if magic < 0
+						{
+							vAdd = f.newVreg()
+							ai = new Inst(OpAdd); ai.dst = vAdd; ai.src1 = cur; ai.src2 = xV; ai.size = 8; ai.line = inst.line
+							append(out, ai)
+							cur = vAdd
+						}
+						if shift > 0
+						{
+							vShC = f.newVreg()
+							scI = new Inst(OpConst); scI.dst = vShC; scI.imm = uint64(shift); scI.size = 8; scI.line = inst.line
+							append(out, scI)
+							vSh = f.newVreg()
+							si = new Inst(OpAShr); si.dst = vSh; si.src1 = cur; si.src2 = vShC; si.size = 8; si.line = inst.line
+							append(out, si)
+							cur = vSh
+						}
+						v63 = f.newVreg()
+						c63 = new Inst(OpConst); c63.dst = v63; c63.imm = uint64(63); c63.size = 8; c63.line = inst.line
+						append(out, c63)
+						vSgn = f.newVreg()
+						sg = new Inst(OpLShr); sg.dst = vSgn; sg.src1 = cur; sg.src2 = v63; sg.size = 8; sg.line = inst.line
+						append(out, sg)
+						qi = new Inst(OpAdd); qi.dst = qDst; qi.src1 = cur; qi.src2 = vSgn; qi.size = 8; qi.line = inst.line
+						append(out, qi)
+					}
+					else
+					{
+						magic, shift, addInd = irComputeUnsignedDivMagic64(d)
+						vM = f.newVreg()
+						cm = new Inst(OpConst); cm.dst = vM; cm.imm = magic; cm.size = 8; cm.line = inst.line
+						append(out, cm)
+						if !addInd and shift == 0
+						{
+							hm = new Inst(OpUMulHi); hm.dst = qDst; hm.src1 = xV; hm.src2 = vM; hm.size = 8; hm.line = inst.line
+							append(out, hm)
+						}
+						else
+						{
+							vHi = f.newVreg()
+							hm = new Inst(OpUMulHi); hm.dst = vHi; hm.src1 = xV; hm.src2 = vM; hm.size = 8; hm.line = inst.line
+							append(out, hm)
+							if addInd
+							{
+								vSub = f.newVreg()
+								sb = new Inst(OpSub); sb.dst = vSub; sb.src1 = xV; sb.src2 = vHi; sb.size = 8; sb.line = inst.line
+								append(out, sb)
+								v1 = f.newVreg()
+								c1 = new Inst(OpConst); c1.dst = v1; c1.imm = uint64(1); c1.size = 8; c1.line = inst.line
+								append(out, c1)
+								vHalf = f.newVreg()
+								hf = new Inst(OpLShr); hf.dst = vHalf; hf.src1 = vSub; hf.src2 = v1; hf.size = 8; hf.line = inst.line
+								append(out, hf)
+								if shift > 1
+								{
+									vSum = f.newVreg()
+									sm = new Inst(OpAdd); sm.dst = vSum; sm.src1 = vHi; sm.src2 = vHalf; sm.size = 8; sm.line = inst.line
+									append(out, sm)
+									vShC = f.newVreg()
+									scI = new Inst(OpConst); scI.dst = vShC; scI.imm = uint64(shift - 1); scI.size = 8; scI.line = inst.line
+									append(out, scI)
+									qi = new Inst(OpLShr); qi.dst = qDst; qi.src1 = vSum; qi.src2 = vShC; qi.size = 8; qi.line = inst.line
+									append(out, qi)
+								}
+								else
+								{
+									qi = new Inst(OpAdd); qi.dst = qDst; qi.src1 = vHi; qi.src2 = vHalf; qi.size = 8; qi.line = inst.line
+									append(out, qi)
+								}
+							}
+							else
+							{
+								vShC = f.newVreg()
+								scI = new Inst(OpConst); scI.dst = vShC; scI.imm = uint64(shift); scI.size = 8; scI.line = inst.line
+								append(out, scI)
+								qi = new Inst(OpLShr); qi.dst = qDst; qi.src1 = vHi; qi.src2 = vShC; qi.size = 8; qi.line = inst.line
+								append(out, qi)
+							}
+						}
+					}
+					if isRem
+					{
+						vDC = f.newVreg()
+						dc = new Inst(OpConst); dc.dst = vDC; dc.imm = d; dc.size = 8; dc.line = inst.line
+						append(out, dc)
+						vProd = f.newVreg()
+						pm = new Inst(OpMul); pm.dst = vProd; pm.src1 = qDst; pm.src2 = vDC; pm.size = 8; pm.line = inst.line
+						append(out, pm)
+						ri = new Inst(OpSub); ri.dst = inst.dst; ri.src1 = xV; ri.src2 = vProd; ri.size = 8; ri.line = inst.line
+						append(out, ri)
+					}
+					if inst.dst < vc and bbMark[inst.dst] == bbGen { bbValid[inst.dst] = byte(0) }
+					continue
+				}
+			}
+		}
+		if inst.dst >= 0 and inst.dst < vc and bbMark[inst.dst] == bbGen
+		{
+			bbValid[inst.dst] = byte(0)
+		}
+		append(out, inst)
+	}
+	f.insts = out
+	ret true
+}
+
 fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 {
 	n = len(f.insts)
@@ -8023,11 +8429,11 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 						uop = u.op
 						if u.src1 == cv
 						{
-							if (uop == OpMul and !isShiftMul) or uop == OpSub { hasRegUse = true } else { onlyRegUse = false; break }
+							if (uop == OpMul and !isShiftMul) or uop == OpSMulHi or uop == OpUMulHi or uop == OpSub { hasRegUse = true } else { onlyRegUse = false; break }
 						}
 						if u.src2 == cv
 						{
-							if uop == OpSelect or (uop == OpMul and !isShiftMul) { hasRegUse = true } else { onlyRegUse = false; break }
+							if uop == OpSelect or (uop == OpMul and !isShiftMul) or uop == OpSMulHi or uop == OpUMulHi { hasRegUse = true } else { onlyRegUse = false; break }
 						}
 						if u.sretVreg == cv
 						{
