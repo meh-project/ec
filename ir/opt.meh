@@ -656,7 +656,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 				eliminateDeadCodeWithScratch(f, sc)
 			}
 		}
-		if len(f.ehPads) == 0 and !optSize and hoistReadOnlyLoopLoads(f, sc)
+		if len(f.ehPads) == 0 and !optSize and hoistReadOnlyLoopLoads(f, mod, sc)
 		{
 			eliminateDeadCodeWithScratch(f, sc)
 		}
@@ -1767,6 +1767,60 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 						hasAddBase[inst.dst] = byte(1)
 						addBaseVreg[inst.dst] = baseOp
 						addBaseDelta[inst.dst] = stepDelta
+					}
+				}
+			}
+			// Associative bitwise constant folding: (x ^ C1) ^ C2 -> x ^ (C1 ^ C2), etc.
+			if (op == OpXor or op == OpOr or op == OpAnd) and !inst.isFloat and (inst.size == 4 or inst.size == 8) and (rc != lc) and outN > 0 and inst.dst >= 0
+			{
+				otherV = inst.src1
+				outerC = constVal[inst.src2]
+				if lc
+				{
+					otherV = inst.src2
+					outerC = constVal[inst.src1]
+				}
+				pIdx = outN - 1
+				if outBuf[pIdx].op == OpConst and pIdx > 0
+				{
+					pIdx -= 1
+				}
+				prevI = outBuf[pIdx]
+				if prevI.op == op and !prevI.isFloat and prevI.size == inst.size and prevI.dst == otherV and prevI.src1 >= 0 and prevI.src2 >= 0 and prevI.src1 < vc and prevI.src2 < vc
+				{
+					pLc = isConst[prevI.src1]
+					pRc = isConst[prevI.src2]
+					if pLc != pRc
+					{
+						innerV = prevI.src1
+						innerC = constVal[prevI.src2]
+						if pLc
+						{
+							innerV = prevI.src2
+							innerC = constVal[prevI.src1]
+						}
+						if innerV >= 0 and innerV < vc and defCount[innerV] == 1
+						{
+							combBit:uint64 = 0
+							if op == OpXor { combBit = innerC ^ outerC }
+							else if op == OpOr { combBit = innerC | outerC }
+							else { combBit = innerC & outerC }
+							combBit = maskToSize(combBit, inst.size)
+							cv = f.vregCount
+							f.vregCount += 1
+							cc = makeConstInst(cv, combBit, inst.size)
+							cc.line = inst.line
+							outN = optPushInst(outBuf, outN, cc)
+							inst.src1 = innerV
+							inst.src2 = cv
+							isConst[inst.dst] = false
+							zextWidth[inst.dst] = byte(0)
+							sextWidth[inst.dst] = byte(0)
+							isBool01[inst.dst] = byte(0)
+							outN = optPushInst(outBuf, outN, inst)
+							changed = true
+							continue
+						}
 					}
 				}
 			}
@@ -6666,7 +6720,7 @@ fn optIsNoreturnCallee(name:string) bool
 	ret name == "abort" or name == "_abort" or name == "exit" or name == "_exit" or name == "_Exit" or name == "quick_exit" or name == "__assert_rtn" or name == "__assert_fail" or name == "_wassert" or name == "__stack_chk_fail" or name == "__cxa_throw" or name == "__cxa_rethrow" or name == "_Unwind_Resume" or name == "longjmp" or name == "_longjmp" or name == "siglongjmp"
 }
 
-fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
+fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 {
 	n = len(f.insts)
 	vc = f.vregCount
@@ -6743,6 +6797,20 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 
 	defCount = optComputeDefCountsInto(f, sc)
 	sc.ensureVregCap(vc)
+
+	hasRoGlobals = mod != nil and len(mod.readOnlyGlobals) > 0
+	roGlobalVreg = new(map[int64]string)
+	if hasRoGlobals
+	{
+		for i = 0; i < n; i += 1
+		{
+			inst = f.insts[i]
+			if inst.op == OpAddrGlobal and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and mod.readOnlyGlobals[inst.globalName]
+			{
+				roGlobalVreg[inst.dst] = inst.globalName
+			}
+		}
+	}
 
 	// Collect (baseV, off) pairs already dereferenced in the entry block (trap-safe proof).
 	entryN:int64 = 0
@@ -7291,7 +7359,49 @@ fn hoistReadOnlyLoopLoads(f:Function, sc:optScratch) bool
 					sc.bbAddrOff[inst.dst] = int64(sc.bbConstVal[inst.src1])
 				}
 			}
-			else if !hasOpaqueBarrier and op == OpLoadMem and !inst.isVolatile and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc
+			if hasRoGlobals and op == OpLoadMem and !inst.isVolatile and inst.size >= 1 and inst.size <= 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc
+			{
+				gName, isRoG = roGlobalVreg[inst.src1]
+				if isRoG
+				{
+					uStr = "0"
+					if inst.isUnsigned { uStr = "1" }
+					fStr = "0"
+					if inst.isFloat { fStr = "1" }
+					roKey = "ROL:" + gName + ":" + inst.size.str() + ":" + uStr + ":" + fStr
+					prevV, hasPrev = hoistedKeyToVreg[roKey]
+					if hasPrev
+					{
+						hoistAlias[inst.dst] = prevV
+						sc.vregMark[inst.dst] = 0
+						removeIdx[i] = true
+						changed = true
+						continue
+					}
+					hoistedKeyToVreg[roKey] = inst.dst
+					ha = f.vregCount
+					f.vregCount += 1
+					agInst = new Inst(OpAddrGlobal)
+					agInst.dst = ha
+					agInst.globalName = gName
+					agInst.size = 8
+					agInst.line = inst.line
+					ldInst = new Inst(OpLoadMem)
+					ldInst.dst = inst.dst
+					ldInst.src1 = ha
+					ldInst.size = inst.size
+					ldInst.isUnsigned = inst.isUnsigned
+					ldInst.isFloat = inst.isFloat
+					ldInst.line = inst.line
+					append(hoisted, agInst)
+					append(hoisted, ldInst)
+					sc.vregMark[inst.dst] = 0
+					removeIdx[i] = true
+					changed = true
+					continue
+				}
+			}
+			if !hasOpaqueBarrier and op == OpLoadMem and !inst.isVolatile and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and inst.src1 >= 0 and inst.src1 < vc
 			{
 				baseV = inst.src1
 				off:int64 = 0
