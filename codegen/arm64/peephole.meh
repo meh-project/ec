@@ -1948,12 +1948,72 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 					continue
 				}
 			}
+			// Rule 14-raw: Redundant SXTW across a non-clobbering register-offset load/store (mcKindRaw):
+			//   sxtw xR, wS ; ldr*/str* [xB, xI, ...] ; sxtw xD, wR -> sxtw xR, wS ; ldr*/str* ... [; mov xD, xR]
+			if i + 2 < n and (w & uint32(0x3f200c00)) == uint32(0x38200800) and mcIsPlainInst(items[i + 2])
+			{
+				opc = (w >> 22) & uint32(3)
+				rt = int64(w & uint32(31))
+				if opc == uint32(0) or rt != a.rd.number
+				{
+					c = items[i + 2].ins
+					if c.opcode == arm64.SBFM and mcIsGPR(c.rd) and c.rd.width == 64 and mcIsGPR(c.rn) and c.shift == 0 and c.bit == 31 and mcSameRegAnyWidth(a.rd, c.rn)
+					{
+						outN = peepPushItem(outBuf, outN, it)
+						outN = peepPushItem(outBuf, outN, it2)
+						if c.rd.number != a.rd.number
+						{
+							mv = new arm64.Instruction
+							mv.opcode = arm64.ORRReg
+							mv.rd = c.rd
+							mv.rn = cgZR(64)
+							mv.rm = cgGPR(a.rd.number, 64)
+							ni = new mcItem(mcKindInst, items[i + 2].origOff)
+							ni.ins = mv
+							outN = peepPushItem(outBuf, outN, ni)
+						}
+						changed = true
+						i += 3
+						continue
+					}
+				}
+			}
 		}
 
 		if i + 1 < n and mcIsPlainInst(items[i + 1])
 		{
 			it2 = items[i + 1]
 			b = it2.ins
+
+			// Rule 2a: Fold zero-init + ORR into direct MOV:
+			//   (mov rD, zr | movz rD, #0) ; orr rD, rD, rS (rS != rD) -> mov rD, rS
+			aIsZero = mcIsGPR(a.rd) and ((a.opcode == arm64.MOVZ and a.immediate == 0 and a.shift == 0) or (a.opcode == arm64.ORRReg and a.shift == 0 and mcIsZR(a.rn) and mcIsZR(a.rm)))
+			if aIsZero and b.opcode == arm64.ORRReg and mcIsGPR(b.rd) and b.rd.width == a.rd.width and b.rd.number == a.rd.number and b.shift == 0
+			{
+				orSrcNum:int64 = -1
+				if mcIsGPR(b.rn) and b.rn.number == a.rd.number and mcIsGPR(b.rm) and b.rm.number != a.rd.number
+				{
+					orSrcNum = b.rm.number
+				}
+				else if mcIsGPR(b.rm) and b.rm.number == a.rd.number and mcIsGPR(b.rn) and b.rn.number != a.rd.number
+				{
+					orSrcNum = b.rn.number
+				}
+				if orSrcNum >= 0
+				{
+					mv = new arm64.Instruction
+					mv.opcode = arm64.ORRReg
+					mv.rd = b.rd
+					mv.rn = cgZR(b.rd.width)
+					mv.rm = cgGPR(orSrcNum, b.rd.width)
+					ni = new mcItem(mcKindInst, it2.origOff)
+					ni.ins = mv
+					outN = peepPushItem(outBuf, outN, ni)
+					changed = true
+					i += 2
+					continue
+				}
+			}
 
 			// Rule 2b: Adjacent store-to-load forwarding on any base GPR:
 			//   str rS, [xB, #off] ; ldr rD, [xB, #off] -> str rS, [xB, #off] ; [mov rD, rS]
