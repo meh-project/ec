@@ -216,3 +216,61 @@ fn testVolatileLocalNotForwardedByPeephole(t:test.Tester)
 	t.expect(spStores >= 1, "volatile local store to [sp] survives -O2 peephole")
 	t.expect(spLoads >= 1, "volatile local reload from [sp] is not forwarded by peepholeSpForward")
 }
+
+fn testInnerLoopLiveRangeSplit(t:test.Tester)
+{
+	diags = new diag.List
+	src = "extern long helper(long a, long b);\n" +
+		"long nested_split(long *a, long *b, long *c, long *d, long n, long m, long k1, long k2, long k3, long k4, long k5, long k6) {\n" +
+		"  long out = 0;\n" +
+		"  for (long i = 0; i < n; i++) {\n" +
+		"    long o1 = k1 + i;\n" +
+		"    long o2 = k2 ^ i;\n" +
+		"    long o3 = k3 + (i << 1);\n" +
+		"    long o4 = k4 - i;\n" +
+		"    long o5 = k5 + (i * 3);\n" +
+		"    long o6 = k6 ^ (i * 5);\n" +
+		"    long s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0;\n" +
+		"    for (long j = 0; j < m; j++) {\n" +
+		"      long v1 = a[j];\n" +
+		"      long v2 = b[j];\n" +
+		"      long v3 = c[j];\n" +
+		"      long v4 = d[j];\n" +
+		"      s1 += v1; s2 += v2; s3 += v3; s4 += v4;\n" +
+		"      if (v1 & 1) {\n" +
+		"        s5 += helper(v2, v3);\n" +
+		"      } else {\n" +
+		"        s6 += v4 ^ s1;\n" +
+		"      }\n" +
+		"    }\n" +
+		"    out += (s1 + o1) ^ (s2 + o2) ^ (s3 + o3) ^ (s4 + o4) ^ (s5 + o5) ^ (s6 + o6);\n" +
+		"    out += (o1 * 3) + (o2 * 5) + (o3 * 7) + (o4 * 9) + (o5 * 11) + (o6 * 13);\n" +
+		"  }\n" +
+		"  return out;\n" +
+		"}\n"
+	toks = lexer.Tokenise("split_test.c", src, diags)
+	tu = parser.Parse("split_test.c", toks, diags)
+	sema.Check(tu, diags)
+	t.expect(!diags.hasErrors(), "live-range split test frontend clean")
+
+	mod = ir.Lower(tu)
+	ir.Optimize(mod, 2)
+	t.expect(len(mod.functions) >= 1, "lowered function present")
+	f = mod.functions[len(mod.functions) - 1]
+	origLocals = len(f.locals)
+	origVregs = f.vregCount
+	sc = new arm64RegAllocScratch
+	didSplit = splitLiveRangesAroundInnerLoops(f, sc)
+	t.expect(didSplit, "splitLiveRangesAroundInnerLoops triggers on high-pressure nested loop")
+	t.expect(len(f.locals) > origLocals, "splitting allocates __ec_split_ local slot(s)")
+	t.expect(f.vregCount > origVregs, "splitting clones inner-loop invariant vreg(s)")
+
+	// Re-lower cleanly and verify full -O2 ELF emission succeeds with the pass enabled.
+	mod2 = ir.Lower(tu)
+	ir.Optimize(mod2, 2)
+	eopts = new EmitOptions
+	eopts.optLevel = 2
+	tgt, _ = target.Parse("aarch64-linux-gnu")
+	elfProg = EmitELFWithOpts(mod2, tgt, eopts)
+	t.expect(len(elfProg.sections) > 0, "ELF emission succeeds after live-range splitting")
+}
