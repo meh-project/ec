@@ -119,13 +119,16 @@ fn isCanonCacheableElem(e:cppparse.Type) bool
 	ret e.kind == cppparse.TypeVoid or e.kind == cppparse.TypeBool or e.kind == cppparse.TypeInt or e.kind == cppparse.TypeFloat or e.kind == cppparse.TypeNullptr
 }
 
-// CanonTypeKey returns the canonical Itanium mangling key for a type, including top-level const.
+// CanonTypeKey returns the canonical Itanium mangling key for a type, including top-level volatile/const.
 fn CanonTypeKey(t:cppparse.Type) string
 {
 	if t == nil { ret "v" }
-	if t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
+	if t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
 	{
-		ret "K" + CanonTypeKeyUnqual(t)
+		pfx = ""
+		if t.isVolatile { pfx = pfx + "V" }
+		if t.isConst { pfx = pfx + "K" }
+		if pfx != "" { ret pfx + CanonTypeKeyUnqual(t) }
 	}
 	ret CanonTypeKeyUnqual(t)
 }
@@ -182,12 +185,16 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 		if isCanonCacheableElem(t.elem) { t.cachedCanonKey = res }
 		ret res
 	}
-	if t.kind == cppparse.TypeArray { ret "A" + t.arrayLen.str() + "_" + CanonTypeKey(t.elem) }
+	if t.kind == cppparse.TypeArray
+	{
+		if t.arrayLen < 0 { ret "A_" + CanonTypeKey(t.elem) }
+		ret "A" + t.arrayLen.str() + "_" + CanonTypeKey(t.elem)
+	}
 	if t.kind == cppparse.TypeFunc
 	{
 		out = "F" + CanonTypeKey(t.elem)
 		cacheable = isCanonCacheableElem(t.elem)
-		if len(t.paramTypes) == 0 { out = out + "v" }
+		if len(t.paramTypes) == 0 and !t.isVariadic { out = out + "v" }
 		else
 		{
 			for pt = t.paramTypes
@@ -195,6 +202,7 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 				out = out + CanonTypeKey(pt)
 				if cacheable and !isCanonCacheableElem(pt) { cacheable = false }
 			}
+			if t.isVariadic { out = out + "z" }
 		}
 		res = out + "E"
 		if cacheable { t.cachedCanonKey = res }
@@ -437,12 +445,15 @@ class mangler
 			}
 		}
 
-		// Top-level const on non-ref types
-		if t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
+		// Top-level volatile/const on non-ref types (Itanium order: V before K)
+		if (t.isVolatile or t.isConst) and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef
 		{
+			pfx = ""
+			if t.isVolatile { pfx = pfx + "V" }
+			if t.isConst { pfx = pfx + "K" }
 			inner = self.encodeTypeUnqual(t)
 			self.addSub(ck)
-			ret "K" + inner
+			ret pfx + inner
 		}
 		ret self.encodeTypeBody(t, ck)
 	}
@@ -509,15 +520,17 @@ class mangler
 		{
 			inner = self.encodeType(t.elem)
 			self.addSub(ck)
+			if t.arrayLen < 0 { ret "A_" + inner }
 			ret "A" + t.arrayLen.str() + "_" + inner
 		}
 		if t.kind == cppparse.TypeFunc
 		{
 			out = "F" + self.encodeType(t.elem)
-			if len(t.paramTypes) == 0 { out = out + "v" }
+			if len(t.paramTypes) == 0 and !t.isVariadic { out = out + "v" }
 			else
 			{
 				for pt = t.paramTypes { out = out + self.encodeType(pt) }
+				if t.isVariadic { out = out + "z" }
 			}
 			self.addSub(ck)
 			ret out + "E"
@@ -886,7 +899,11 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 	}
 	else if tag == "" and sig.opKind != cppparse.OpNone
 	{
-		tag = OperatorCode(sig.opKind)
+		isUnaryOp = (sig.ownerClass != "" and len(sig.paramTypes) == 0) or (sig.ownerClass == "" and len(sig.paramTypes) == 1)
+		if isUnaryOp and sig.opKind == cppparse.OpAdd { tag = "ps" }
+		else if isUnaryOp and sig.opKind == cppparse.OpSub { tag = "ng" }
+		else if isUnaryOp and sig.opKind == cppparse.OpBitAnd { tag = "ad" }
+		else { tag = OperatorCode(sig.opKind) }
 	}
 	if tag == ""
 	{
@@ -910,11 +927,12 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 	{
 		for pt = sig.paramTypes
 		{
-			// Top-level const on by-value parameter is dropped in C++ function signatures
+			// Top-level const/volatile on by-value parameter is dropped in C++ function signatures
 			pNorm = pt
-			if pNorm != nil and pNorm.isConst and pNorm.kind != cppparse.TypeRef and pNorm.kind != cppparse.TypeRValueRef
+			if pNorm != nil and (pNorm.isConst or pNorm.isVolatile) and pNorm.kind != cppparse.TypeRef and pNorm.kind != cppparse.TypeRValueRef
 			{
-				pNorm = pNorm.withConst(false)
+				if pNorm.isConst { pNorm = pNorm.withConst(false) }
+				if pNorm.isVolatile { pNorm = pNorm.clone(); pNorm.isVolatile = false }
 			}
 			out = out + m.encodeType(pNorm)
 		}
