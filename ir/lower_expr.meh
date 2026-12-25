@@ -28,7 +28,7 @@ fn extractBitfield(l:lowerer, rawWord:int64, t:ast.Type, bitWidth:int64, bitOffs
 	ret cur
 }
 
-fn loadBitfieldAt(l:lowerer, addr:int64, t:ast.Type, bitWidth:int64, bitOffset:int64) int64
+fn loadBitfieldAt(l:lowerer, addr:int64, t:ast.Type, bitWidth:int64, bitOffset:int64, isVol:bool) int64
 {
 	if bitOffset + bitWidth <= t.size * 8
 	{
@@ -38,6 +38,7 @@ fn loadBitfieldAt(l:lowerer, addr:int64, t:ast.Type, bitWidth:int64, bitOffset:i
 		inst.src1 = addr
 		inst.size = t.size
 		inst.isUnsigned = true
+		inst.isVolatile = isVol
 		l.fnCur.emit(inst)
 		ret extractBitfield(l, v, t, bitWidth, bitOffset)
 	}
@@ -59,6 +60,7 @@ fn loadBitfieldAt(l:lowerer, addr:int64, t:ast.Type, bitWidth:int64, bitOffset:i
 		ld.src1 = bAddr
 		ld.size = 1
 		ld.isUnsigned = true
+		ld.isVolatile = isVol
 		l.fnCur.emit(ld)
 		if b == 0
 		{
@@ -81,7 +83,7 @@ fn loadBitfieldAt(l:lowerer, addr:int64, t:ast.Type, bitWidth:int64, bitOffset:i
 	ret extractBitfield(l, acc, t, bitWidth, 0)
 }
 
-fn storeBitfieldAt(l:lowerer, addr:int64, rawWord:int64, val:int64, t:ast.Type, bitWidth:int64, bitOffset:int64)
+fn storeBitfieldAt(l:lowerer, addr:int64, rawWord:int64, val:int64, t:ast.Type, bitWidth:int64, bitOffset:int64, isVol:bool)
 {
 	if bitOffset + bitWidth <= t.size * 8
 	{
@@ -108,13 +110,14 @@ fn storeBitfieldAt(l:lowerer, addr:int64, rawWord:int64, val:int64, t:ast.Type, 
 		st.src1 = addr
 		st.src2 = merged
 		st.size = t.size
+		st.isVolatile = isVol
 		l.fnCur.emit(st)
 		ret
 	}
-	storeBitfieldMem(l, addr, val, t, bitWidth, bitOffset)
+	storeBitfieldMem(l, addr, val, t, bitWidth, bitOffset, isVol)
 }
 
-fn storeBitfieldMem(l:lowerer, addr:int64, val:int64, t:ast.Type, bitWidth:int64, bitOffset:int64)
+fn storeBitfieldMem(l:lowerer, addr:int64, val:int64, t:ast.Type, bitWidth:int64, bitOffset:int64, isVol:bool)
 {
 	if bitOffset + bitWidth <= t.size * 8
 	{
@@ -123,8 +126,9 @@ fn storeBitfieldMem(l:lowerer, addr:int64, val:int64, t:ast.Type, bitWidth:int64
 		ld.src1 = addr
 		ld.size = t.size
 		ld.isUnsigned = true
+		ld.isVolatile = isVol
 		l.fnCur.emit(ld)
-		storeBitfieldAt(l, addr, ld.dst, val, t, bitWidth, bitOffset)
+		storeBitfieldAt(l, addr, ld.dst, val, t, bitWidth, bitOffset, isVol)
 		ret
 	}
 	startByte = bitOffset / 8
@@ -166,6 +170,7 @@ fn storeBitfieldMem(l:lowerer, addr:int64, val:int64, t:ast.Type, bitWidth:int64
 			st.src1 = bAddr
 			st.src2 = part
 			st.size = 1
+			st.isVolatile = isVol
 			l.fnCur.emit(st)
 		}
 		else
@@ -175,6 +180,7 @@ fn storeBitfieldMem(l:lowerer, addr:int64, val:int64, t:ast.Type, bitWidth:int64
 			ld.src1 = bAddr
 			ld.size = 1
 			ld.isUnsigned = true
+			ld.isVolatile = isVol
 			l.fnCur.emit(ld)
 			byteMask = nMask << uint64(lo)
 			cleared = emitBinOp(l, OpAnd, ld.dst, l.emitConst(byteMask ^ uint64(0xff), 4), 4, true)
@@ -188,6 +194,7 @@ fn storeBitfieldMem(l:lowerer, addr:int64, val:int64, t:ast.Type, bitWidth:int64
 			st.src1 = bAddr
 			st.src2 = merged
 			st.size = 1
+			st.isVolatile = isVol
 			l.fnCur.emit(st)
 		}
 	}
@@ -355,7 +362,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		}
 		if e.fieldBitWidth > 0
 		{
-			ret loadBitfieldAt(l, addr, e.type, e.fieldBitWidth, e.fieldBitOffset)
+			ret loadBitfieldAt(l, addr, e.type, e.fieldBitWidth, e.fieldBitOffset, exprIsVolatile(e))
 		}
 		v = l.fnCur.newVreg()
 		op = OpLoadMem
@@ -421,7 +428,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		}
 		if e.fieldBitWidth > 0
 		{
-			ret loadBitfieldAt(l, addr, e.type, e.fieldBitWidth, e.fieldBitOffset)
+			ret loadBitfieldAt(l, addr, e.type, e.fieldBitWidth, e.fieldBitOffset, exprIsVolatile(e))
 		}
 		v = l.fnCur.newVreg()
 		inst = new Inst(OpLoadMem)
@@ -654,6 +661,25 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 		}
 		if e.op == ast.UnaryPreInc or e.op == ast.UnaryPreDec or e.op == ast.UnaryPostInc or e.op == ast.UnaryPostDec
 		{
+			if e.left.type != nil and e.left.type.isInt128()
+			{
+				addr128 = l.lowerAddr(e.left)
+				oldLo, oldHi = loadInt128Parts(l, addr128)
+				oneLo = l.emitConst(1, 8)
+				zeroHi = l.emitConst(0, 8)
+				aOp = ast.BinAdd
+				if e.op == ast.UnaryPreDec or e.op == ast.UnaryPostDec
+				{
+					aOp = ast.BinSub
+				}
+				newLo, newHi = emitInt128Arith(l, aOp, oldLo, oldHi, oneLo, zeroHi, e.left.type.isUnsigned)
+				storeInt128ToAddr(l, addr128, newLo, newHi)
+				if e.op == ast.UnaryPostInc or e.op == ast.UnaryPostDec
+				{
+					ret allocInt128Temp(l, oldLo, oldHi)
+				}
+				ret allocInt128Temp(l, newLo, newHi)
+			}
 			isLocal = e.left.kind == ast.ExprIdent and !e.left.isGlobalRef
 			isBitfield = e.left.kind == ast.ExprMember and e.left.fieldBitWidth > 0
 			addr:int64 = -1
@@ -676,7 +702,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				addr = l.lowerAddr(e.left)
 				if isBitfield and e.left.fieldBitOffset + e.left.fieldBitWidth > e.left.type.size * 8
 				{
-					oldVal = loadBitfieldAt(l, addr, e.left.type, e.left.fieldBitWidth, e.left.fieldBitOffset)
+					oldVal = loadBitfieldAt(l, addr, e.left.type, e.left.fieldBitWidth, e.left.fieldBitOffset, exprIsVolatile(e.left))
 				}
 				else
 				{
@@ -758,7 +784,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			}
 			else if isBitfield
 			{
-				storeBitfieldAt(l, addr, rawWord, newVal, e.left.type, e.left.fieldBitWidth, e.left.fieldBitOffset)
+				storeBitfieldAt(l, addr, rawWord, newVal, e.left.type, e.left.fieldBitWidth, e.left.fieldBitOffset, exprIsVolatile(e.left))
 				newVal = extractBitfield(l, newVal, e.left.type, e.left.fieldBitWidth, 0)
 			}
 			else
@@ -904,7 +930,7 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 				addr = l.lowerAddr(e.left)
 				if isBitfield and e.left.fieldBitOffset + e.left.fieldBitWidth > e.left.type.size * 8
 				{
-					lhs = loadBitfieldAt(l, addr, e.left.type, e.left.fieldBitWidth, e.left.fieldBitOffset)
+					lhs = loadBitfieldAt(l, addr, e.left.type, e.left.fieldBitWidth, e.left.fieldBitOffset, exprIsVolatile(e.left))
 				}
 				else
 				{
@@ -970,7 +996,9 @@ fn lowerExprImpl(l:lowerer, e:ast.Expr) int64
 			}
 			else if isBitfield
 			{
-				storeBitfieldAt(l, addr, rawWord, val, e.left.type, e.left.fieldBitWidth, e.left.fieldBitOffset)
+				// Reload storage word after rhs evaluation so sibling bitfields
+				// modified by rhs are not clobbered by a stale pre-rhs rawWord.
+				storeBitfieldMem(l, addr, val, e.left.type, e.left.fieldBitWidth, e.left.fieldBitOffset, exprIsVolatile(e.left))
 				val = extractBitfield(l, val, e.left.type, e.left.fieldBitWidth, 0)
 			}
 			else

@@ -72,6 +72,236 @@ fn scalarToInt128Parts(l:lowerer, val:int64, fromT:ast.Type) int64, int64
 	ret lo, hi
 }
 
+fn emitInt128ToFloat(l:lowerer, lo:int64, hi:int64, isUnsigned:bool, toT:ast.Type) int64
+{
+	// Convert via unsigned magnitude so small negative values like -1 do not suffer
+	// catastrophic cancellation between -2^64 and (double)(2^64 - 1).
+	uLo = lo
+	uHi = hi
+	isNeg:int64 = -1
+	if !isUnsigned
+	{
+		zero = l.emitConst(0, 8)
+		isNeg = emitBinOp(l, OpCmpSLt, hi, zero, 8, false)
+		negLo, negHi = emitInt128Arith(l, ast.BinSub, zero, zero, lo, hi, false)
+		slot = len(l.fnCur.locals)
+		append(l.fnCur.locals, new LocalSlot(slot, "__ec_i128f_" + slot.str(), 16, true, false))
+		addr = l.fnCur.newVreg()
+		al = new Inst(OpAddrLocal)
+		al.dst = addr
+		al.localIndex = slot
+		al.size = 8
+		l.fnCur.emit(al)
+		lblN = l.fnCur.newLabel()
+		lblP = l.fnCur.newLabel()
+		lblD = l.fnCur.newLabel()
+		l.emitCondBr(isNeg, lblN, lblP)
+		l.emitLabel(lblN)
+		storeInt128ToAddr(l, addr, negLo, negHi)
+		l.emitBr(lblD)
+		l.emitLabel(lblP)
+		storeInt128ToAddr(l, addr, lo, hi)
+		l.emitBr(lblD)
+		l.emitLabel(lblD)
+		uLo, uHi = loadInt128Parts(l, addr)
+	}
+	dblT = ast.DoubleType()
+	hiF = l.emitConvert(uHi, ast.LongType(true), dblT)
+	loF = l.emitConvert(uLo, ast.LongType(true), dblT)
+	c2p64 = l.fnCur.newVreg()
+	fc = new Inst(OpFConst)
+	fc.dst = c2p64
+	fc.imm = uint64(0x43f0000000000000) // 2^64 as IEEE-754 double
+	fc.size = 8
+	l.fnCur.emit(fc)
+	hiScaled = l.fnCur.newVreg()
+	fm = new Inst(OpFMul)
+	fm.dst = hiScaled
+	fm.src1 = hiF
+	fm.src2 = c2p64
+	fm.size = 8
+	l.fnCur.emit(fm)
+	sumF = l.fnCur.newVreg()
+	fa = new Inst(OpFAdd)
+	fa.dst = sumF
+	fa.src1 = hiScaled
+	fa.src2 = loF
+	fa.size = 8
+	l.fnCur.emit(fa)
+	resF = sumF
+	if !isUnsigned and isNeg >= 0
+	{
+		fSlot = len(l.fnCur.locals)
+		append(l.fnCur.locals, new LocalSlot(fSlot, "__ec_i128fr_" + fSlot.str(), 8, false, true))
+		lblFN = l.fnCur.newLabel()
+		lblFP = l.fnCur.newLabel()
+		lblFD = l.fnCur.newLabel()
+		l.emitCondBr(isNeg, lblFN, lblFP)
+		l.emitLabel(lblFN)
+		negF = l.fnCur.newVreg()
+		fnI = new Inst(OpFNeg)
+		fnI.dst = negF
+		fnI.src1 = sumF
+		fnI.size = 8
+		l.fnCur.emit(fnI)
+		stN = new Inst(OpStoreLocal)
+		stN.localIndex = fSlot
+		stN.src1 = negF
+		stN.size = 8
+		stN.isFloat = true
+		l.fnCur.emit(stN)
+		l.emitBr(lblFD)
+		l.emitLabel(lblFP)
+		stP = new Inst(OpStoreLocal)
+		stP.localIndex = fSlot
+		stP.src1 = sumF
+		stP.size = 8
+		stP.isFloat = true
+		l.fnCur.emit(stP)
+		l.emitBr(lblFD)
+		l.emitLabel(lblFD)
+		ldR = new Inst(OpLoadLocal)
+		ldR.dst = l.fnCur.newVreg()
+		ldR.localIndex = fSlot
+		ldR.size = 8
+		ldR.isFloat = true
+		l.fnCur.emit(ldR)
+		resF = ldR.dst
+	}
+	if toT.size == 4
+	{
+		ret l.emitConvert(resF, dblT, toT)
+	}
+	ret resF
+}
+
+fn emitFloatToInt128Parts(l:lowerer, val:int64, fromT:ast.Type, toUnsigned:bool) int64, int64
+{
+	dblT = ast.DoubleType()
+	dVal = val
+	if fromT.size == 4
+	{
+		dVal = l.emitConvert(val, fromT, dblT)
+	}
+	absD = dVal
+	isNeg:int64 = -1
+	if !toUnsigned
+	{
+		zF = l.fnCur.newVreg()
+		fcz = new Inst(OpFConst)
+		fcz.dst = zF
+		fcz.imm = uint64(0)
+		fcz.size = 8
+		l.fnCur.emit(fcz)
+		isNeg = l.fnCur.newVreg()
+		cmp = new Inst(OpFCmpLt)
+		cmp.dst = isNeg
+		cmp.src1 = dVal
+		cmp.src2 = zF
+		cmp.size = 8
+		l.fnCur.emit(cmp)
+
+		fSlot = len(l.fnCur.locals)
+		append(l.fnCur.locals, new LocalSlot(fSlot, "__ec_f128_" + fSlot.str(), 8, false, true))
+		lblN = l.fnCur.newLabel()
+		lblP = l.fnCur.newLabel()
+		lblD = l.fnCur.newLabel()
+		l.emitCondBr(isNeg, lblN, lblP)
+		l.emitLabel(lblN)
+		nf = l.fnCur.newVreg()
+		fni = new Inst(OpFNeg)
+		fni.dst = nf
+		fni.src1 = dVal
+		fni.size = 8
+		l.fnCur.emit(fni)
+		stN = new Inst(OpStoreLocal)
+		stN.localIndex = fSlot
+		stN.src1 = nf
+		stN.size = 8
+		stN.isFloat = true
+		l.fnCur.emit(stN)
+		l.emitBr(lblD)
+		l.emitLabel(lblP)
+		stP = new Inst(OpStoreLocal)
+		stP.localIndex = fSlot
+		stP.src1 = dVal
+		stP.size = 8
+		stP.isFloat = true
+		l.fnCur.emit(stP)
+		l.emitBr(lblD)
+		l.emitLabel(lblD)
+		ldA = new Inst(OpLoadLocal)
+		ldA.dst = l.fnCur.newVreg()
+		ldA.localIndex = fSlot
+		ldA.size = 8
+		ldA.isFloat = true
+		l.fnCur.emit(ldA)
+		absD = ldA.dst
+	}
+	cInv2p64 = l.fnCur.newVreg()
+	fc1 = new Inst(OpFConst)
+	fc1.dst = cInv2p64
+	fc1.imm = uint64(0x3bf0000000000000) // 2^-64
+	fc1.size = 8
+	l.fnCur.emit(fc1)
+	hiD = l.fnCur.newVreg()
+	fm1 = new Inst(OpFMul)
+	fm1.dst = hiD
+	fm1.src1 = absD
+	fm1.src2 = cInv2p64
+	fm1.size = 8
+	l.fnCur.emit(fm1)
+	hiU = l.emitConvert(hiD, dblT, ast.LongType(true))
+	hiBack = l.emitConvert(hiU, ast.LongType(true), dblT)
+	c2p64 = l.fnCur.newVreg()
+	fc2 = new Inst(OpFConst)
+	fc2.dst = c2p64
+	fc2.imm = uint64(0x43f0000000000000) // 2^64
+	fc2.size = 8
+	l.fnCur.emit(fc2)
+	hiScaled = l.fnCur.newVreg()
+	fm2 = new Inst(OpFMul)
+	fm2.dst = hiScaled
+	fm2.src1 = hiBack
+	fm2.src2 = c2p64
+	fm2.size = 8
+	l.fnCur.emit(fm2)
+	remD = l.fnCur.newVreg()
+	fs = new Inst(OpFSub)
+	fs.dst = remD
+	fs.src1 = absD
+	fs.src2 = hiScaled
+	fs.size = 8
+	l.fnCur.emit(fs)
+	loU = l.emitConvert(remD, dblT, ast.LongType(true))
+	if toUnsigned or isNeg < 0
+	{
+		ret loU, hiU
+	}
+	zero = l.emitConst(0, 8)
+	negLo, negHi = emitInt128Arith(l, ast.BinSub, zero, zero, loU, hiU, false)
+	slot = len(l.fnCur.locals)
+	append(l.fnCur.locals, new LocalSlot(slot, "__ec_f128r_" + slot.str(), 16, true, false))
+	addr = l.fnCur.newVreg()
+	al = new Inst(OpAddrLocal)
+	al.dst = addr
+	al.localIndex = slot
+	al.size = 8
+	l.fnCur.emit(al)
+	lblRN = l.fnCur.newLabel()
+	lblRP = l.fnCur.newLabel()
+	lblRD = l.fnCur.newLabel()
+	l.emitCondBr(isNeg, lblRN, lblRP)
+	l.emitLabel(lblRN)
+	storeInt128ToAddr(l, addr, negLo, negHi)
+	l.emitBr(lblRD)
+	l.emitLabel(lblRP)
+	storeInt128ToAddr(l, addr, loU, hiU)
+	l.emitBr(lblRD)
+	l.emitLabel(lblRD)
+	ret loadInt128Parts(l, addr)
+}
+
 fn lowerInt128Operand(l:lowerer, expr:ast.Expr) int64, int64
 {
 	v = l.lowerExpr(expr)
