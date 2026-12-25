@@ -89,22 +89,25 @@ namespace std {
 
 		unique_ptr<T, Deleter>& operator=(unique_ptr<T, Deleter>&& other) {
 			if (this != &other) {
-				if (ptr_ != nullptr) {
-					del_(ptr_);
-				}
+				T* old = ptr_;
+				Deleter old_del = std::move(del_);
 				ptr_ = other.ptr_;
-				del_ = other.del_;
+				del_ = std::move(other.del_);
 				other.ptr_ = nullptr;
+				if (old != nullptr) {
+					old_del(old);
+				}
 			}
 			return *this;
 		}
 
 		template<typename U, typename E>
 		unique_ptr<T, Deleter>& operator=(unique_ptr<U, E>&& other) noexcept {
-			if (ptr_ != nullptr) {
-				del_(ptr_);
-			}
+			T* old = ptr_;
 			ptr_ = other.release();
+			if (old != nullptr) {
+				del_(old);
+			}
 			return *this;
 		}
 
@@ -206,15 +209,20 @@ namespace std {
 		T* ptr_;
 		_shared_ctrl_base* ctrl_;
 
-		void release_ref() {
-			if (ctrl_ != nullptr) {
-				if (__atomic_sub_fetch(&ctrl_->strong_, static_cast<int64_t>(1), 4) == 0) {
-					ctrl_->destroy_obj();
-					delete ctrl_;
+		static void release_ctrl(_shared_ctrl_base* c) {
+			if (c != nullptr) {
+				if (__atomic_sub_fetch(&c->strong_, static_cast<int64_t>(1), 4) == 0) {
+					c->destroy_obj();
+					delete c;
 				}
-				ctrl_ = nullptr;
-				ptr_ = nullptr;
 			}
+		}
+
+		void release_ref() {
+			_shared_ctrl_base* old_ctrl = ctrl_;
+			ctrl_ = nullptr;
+			ptr_ = nullptr;
+			release_ctrl(old_ctrl);
 		}
 	public:
 		shared_ptr() : ptr_(nullptr), ctrl_(nullptr) {}
@@ -233,23 +241,27 @@ namespace std {
 
 		shared_ptr<T>& operator=(const shared_ptr<T>& other) {
 			if (this != &other) {
-				release_ref();
-				ptr_ = other.ptr_;
-				ctrl_ = other.ctrl_;
-				if (ctrl_ != nullptr) {
-					__atomic_fetch_add(&ctrl_->strong_, static_cast<int64_t>(1), 0);
+				T* new_ptr = other.ptr_;
+				_shared_ctrl_base* new_ctrl = other.ctrl_;
+				if (new_ctrl != nullptr) {
+					__atomic_fetch_add(&new_ctrl->strong_, static_cast<int64_t>(1), 0);
 				}
+				_shared_ctrl_base* old_ctrl = ctrl_;
+				ptr_ = new_ptr;
+				ctrl_ = new_ctrl;
+				release_ctrl(old_ctrl);
 			}
 			return *this;
 		}
 
 		shared_ptr<T>& operator=(shared_ptr<T>&& other) {
 			if (this != &other) {
-				release_ref();
+				_shared_ctrl_base* old_ctrl = ctrl_;
 				ptr_ = other.ptr_;
 				ctrl_ = other.ctrl_;
 				other.ptr_ = nullptr;
 				other.ctrl_ = nullptr;
+				release_ctrl(old_ctrl);
 			}
 			return *this;
 		}
@@ -269,11 +281,10 @@ namespace std {
 		T* operator->() const { return ptr_; }
 
 		void reset(T* p = nullptr) {
-			release_ref();
-			if (p != nullptr) {
-				ptr_ = p;
-				ctrl_ = new _shared_ctrl<T>(p);
-			}
+			_shared_ctrl_base* old_ctrl = ctrl_;
+			ptr_ = p;
+			ctrl_ = p != nullptr ? new _shared_ctrl<T>(p) : nullptr;
+			release_ctrl(old_ctrl);
 		}
 	};
 

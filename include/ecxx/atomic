@@ -21,6 +21,11 @@ namespace std {
 	inline constexpr memory_order memory_order_acq_rel = memory_order::acq_rel;
 	inline constexpr memory_order memory_order_seq_cst = memory_order::seq_cst;
 
+	inline constexpr memory_order __cas_failure_order(memory_order mo) noexcept {
+		return mo == memory_order::acq_rel ? memory_order::acquire
+			: (mo == memory_order::release ? memory_order::relaxed : mo);
+	}
+
 	template<typename T>
 	class atomic {
 	private:
@@ -42,12 +47,20 @@ namespace std {
 			return __atomic_exchange_n(&val_, v, static_cast<int>(mo));
 		}
 
+		bool compare_exchange_weak(T& expected, T desired, memory_order success, memory_order failure) noexcept {
+			return __atomic_compare_exchange_n(&val_, &expected, desired, true, static_cast<int>(success), static_cast<int>(failure));
+		}
+
 		bool compare_exchange_weak(T& expected, T desired, memory_order mo = memory_order::seq_cst) noexcept {
-			return __atomic_compare_exchange_n(&val_, &expected, desired, true, static_cast<int>(mo), static_cast<int>(mo));
+			return compare_exchange_weak(expected, desired, mo, __cas_failure_order(mo));
+		}
+
+		bool compare_exchange_strong(T& expected, T desired, memory_order success, memory_order failure) noexcept {
+			return __atomic_compare_exchange_n(&val_, &expected, desired, false, static_cast<int>(success), static_cast<int>(failure));
 		}
 
 		bool compare_exchange_strong(T& expected, T desired, memory_order mo = memory_order::seq_cst) noexcept {
-			return __atomic_compare_exchange_n(&val_, &expected, desired, false, static_cast<int>(mo), static_cast<int>(mo));
+			return compare_exchange_strong(expected, desired, mo, __cas_failure_order(mo));
 		}
 
 		T fetch_add(T arg, memory_order mo = memory_order::seq_cst) noexcept {
@@ -64,6 +77,61 @@ namespace std {
 		T operator++(int) noexcept { return fetch_add(1); }
 		T operator--() noexcept { return fetch_sub(1) - 1; }
 		T operator--(int) noexcept { return fetch_sub(1); }
+	};
+
+	template<typename T>
+	class atomic<T*> {
+	private:
+		T* val_;
+	public:
+		constexpr atomic() noexcept : val_(nullptr) {}
+		constexpr atomic(T* v) noexcept : val_(v) {}
+		atomic(const atomic&) = delete;
+		atomic& operator=(const atomic&) = delete;
+
+		T* load(memory_order mo = memory_order::seq_cst) const noexcept {
+			return __atomic_load_n(&val_, static_cast<int>(mo));
+		}
+		void store(T* v, memory_order mo = memory_order::seq_cst) noexcept {
+			__atomic_store_n(&val_, v, static_cast<int>(mo));
+		}
+
+		T* exchange(T* v, memory_order mo = memory_order::seq_cst) noexcept {
+			return __atomic_exchange_n(&val_, v, static_cast<int>(mo));
+		}
+
+		bool compare_exchange_weak(T*& expected, T* desired, memory_order success, memory_order failure) noexcept {
+			return __atomic_compare_exchange_n(&val_, &expected, desired, true, static_cast<int>(success), static_cast<int>(failure));
+		}
+
+		bool compare_exchange_weak(T*& expected, T* desired, memory_order mo = memory_order::seq_cst) noexcept {
+			return compare_exchange_weak(expected, desired, mo, __cas_failure_order(mo));
+		}
+
+		bool compare_exchange_strong(T*& expected, T* desired, memory_order success, memory_order failure) noexcept {
+			return __atomic_compare_exchange_n(&val_, &expected, desired, false, static_cast<int>(success), static_cast<int>(failure));
+		}
+
+		bool compare_exchange_strong(T*& expected, T* desired, memory_order mo = memory_order::seq_cst) noexcept {
+			return compare_exchange_strong(expected, desired, mo, __cas_failure_order(mo));
+		}
+
+		T* fetch_add(ptrdiff_t arg, memory_order mo = memory_order::seq_cst) noexcept {
+			return __atomic_fetch_add(&val_, arg, static_cast<int>(mo));
+		}
+
+		T* fetch_sub(ptrdiff_t arg, memory_order mo = memory_order::seq_cst) noexcept {
+			return __atomic_fetch_sub(&val_, arg, static_cast<int>(mo));
+		}
+
+		T* operator=(T* v) noexcept { store(v); return v; }
+		operator T*() const noexcept { return load(); }
+		T* operator++() noexcept { return fetch_add(1) + 1; }
+		T* operator++(int) noexcept { return fetch_add(1); }
+		T* operator--() noexcept { return fetch_sub(1) - 1; }
+		T* operator--(int) noexcept { return fetch_sub(1); }
+		T* operator+=(ptrdiff_t arg) noexcept { return fetch_add(arg) + arg; }
+		T* operator-=(ptrdiff_t arg) noexcept { return fetch_sub(arg) - arg; }
 	};
 
 	using atomic_bool = atomic<bool>;
