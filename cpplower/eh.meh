@@ -74,6 +74,10 @@ fn ehSnapKey(l:lowerer) string
 			{
 				key += "E;"
 			}
+			else if ent.guardAbortGlobal != ""
+			{
+				key += "G:" + ent.guardAbortGlobal + ";"
+			}
 			else
 			{
 				tname = ""
@@ -184,6 +188,56 @@ fn attachLandingPad(l:lowerer, inst:ir.Inst)
 	inst.landingPad = lbl
 }
 
+fn emitGuardAbortCall(l:lowerer, guardName:string)
+{
+	gaAddr = l.fnCur.newVreg()
+	gaI = new ir.Inst(ir.OpAddrGlobal)
+	gaI.dst = gaAddr
+	gaI.globalName = guardName
+	gaI.size = 8
+	l.fnCur.emit(gaI)
+
+	l.noteCallee("__cxa_guard_abort")
+	ac = new ir.Inst(ir.OpCall)
+	ac.callee = "__cxa_guard_abort"
+	ac.dst = -1
+	ac.size = 0
+	append(ac.args, gaAddr)
+	append(ac.argIsFloat, false)
+	append(ac.argSizes, 8)
+	l.fnCur.emit(ac)
+}
+
+fn emitRegisterAtExitDtor(l:lowerer, dtorMangled:string, objAddr:int64)
+{
+	if dtorMangled == "" { ret }
+	l.noteCallee(dtorMangled)
+	dtorV = l.fnCur.newVreg()
+	di = new ir.Inst(ir.OpAddrGlobal)
+	di.dst = dtorV
+	di.globalName = dtorMangled
+	di.size = 8
+	di.isUnsigned = true
+	l.fnCur.emit(di)
+
+	nullDso = l.emitConst(0, 8)
+	l.noteCallee("__cxa_atexit")
+	call = new ir.Inst(ir.OpCall)
+	call.callee = "__cxa_atexit"
+	call.dst = -1
+	call.size = 0
+	append(call.args, dtorV)
+	append(call.argIsFloat, false)
+	append(call.argSizes, 8)
+	append(call.args, objAddr)
+	append(call.argIsFloat, false)
+	append(call.argSizes, 8)
+	append(call.args, nullDso)
+	append(call.argIsFloat, false)
+	append(call.argSizes, 8)
+	l.fnCur.emit(call)
+}
+
 fn emitSnapshotCleanups(l:lowerer, snap:[][]raiiEntry, fromDepth:int64, toDepth:int64)
 {
 	if fromDepth >= len(snap) { fromDepth = len(snap) - 1 }
@@ -202,6 +256,10 @@ fn emitSnapshotCleanups(l:lowerer, snap:[][]raiiEntry, fromDepth:int64, toDepth:
 				ec.dst = -1
 				ec.size = 0
 				l.fnCur.emit(ec)
+			}
+			else if ent.guardAbortGlobal != ""
+			{
+				emitGuardAbortCall(l, ent.guardAbortGlobal)
 			}
 			else if ent.structType != nil and ent.structType.dtor != nil
 			{
@@ -223,6 +281,10 @@ fn emitOneCleanupEntry(l:lowerer, ent:raiiEntry)
 		ec.size = 0
 		l.fnCur.emit(ec)
 	}
+	else if ent.guardAbortGlobal != ""
+	{
+		emitGuardAbortCall(l, ent.guardAbortGlobal)
+	}
 	else if ent.structType != nil and ent.structType.dtor != nil
 	{
 		addr = l.emitAddrLocal(ent.slotIndex)
@@ -233,6 +295,7 @@ fn emitOneCleanupEntry(l:lowerer, ent:raiiEntry)
 fn ehEntryKey(ent:raiiEntry) string
 {
 	if ent.isEndCatch { ret "E;" }
+	if ent.guardAbortGlobal != "" { ret "G:" + ent.guardAbortGlobal + ";" }
 	dt = ""
 	if ent.structType != nil and ent.structType.dtor != nil
 	{

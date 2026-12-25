@@ -25,6 +25,7 @@ class raiiEntry
 	slotIndex:int64
 	structType:cppparse.Type
 	isEndCatch:bool
+	guardAbortGlobal:string
 
 	fn init(slotIndex:int64, st:cppparse.Type)
 	{
@@ -69,6 +70,7 @@ class lowerer
 	labelRaiiPath:map[string][]int64
 	nextPreScopeId:int64
 	nextStaticId:int64
+	fnStaticIdx:int64
 	externSet:map[string]bool
 	definedSet:map[string]bool
 	noexceptSyms:map[string]bool
@@ -489,6 +491,11 @@ fn emitCleanupScopeExcept(l:lowerer, depth:int64, skipSlot:int64)
 			l.fnCur.emit(ec)
 			continue
 		}
+		if ent.guardAbortGlobal != ""
+		{
+			emitGuardAbortCall(l, ent.guardAbortGlobal)
+			continue
+		}
 		if skipSlot >= 0 and ent.slotIndex == skipSlot { continue }
 		if ent.structType != nil and ent.structType.dtor != nil
 		{
@@ -815,7 +822,8 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 				}
 				gv.initData = buf
 			}
-			if !gv.hasInit and (d.initExpr != nil or (rt.kind == cppparse.TypeStruct and structNeedsDynDefaultInit(rt, 0)))
+			needsDtorReg = (rt.kind == cppparse.TypeStruct and rt.dtor != nil and !rt.hasTrivialDtor) or (rt.kind == cppparse.TypeArray and rt.elem != nil and rt.elem.kind == cppparse.TypeStruct and rt.elem.dtor != nil and !rt.elem.hasTrivialDtor)
+			if !gv.hasInit and (d.initExpr != nil or d.hasDirectInit or (rt.kind == cppparse.TypeStruct and structNeedsDynDefaultInit(rt, 0)) or needsDtorReg)
 			{
 				skipDyn = d.isConstexpr and rt.kind != cppparse.TypeStruct and rt.kind != cppparse.TypeArray
 				if !skipDyn and d.isConstexpr and rt.kind == cppparse.TypeStruct and isEmptyTrivialStruct(rt, 0)
@@ -1012,6 +1020,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	l.labelScopePath = new(map[string][]int64)
 	l.labelRaiiPath = new(map[string][]int64)
 	l.nextPreScopeId = 2
+	l.fnStaticIdx = 0
 
 	l.pushScopeWithId(1)
 	if d.body != nil
@@ -1585,11 +1594,23 @@ fn emitGlobalVarInitCtor(l:lowerer)
 		f.emit(vaI)
 		if rt.kind == cppparse.TypeStruct
 		{
-			if d.initExpr != nil
+			if d.hasDirectInit and d.resolvedCtor != nil
+			{
+				emitCtorCallOnAddr(l, d.resolvedCtor, valAddr, d.initArgs)
+			}
+			else if d.hasDirectInit and d.resolvedCtor == nil and len(d.initArgs) > 0
+			{
+				emitAggregateStructInit(l, rt, valAddr, d.initArgs)
+			}
+			else if d.initExpr != nil
 			{
 				if d.initExpr.kind == cppparse.ExprConstruct and d.initExpr.resolvedFunc != nil
 				{
 					emitCtorCallOnAddr(l, d.initExpr.resolvedFunc, valAddr, d.initExpr.args)
+				}
+				else if d.initExpr.kind == cppparse.ExprConstruct and d.initExpr.resolvedFunc == nil
+				{
+					emitAggregateStructInit(l, rt, valAddr, d.initExpr.args)
 				}
 				else
 				{
@@ -1619,6 +1640,10 @@ fn emitGlobalVarInitCtor(l:lowerer)
 			{
 				emitDefaultConstruct(l, rt, valAddr)
 			}
+			if rt.dtor != nil and !rt.hasTrivialDtor
+			{
+				emitRegisterAtExitDtor(l, rt.dtor.mangledName, valAddr)
+			}
 		}
 		else if rt.kind == cppparse.TypeArray and rt.elem != nil
 		{
@@ -1626,7 +1651,11 @@ fn emitGlobalVarInitCtor(l:lowerer)
 			es:int64 = et.size
 			if es <= 0 { es = 1 }
 			initArgs = new([]cppparse.Expr)
-			if d.initExpr != nil and d.initExpr.kind == cppparse.ExprInitList
+			if d.hasDirectInit and len(d.initArgs) > 0
+			{
+				initArgs = d.initArgs
+			}
+			else if d.initExpr != nil and d.initExpr.kind == cppparse.ExprInitList
 			{
 				initArgs = d.initExpr.args
 			}
@@ -1683,7 +1712,17 @@ fn emitGlobalVarInitCtor(l:lowerer)
 				{
 					emitDefaultConstruct(l, et, elemAddr)
 				}
+				if et.kind == cppparse.TypeStruct and et.dtor != nil and !et.hasTrivialDtor
+				{
+					emitRegisterAtExitDtor(l, et.dtor.mangledName, elemAddr)
+				}
 			}
+		}
+		else if d.hasDirectInit and len(d.initArgs) > 0
+		{
+			v = lowerExpr(l, d.initArgs[0])
+			v = emitConvert(l, v, d.initArgs[0].type, rt)
+			l.emitStoreMem(valAddr, v, rt.size, rt.isFloat())
 		}
 		else if d.initExpr != nil
 		{

@@ -56,17 +56,22 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		isRef = vt.isAnyRef()
 		if s.isStatic
 		{
-			l.nextStaticId += 1
-			gName = l.fnCur.name + ".static." + s.varName + "." + l.nextStaticId.str()
+			l.fnStaticIdx += 1
+			gName = l.fnCur.name + ".static." + s.varName + "." + l.fnStaticIdx.str()
 			guardName = gName + "$guard"
 			gsz = vt.size
 			gal = vt.align
 			if isRef { gsz = 8; gal = 8 }
 			if gsz <= 0 { gsz = 8 }
 			if gal <= 0 { gal = 8 }
-			gv = new ir.GlobalVar(gName, gsz, gal, true)
+			staticWeak = l.fnCur.isWeak and !l.fnCur.isStatic
+			gv = new ir.GlobalVar(gName, gsz, gal, !staticWeak)
+			gv.isWeak = staticWeak
+			gv.isLinkOnce = staticWeak
 			append(l.mod.globals, gv)
-			gg = new ir.GlobalVar(guardName, 1, 1, true)
+			gg = new ir.GlobalVar(guardName, 8, 8, !staticWeak)
+			gg.isWeak = staticWeak
+			gg.isLinkOnce = staticWeak
 			append(l.mod.globals, gg)
 			if s.varName != "" and len(l.scopes) > 0
 			{
@@ -74,18 +79,46 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				lvS.staticGlobalName = gName
 				l.scopes[len(l.scopes) - 1][s.varName] = lvS
 			}
-			// Guarded one-time initialisation
+			// Guarded one-time thread-safe initialisation via __cxa_guard_acquire/release/abort
 			gAddr = l.fnCur.newVreg()
 			gaI = new ir.Inst(ir.OpAddrGlobal)
 			gaI.dst = gAddr
 			gaI.globalName = guardName
 			gaI.size = 8
 			l.fnCur.emit(gaI)
-			gVal = l.emitLoadMem(gAddr, 1, true, false)
+
+			gLd = new ir.Inst(ir.OpAtomicLoad)
+			gLd.dst = l.fnCur.newVreg()
+			gLd.src1 = gAddr
+			gLd.size = 1
+			gLd.isUnsigned = true
+			l.fnCur.emit(gLd)
+
 			doneLbl = l.fnCur.newLabel()
+			checkLbl = l.fnCur.newLabel()
 			initLbl = l.fnCur.newLabel()
-			l.emitCondBr(gVal, doneLbl, initLbl)
+			l.emitCondBr(gLd.dst, doneLbl, checkLbl)
+			l.emitLabel(checkLbl)
+
+			l.noteCallee("__cxa_guard_acquire")
+			acqCall = new ir.Inst(ir.OpCall)
+			acqCall.callee = "__cxa_guard_acquire"
+			acqCall.dst = l.fnCur.newVreg()
+			acqCall.size = 4
+			append(acqCall.args, gAddr)
+			append(acqCall.argIsFloat, false)
+			append(acqCall.argSizes, 8)
+			l.fnCur.emit(acqCall)
+			l.emitCondBr(acqCall.dst, initLbl, doneLbl)
 			l.emitLabel(initLbl)
+
+			// Outer EH-only scope aborts the guard if initialisation throws;
+			// inner scope cleans up full-expression temporaries before guard release.
+			l.pushScope()
+			gaEnt = new raiiEntry(-1, nil)
+			gaEnt.guardAbortGlobal = guardName
+			append(l.cleanupScopes[len(l.cleanupScopes) - 1], gaEnt)
+			l.pushScope()
 
 			valAddr = l.fnCur.newVreg()
 			vaI = new ir.Inst(ir.OpAddrGlobal)
@@ -108,18 +141,156 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				{
 					emitCtorCallOnAddr(l, s.resolvedCtor, valAddr, s.varInitArgs)
 				}
+				else if s.hasDirectInit and s.resolvedCtor == nil and len(s.varInitArgs) > 0
+				{
+					emitAggregateStructInit(l, vt, valAddr, s.varInitArgs)
+				}
 				else if s.varInit != nil
 				{
 					if s.varInit.kind == cppparse.ExprConstruct and s.varInit.resolvedFunc != nil
 					{
 						emitCtorCallOnAddr(l, s.varInit.resolvedFunc, valAddr, s.varInit.args)
 					}
+					else if s.varInit.kind == cppparse.ExprConstruct and s.varInit.resolvedFunc == nil
+					{
+						emitAggregateStructInit(l, vt, valAddr, s.varInit.args)
+					}
 					else
 					{
-						srcAddr = lowerAddr(l, s.varInit)
-						l.emitCopyMem(valAddr, srcAddr, vt.size)
+						raiiTop = len(l.cleanupScopes) - 1
+						raiiBefore:int64 = 0
+						if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
+						directSret = false
+						srcAddr:int64 = -1
+						if !s.varInit.isLValue and s.varInit.valueCat != cppparse.ValXValue and needsSretReturn(vt)
+						{
+							prevSretE = l.sretTargetExpr
+							prevSretA = l.sretTargetAddr
+							prevSretC = l.sretTargetCurSret
+							l.sretTargetExpr = s.varInit
+							l.sretTargetAddr = valAddr
+							l.sretTargetCurSret = false
+							srcAddr = lowerAddr(l, s.varInit)
+							if l.sretTargetExpr == nil { directSret = true }
+							l.sretTargetExpr = prevSretE
+							l.sretTargetAddr = prevSretA
+							l.sretTargetCurSret = prevSretC
+						}
+						else
+						{
+							srcAddr = lowerAddr(l, s.varInit)
+						}
+						if directSret
+						{
+							// Constructed directly into valAddr via sret
+						}
+						else if s.varInit.isLValue or s.varInit.valueCat == cppparse.ValXValue
+						{
+							emitCopyOrMoveConstruct(l, vt, valAddr, srcAddr, s.varInit.valueCat == cppparse.ValXValue)
+						}
+						else
+						{
+							l.emitCopyMem(valAddr, srcAddr, vt.size)
+							if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+							{
+								topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+								if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, vt)
+								{
+									l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+								}
+							}
+						}
 					}
 				}
+				else
+				{
+					emitDefaultConstruct(l, vt, valAddr)
+				}
+			}
+			else if vt.kind == cppparse.TypeArray and vt.elem != nil
+			{
+				if s.varInit != nil and s.varInit.kind == cppparse.ExprStringLit
+				{
+					srcAddr = lowerExpr(l, s.varInit)
+					copySz:int64 = len(s.varInit.strVal) + 1
+					if vt.size > 0 and vt.size < copySz { copySz = vt.size }
+					l.emitCopyMem(valAddr, srcAddr, copySz)
+				}
+				else
+				{
+					et = vt.elem
+					es:int64 = et.size
+					if es <= 0 { es = 1 }
+					initArgs = new([]cppparse.Expr)
+					if s.hasDirectInit and len(s.varInitArgs) > 0
+					{
+						initArgs = s.varInitArgs
+					}
+					else if s.varInit != nil and s.varInit.kind == cppparse.ExprInitList
+					{
+						initArgs = s.varInit.args
+					}
+					arrLen = vt.arrayLen
+					if arrLen <= 0 { arrLen = len(initArgs) }
+					for idx:int64 = 0; idx < arrLen; idx += 1
+					{
+						elemAddr = l.emitPtrAddConst(valAddr, idx * es)
+						if idx < len(initArgs)
+						{
+							argE = initArgs[idx]
+							if et.kind == cppparse.TypeStruct
+							{
+								if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc != nil
+								{
+									emitCtorCallOnAddr(l, argE.resolvedFunc, elemAddr, argE.args)
+								}
+								else if (argE.kind == cppparse.ExprConstruct or argE.kind == cppparse.ExprInitList) and argE.resolvedFunc == nil
+								{
+									emitAggregateStructInit(l, et, elemAddr, argE.args)
+								}
+								else
+								{
+									raiiTop = len(l.cleanupScopes) - 1
+									raiiBefore:int64 = 0
+									if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
+									srcAddr = lowerAddr(l, argE)
+									if argE.isLValue or argE.valueCat == cppparse.ValXValue
+									{
+										emitCopyOrMoveConstruct(l, et, elemAddr, srcAddr, argE.valueCat == cppparse.ValXValue)
+									}
+									else
+									{
+										l.emitCopyMem(elemAddr, srcAddr, es)
+										if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+										{
+											topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+											if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, et)
+											{
+												l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+											}
+										}
+									}
+								}
+							}
+							else
+							{
+								v = lowerExpr(l, argE)
+								v = emitConvert(l, v, argE.type, et)
+								l.emitStoreMem(elemAddr, v, es, et.isFloat())
+							}
+						}
+						else if et.kind == cppparse.TypeStruct
+						{
+							emitDefaultConstruct(l, et, elemAddr)
+						}
+					}
+				}
+			}
+			else if s.hasDirectInit and len(s.varInitArgs) > 0
+			{
+				vInit = lowerExpr(l, s.varInitArgs[0])
+				vInit = emitConvert(l, vInit, s.varInitArgs[0].type, vt)
+				l.emitStoreMem(valAddr, vInit, vt.size, vt.isFloat())
 			}
 			else if s.varInit != nil
 			{
@@ -128,8 +299,35 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				l.emitStoreMem(valAddr, vInit, vt.size, vt.isFloat())
 			}
 
-			oneV = l.emitConst(1, 1)
-			l.emitStoreMem(gAddr, oneV, 1, false)
+			// Destroy full-expression temporaries, disarm guard-abort EH cleanup, release guard
+			l.popScopeWithCleanup()
+			l.popScopeNoCleanup()
+
+			l.noteCallee("__cxa_guard_release")
+			relCall = new ir.Inst(ir.OpCall)
+			relCall.callee = "__cxa_guard_release"
+			relCall.dst = -1
+			relCall.size = 0
+			append(relCall.args, gAddr)
+			append(relCall.argIsFloat, false)
+			append(relCall.argSizes, 8)
+			l.fnCur.emit(relCall)
+
+			if !isRef and vt.kind == cppparse.TypeStruct and vt.dtor != nil and !vt.hasTrivialDtor
+			{
+				emitRegisterAtExitDtor(l, vt.dtor.mangledName, valAddr)
+			}
+			else if !isRef and vt.kind == cppparse.TypeArray and vt.elem != nil and vt.elem.kind == cppparse.TypeStruct and vt.elem.dtor != nil and !vt.elem.hasTrivialDtor
+			{
+				es = vt.elem.size
+				if es <= 0 { es = 1 }
+				for idx:int64 = 0; idx < vt.arrayLen; idx += 1
+				{
+					elemAddr = l.emitPtrAddConst(valAddr, idx * es)
+					emitRegisterAtExitDtor(l, vt.elem.dtor.mangledName, elemAddr)
+				}
+			}
+
 			l.emitBr(doneLbl)
 			l.emitLabel(doneLbl)
 			for extra = s.stmts { lowerStmt(l, extra) }
