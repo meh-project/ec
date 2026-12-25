@@ -132,7 +132,7 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 		ty = ty.withConst(true)
 	}
 	vname = ""
-	baseTy = ty
+	baseTy = stripDeclaratorPtrs(ty)
 	if p.eat(cpplex.TokLBracket)
 	{
 		sbNames = new([]string)
@@ -150,6 +150,9 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 		s.varName = sbVar
 		s.varType = ty
 		s.varInit = sbInit
+		s.isStatic = isStatic
+		s.isConstexpr = isConstexpr
+		s.isConstinit = isConstinit
 		for sbi = 0; sbi < len(sbNames); sbi += 1
 		{
 			vd = new Stmt(StmtVarDecl, sp)
@@ -188,21 +191,13 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 	{
 		p.advance() // (
 		p.advance() // *
+		_ = p.eat(cpplex.TokConst)
 		vname = p.expectText(cpplex.TokIdent, "function pointer variable name")
 		p.expectKind(cpplex.TokRParen, "')'")
-		p.expectKind(cpplex.TokLParen, "'('")
-		fptypes = new([]Type)
-		if !p.eat(cpplex.TokRParen)
-		{
-			for !p.atEOF()
-			{
-				append(fptypes, p.parseType())
-				if p.peekKind() == cpplex.TokIdent { p.advance() }
-				if !p.eat(cpplex.TokComma) { break }
-			}
-			p.expectKind(cpplex.TokRParen, "')'")
-		}
-		ty = MakePtrType(MakeFuncType(ty, fptypes))
+		fptypes, fpVar = parseFuncPtrParams(p)
+		ftL = MakeFuncType(ty, fptypes)
+		ftL.isVariadic = fpVar
+		ty = MakePtrType(ftL)
 	}
 	else
 	{
@@ -290,6 +285,8 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 		ns.isConstexpr = isConstexpr
 		ns.isConstinit = isConstinit
 		ns.isStatic = isStatic
+		ns.alignExpr = alignE
+		ns.alignType = alignT
 		if p.eat(cpplex.TokAssign) { ns.varInit = parseAssignExpr(p) }
 		append(s.stmts, ns)
 	}
@@ -422,6 +419,16 @@ fn parseStmt(p:parser) Stmt
 		}
 		ret new Stmt(StmtExpr, sp)
 	}
+	if k == cpplex.TokEnum and
+		(p.peekAtKind(1) == cpplex.TokClass or p.peekAtKind(1) == cpplex.TokStruct or p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon or
+		(p.peekAtKind(1) == cpplex.TokIdent and (p.peekAtKind(2) == cpplex.TokLBrace or p.peekAtKind(2) == cpplex.TokColon)))
+	{
+		p.skip()
+		ed = parseEnumClassDecl(p, false, sp)
+		s = new Stmt(StmtLocalClass, sp)
+		s.localDecl = ed
+		ret s
+	}
 	if k == cpplex.TokStruct or k == cpplex.TokClass or k == cpplex.TokUnion
 	{
 		// Local class/struct/union definition inside a function body: `struct Local { ... };`
@@ -468,9 +475,25 @@ fn parseStmt(p:parser) Stmt
 	{
 		p.skip()
 		alT = p.parseType()
-		alName = p.expectText(cpplex.TokIdent, "typedef name")
-		alT = p.parseArraySuffixes(alT)
+		alName = ""
+		if p.peekKind() == cpplex.TokLParen and p.peekAtKind(1) == cpplex.TokStar
+		{
+			p.skip()
+			p.skip()
+			alName = p.expectText(cpplex.TokIdent, "typedef name")
+			p.expectKind(cpplex.TokRParen, "')'")
+			fptypes, fpVar = parseFuncPtrParams(p)
+			ftT = MakeFuncType(alT, fptypes)
+			ftT.isVariadic = fpVar
+			alT = MakePtrType(ftT)
+		}
+		else
+		{
+			alName = p.expectText(cpplex.TokIdent, "typedef name")
+			alT = p.parseArraySuffixes(alT)
+		}
 		p.expectKind(cpplex.TokSemi, "';'")
+		p.typeNames[alName] = true
 		s = new Stmt(StmtTypeAlias, sp)
 		s.varName = alName
 		s.varType = alT
@@ -773,17 +796,36 @@ fn parseStmt(p:parser) Stmt
 				blk = new Stmt(StmtBlock, sp)
 				for sbi = 0; sbi < len(sbNames); sbi += 1
 				{
-					fieldN = "first"
-					if sbi == 1 { fieldN = "second" }
 					idE = new Expr(ExprIdent, sp)
 					idE.name = sbVar
-					memE = new Expr(ExprMember, sp)
-					memE.left = idE
-					memE.name = fieldN
 					vd = new Stmt(StmtVarDecl, sp)
 					vd.varName = sbNames[sbi]
 					vd.varType = rType.clone()
-					vd.varInit = memE
+					if len(sbNames) == 2
+					{
+						fieldN = "first"
+						if sbi == 1 { fieldN = "second" }
+						memE = new Expr(ExprMember, sp)
+						memE.left = idE
+						memE.name = fieldN
+						vd.varInit = memE
+					}
+					else
+					{
+						fnE = new Expr(ExprIdent, sp)
+						fnE.qualifiers = new([]string)
+						append(fnE.qualifiers, "std")
+						fnE.name = "get"
+						ta = new TemplateArg(false)
+						ta.exprArg = new Expr(ExprIntLit, sp)
+						ta.exprArg.intVal = uint64(sbi)
+						fnE.templateArgs = new([]TemplateArg)
+						append(fnE.templateArgs, ta)
+						ce = new Expr(ExprCall, sp)
+						ce.left = fnE
+						append(ce.args, idE)
+						vd.varInit = ce
+					}
 					append(blk.stmts, vd)
 				}
 				append(blk.stmts, body)
