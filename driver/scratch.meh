@@ -7,6 +7,12 @@ mut scratchCounter:int64 = 0
 fn removeTree(path:string)
 {
 	if len(path) == 0 { ret }
+	_, rlErr = os.Readlink(path)
+	if rlErr == nil
+	{
+		_ = os.Remove(path)
+		ret
+	}
 	if !os.Isdir(path)
 	{
 		_ = os.Remove(path)
@@ -70,6 +76,9 @@ class ScratchWorkspace
 	dir:string
 	keep:bool
 	created:bool
+	hasSignals:bool
+	sigIntHandle:os.SignalHandle
+	sigTermHandle:os.SignalHandle
 	usedNames:map[string]int64
 
 	fn init(toolName:string, saveTemps:bool)
@@ -115,6 +124,7 @@ class ScratchWorkspace
 			{
 				self.dir = cand
 				self.created = true
+				registerScratchSignals(self)
 				ret nil
 			}
 		}
@@ -140,12 +150,40 @@ class ScratchWorkspace
 
 	fn Cleanup()
 	{
+		if self.hasSignals
+		{
+			self.hasSignals = false
+			if self.sigIntHandle != nil { self.sigIntHandle.Cancel() }
+			if self.sigTermHandle != nil { self.sigTermHandle.Cancel() }
+			self.sigIntHandle = nil
+			self.sigTermHandle = nil
+		}
 		if !self.keep and self.created and len(self.dir) > 0
 		{
 			removeTree(self.dir)
 		}
 		self.created = false
 	}
+}
+
+fn registerScratchSignals(ws:ScratchWorkspace)
+{
+	if ws.keep or ws.hasSignals { ret }
+	hInt, errInt = os.OnSignal(os.SIGINT, fn(sig:int64) error {
+		_ = sig
+		ws.Cleanup()
+		exit(130)
+		ret nil
+	})
+	if errInt == nil { ws.sigIntHandle = hInt }
+	hTerm, errTerm = os.OnSignal(os.SIGTERM, fn(sig:int64) error {
+		_ = sig
+		ws.Cleanup()
+		exit(143)
+		ret nil
+	})
+	if errTerm == nil { ws.sigTermHandle = hTerm }
+	ws.hasSignals = ws.sigIntHandle != nil or ws.sigTermHandle != nil
 }
 
 // NewScratchWorkspace creates a lazy per-invocation scratch workspace for ec/ecp.
