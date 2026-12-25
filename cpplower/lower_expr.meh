@@ -503,6 +503,7 @@ fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse
 	// Trailing variadic arguments (`...`): apply C default argument promotions
 	if sig.isVariadic
 	{
+		call.isVariadic = true
 		call.fixedArgCount = len(call.args)
 	}
 	if sig.isVariadic and len(args) > nParams
@@ -533,6 +534,11 @@ fn appendCallArgs(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, args:[]cppparse
 				append(call.args, av)
 				append(call.argIsFloat, false)
 				append(call.argSizes, 8)
+			}
+			else if at != nil and at.kind == cppparse.TypeStruct
+			{
+				addr = lowerAddr(l, a)
+				appendStructCallArg(l, call, at, addr, a.isLValue, a.valueCat == cppparse.ValXValue)
 			}
 			else
 			{
@@ -1857,6 +1863,12 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 			ret emitCallAndReturnFor(l, e, call, sig.retType, wantAddr)
 		}
 		objAddr = lowerAddr(l, e.left)
+		if objAddr >= 0
+		{
+			opBaseOff = sig.baseOffset
+			if opBaseOff == 0 { opBaseOff = e.baseOffset }
+			if opBaseOff != 0 { objAddr = l.emitPtrAddConst(objAddr, opBaseOff) }
+		}
 		if sig.isVirtual and sig.vtableSlot >= 0 and objAddr >= 0
 		{
 			vptr = l.emitLoadMem(objAddr, 8, true, false)
@@ -2056,11 +2068,67 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 				fnPtr = lowerExpr(l, e.left)
 				call = new ir.Inst(ir.OpCallIndirect)
 				call.src1 = fnPtr
+				if ft.isVariadic
+				{
+					call.isVariadic = true
+				}
+				nFixed = len(ft.paramTypes)
 				for i = 0; i < len(e.args); i += 1
 				{
+					if ft.isVariadic and i == nFixed
+					{
+						call.fixedArgCount = len(call.args)
+					}
 					a = e.args[i]
+					if ft.isVariadic and i >= nFixed
+					{
+						at = a.type
+						if at != nil and at.kind == cppparse.TypeFloat and at.size == 4
+						{
+							av = lowerExpr(l, a)
+							av = emitConvert(l, av, at, cppparse.MakeFloatType(8))
+							append(call.args, av)
+							append(call.argIsFloat, true)
+							append(call.argSizes, 8)
+						}
+						else if at != nil and at.isIntegral() and at.size < 4
+						{
+							av = lowerExpr(l, a)
+							av = emitConvert(l, av, at, cppparse.MakeIntType(cppparse.IntInt, 4, false))
+							append(call.args, av)
+							append(call.argIsFloat, false)
+							append(call.argSizes, 4)
+						}
+						else if at != nil and at.kind == cppparse.TypeArray
+						{
+							av = lowerAddr(l, a)
+							append(call.args, av)
+							append(call.argIsFloat, false)
+							append(call.argSizes, 8)
+						}
+						else if at != nil and at.kind == cppparse.TypeStruct
+						{
+							addr = lowerAddr(l, a)
+							appendStructCallArg(l, call, at, addr, a.isLValue, a.valueCat == cppparse.ValXValue)
+						}
+						else
+						{
+							av = lowerExpr(l, a)
+							psz:int64 = 8
+							isF = false
+							if at != nil
+							{
+								if at.size > 0 { psz = at.size }
+								isF = at.isFloat()
+							}
+							append(call.args, av)
+							append(call.argIsFloat, isF)
+							append(call.argSizes, psz)
+						}
+						continue
+					}
 					pt:cppparse.Type = a.type
-					if i < len(ft.paramTypes) { pt = ft.paramTypes[i] }
+					if i < nFixed { pt = ft.paramTypes[i] }
 					if pt != nil and pt.isAnyRef()
 					{
 						av = lowerRefBinding(l, a, pt)
@@ -2083,6 +2151,10 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 						if pt != nil and pt.size > 0 { psz = pt.size }
 						append(call.argSizes, psz)
 					}
+				}
+				if ft.isVariadic and len(e.args) <= nFixed
+				{
+					call.fixedArgCount = len(call.args)
 				}
 				ret emitCallAndReturnFor(l, e, call, ft.elem, wantAddr)
 			}
