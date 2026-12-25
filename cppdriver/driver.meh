@@ -112,6 +112,59 @@ fn resolveStdCacheDir(opts:driver.Options, tgt:target.Target) string
 	ret os.PathJoin(base, tgt.triple)
 }
 
+fn atomicWriteBytes(path:string, data:[]byte, perm:int64) error
+{
+	tmpPath = path + ".tmp." + os.Pid().str()
+	werr = backend.WriteBytes(tmpPath, data, perm)
+	if werr != nil { ret werr }
+	rerr = os.Rename(tmpPath, path)
+	if rerr != nil
+	{
+		_ = os.Remove(tmpPath)
+		ret backend.WriteBytes(path, data, perm)
+	}
+	ret nil
+}
+
+fn atomicWriteString(path:string, text:string)
+{
+	tmpPath = path + ".tmp." + os.Pid().str()
+	werr = os.Writefile(tmpPath, text)
+	if werr != nil
+	{
+		_ = os.Writefile(path, text)
+		ret
+	}
+	rerr = os.Rename(tmpPath, path)
+	if rerr != nil
+	{
+		_ = os.Remove(tmpPath)
+		_ = os.Writefile(path, text)
+	}
+}
+
+fn hashDirFilesInto(dir:string, h:uint64) uint64
+{
+	entries, err = os.Readdir(dir)
+	if err != nil { ret h }
+	for name = entries
+	{
+		if name == "." or name == ".." { continue }
+		fp = os.PathJoin(dir, name)
+		if os.Isdir(fp) { continue }
+		bdata, rerr = os.ReadfileBytes(fp)
+		if rerr == nil
+		{
+			for b = bdata
+			{
+				h = (h ^ uint64(b)) * uint64(1099511628211)
+			}
+			h = (h ^ uint64(0xfe)) * uint64(1099511628211)
+		}
+	}
+	ret h
+}
+
 fn compileSingleModuleToCache(srcPath:string, cacheDir:string, objPath:string, opts:driver.Options, tgt:target.Target, longSize:int64, thash:int64, searchDirs:[]string, bmiCache:map[string]cppbmi.ModuleInterface) error
 {
 	srcText, rerr = os.Readfile(srcPath)
@@ -150,7 +203,7 @@ fn compileSingleModuleToCache(srcPath:string, cacheDir:string, objPath:string, o
 	{
 		bmiCache[res.bmi.moduleName] = res.bmi
 		bmiPath = os.PathJoin(cacheDir, bmiFileName(res.bmi.moduleName))
-		werr = backend.WriteBytes(bmiPath, cppbmi.Encode(res.bmi), 0644)
+		werr = atomicWriteBytes(bmiPath, cppbmi.Encode(res.bmi), 0644)
 		if werr != nil
 		{
 			ret error("ecp: failed to write cached BMI '" + bmiPath + "': " + werr.str())
@@ -166,7 +219,7 @@ fn compileSingleModuleToCache(srcPath:string, cacheDir:string, objPath:string, o
 	{
 		ret oerr
 	}
-	werr = backend.WriteBytes(objPath, objBytes, 0644)
+	werr = atomicWriteBytes(objPath, objBytes, 0644)
 	if werr != nil
 	{
 		ret error("ecp: failed to write cached object '" + objPath + "': " + werr.str())
@@ -209,6 +262,7 @@ fn ensureBundledStdBuilt(opts:driver.Options, tgt:target.Target, longSize:int64,
 	append(units, "std-filesystem")
 	append(units, "std-thread")
 	append(units, "std-io")
+	append(units, "std-meta")
 	append(units, "std")
 
 	stdObjs = new([]string)
@@ -232,7 +286,7 @@ fn ensureBundledStdBuilt(opts:driver.Options, tgt:target.Target, longSize:int64,
 		}
 		srcHash = (srcHash ^ uint64(0xff)) * uint64(1099511628211)
 	}
-	wantStamp = srcHash.str() + ":" + thash.str()
+	wantStamp = driver.Version + ":v" + cppbmi.BmiVersion.str() + ":" + srcHash.str() + ":" + thash.str()
 	stampPath = os.PathJoin(cacheDir, "std.stamp")
 
 	// Fast cache hit check: stamp matches, std.bmi decodes with matching ABI version & target hash, and all objects + partition BMIs exist
@@ -289,7 +343,7 @@ fn ensureBundledStdBuilt(opts:driver.Options, tgt:target.Target, longSize:int64,
 			ret "", nil, cerr
 		}
 	}
-	_ = os.Writefile(stampPath, wantStamp)
+	atomicWriteString(stampPath, wantStamp)
 	ret cacheDir, stdObjs, nil
 }
 
@@ -368,7 +422,12 @@ fn ensureLibecxxBuilt(opts:driver.Options, tgt:target.Target, longSize:int64, th
 		}
 		srcHash = (srcHash ^ uint64(0xff)) * uint64(1099511628211)
 	}
-	wantStamp = "v4:" + srcHash.str() + ":" + thash.str()
+	cxxIncDir = driver.FindBundledResourceDir(opts.exePath, "ECP_INCLUDE", "include/ecxx")
+	if len(cxxIncDir) > 0
+	{
+		srcHash = hashDirFilesInto(cxxIncDir, srcHash)
+	}
+	wantStamp = "v5:" + driver.Version + ":" + srcHash.str() + ":" + thash.str()
 
 	cacheDir = resolveStdCacheDir(opts, tgt)
 	archivePath = os.PathJoin(cacheDir, "libecxx.a")
@@ -409,12 +468,12 @@ fn ensureLibecxxBuilt(opts:driver.Options, tgt:target.Target, longSize:int64, th
 	}
 
 	arBytes = backend.BuildArchive(members)
-	werr = backend.WriteBytes(archivePath, arBytes, 0644)
+	werr = atomicWriteBytes(archivePath, arBytes, 0644)
 	if werr != nil
 	{
 		ret "", error("ecp: failed to write '" + archivePath + "': " + werr.str())
 	}
-	_ = os.Writefile(stampPath, wantStamp)
+	atomicWriteString(stampPath, wantStamp)
 	ret archivePath, nil
 }
 
@@ -535,7 +594,12 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 	}
 	if opts.showVersion
 	{
-		println("ecp (ec C++20/26 module compiler)")
+		println("ecp " + driver.Version + " (ec C++20/26 module compiler)")
+		ret nil
+	}
+	if opts.dumpVersion
+	{
+		println(driver.Version)
 		ret nil
 	}
 	if len(opts.inputs) == 0

@@ -42,14 +42,21 @@ for entry in "${TARGETS[@]}"; do
 	rm -rf "$stage"
 	mkdir -p "$stage"
 	if [ "$fmt" = "zip" ]; then
-		mkdir -p "$stage/ec/bin"
+		mkdir -p "$stage/ec/bin" "$stage/ec/share/ec/modules"
 		cp "$ROOT/scripts/win/ecp.cmd" "$stage/ec/bin/ecp.cmd"
 		cp "$ROOT/scripts/win/ecup.cmd" "$stage/ec/bin/ecup.cmd"
-		(cd "$stage" && zip -q "$out" ec/bin/ecp.cmd ec/bin/ecup.cmd)
+		cp -R "$ROOT/include" "$stage/ec/share/ec/include"
+		cp -R "$ROOT/modules/std" "$stage/ec/share/ec/modules/std"
+		cp -R "$ROOT/libecxx" "$stage/ec/share/ec/libecxx"
+		(cd "$stage" && zip -rq "$out" ec/bin/ecp.cmd ec/bin/ecup.cmd ec/share/ec)
 	else
 		tar -xzf "$out" -C "$stage"
 		ln -sf ec "$stage/ec/bin/ecp"
 		ln -sf ec "$stage/ec/bin/ecup"
+		mkdir -p "$stage/ec/share/ec/modules"
+		cp -R "$ROOT/include" "$stage/ec/share/ec/include"
+		cp -R "$ROOT/modules/std" "$stage/ec/share/ec/modules/std"
+		cp -R "$ROOT/libecxx" "$stage/ec/share/ec/libecxx"
 		COPYFILE_DISABLE=1 tar -czf "$out" -C "$stage" ec
 		if [ "$(uname -s)" = "Darwin" ] && [[ "$target" == darwin/* ]]; then
 			pkg_arch="${target#darwin/}"
