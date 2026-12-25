@@ -299,6 +299,59 @@ fn emitLocalBraceElided(l:lowerer, baseAddr:int64, t:ast.Type, args:[]ast.Expr, 
 	ret idx
 }
 
+fn continueAfterLocalDesignator(l:lowerer, baseAddr:int64, t:ast.Type, desigs:[]ast.Designator, args:[]ast.Expr, curArgIdx:int64) int64
+{
+	if len(desigs) < 2 { ret curArgIdx }
+	pDesigs = desigs[0:len(desigs) - 1]
+	parentT, parentOff, _, _, okP = resolveLocalDesignators(t, pDesigs)
+	if !okP or parentT == nil { ret curArgIdx }
+	lastD = desigs[len(desigs) - 1]
+	idx = curArgIdx
+	if lastD.isIndex and parentT.isArray() and parentT.elem != nil
+	{
+		ci = lastD.indexVal + 1
+		for idx + 1 < len(args) and ci < parentT.arrayLen
+		{
+			nxt = args[idx + 1]
+			if nxt.kind == ast.ExprDesignatedInit { break }
+			idx += 1
+			l.emitLocalInit(addConstOffset(l, baseAddr, parentOff + ci * parentT.elem.size), parentT.elem, nxt)
+			ci += 1
+		}
+	}
+	else if !lastD.isIndex and parentT.isStruct() and !parentT.isUnion
+	{
+		fi = findLocalTopFieldIndex(parentT, lastD.fieldName)
+		if fi >= 0
+		{
+			ci = fi + 1
+			for idx + 1 < len(args) and ci < len(parentT.fields)
+			{
+				for ci < len(parentT.fields) and parentT.fields[ci].name == "" and parentT.fields[ci].bitWidth != 0
+				{
+					ci += 1
+				}
+				if ci >= len(parentT.fields) { break }
+				nxt = args[idx + 1]
+				if nxt.kind == ast.ExprDesignatedInit { break }
+				idx += 1
+				fld = parentT.fields[ci]
+				dstA = addConstOffset(l, baseAddr, parentOff + fld.offset)
+				if fld.bitWidth > 0
+				{
+					emitLocalBitfieldInit(l, dstA, fld.type, nxt, fld.bitWidth, fld.bitOffset)
+				}
+				else
+				{
+					l.emitLocalInit(dstA, fld.type, nxt)
+				}
+				ci += 1
+			}
+		}
+	}
+	ret idx
+}
+
 fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 {
 	if initExpr == nil or t == nil
@@ -383,6 +436,7 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 						{
 							l.emitLocalInit(dstAddr, subT, item.left)
 						}
+						i = continueAfterLocalDesignator(l, baseAddr, t, item.designators, initExpr.args, i)
 					}
 					if len(item.designators) > 0 and item.designators[0].isIndex
 					{
@@ -436,6 +490,7 @@ fn emitLocalInitImpl(l:lowerer, baseAddr:int64, t:ast.Type, initExpr:ast.Expr)
 						{
 							l.emitLocalInit(dstAddr, subT, item.left)
 						}
+						i = continueAfterLocalDesignator(l, baseAddr, t, item.designators, initExpr.args, i)
 					}
 					if len(item.designators) > 0 and !item.designators[0].isIndex
 					{
