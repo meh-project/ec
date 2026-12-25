@@ -250,41 +250,6 @@ fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 
 fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List) string, error
 {
-	readPath = path
-	if path == "-"
-	{
-		readPath = "/dev/fd/0"
-	}
-	src, e = os.Readfile(readPath)
-	if e != nil
-	{
-		if path == "-"
-		{
-			src = ""
-		}
-		else
-		{
-			ret "", error("ec: read '" + path + "': " + e.str())
-		}
-	}
-	if len(opts.forceIncludes) > 0
-	{
-		prefix = ""
-		for inc = opts.forceIncludes
-		{
-			resolvedInc = inc
-			if !strings.HasPrefix(inc, "/") and os.Exists(inc) and !os.Isdir(inc)
-			{
-				absInc, absErr = os.AbsPath(inc)
-				if absErr == nil and len(absInc) > 0
-				{
-					resolvedInc = absInc
-				}
-			}
-			prefix = prefix + "#include \"" + resolvedInc + "\"\n"
-		}
-		src = prefix + "# 1 \"" + path + "\"\n" + src
-	}
 	po = buildPreprocOptions(opts, tgt)
 	if opts.depGen or len(opts.depFile) > 0
 	{
@@ -295,7 +260,53 @@ fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List)
 	{
 		po.isAssembler = true
 	}
-	out = preproc.Run(path, src, po, diags)
+	out = ""
+	if path != "-" and len(opts.forceIncludes) == 0
+	{
+		srcBytes, e = os.ReadfileBytes(path)
+		if e != nil
+		{
+			ret "", error("ec: read '" + path + "': " + e.str())
+		}
+		out = preproc.RunBytes(path, srcBytes, po, diags)
+	}
+	else
+	{
+		src = ""
+		if path == "-"
+		{
+			s, e = os.Readfile("/dev/fd/0")
+			if e == nil { src = s }
+		}
+		else
+		{
+			sb, e = os.ReadfileBytes(path)
+			if e != nil
+			{
+				ret "", error("ec: read '" + path + "': " + e.str())
+			}
+			src = str(sb)
+		}
+		if len(opts.forceIncludes) > 0
+		{
+			prefix = ""
+			for inc = opts.forceIncludes
+			{
+				resolvedInc = inc
+				if !strings.HasPrefix(inc, "/") and os.Exists(inc) and !os.Isdir(inc)
+				{
+					absInc, absErr = os.AbsPath(inc)
+					if absErr == nil and len(absInc) > 0
+					{
+						resolvedInc = absInc
+					}
+				}
+				prefix = prefix + "#include \"" + resolvedInc + "\"\n"
+			}
+			src = prefix + "# 1 \"" + path + "\"\n" + src
+		}
+		out = preproc.Run(path, src, po, diags)
+	}
 	if opts.depGen or len(opts.depFile) > 0
 	{
 		opts.lastDeps = po.outDeps
@@ -705,12 +716,12 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 		}
 		else
 		{
-			raw, re = os.Readfile(path)
+			rawBytes, re = os.ReadfileBytes(path)
 			if re != nil
 			{
 				ret nil, error("ec: cannot read '" + path + "': " + re.str())
 			}
-			asmText = raw
+			asmText = str(rawBytes)
 		}
 		if tgt.objectFormat == target.FormatELF
 		{

@@ -1,5 +1,17 @@
 @mod ir
+@inc mem
 @inc os
+
+fn runRewindIfUnchanged(f:Function, passFn:fn(Function) bool) bool
+{
+	m = mem.Mark()
+	changed = passFn(f)
+	if !changed
+	{
+		mem.Rewind(m)
+	}
+	ret changed
+}
 
 // FuncPass is the interface satisfied by each per-function IR optimisation pass.
 interface FuncPass
@@ -487,8 +499,8 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	traceOptEnv, traceOptOk = os.Getenv("ECP_TRACE_OPT")
 	traceOpt = traceOptOk and len(traceOptEnv) > 0 and traceOptEnv != "0"
 	tInline:int64 = 0
-	passMs = makeSlice[int64](16, 0)
-	passKb = makeSlice[int64](16, 0)
+	passMs = makeSlice[int64](17, 0)
+	passKb = makeSlice[int64](17, 0)
 	if optLevel >= 2 and !noInline
 	{
 		t0 = clock()
@@ -514,7 +526,7 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	pruneDeadStaticGlobals(mod)
 	if traceOpt
 	{
-		println("ECP_OPT inline=" + tInline.str() + "ms fold=" + passMs[0].str() + "ms(" + (passKb[0] >> 10).str() + "M) addr=" + passMs[1].str() + "ms(" + (passKb[1] >> 10).str() + "M) sroa=" + passMs[2].str() + "ms(" + (passKb[2] >> 10).str() + "M) prom=" + passMs[3].str() + "ms(" + (passKb[3] >> 10).str() + "M) zero=" + passMs[4].str() + "ms(" + (passKb[4] >> 10).str() + "M) thr=" + passMs[5].str() + "ms(" + (passKb[5] >> 10).str() + "M) unreach=" + passMs[6].str() + "ms(" + (passKb[6] >> 10).str() + "M) dce=" + passMs[7].str() + "ms(" + (passKb[7] >> 10).str() + "M) rot=" + passMs[8].str() + "ms(" + (passKb[8] >> 10).str() + "M) promV=" + passMs[9].str() + "ms(" + (passKb[9] >> 10).str() + "M) ext=" + passMs[10].str() + "ms(" + (passKb[10] >> 10).str() + "M) cseDom=" + passMs[11].str() + "ms(" + (passKb[11] >> 10).str() + "M) cseIB=" + passMs[12].str() + "ms(" + (passKb[12] >> 10).str() + "M) licm=" + passMs[13].str() + "ms(" + (passKb[13] >> 10).str() + "M) compL=" + passMs[14].str() + "ms(" + (passKb[14] >> 10).str() + "M) compV=" + passMs[15].str() + "ms(" + (passKb[15] >> 10).str() + "M)")
+		println("ECP_OPT inline=" + tInline.str() + "ms fold=" + passMs[0].str() + "ms(" + (passKb[0] >> 10).str() + "M) addr=" + passMs[1].str() + "ms(" + (passKb[1] >> 10).str() + "M) sroa=" + passMs[2].str() + "ms(" + (passKb[2] >> 10).str() + "M) sroaP=" + passMs[3].str() + "ms(" + (passKb[3] >> 10).str() + "M) prom=" + passMs[4].str() + "ms(" + (passKb[4] >> 10).str() + "M) zero=" + passMs[5].str() + "ms(" + (passKb[5] >> 10).str() + "M) thr=" + passMs[6].str() + "ms(" + (passKb[6] >> 10).str() + "M) unreach=" + passMs[7].str() + "ms(" + (passKb[7] >> 10).str() + "M) dce=" + passMs[8].str() + "ms(" + (passKb[8] >> 10).str() + "M) rot=" + passMs[9].str() + "ms(" + (passKb[9] >> 10).str() + "M) promV=" + passMs[10].str() + "ms(" + (passKb[10] >> 10).str() + "M) ext=" + passMs[11].str() + "ms(" + (passKb[11] >> 10).str() + "M) cseDom=" + passMs[12].str() + "ms(" + (passKb[12] >> 10).str() + "M) cseIB=" + passMs[13].str() + "ms(" + (passKb[13] >> 10).str() + "M) licm=" + passMs[14].str() + "ms(" + (passKb[14] >> 10).str() + "M) compL=" + passMs[15].str() + "ms(" + (passKb[15] >> 10).str() + "M) compV=" + passMs[16].str() + "ms(" + (passKb[16] >> 10).str() + "M)")
 	}
 }
 
@@ -522,14 +534,20 @@ fn buildCorePasses(mod:Module, constGlobals:map[string]GlobalVar, sc:optScratch)
 {
 	ret [
 		new fnPass("fold", fn(fnObj:Function) bool { ret foldAndSimplify(fnObj, mod, constGlobals, sc) }),
-		new fnPass("addr", foldAddrLocalMem),
-		new fnPass("sroa", sroaSmallStructs),
-		new fnPass("sroa_packed", sroaPackedSmallStructs),
+		new fnPass("addr", fn(fnObj:Function) bool { ret runRewindIfUnchanged(fnObj, foldAddrLocalMem) }),
+		new fnPass("sroa", fn(fnObj:Function) bool {
+			origLocLen = len(fnObj.locals)
+			m = mem.Mark()
+			ch = sroaSmallStructs(fnObj)
+			if !ch and len(fnObj.locals) == origLocLen { mem.Rewind(m) }
+			ret ch
+		}),
+		new fnPass("sroa_packed", fn(fnObj:Function) bool { ret runRewindIfUnchanged(fnObj, sroaPackedSmallStructs) }),
 		new fnPass("prom", fn(fnObj:Function) bool { ret promoteLocalsWithScratch(fnObj, sc) }),
 		new fnPass("zero", fn(fnObj:Function) bool { ret pruneDeadZeroBranchesWithScratch(fnObj, sc) }),
 		new fnPass("thr", fn(fnObj:Function) bool {
 			c1 = threadBranches(fnObj)
-			c2 = threadConditionalJumps(fnObj)
+			c2 = runRewindIfUnchanged(fnObj, threadConditionalJumps)
 			ret c1 or c2
 		}),
 		new fnPass("unreach", fn(fnObj:Function) bool {
@@ -634,14 +652,14 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		{
 			eliminateUnreachableWithScratch(f, sc)
 		}
-		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[8] += t1 - t0; if r1 > r0 { passKb[8] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
+		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[9] += t1 - t0; if r1 > r0 { passKb[9] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if len(f.ehPads) == 0
 		{
 			promoteLocalsToVregsWithScratch(f, sc)
-			if threadConditionalJumps(f)
+			if runRewindIfUnchanged(f, threadConditionalJumps)
 			{
 				threadBranches(f)
-				threadConditionalJumps(f)
+				runRewindIfUnchanged(f, threadConditionalJumps)
 				eliminateUnreachableWithScratch(f, sc)
 				eliminateDeadCodeWithScratch(f, sc)
 			}
@@ -652,7 +670,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 				eliminateDeadCodeWithScratch(f, sc)
 			}
 		}
-		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[9] += t1 - t0; if r1 > r0 { passKb[9] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
+		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[10] += t1 - t0; if r1 > r0 { passKb[10] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if eliminateRedundantExtendsAndMasksWithScratch(f, sc)
 		{
 			eliminateDeadCodeWithScratch(f, sc)
@@ -664,7 +682,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		if len(f.ehPads) == 0 and !optSize and unrollSmallLoopsWithScratch(f, sc)
 		{
 			foldAndSimplify(f, mod, constGlobals, sc)
-			if sroaSmallStructs(f) or sroaPackedSmallStructs(f)
+			if sroaSmallStructs(f) or runRewindIfUnchanged(f, sroaPackedSmallStructs)
 			{
 				foldAndSimplify(f, mod, constGlobals, sc)
 				promoteLocalsToVregsWithScratch(f, sc)
@@ -674,7 +692,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 			if unrollSmallLoopsWithScratch(f, sc)
 			{
 				foldAndSimplify(f, mod, constGlobals, sc)
-				if sroaSmallStructs(f) or sroaPackedSmallStructs(f)
+				if sroaSmallStructs(f) or runRewindIfUnchanged(f, sroaPackedSmallStructs)
 				{
 					foldAndSimplify(f, mod, constGlobals, sc)
 					promoteLocalsToVregsWithScratch(f, sc)
@@ -699,16 +717,16 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		{
 			eliminateDeadCodeWithScratch(f, sc)
 		}
-		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[10] += t1 - t0; if r1 > r0 { passKb[10] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
+		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[11] += t1 - t0; if r1 > r0 { passKb[11] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if len(f.ehPads) == 0 and cseCrossBlockDominator(f, sc)
 		{
 			eliminateDeadCodeWithScratch(f, sc)
 		}
-		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[11] += t1 - t0; if r1 > r0 { passKb[11] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
-		if len(f.ehPads) == 0 and threadConditionalJumps(f)
+		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[12] += t1 - t0; if r1 > r0 { passKb[12] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
+		if len(f.ehPads) == 0 and runRewindIfUnchanged(f, threadConditionalJumps)
 		{
 			threadBranches(f)
-			threadConditionalJumps(f)
+			runRewindIfUnchanged(f, threadConditionalJumps)
 			eliminateUnreachableWithScratch(f, sc)
 			eliminateDeadCodeWithScratch(f, sc)
 		}
@@ -727,7 +745,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		{
 			hoistDiamondConsts(f, sc)
 		}
-		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[12] += t1 - t0; if r1 > r0 { passKb[12] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
+		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[13] += t1 - t0; if r1 > r0 { passKb[13] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if len(f.ehPads) == 0 and !optSize
 		{
 			widenSignedLoopIVs(f, sc)
@@ -743,7 +761,7 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 				eliminateDeadCodeWithScratch(f, sc)
 			}
 			mergeExtendedNarrowLiveRanges(f, sc)
-			if eliminateRedundantMasks(f)
+			if runRewindIfUnchanged(f, eliminateRedundantMasks)
 			{
 				eliminateDeadCodeWithScratch(f, sc)
 			}
@@ -771,25 +789,25 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		}
 		if len(f.ehPads) == 0 and !optSize
 		{
-			sinkNoreturnBlocks(f)
-			sinkColdCallBlocks(f)
+			runRewindIfUnchanged(f, sinkNoreturnBlocks)
+			runRewindIfUnchanged(f, sinkColdCallBlocks)
 			if preHotLoadsWithScratch(f, sc)
 			{
 				eliminateDeadCodeWithScratch(f, sc)
 			}
-			rotateLoopLatches(f)
+			runRewindIfUnchanged(f, rotateLoopLatches)
 		}
-		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[13] += t1 - t0; if r1 > r0 { passKb[13] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
+		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[14] += t1 - t0; if r1 > r0 { passKb[14] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
 		if len(f.ehPads) == 0 and !optSize
 		{
 			splitCallFreeLoopInvariants(f, sc)
-			rotateStepBlocks(f)
+			runRewindIfUnchanged(f, rotateStepBlocks)
 			sinkSingleUseConstsWithScratch(f, sc)
-			sinkCmpBeforeSelect(f)
+			runRewindIfUnchanged(f, sinkCmpBeforeSelect)
 			cseBlockMulConstsWithScratch(f, sc)
 		}
 	}
-	if mergeReturnTails(f)
+	if runRewindIfUnchanged(f, mergeReturnTails)
 	{
 		eliminateUnreachableWithScratch(f, sc)
 	}
@@ -797,9 +815,9 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 	rC:int64 = 0
 	if traceOpt { tC = clock(); rC = os.PeakRSS() }
 	compactLocals(f)
-	if traceOpt { tC2 = clock(); rC2 = os.PeakRSS(); passMs[14] += tC2 - tC; if rC2 > rC { passKb[14] += (rC2 - rC) >> 10 }; tC = tC2; rC = rC2 }
+	if traceOpt { tC2 = clock(); rC2 = os.PeakRSS(); passMs[15] += tC2 - tC; if rC2 > rC { passKb[15] += (rC2 - rC) >> 10 }; tC = tC2; rC = rC2 }
 	compactVregs(f, sc)
-	if traceOpt { passMs[15] += clock() - tC; rC3 = os.PeakRSS(); if rC3 > rC { passKb[15] += (rC3 - rC) >> 10 } }
+	if traceOpt { passMs[16] += clock() - tC; rC3 = os.PeakRSS(); if rC3 > rC { passKb[16] += (rC3 - rC) >> 10 } }
 }
 
 fn resolveRemainingIsConst(f:Function) bool
@@ -4252,76 +4270,85 @@ fn pruneDeadZeroBranchesWithScratch(f:Function, sc:optScratch) bool
 		ret false
 	}
 
-	labelToInst = new(map[int64]int64)
-	for li = 0; li < lc; li += 1
-	{
-		if sc.labelPos[li] >= 0
-		{
-			labelToInst[li] = sc.labelPos[li]
-		}
-	}
+	// Ensure reusable key buffers before pMark so they never reallocate inside the rewind scope.
+	sc.cseAddrKeys = optEnsureInt(sc.cseAddrKeys, n, 0)
+	sc.cseConstKeys = optEnsureInt(sc.cseConstKeys, n, 0)
+	sc.cseZextKeys = optEnsureInt(sc.cseZextKeys, n, 0)
+	pMark = mem.Mark()
 
 	// Build predecessors, kill masks, and conditional branch non-zero edge gens.
-	preds = new([][]int64)
-	isAddrLblBB = new([]bool)
-	killMask = new([]uint64)
-	trueGen = new([]uint64)
-	falseGen = new([]uint64)
-	trueSucc = new([]int64)
-	falseSucc = new([]int64)
+	preds = make([][]int64, numBB, numBB)
+	isAddrLblBB = make([]bool, numBB, numBB)
+	killMask = make([]uint64, numBB, numBB)
+	trueGen = make([]uint64, numBB, numBB)
+	falseGen = make([]uint64, numBB, numBB)
+	trueSucc = make([]int64, numBB, numBB)
+	falseSucc = make([]int64, numBB, numBB)
 	for b = 0; b < numBB; b += 1
 	{
-		append(preds, new([]int64))
+		preds[b] = new([]int64)
 		first = f.insts[bbStart[b]]
-		append(isAddrLblBB, first.op == OpLabel and len(first.globalName) > 0)
-		append(killMask, uint64(0))
-		append(trueGen, uint64(0))
-		append(falseGen, uint64(0))
-		append(trueSucc, -1)
-		append(falseSucc, -1)
+		isAddrLblBB[b] = first.op == OpLabel and len(first.globalName) > 0
+		trueSucc[b] = -1
+		falseSucc[b] = -1
 	}
 	for b = 0; b < numBB; b += 1
 	{
 		last = f.insts[bbEnd[b] - 1]
 		if last.op == OpBr
 		{
-			ti, ok = labelToInst[last.labelId]
-			if ok { append(preds[instToBB[ti]], b) }
+			if last.labelId >= 0 and last.labelId < lc
+			{
+				ti = sc.labelPos[last.labelId]
+				if ti >= 0 { append(preds[instToBB[ti]], b) }
+			}
 		}
 		else if last.op == OpCondBr
 		{
-			ti, ok1 = labelToInst[last.labelId]
-			if ok1
+			if last.labelId >= 0 and last.labelId < lc
 			{
-				tb = instToBB[ti]
-				trueSucc[b] = tb
-				append(preds[tb], b)
+				ti = sc.labelPos[last.labelId]
+				if ti >= 0
+				{
+					tb = instToBB[ti]
+					trueSucc[b] = tb
+					append(preds[tb], b)
+				}
 			}
-			fi, ok2 = labelToInst[last.falseLabel]
-			if ok2
+			if last.falseLabel >= 0 and last.falseLabel < lc
 			{
-				fb = instToBB[fi]
-				falseSucc[b] = fb
-				if fb != trueSucc[b] { append(preds[fb], b) }
+				fi = sc.labelPos[last.falseLabel]
+				if fi >= 0
+				{
+					fb = instToBB[fi]
+					falseSucc[b] = fb
+					if fb != trueSucc[b] { append(preds[fb], b) }
+				}
 			}
 		}
 		else if last.op == OpSwitch
 		{
 			seen = new(map[int64]bool)
-			td, okd = labelToInst[last.labelId]
-			if okd
+			if last.labelId >= 0 and last.labelId < lc
 			{
-				db = instToBB[td]
-				seen[db] = true
-				append(preds[db], b)
+				td = sc.labelPos[last.labelId]
+				if td >= 0
+				{
+					db = instToBB[td]
+					seen[db] = true
+					append(preds[db], b)
+				}
 			}
 			for sl = last.switchLabels
 			{
-				ts, oks = labelToInst[sl]
-				if oks
+				if sl >= 0 and sl < lc
 				{
-					sb = instToBB[ts]
-					if !seen[sb] { seen[sb] = true; append(preds[sb], b) }
+					ts = sc.labelPos[sl]
+					if ts >= 0
+					{
+						sb = instToBB[ts]
+						if !seen[sb] { seen[sb] = true; append(preds[sb], b) }
+					}
 				}
 			}
 		}
@@ -4330,8 +4357,11 @@ fn pruneDeadZeroBranchesWithScratch(f:Function, sc:optScratch) bool
 			if b + 1 < numBB { append(preds[b + 1], b) }
 			for al = last.asmLabels
 			{
-				ti, ok = labelToInst[al]
-				if ok { append(preds[instToBB[ti]], b) }
+				if al >= 0 and al < lc
+				{
+					ti = sc.labelPos[al]
+					if ti >= 0 { append(preds[instToBB[ti]], b) }
+				}
 			}
 		}
 		else if last.op != OpRet and last.op != OpIndirectBr
@@ -4339,47 +4369,35 @@ fn pruneDeadZeroBranchesWithScratch(f:Function, sc:optScratch) bool
 			if b + 1 < numBB { append(preds[b + 1], b) }
 		}
 
-		// Compute killMask and trueGen/falseGen for block b.
-		vLoc = new(map[int64]int64)
-		vCmpNe0 = new(map[int64]int64)
-		vCmpEq0 = new(map[int64]int64)
+		// Compute killMask and trueGen/falseGen for block b using scratch generation tags.
+		sc.bbGen += 1
+		vg = sc.bbGen
+		vLocN:int64 = 0
+		vNeN:int64 = 0
+		vEqN:int64 = 0
 		km:uint64 = 0
 		for i = bbStart[b]; i < bbEnd[b]; i += 1
 		{
 			ins = f.insts[i]
-			if ins.op == OpLoadLocal and ins.dst >= 0
+			if ins.op == OpLoadLocal and ins.dst >= 0 and ins.dst < vc
 			{
 				_, isTr = trackedBit[ins.localIndex]
-				if isTr and ins.size >= f.locals[ins.localIndex].size { vLoc[ins.dst] = ins.localIndex } else { vLoc[ins.dst] = -1 }
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
-			}
-			else if (ins.op == OpSignExt or ins.op == OpZeroExt) and ins.dst >= 0
-			{
-				li, ok = vLoc[ins.src1]
-				if ok and li >= 0 and ins.fromSize >= f.locals[li].size { vLoc[ins.dst] = li } else { vLoc[ins.dst] = -1 }
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
-			}
-			else if ins.op == OpCmpNe and ins.dst >= 0
-			{
-				vLoc[ins.dst] = -1
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
-				li1, ok1 = vLoc[ins.src1]
-				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and ins.src2 >= 0 and ins.src2 < vc and isZeroConst[ins.src2] == byte(1) { vCmpNe0[ins.dst] = li1 }
-				li2, ok2 = vLoc[ins.src2]
-				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and ins.src1 >= 0 and ins.src1 < vc and isZeroConst[ins.src1] == byte(1) { vCmpNe0[ins.dst] = li2 }
-			}
-			else if ins.op == OpCmpEq and ins.dst >= 0
-			{
-				vLoc[ins.dst] = -1
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
-				li1, ok1 = vLoc[ins.src1]
-				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and ins.src2 >= 0 and ins.src2 < vc and isZeroConst[ins.src2] == byte(1) { vCmpEq0[ins.dst] = li1 }
-				li2, ok2 = vLoc[ins.src2]
-				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and ins.src1 >= 0 and ins.src1 < vc and isZeroConst[ins.src1] == byte(1) { vCmpEq0[ins.dst] = li2 }
+				if isTr and ins.size >= f.locals[ins.localIndex].size
+				{
+					if sc.bbAddrGen[ins.dst] != vg
+					{
+						sc.bbAddrGen[ins.dst] = vg
+						sc.cseAddrKeys[vLocN] = ins.dst
+						vLocN += 1
+					}
+					sc.bbAddrBase[ins.dst] = ins.localIndex
+				}
+				else
+				{
+					sc.bbAddrGen[ins.dst] = 0
+				}
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
 			}
 			else if ins.op == OpStoreLocal
 			{
@@ -4387,54 +4405,130 @@ fn pruneDeadZeroBranchesWithScratch(f:Function, sc:optScratch) bool
 				if isTr
 				{
 					km = km | (uint64(1) << uint64(bitIdx))
-					for k, v = vLoc { if v == ins.localIndex { vLoc[k] = -1 } }
-					for k, v = vCmpNe0 { if v == ins.localIndex { vCmpNe0[k] = -1 } }
-					for k, v = vCmpEq0 { if v == ins.localIndex { vCmpEq0[k] = -1 } }
+					for vi = 0; vi < vLocN; vi += 1
+					{
+						vk = sc.cseAddrKeys[vi]
+						if sc.bbAddrGen[vk] == vg and sc.bbAddrBase[vk] == ins.localIndex { sc.bbAddrGen[vk] = 0 }
+					}
+					for vi = 0; vi < vNeN; vi += 1
+					{
+						vk = sc.cseConstKeys[vi]
+						if sc.bbConstGen[vk] == vg and sc.bbAddrOff[vk] == ins.localIndex { sc.bbConstGen[vk] = 0 }
+					}
+					for vi = 0; vi < vEqN; vi += 1
+					{
+						vk = sc.cseZextKeys[vi]
+						if sc.bbZextGen[vk] == vg and int64(sc.bbConstVal[vk]) == ins.localIndex { sc.bbZextGen[vk] = 0 }
+					}
 				}
 			}
-			else if ins.dst >= 0
+			else if vLocN == 0
 			{
-				vLoc[ins.dst] = -1
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
+				continue
+			}
+			else if (ins.op == OpSignExt or ins.op == OpZeroExt) and ins.dst >= 0 and ins.dst < vc
+			{
+				if ins.src1 >= 0 and ins.src1 < vc and sc.bbAddrGen[ins.src1] == vg and sc.bbAddrBase[ins.src1] >= 0 and ins.fromSize >= f.locals[sc.bbAddrBase[ins.src1]].size
+				{
+					if sc.bbAddrGen[ins.dst] != vg
+					{
+						sc.bbAddrGen[ins.dst] = vg
+						sc.cseAddrKeys[vLocN] = ins.dst
+						vLocN += 1
+					}
+					sc.bbAddrBase[ins.dst] = sc.bbAddrBase[ins.src1]
+				}
+				else
+				{
+					sc.bbAddrGen[ins.dst] = 0
+				}
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
+			}
+			else if ins.op == OpCmpNe and ins.dst >= 0 and ins.dst < vc
+			{
+				sc.bbAddrGen[ins.dst] = 0
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
+				if ins.src1 >= 0 and ins.src1 < vc and sc.bbAddrGen[ins.src1] == vg and sc.bbAddrBase[ins.src1] >= 0 and ins.size >= f.locals[sc.bbAddrBase[ins.src1]].size and ins.src2 >= 0 and ins.src2 < vc and isZeroConst[ins.src2] == byte(1)
+				{
+					sc.bbConstGen[ins.dst] = vg
+					sc.bbAddrOff[ins.dst] = sc.bbAddrBase[ins.src1]
+					sc.cseConstKeys[vNeN] = ins.dst
+					vNeN += 1
+				}
+				if ins.src2 >= 0 and ins.src2 < vc and sc.bbAddrGen[ins.src2] == vg and sc.bbAddrBase[ins.src2] >= 0 and ins.size >= f.locals[sc.bbAddrBase[ins.src2]].size and ins.src1 >= 0 and ins.src1 < vc and isZeroConst[ins.src1] == byte(1)
+				{
+					if sc.bbConstGen[ins.dst] != vg
+					{
+						sc.cseConstKeys[vNeN] = ins.dst
+						vNeN += 1
+					}
+					sc.bbConstGen[ins.dst] = vg
+					sc.bbAddrOff[ins.dst] = sc.bbAddrBase[ins.src2]
+				}
+			}
+			else if ins.op == OpCmpEq and ins.dst >= 0 and ins.dst < vc
+			{
+				sc.bbAddrGen[ins.dst] = 0
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
+				if ins.src1 >= 0 and ins.src1 < vc and sc.bbAddrGen[ins.src1] == vg and sc.bbAddrBase[ins.src1] >= 0 and ins.size >= f.locals[sc.bbAddrBase[ins.src1]].size and ins.src2 >= 0 and ins.src2 < vc and isZeroConst[ins.src2] == byte(1)
+				{
+					sc.bbZextGen[ins.dst] = vg
+					sc.bbConstVal[ins.dst] = uint64(sc.bbAddrBase[ins.src1])
+					sc.cseZextKeys[vEqN] = ins.dst
+					vEqN += 1
+				}
+				if ins.src2 >= 0 and ins.src2 < vc and sc.bbAddrGen[ins.src2] == vg and sc.bbAddrBase[ins.src2] >= 0 and ins.size >= f.locals[sc.bbAddrBase[ins.src2]].size and ins.src1 >= 0 and ins.src1 < vc and isZeroConst[ins.src1] == byte(1)
+				{
+					if sc.bbZextGen[ins.dst] != vg
+					{
+						sc.cseZextKeys[vEqN] = ins.dst
+						vEqN += 1
+					}
+					sc.bbZextGen[ins.dst] = vg
+					sc.bbConstVal[ins.dst] = uint64(sc.bbAddrBase[ins.src2])
+				}
+			}
+			else if ins.dst >= 0 and ins.dst < vc
+			{
+				sc.bbAddrGen[ins.dst] = 0
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
 			}
 		}
 		killMask[b] = km
-		if last.op == OpCondBr
+		if last.op == OpCondBr and last.src1 >= 0 and last.src1 < vc
 		{
-			li, ok = vLoc[last.src1]
-			if ok and li >= 0
+			if sc.bbAddrGen[last.src1] == vg
 			{
-				trueGen[b] = trueGen[b] | (uint64(1) << uint64(trackedBit[li]))
+				li = sc.bbAddrBase[last.src1]
+				if li >= 0 { trueGen[b] = trueGen[b] | (uint64(1) << uint64(trackedBit[li])) }
 			}
-			liNe, okNe = vCmpNe0[last.src1]
-			if okNe and liNe >= 0
+			if sc.bbConstGen[last.src1] == vg
 			{
-				trueGen[b] = trueGen[b] | (uint64(1) << uint64(trackedBit[liNe]))
+				liNe = sc.bbAddrOff[last.src1]
+				if liNe >= 0 { trueGen[b] = trueGen[b] | (uint64(1) << uint64(trackedBit[liNe])) }
 			}
-			liEq, okEq = vCmpEq0[last.src1]
-			if okEq and liEq >= 0
+			if sc.bbZextGen[last.src1] == vg
 			{
-				falseGen[b] = falseGen[b] | (uint64(1) << uint64(trackedBit[liEq]))
+				liEq = int64(sc.bbConstVal[last.src1])
+				if liEq >= 0 { falseGen[b] = falseGen[b] | (uint64(1) << uint64(trackedBit[liEq])) }
 			}
 		}
 	}
 
 	allOnes:uint64 = uint64(0)
 	if numTracked == 64 { allOnes = ~uint64(0) } else { allOnes = (uint64(1) << uint64(numTracked)) - uint64(1) }
-	inMask = new([]uint64)
-	outMask = new([]uint64)
+	inMask = make([]uint64, numBB, numBB)
+	outMask = make([]uint64, numBB, numBB)
 	for b = 0; b < numBB; b += 1
 	{
-		if b == 0 or isAddrLblBB[b] or len(preds[b]) == 0
+		if b != 0 and !isAddrLblBB[b] and len(preds[b]) > 0
 		{
-			append(inMask, uint64(0))
-			append(outMask, uint64(0))
-		}
-		else
-		{
-			append(inMask, allOnes)
-			append(outMask, allOnes & (~killMask[b]))
+			inMask[b] = allOnes
+			outMask[b] = allOnes & (~killMask[b])
 		}
 	}
 	dfChanged = true
@@ -4484,45 +4578,33 @@ fn pruneDeadZeroBranchesWithScratch(f:Function, sc:optScratch) bool
 		{
 			continue
 		}
-		vLoc = new(map[int64]int64)
-		vCmpNe0 = new(map[int64]int64)
-		vCmpEq0 = new(map[int64]int64)
+		sc.bbGen += 1
+		vg = sc.bbGen
+		vLocN:int64 = 0
+		vNeN:int64 = 0
+		vEqN:int64 = 0
 		for i = bbStart[b]; i < bbEnd[b] - 1; i += 1
 		{
 			ins = f.insts[i]
-			if ins.op == OpLoadLocal and ins.dst >= 0
+			if ins.op == OpLoadLocal and ins.dst >= 0 and ins.dst < vc
 			{
 				_, isTr = trackedBit[ins.localIndex]
-				if isTr and ins.size >= f.locals[ins.localIndex].size { vLoc[ins.dst] = ins.localIndex } else { vLoc[ins.dst] = -1 }
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
-			}
-			else if (ins.op == OpSignExt or ins.op == OpZeroExt) and ins.dst >= 0
-			{
-				li, ok = vLoc[ins.src1]
-				if ok and li >= 0 and ins.fromSize >= f.locals[li].size { vLoc[ins.dst] = li } else { vLoc[ins.dst] = -1 }
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
-			}
-			else if ins.op == OpCmpNe and ins.dst >= 0
-			{
-				vLoc[ins.dst] = -1
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
-				li1, ok1 = vLoc[ins.src1]
-				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and ins.src2 >= 0 and ins.src2 < vc and isZeroConst[ins.src2] == byte(1) { vCmpNe0[ins.dst] = li1 }
-				li2, ok2 = vLoc[ins.src2]
-				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and ins.src1 >= 0 and ins.src1 < vc and isZeroConst[ins.src1] == byte(1) { vCmpNe0[ins.dst] = li2 }
-			}
-			else if ins.op == OpCmpEq and ins.dst >= 0
-			{
-				vLoc[ins.dst] = -1
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
-				li1, ok1 = vLoc[ins.src1]
-				if ok1 and li1 >= 0 and ins.size >= f.locals[li1].size and ins.src2 >= 0 and ins.src2 < vc and isZeroConst[ins.src2] == byte(1) { vCmpEq0[ins.dst] = li1 }
-				li2, ok2 = vLoc[ins.src2]
-				if ok2 and li2 >= 0 and ins.size >= f.locals[li2].size and ins.src1 >= 0 and ins.src1 < vc and isZeroConst[ins.src1] == byte(1) { vCmpEq0[ins.dst] = li2 }
+				if isTr and ins.size >= f.locals[ins.localIndex].size
+				{
+					if sc.bbAddrGen[ins.dst] != vg
+					{
+						sc.bbAddrGen[ins.dst] = vg
+						sc.cseAddrKeys[vLocN] = ins.dst
+						vLocN += 1
+					}
+					sc.bbAddrBase[ins.dst] = ins.localIndex
+				}
+				else
+				{
+					sc.bbAddrGen[ins.dst] = 0
+				}
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
 			}
 			else if ins.op == OpStoreLocal
 			{
@@ -4530,62 +4612,156 @@ fn pruneDeadZeroBranchesWithScratch(f:Function, sc:optScratch) bool
 				if isTr
 				{
 					curKnown = curKnown & (~(uint64(1) << uint64(bitIdx)))
-					for k, v = vLoc { if v == ins.localIndex { vLoc[k] = -1 } }
-					for k, v = vCmpNe0 { if v == ins.localIndex { vCmpNe0[k] = -1 } }
-					for k, v = vCmpEq0 { if v == ins.localIndex { vCmpEq0[k] = -1 } }
+					for vi = 0; vi < vLocN; vi += 1
+					{
+						vk = sc.cseAddrKeys[vi]
+						if sc.bbAddrGen[vk] == vg and sc.bbAddrBase[vk] == ins.localIndex { sc.bbAddrGen[vk] = 0 }
+					}
+					for vi = 0; vi < vNeN; vi += 1
+					{
+						vk = sc.cseConstKeys[vi]
+						if sc.bbConstGen[vk] == vg and sc.bbAddrOff[vk] == ins.localIndex { sc.bbConstGen[vk] = 0 }
+					}
+					for vi = 0; vi < vEqN; vi += 1
+					{
+						vk = sc.cseZextKeys[vi]
+						if sc.bbZextGen[vk] == vg and int64(sc.bbConstVal[vk]) == ins.localIndex { sc.bbZextGen[vk] = 0 }
+					}
 				}
 			}
-			else if ins.dst >= 0
+			else if vLocN == 0
 			{
-				vLoc[ins.dst] = -1
-				vCmpNe0[ins.dst] = -1
-				vCmpEq0[ins.dst] = -1
+				continue
+			}
+			else if (ins.op == OpSignExt or ins.op == OpZeroExt) and ins.dst >= 0 and ins.dst < vc
+			{
+				if ins.src1 >= 0 and ins.src1 < vc and sc.bbAddrGen[ins.src1] == vg and sc.bbAddrBase[ins.src1] >= 0 and ins.fromSize >= f.locals[sc.bbAddrBase[ins.src1]].size
+				{
+					if sc.bbAddrGen[ins.dst] != vg
+					{
+						sc.bbAddrGen[ins.dst] = vg
+						sc.cseAddrKeys[vLocN] = ins.dst
+						vLocN += 1
+					}
+					sc.bbAddrBase[ins.dst] = sc.bbAddrBase[ins.src1]
+				}
+				else
+				{
+					sc.bbAddrGen[ins.dst] = 0
+				}
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
+			}
+			else if ins.op == OpCmpNe and ins.dst >= 0 and ins.dst < vc
+			{
+				sc.bbAddrGen[ins.dst] = 0
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
+				if ins.src1 >= 0 and ins.src1 < vc and sc.bbAddrGen[ins.src1] == vg and sc.bbAddrBase[ins.src1] >= 0 and ins.size >= f.locals[sc.bbAddrBase[ins.src1]].size and ins.src2 >= 0 and ins.src2 < vc and isZeroConst[ins.src2] == byte(1)
+				{
+					sc.bbConstGen[ins.dst] = vg
+					sc.bbAddrOff[ins.dst] = sc.bbAddrBase[ins.src1]
+					sc.cseConstKeys[vNeN] = ins.dst
+					vNeN += 1
+				}
+				if ins.src2 >= 0 and ins.src2 < vc and sc.bbAddrGen[ins.src2] == vg and sc.bbAddrBase[ins.src2] >= 0 and ins.size >= f.locals[sc.bbAddrBase[ins.src2]].size and ins.src1 >= 0 and ins.src1 < vc and isZeroConst[ins.src1] == byte(1)
+				{
+					if sc.bbConstGen[ins.dst] != vg
+					{
+						sc.cseConstKeys[vNeN] = ins.dst
+						vNeN += 1
+					}
+					sc.bbConstGen[ins.dst] = vg
+					sc.bbAddrOff[ins.dst] = sc.bbAddrBase[ins.src2]
+				}
+			}
+			else if ins.op == OpCmpEq and ins.dst >= 0 and ins.dst < vc
+			{
+				sc.bbAddrGen[ins.dst] = 0
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
+				if ins.src1 >= 0 and ins.src1 < vc and sc.bbAddrGen[ins.src1] == vg and sc.bbAddrBase[ins.src1] >= 0 and ins.size >= f.locals[sc.bbAddrBase[ins.src1]].size and ins.src2 >= 0 and ins.src2 < vc and isZeroConst[ins.src2] == byte(1)
+				{
+					sc.bbZextGen[ins.dst] = vg
+					sc.bbConstVal[ins.dst] = uint64(sc.bbAddrBase[ins.src1])
+					sc.cseZextKeys[vEqN] = ins.dst
+					vEqN += 1
+				}
+				if ins.src2 >= 0 and ins.src2 < vc and sc.bbAddrGen[ins.src2] == vg and sc.bbAddrBase[ins.src2] >= 0 and ins.size >= f.locals[sc.bbAddrBase[ins.src2]].size and ins.src1 >= 0 and ins.src1 < vc and isZeroConst[ins.src1] == byte(1)
+				{
+					if sc.bbZextGen[ins.dst] != vg
+					{
+						sc.cseZextKeys[vEqN] = ins.dst
+						vEqN += 1
+					}
+					sc.bbZextGen[ins.dst] = vg
+					sc.bbConstVal[ins.dst] = uint64(sc.bbAddrBase[ins.src2])
+				}
+			}
+			else if ins.dst >= 0 and ins.dst < vc
+			{
+				sc.bbAddrGen[ins.dst] = 0
+				sc.bbConstGen[ins.dst] = 0
+				sc.bbZextGen[ins.dst] = 0
 			}
 		}
-		if last.op == OpSwitch
+		if last.op == OpSwitch and last.src1 >= 0 and last.src1 < vc
 		{
-			li, ok = vLoc[last.src1]
-			if ok and li >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[li]))) != uint64(0)
+			if sc.bbAddrGen[last.src1] == vg
 			{
-				zeroIdx = 0 - last.switchMin
-				if zeroIdx >= 0 and zeroIdx < len(last.switchLabels) and last.switchLabels[zeroIdx] != last.labelId
+				li = sc.bbAddrBase[last.src1]
+				if li >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[li]))) != uint64(0)
 				{
-					last.switchLabels[zeroIdx] = last.labelId
+					zeroIdx = 0 - last.switchMin
+					if zeroIdx >= 0 and zeroIdx < len(last.switchLabels) and last.switchLabels[zeroIdx] != last.labelId
+					{
+						last.switchLabels[zeroIdx] = last.labelId
+						changed = true
+					}
+				}
+			}
+		}
+		else if last.op == OpCondBr and last.src1 >= 0 and last.src1 < vc
+		{
+			if sc.bbAddrGen[last.src1] == vg
+			{
+				li = sc.bbAddrBase[last.src1]
+				if li >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[li]))) != uint64(0)
+				{
+					last.op = OpBr
+					last.src1 = -1
+					last.falseLabel = -1
+					changed = true
+					continue
+				}
+			}
+			if sc.bbConstGen[last.src1] == vg
+			{
+				liNe = sc.bbAddrOff[last.src1]
+				if liNe >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[liNe]))) != uint64(0)
+				{
+					last.op = OpBr
+					last.src1 = -1
+					last.falseLabel = -1
+					changed = true
+					continue
+				}
+			}
+			if sc.bbZextGen[last.src1] == vg
+			{
+				liEq = int64(sc.bbConstVal[last.src1])
+				if liEq >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[liEq]))) != uint64(0)
+				{
+					last.op = OpBr
+					last.labelId = last.falseLabel
+					last.src1 = -1
+					last.falseLabel = -1
 					changed = true
 				}
 			}
 		}
-		else if last.op == OpCondBr
-		{
-			li, ok = vLoc[last.src1]
-			if ok and li >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[li]))) != uint64(0)
-			{
-				last.op = OpBr
-				last.src1 = -1
-				last.falseLabel = -1
-				changed = true
-				continue
-			}
-			liNe, okNe = vCmpNe0[last.src1]
-			if okNe and liNe >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[liNe]))) != uint64(0)
-			{
-				last.op = OpBr
-				last.src1 = -1
-				last.falseLabel = -1
-				changed = true
-				continue
-			}
-			liEq, okEq = vCmpEq0[last.src1]
-			if okEq and liEq >= 0 and (curKnown & (uint64(1) << uint64(trackedBit[liEq]))) != uint64(0)
-			{
-				last.op = OpBr
-				last.labelId = last.falseLabel
-				last.src1 = -1
-				last.falseLabel = -1
-				changed = true
-			}
-		}
 	}
+	mem.Rewind(pMark)
 	ret changed
 }
 
@@ -4753,6 +4929,7 @@ fn threadBranches(f:Function) bool
 	{
 		ret false
 	}
+	tbMark = mem.Mark()
 	redirect = new(map[int64]int64)
 	for i = 0; i + 1 < n; i += 1
 	{
@@ -4768,6 +4945,7 @@ fn threadBranches(f:Function) bool
 	}
 	if len(redirect) == 0
 	{
+		mem.Rewind(tbMark)
 		ret false
 	}
 	changed = false
@@ -4799,10 +4977,9 @@ fn threadBranches(f:Function) bool
 			}
 			if inst.labelId == inst.falseLabel
 			{
-				br = new Inst(OpBr)
-				br.labelId = inst.labelId
-				br.line = inst.line
-				f.insts[i] = br
+				inst.op = OpBr
+				inst.src1 = -1
+				inst.falseLabel = -1
 				changed = true
 			}
 		}
@@ -4837,6 +5014,7 @@ fn threadBranches(f:Function) bool
 			}
 		}
 	}
+	mem.Rewind(tbMark)
 	ret changed
 }
 
