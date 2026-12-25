@@ -4,9 +4,7 @@
 
 extern "C" {
 #ifndef _WIN32
-int pthread_mutex_init(void* mtx, const void* attr);
-int pthread_mutex_lock(void* mtx);
-int pthread_mutex_unlock(void* mtx);
+int sched_yield();
 #endif
 }
 
@@ -14,58 +12,53 @@ extern "C" void __cxa_pure_virtual() {
 	std::abort();
 }
 
-namespace {
-
-#ifndef _WIN32
-// 64 bytes covers pthread_mutex_t on macOS (64 B), Linux glibc/musl (40 B), and FreeBSD (8 B)
-static uint64_t g_guard_mtx[8];
-static int g_guard_mtx_ready = 0;
-
-static void guard_lock() {
-	if (!g_guard_mtx_ready) {
-		pthread_mutex_init(g_guard_mtx, nullptr);
-		g_guard_mtx_ready = 1;
-	}
-	pthread_mutex_lock(g_guard_mtx);
-}
-
-static void guard_unlock() {
-	pthread_mutex_unlock(g_guard_mtx);
-}
-#else
-static void guard_lock() {}
-static void guard_unlock() {}
-#endif
-
-} // namespace
-
+// Per-guard lock-free Itanium ABI guard protocol:
+//   byte 0: 0 = uninitialised, 1 = initialised (acquire/release)
+//   byte 1: 0 = idle, 1 = initialisation in progress (per-guard spin/yield lock)
+// Using a per-guard lock byte avoids single-threaded deadlock when one static
+// initialiser invokes a function that initialises a different local static.
 extern "C" int __cxa_guard_acquire(int64_t* guard) {
 	if (!guard) {
 		return 0;
 	}
-	uint8_t* flag = reinterpret_cast<uint8_t*>(guard);
-	if (*flag != 0) {
+	uint8_t* b = reinterpret_cast<uint8_t*>(guard);
+	// __ATOMIC_ACQUIRE = 2, __ATOMIC_RELEASE = 3, __ATOMIC_ACQ_REL = 4
+	if (__atomic_load_n(&b[0], 2) != 0) {
 		return 0;
 	}
-	guard_lock();
-	if (*flag != 0) {
-		guard_unlock();
-		return 0;
+	for (;;) {
+		uint8_t expected = 0;
+		if (__atomic_compare_exchange_n(&b[1], &expected, static_cast<uint8_t>(1), false, 4, 2)) {
+			if (__atomic_load_n(&b[0], 2) != 0) {
+				__atomic_store_n(&b[1], static_cast<uint8_t>(0), 3);
+				return 0;
+			}
+			return 1;
+		}
+		if (__atomic_load_n(&b[0], 2) != 0) {
+			return 0;
+		}
+#ifndef _WIN32
+		sched_yield();
+#endif
 	}
-	return 1;
 }
 
 extern "C" void __cxa_guard_release(int64_t* guard) {
-	if (guard) {
-		uint8_t* flag = reinterpret_cast<uint8_t*>(guard);
-		*flag = 1;
+	if (!guard) {
+		return;
 	}
-	guard_unlock();
+	uint8_t* b = reinterpret_cast<uint8_t*>(guard);
+	__atomic_store_n(&b[0], static_cast<uint8_t>(1), 3);
+	__atomic_store_n(&b[1], static_cast<uint8_t>(0), 3);
 }
 
 extern "C" void __cxa_guard_abort(int64_t* guard) {
-	(void)guard;
-	guard_unlock();
+	if (!guard) {
+		return;
+	}
+	uint8_t* b = reinterpret_cast<uint8_t*>(guard);
+	__atomic_store_n(&b[1], static_cast<uint8_t>(0), 3);
 }
 
 // Itanium ABI global operator new / operator delete entry points

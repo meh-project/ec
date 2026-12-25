@@ -32,6 +32,19 @@ struct __cxa_eh_globals {
 	unsigned int uncaughtExceptions;
 };
 
+static void ecxx_exception_cleanup(int reason, void* exc_hdr) {
+	(void)reason;
+	if (!exc_hdr) {
+		return;
+	}
+	_EcxxExceptionHeader* hdr = static_cast<_EcxxExceptionHeader*>(exc_hdr);
+	if (hdr->dtor) {
+		void* obj = reinterpret_cast<uint8_t*>(hdr) + kEcxxHeaderSize;
+		hdr->dtor(obj);
+	}
+	std::free(hdr);
+}
+
 } // namespace
 
 extern "C" void __cxa_throw(void* obj, const void* tinfo, void (*dtor)(void*)) {
@@ -39,6 +52,7 @@ extern "C" void __cxa_throw(void* obj, const void* tinfo, void (*dtor)(void*)) {
 		static_cast<uint8_t*>(obj) - kEcxxHeaderSize
 	);
 	hdr->exception_class = kEcxxExcClass;
+	hdr->exception_cleanup = ecxx_exception_cleanup;
 	hdr->tinfo = tinfo;
 	hdr->dtor = dtor;
 	hdr->adjusted_ptr = obj;
@@ -59,7 +73,11 @@ extern "C" void __cxa_rethrow() {
 	if (!hdr) {
 		std::abort();
 	}
-	hdr->handler_count = -1;
+	if (hdr->handler_count > 0) {
+		hdr->handler_count = -hdr->handler_count;
+	} else if (hdr->handler_count == 0) {
+		hdr->handler_count = -1;
+	}
 	g->uncaughtExceptions += 1;
 	_Unwind_RaiseException(hdr);
 	std::abort();

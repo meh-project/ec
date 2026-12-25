@@ -10,6 +10,7 @@ const uint8_t* _Unwind_GetLanguageSpecificData(void* ctx);
 uintptr_t _Unwind_GetRegionStart(void* ctx);
 void _Unwind_SetGR(void* ctx, int reg, uintptr_t val);
 void _Unwind_SetIP(void* ctx, uintptr_t val);
+void _Unwind_DeleteException(void* exc_hdr);
 
 // POSIX thread-local storage via pthread_key_t (works on macOS, Linux, FreeBSD)
 #ifndef _WIN32
@@ -17,6 +18,7 @@ typedef unsigned long __ecxx_pthread_key_t;
 int pthread_key_create(__ecxx_pthread_key_t* key, void (*destructor)(void*));
 void* pthread_getspecific(__ecxx_pthread_key_t key);
 int pthread_setspecific(__ecxx_pthread_key_t key, const void* value);
+int sched_yield();
 #endif
 }
 
@@ -48,11 +50,12 @@ struct _EcxxExceptionHeader {
 struct __cxa_eh_globals {
 	_EcxxExceptionHeader* caughtExceptions;
 	unsigned int uncaughtExceptions;
+	void* foreignException;
 };
 
 #ifndef _WIN32
 static __ecxx_pthread_key_t g_eh_key = 0;
-static int g_eh_key_ready = 0;
+static int g_eh_key_state = 0; // 0=uninit, 1=initing, 2=ready
 
 static void destroy_eh_globals(void* p) {
 	if (p) {
@@ -60,7 +63,7 @@ static void destroy_eh_globals(void* p) {
 	}
 }
 #else
-static __cxa_eh_globals g_fallback_globals = {nullptr, 0};
+static __cxa_eh_globals g_fallback_globals = {nullptr, 0, nullptr};
 #endif
 
 static uint64_t read_uleb128(const uint8_t** pp) {
@@ -70,7 +73,9 @@ static uint64_t read_uleb128(const uint8_t** pp) {
 	for (;;) {
 		uint8_t b = *p;
 		p += 1;
-		res |= static_cast<uint64_t>(b & 0x7fU) << shift;
+		if (shift < 64) {
+			res |= static_cast<uint64_t>(b & 0x7fU) << shift;
+		}
 		if ((b & 0x80U) == 0) {
 			break;
 		}
@@ -88,7 +93,9 @@ static int64_t read_sleb128(const uint8_t** pp) {
 	for (;;) {
 		b = *p;
 		p += 1;
-		res |= static_cast<uint64_t>(b & 0x7fU) << shift;
+		if (shift < 64) {
+			res |= static_cast<uint64_t>(b & 0x7fU) << shift;
+		}
 		shift += 7;
 		if ((b & 0x80U) == 0) {
 			break;
@@ -113,9 +120,16 @@ static int install_context(void* ctx, void* exc_hdr, int64_t sel, uintptr_t fn_s
 
 extern "C" void* __cxa_get_globals() {
 #ifndef _WIN32
-	if (!g_eh_key_ready) {
-		pthread_key_create(&g_eh_key, destroy_eh_globals);
-		g_eh_key_ready = 1;
+	if (__atomic_load_n(&g_eh_key_state, 2) != 2) {
+		int expected = 0;
+		if (__atomic_compare_exchange_n(&g_eh_key_state, &expected, 1, false, 4, 2)) {
+			pthread_key_create(&g_eh_key, destroy_eh_globals);
+			__atomic_store_n(&g_eh_key_state, 2, 3);
+		} else {
+			while (__atomic_load_n(&g_eh_key_state, 2) != 2) {
+				sched_yield();
+			}
+		}
 	}
 	void* p = pthread_getspecific(g_eh_key);
 	if (!p) {
@@ -155,26 +169,57 @@ extern "C" void* __cxa_begin_catch(void* exc_hdr) {
 	if (g->uncaughtExceptions > 0) {
 		g->uncaughtExceptions -= 1;
 	}
-	if (hdr != g->caughtExceptions) {
+	if (hdr->exception_class != kEcxxExcClass) {
+		// Foreign exception: do not access fields past the 32-byte _Unwind_Exception header
+		g->foreignException = exc_hdr;
+		return exc_hdr;
+	}
+	int64_t count = hdr->handler_count;
+	if (count < 0) {
+		count = -count + 1;
+	} else {
+		count += 1;
+	}
+	hdr->handler_count = count;
+	if (count == 1) {
 		hdr->next_exception = g->caughtExceptions;
 		g->caughtExceptions = hdr;
 	}
-	hdr->handler_count = 1;
 	return hdr->adjusted_ptr;
 }
 
 extern "C" void __cxa_end_catch() {
 	__cxa_eh_globals* g = static_cast<__cxa_eh_globals*>(__cxa_get_globals());
+	if (g->foreignException) {
+		void* fe = g->foreignException;
+		g->foreignException = nullptr;
+		_Unwind_DeleteException(fe);
+		return;
+	}
 	_EcxxExceptionHeader* hdr = g->caughtExceptions;
 	if (!hdr) {
 		return;
 	}
-	g->caughtExceptions = hdr->next_exception;
-	hdr->next_exception = nullptr;
-	if (hdr->handler_count < 0) {
-		// Rethrown via __cxa_rethrow: do not destroy or free
+	int64_t count = hdr->handler_count;
+	if (count < 0) {
+		// Rethrown via __cxa_rethrow: decrement active handler count without destroying
+		count = -count - 1;
+		if (count == 0) {
+			g->caughtExceptions = hdr->next_exception;
+			hdr->next_exception = nullptr;
+			hdr->handler_count = 0;
+		} else {
+			hdr->handler_count = -count;
+		}
 		return;
 	}
+	count -= 1;
+	hdr->handler_count = count;
+	if (count > 0) {
+		return;
+	}
+	g->caughtExceptions = hdr->next_exception;
+	hdr->next_exception = nullptr;
 	if (hdr->dtor) {
 		void* obj = reinterpret_cast<uint8_t*>(hdr) + kEcxxHeaderSize;
 		hdr->dtor(obj);
@@ -263,7 +308,7 @@ extern "C" int __ecxx_personality_v0(
 
 		if (ti_idx == 0) {
 			has_cleanup = true;
-		} else if ((actions & kUA_FORCE_UNWIND) == 0 && ttype_end != nullptr) {
+		} else if (ti_idx > 0 && (actions & kUA_FORCE_UNWIND) == 0 && ttype_end != nullptr) {
 			const void* const* slot = reinterpret_cast<const void* const*>(
 				ttype_end - static_cast<size_t>(ti_idx) * sizeof(void*)
 			);
@@ -295,7 +340,9 @@ extern "C" int __ecxx_personality_v0(
 		if ((actions & kUA_SEARCH_PHASE) != 0) {
 			return kURC_HANDLER_FOUND;
 		}
-		hdr->adjusted_ptr = matched_ptr;
+		if (exc_class == kEcxxExcClass) {
+			hdr->adjusted_ptr = matched_ptr;
+		}
 		return install_context(ctx, exc_hdr, matched_sel, fn_start, found_lp);
 	}
 
