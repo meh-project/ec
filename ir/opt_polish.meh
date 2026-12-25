@@ -657,6 +657,57 @@ fn threadConditionalJumps(f:Function) bool
 				if i > lblMaxPredIdx[sl] { lblMaxPredIdx[sl] = i }
 			}
 		}
+		else if inst.op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for sl = inst.asmLabels
+			{
+				if i > lblMaxPredIdx[sl] { lblMaxPredIdx[sl] = i }
+			}
+		}
+	}
+	// Track instructions enclosed by any backward branch (loop span) so dead-const
+	// deletion never drops a loop-carried flag assignment inside an outer loop.
+	loopDelta = makeSlice[int64](n + 1, 0)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpBr
+		{
+			ti, okT = lblIdx[inst.labelId]
+			if okT and ti <= i { loopDelta[ti] += 1; loopDelta[i + 1] -= 1 }
+		}
+		else if inst.op == OpCondBr
+		{
+			ti1, okT1 = lblIdx[inst.labelId]
+			if okT1 and ti1 <= i { loopDelta[ti1] += 1; loopDelta[i + 1] -= 1 }
+			ti2, okT2 = lblIdx[inst.falseLabel]
+			if okT2 and ti2 <= i { loopDelta[ti2] += 1; loopDelta[i + 1] -= 1 }
+		}
+		else if inst.op == OpSwitch
+		{
+			tiD, okD = lblIdx[inst.labelId]
+			if okD and tiD <= i { loopDelta[tiD] += 1; loopDelta[i + 1] -= 1 }
+			for sl = inst.switchLabels
+			{
+				tiS, okS = lblIdx[sl]
+				if okS and tiS <= i { loopDelta[tiS] += 1; loopDelta[i + 1] -= 1 }
+			}
+		}
+		else if inst.op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for sl = inst.asmLabels
+			{
+				tiS, okS = lblIdx[sl]
+				if okS and tiS <= i { loopDelta[tiS] += 1; loopDelta[i + 1] -= 1 }
+			}
+		}
+	}
+	inLoopDepth = makeSlice[int64](n, 0)
+	curLD:int64 = 0
+	for i = 0; i < n; i += 1
+	{
+		curLD += loopDelta[i]
+		inLoopDepth[i] = curLD
 	}
 	lblCondV = new(map[int64]int64)
 	lblTrueT = new(map[int64]int64)
@@ -865,10 +916,11 @@ fn threadConditionalJumps(f:Function) bool
 					{
 						inst.labelId = target
 						changed = true
-						// If origLbl is a forward-only merge (no backedges) and cv is only used
-						// in origLbl's test, prev (and prev2) are now dead along this threaded edge.
+						// If origLbl is a forward-only merge (no backedges), prev is not enclosed in an
+						// outer loop (where cv could be loop-carried), and cv is only used in origLbl's test,
+						// prev (and prev2) are now dead along this threaded edge.
 						oIdx, okO = lblIdx[origLbl]
-						if okO and lblMaxPredIdx[origLbl] < oIdx and cv >= 0 and cv < vc and useCnt[cv] == 1
+						if okO and lblMaxPredIdx[origLbl] < oIdx and inLoopDepth[i - 1] == 0 and cv >= 0 and cv < vc and useCnt[cv] == 1
 						{
 							dead[i - 1] = true
 							anyDead = true
@@ -1423,6 +1475,11 @@ fn unrollSmallLoopsWithScratch(f:Function, sc:optScratch) bool
 		}
 		cmpInst = f.insts[cmpIdx]
 		if cmpInst.op < OpCmpEq or cmpInst.op > OpCmpUGe or (cmpInst.size != 4 and cmpInst.size != 8)
+		{
+			i = tail + 1
+			continue
+		}
+		if cmpInst.size == 4 and (cmpInst.op == OpCmpEq or cmpInst.op == OpCmpNe)
 		{
 			i = tail + 1
 			continue
@@ -3357,7 +3414,7 @@ fn scaleShiftedLoopIVs(f:Function, sc:optScratch) bool
 					}
 				}
 			}
-			if !inst.isFloat and (inst.size == 4 or inst.size == 8) and (inst.op == OpCmpSLt or inst.op == OpCmpSLe or inst.op == OpCmpULt or inst.op == OpCmpULe) and slot == 0 and inst.src2 >= 0 and inst.src2 < vc and isConstV[inst.src2]
+			if !inst.isFloat and inst.size == 8 and (inst.op == OpCmpSLt or inst.op == OpCmpSLe or inst.op == OpCmpULt or inst.op == OpCmpULe) and slot == 0 and inst.src2 >= 0 and inst.src2 < vc and isConstV[inst.src2]
 			{
 				bv = int64(constValV[inst.src2])
 				if bv >= 0 and bv <= 0x0fffffff
@@ -3440,9 +3497,26 @@ fn scaleShiftedLoopIVs(f:Function, sc:optScratch) bool
 	{
 		v = shlAlias[d]
 		if v < 0 { continue }
-		if shlMaxUse[d] >= 0 and !(shlMinUse[d] > shlDefIdx[d] and shlMaxUse[d] < stepIdx[v])
+		if shlMaxUse[d] >= 0
 		{
-			shlAlias[d] = -1
+			if !(shlMinUse[d] > shlDefIdx[d] and shlMaxUse[d] < stepIdx[v])
+			{
+				shlAlias[d] = -1
+			}
+			else
+			{
+				// Ensure no control-flow label/branch intervenes between def and last use,
+				// preventing non-lexical goto paths from observing post-step iv.
+				for k = shlDefIdx[d] + 1; k <= shlMaxUse[d]; k += 1
+				{
+					kop = f.insts[k].op
+					if kop == OpLabel or optIsTerminatorOp(kop)
+					{
+						shlAlias[d] = -1
+						break
+					}
+				}
+			}
 		}
 	}
 
@@ -7141,6 +7215,11 @@ fn strengthReduceLoopIVPtrsWithScratch(f:Function, sc:optScratch) bool
 			i = tail + 1
 			continue
 		}
+		if cmpInst.size == 4 and (cmpInst.op == OpCmpEq or cmpInst.op == OpCmpNe)
+		{
+			i = tail + 1
+			continue
+		}
 		// Try both src1 and src2 of cmpInst as candidate IV.
 		iv:int64 = -1
 		ivPostV:int64 = -1
@@ -7251,6 +7330,7 @@ fn strengthReduceLoopIVPtrsWithScratch(f:Function, sc:optScratch) bool
 		ivAlias = new(map[int64]bool)
 		ivAlias[iv] = true
 		ivIsPost = new(map[int64]bool)
+		ivAliasIsZext = new(map[int64]bool)
 		if ivPostV >= 0
 		{
 			ivAlias[ivPostV] = true
@@ -7258,15 +7338,20 @@ fn strengthReduceLoopIVPtrsWithScratch(f:Function, sc:optScratch) bool
 		}
 		scaledStride = new(map[int64]int64)
 		scaledIsPost = new(map[int64]bool)
+		scaledIsZext = new(map[int64]bool)
 		scanLim = stepAddIdx
 		if ivPostV >= 0 { scanLim = stepIdx }
 		for j = hdr + 1; j < scanLim; j += 1
 		{
 			ji = f.insts[j]
-			if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.dst >= 0 and ji.dst < vc and defCount[ji.dst] == 1 and ji.src1 >= 0 and ivAlias[ji.src1]
+			if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.fromSize >= stepSize and ji.size >= stepSize and ji.dst >= 0 and ji.dst < vc and defCount[ji.dst] == 1 and ji.src1 >= 0 and ivAlias[ji.src1]
 			{
 				ivAlias[ji.dst] = true
 				if ivIsPost[ji.src1] { ivIsPost[ji.dst] = true }
+				if ivAliasIsZext[ji.src1] or (ji.op == OpZeroExt and ji.fromSize == 4 and ji.size == 8)
+				{
+					ivAliasIsZext[ji.dst] = true
+				}
 			}
 			else if ji.op == OpMul and !ji.isFloat and ji.dst >= 0 and ji.dst < vc and defCount[ji.dst] == 1
 			{
@@ -7277,6 +7362,7 @@ fn strengthReduceLoopIVPtrsWithScratch(f:Function, sc:optScratch) bool
 					{
 						scaledStride[ji.dst] = sv
 						if ivIsPost[ji.src1] { scaledIsPost[ji.dst] = true }
+						if ivAliasIsZext[ji.src1] { scaledIsZext[ji.dst] = true }
 					}
 				}
 				else if ji.src2 >= 0 and ivAlias[ji.src2] and ji.src1 >= 0 and ji.src1 < vc and isConstV[ji.src1]
@@ -7286,6 +7372,7 @@ fn strengthReduceLoopIVPtrsWithScratch(f:Function, sc:optScratch) bool
 					{
 						scaledStride[ji.dst] = sv
 						if ivIsPost[ji.src2] { scaledIsPost[ji.dst] = true }
+						if ivAliasIsZext[ji.src2] { scaledIsZext[ji.dst] = true }
 					}
 				}
 			}
@@ -7374,7 +7461,9 @@ fn strengthReduceLoopIVPtrsWithScratch(f:Function, sc:optScratch) bool
 				if stepSize == 4
 				{
 					extV = f.newVreg()
-					extI = new Inst(OpSignExt)
+					extOp = OpSignExt
+					if scaledIsZext[scV] { extOp = OpZeroExt }
+					extI = new Inst(extOp)
 					extI.dst = extV
 					extI.src1 = iv
 					extI.fromSize = 4
@@ -7427,6 +7516,7 @@ fn strengthReduceLoopIVPtrsWithScratch(f:Function, sc:optScratch) bool
 				uInst = f.insts[uk]
 				if uInst.src1 == oldAddr { uInst.src1 = pV }
 				if uInst.src2 == oldAddr { uInst.src2 = pV }
+				if uInst.sretVreg == oldAddr { uInst.sretVreg = pV }
 				if len(uInst.args) > 0
 				{
 					for ak = 0; ak < len(uInst.args); ak += 1
@@ -7516,6 +7606,7 @@ fn unrollRuntimeInnerLoopsWithScratch(f:Function, sc:optScratch) bool
 		inst = f.insts[i]
 		if inst.src1 >= 0 and inst.src1 < vc { useCount[inst.src1] += 1 }
 		if inst.src2 >= 0 and inst.src2 < vc { useCount[inst.src2] += 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { useCount[inst.sretVreg] += 1 }
 		for a = inst.args
 		{
 			if a >= 0 and a < vc { useCount[a] += 1 }
@@ -7669,7 +7760,7 @@ fn unrollRuntimeInnerLoopsWithScratch(f:Function, sc:optScratch) bool
 		for j = stepIdx + 1; j < cmpIdx; j += 1
 		{
 			ji = f.insts[j]
-			if ji.src1 == iv or ji.src2 == iv
+			if ji.src1 == iv or ji.src2 == iv or ji.sretVreg == iv
 			{
 				ivUsedAfterStep = true
 				break
@@ -7762,7 +7853,7 @@ fn unrollRuntimeInnerLoopsWithScratch(f:Function, sc:optScratch) bool
 		{
 			if j == stepIdx or j == stepAddIdx { continue }
 			ji = f.insts[j]
-			if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.dst >= 0 and isLocalDef[ji.dst] and ivExtAlias[ji.src1]
+			if (ji.op == OpSignExt or ji.op == OpZeroExt) and !ji.isFloat and ji.fromSize >= stepSize and ji.size >= stepSize and ji.dst >= 0 and isLocalDef[ji.dst] and ivExtAlias[ji.src1]
 			{
 				ivExtAlias[ji.dst] = true
 			}
@@ -8500,6 +8591,7 @@ fn preHotLoadsWithScratch(f:Function, sc:optScratch) bool
 				{
 					if ins.src1 >= 0 { a1, ok1 = loadAlias[ins.src1]; if ok1 { ins.src1 = a1 } }
 					if ins.src2 >= 0 { a2, ok2 = loadAlias[ins.src2]; if ok2 { ins.src2 = a2 } }
+					if ins.sretVreg >= 0 { a3, ok3 = loadAlias[ins.sretVreg]; if ok3 { ins.sretVreg = a3 } }
 				}
 				append(out, ins)
 			}
@@ -8525,6 +8617,7 @@ fn preHotLoadsWithScratch(f:Function, sc:optScratch) bool
 		{
 			if inst.src1 >= 0 { a1, ok1 = loadAlias[inst.src1]; if ok1 { inst.src1 = a1 } }
 			if inst.src2 >= 0 { a2, ok2 = loadAlias[inst.src2]; if ok2 { inst.src2 = a2 } }
+			if inst.sretVreg >= 0 { a3, ok3 = loadAlias[inst.sretVreg]; if ok3 { inst.sretVreg = a3 } }
 			for ak = 0; ak < len(inst.args); ak += 1
 			{
 				if inst.args[ak] >= 0 { aa, oka = loadAlias[inst.args[ak]]; if oka { inst.args[ak] = aa } }
