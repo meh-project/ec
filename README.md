@@ -7,8 +7,9 @@ In addition to its own unit tests, `ec` is validated against a suite of unmodifi
 ## Build
 
 ```sh
-# Low-memory build (default, ARC) — choose this if you're short on RAM or running on CI/CD runners:
-mehc build -O speed --memory arc
+# Low-memory build (default in mehkfile: -O aggressive --memory arc) —
+# choose this if you're short on RAM or running on CI/CD runners:
+mehc build
 
 # Maximum-speed build (arena) — choose this if you bought RAM before 2025:
 mehc build -O aggressive --memory arena

@@ -4,8 +4,8 @@
 
 ## Compile-Time & ARC Optimisations (Pending `mehc` Updates)
 
-- **Borrowed field getters (`borrow(self) T`)**: Once `mehc` supports returning borrowed fields/slices from methods without requiring `ret self` or blocking subsequent read-only calls, annotate hot getters (`cppparse/parser.meh` `peekText`/`peekAtText`, `cpplex.Stream.textAt`, `cppsema` `lookupType`/`resolveType`) to eliminate per-call `strRetain`/`retain` pairs in the ARC build.
-- **Release packaging flags (`-O aggressive`, `--memory arena` vs `--memory arc`)**: Evaluate whether release tarballs/installers should default to `-O aggressive` and/or offer both `arc` (low-RAM CI) and `arena` (max-speed) builds.
+- **Borrowed field getters (`borrow(self) T`)**: Once `mehc` supports returning non-`self` borrowed fields/slices from methods without blocking subsequent mutating calls on the receiver, annotate hot getters (`cppparse/parser.meh` `peekText`/`peekAtText`, `cpplex.Stream.textAt`, `cppsema` `lookupType`/`resolveType`) to eliminate per-call `strRetain`/`retain` pairs in the ARC build.
+- **Outer-phase `mem.Rewind` under `--memory=arena`**: Re-evaluate whole-TU / per-header arena rewinds once Meh runtime and stdlib lazy globals (`runtime/host.meh` `runtimeEnvEnsureState`, `asm/arm64/registers.meh`, `appletools`) allocate outside the rewindable bump arena.
 
 ## Codegen & Runtime Optimisations (Deferred — `libwebp` ≤ 1.00× vs Scalar Clang)
 

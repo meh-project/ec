@@ -38,38 +38,23 @@ for entry in "${TARGETS[@]}"; do
 	echo "==> ${label} (${target}) -> $(basename "$out")"
 	mehc package --static -T "$target" --format "$fmt" -F -o "$out" .
 
-	stage="${STAGE_ROOT}/${label}"
-	rm -rf "$stage"
-	mkdir -p "$stage"
 	if [ "$fmt" = "zip" ]; then
-		mkdir -p "$stage/ec/bin" "$stage/ec/share/ec/modules"
+		# Replace mehc's generic .cmd shims with mode-forwarding wrappers (--ecp / --ecup)
+		# because Windows .cmd launchers pass ec.exe as argv[0].
+		stage="${STAGE_ROOT}/${label}"
+		rm -rf "$stage"
+		mkdir -p "$stage/ec/bin"
 		cp "$ROOT/scripts/win/ecp.cmd" "$stage/ec/bin/ecp.cmd"
 		cp "$ROOT/scripts/win/ecup.cmd" "$stage/ec/bin/ecup.cmd"
-		cp -R "$ROOT/include" "$stage/ec/share/ec/include"
-		cp -R "$ROOT/modules/std" "$stage/ec/share/ec/modules/std"
-		cp -R "$ROOT/libecxx" "$stage/ec/share/ec/libecxx"
-		(cd "$stage" && zip -rq "$out" ec/bin/ecp.cmd ec/bin/ecup.cmd ec/share/ec)
-	else
-		tar -xzf "$out" -C "$stage"
-		ln -sf ec "$stage/ec/bin/ecp"
-		ln -sf ec "$stage/ec/bin/ecup"
-		mkdir -p "$stage/ec/share/ec/modules"
-		cp -R "$ROOT/include" "$stage/ec/share/ec/include"
-		cp -R "$ROOT/modules/std" "$stage/ec/share/ec/modules/std"
-		cp -R "$ROOT/libecxx" "$stage/ec/share/ec/libecxx"
-		COPYFILE_DISABLE=1 tar -czf "$out" -C "$stage" ec
-		if [ "$(uname -s)" = "Darwin" ] && [[ "$target" == darwin/* ]]; then
-			pkg_arch="${target#darwin/}"
-			pkg_out="${DIST_DIR}/ec-${VERSION}-${label}.pkg"
-			rm -f "$pkg_out"
-			echo "==> ${label} installer (${pkg_arch}) -> $(basename "$pkg_out")"
-			"$ROOT/scripts/installer/package.sh" build "v${VERSION}" "$pkg_arch" "$out" "$pkg_out"
-		fi
+		(cd "$stage" && zip -rq "$out" ec/bin/ecp.cmd ec/bin/ecup.cmd)
+	elif [ "$(uname -s)" = "Darwin" ] && [[ "$target" == darwin/* ]]; then
+		pkg_arch="${target#darwin/}"
+		pkg_out="${DIST_DIR}/ec-${VERSION}-${label}.pkg"
+		rm -f "$pkg_out"
+		echo "==> ${label} installer (${pkg_arch}) -> $(basename "$pkg_out")"
+		"$ROOT/scripts/installer/package.sh" build "v${VERSION}" "$pkg_arch" "$out" "$pkg_out"
 	fi
 done
-
-# Clean up any cross-built binaries left in the working tree.
-rm -f "$ROOT/ec.exe" "$ROOT/ecup.exe" "$ROOT/ecp.exe"
 
 echo ""
 echo "Packages created in ${DIST_DIR}/:"
