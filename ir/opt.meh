@@ -2990,6 +2990,13 @@ fn sroaPackedSmallStructs(f:Function) bool
 				{
 					escaped[inst.localIndex] = true
 				}
+				else if op == OpStoreLocal
+				{
+					fmFull:uint64 = uint64(0xffff)
+					if loc.size == 4 { fmFull = uint64(0xffffffff) }
+					else if loc.size == 8 { fmFull = uint64(0xffffffffffffffff) }
+					allWriteMask[inst.localIndex] = allWriteMask[inst.localIndex] | fmFull
+				}
 			}
 			if op == OpStoreLocal and inst.src1 >= 0
 			{
@@ -3132,11 +3139,18 @@ fn sroaPackedSmallStructs(f:Function) bool
 
 	// For locals with narrow stores, require freshPerBB: every read of li in any
 	// basic block must be preceded in the same BB by stores covering all bytes ever
-	// written to li. That guarantees li is never live across BB boundaries, needs no
-	// entry zero-init, and builds the packed scalar purely with shift+OR in registers.
+	// written to li (and all bytes read by that load). Parameters have live-in bytes
+	// from the caller, so they cannot use freshPerBB zero-wipe packing.
 	notFresh = new(map[int64]bool)
 	if len(hasNarrowStore) > 0
 	{
+		for li, _ = hasNarrowStore
+		{
+			if li < f.paramCount
+			{
+				notFresh[li] = true
+			}
+		}
 		bbMask = new(map[int64]uint64)
 		for ii = 0; ii < n; ii += 1
 		{
@@ -3150,7 +3164,7 @@ fn sroaPackedSmallStructs(f:Function) bool
 			if op == OpLoadLocal and hasNarrowStore[inst.localIndex]
 			{
 				li = inst.localIndex
-				if (bbMask[li] & allWriteMask[li]) != allWriteMask[li]
+				if bbMask[li] == uint64(0) or (bbMask[li] & allWriteMask[li]) != allWriteMask[li]
 				{
 					notFresh[li] = true
 				}
@@ -3167,7 +3181,14 @@ fn sroaPackedSmallStructs(f:Function) bool
 			{
 				if op == OpLoadMem
 				{
-					if (bbMask[li] & allWriteMask[li]) != allWriteMask[li]
+					off = memOff[ii]
+					sz = inst.size
+					rm:uint64 = uint64(0xff)
+					if sz == 2 { rm = uint64(0xffff) }
+					else if sz == 4 { rm = uint64(0xffffffff) }
+					else if sz == 8 { rm = uint64(0xffffffffffffffff) }
+					readMask = rm << uint64(off * 8)
+					if (bbMask[li] & readMask) != readMask or (bbMask[li] & allWriteMask[li]) != allWriteMask[li]
 					{
 						notFresh[li] = true
 					}
