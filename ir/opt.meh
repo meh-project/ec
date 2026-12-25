@@ -1009,7 +1009,10 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 		{
 			defCount[inst.dst2] = defCount[inst.dst2] + 1
 		}
-		if inst.op == OpConst and inst.dst >= 0
+	}
+	for inst = f.insts
+	{
+		if inst.op == OpConst and inst.dst >= 0 and defCount[inst.dst] == 1
 		{
 			preIsConst[inst.dst] = byte(1)
 			preConst[inst.dst] = maskToSize(inst.imm, inst.size)
@@ -1098,110 +1101,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 			for inst = f.insts
 			{
 				op0 = inst.op
-				if op0 == OpConst and inst.dst >= 0
-				{
-					vHasB[inst.dst] = byte(1)
-					vPosB[inst.dst] = maskToSize(inst.imm, inst.size)
-				}
-				else if op0 == OpLoadLocal and inst.dst >= 0 and !inst.isVolatile and !inst.isFloat and inst.localIndex >= f.paramCount and inst.localIndex < nLoc and !f.locals[inst.localIndex].isVolatile and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0
-				{
-					vLoadIdx[inst.dst] = inst.localIndex + 1
-					if bp > 0 and !localBitsBad[inst.localIndex]
-					{
-						lb = maskToSize(localBits[inst.localIndex], inst.size)
-						sb:uint64 = 0
-						if !inst.isUnsigned and inst.size < 8
-						{
-							sb = uint64(1) << uint64(inst.size * 8 - 1)
-						}
-						if sb == uint64(0) or (lb & sb) == uint64(0)
-						{
-							vHasB[inst.dst] = byte(1)
-							vPosB[inst.dst] = lb
-						}
-					}
-				}
-				else if op0 == OpZeroExt and inst.dst >= 0 and inst.src1 >= 0
-				{
-					if vHasB[inst.src1] != byte(0)
-					{
-						vHasB[inst.dst] = byte(1)
-						vPosB[inst.dst] = maskToSize(vPosB[inst.src1], inst.fromSize)
-					}
-					if vLoadIdx[inst.src1] > 0
-					{
-						vLoadIdx[inst.dst] = vLoadIdx[inst.src1]
-					}
-					if vSelfOrIdx[inst.src1] > 0
-					{
-						vSelfOrIdx[inst.dst] = vSelfOrIdx[inst.src1]
-						vSelfOrMask[inst.dst] = maskToSize(vSelfOrMask[inst.src1], inst.fromSize)
-					}
-				}
-				else if op0 == OpSignExt and inst.dst >= 0 and inst.src1 >= 0
-				{
-					if vHasB[inst.src1] != byte(0)
-					{
-						sb = uint64(1) << uint64(inst.fromSize * 8 - 1)
-						pb = maskToSize(vPosB[inst.src1], inst.fromSize)
-						if (pb & sb) == uint64(0)
-						{
-							vHasB[inst.dst] = byte(1)
-							vPosB[inst.dst] = pb
-						}
-					}
-					if vLoadIdx[inst.src1] > 0
-					{
-						vLoadIdx[inst.dst] = vLoadIdx[inst.src1]
-					}
-					if vSelfOrIdx[inst.src1] > 0
-					{
-						vSelfOrIdx[inst.dst] = vSelfOrIdx[inst.src1]
-						vSelfOrMask[inst.dst] = maskToSize(vSelfOrMask[inst.src1], inst.fromSize)
-					}
-				}
-				else if op0 == OpOr and inst.dst >= 0 and inst.src1 >= 0 and inst.src2 >= 0
-				{
-					if vHasB[inst.src1] != byte(0) and vHasB[inst.src2] != byte(0)
-					{
-						vHasB[inst.dst] = byte(1)
-						vPosB[inst.dst] = maskToSize(vPosB[inst.src1] | vPosB[inst.src2], inst.size)
-					}
-					if vLoadIdx[inst.src1] > 0 and preIsConst[inst.src2] != byte(0)
-					{
-						vSelfOrIdx[inst.dst] = vLoadIdx[inst.src1]
-						vSelfOrMask[inst.dst] = maskToSize(preConst[inst.src2], inst.size)
-					}
-					else if vLoadIdx[inst.src2] > 0 and preIsConst[inst.src1] != byte(0)
-					{
-						vSelfOrIdx[inst.dst] = vLoadIdx[inst.src2]
-						vSelfOrMask[inst.dst] = maskToSize(preConst[inst.src1], inst.size)
-					}
-				}
-				else if op0 == OpAnd and inst.dst >= 0 and inst.src1 >= 0 and inst.src2 >= 0
-				{
-					if vHasB[inst.src1] != byte(0) and vHasB[inst.src2] != byte(0)
-					{
-						vHasB[inst.dst] = byte(1)
-						vPosB[inst.dst] = maskToSize(vPosB[inst.src1] & vPosB[inst.src2], inst.size)
-					}
-					else if preIsConst[inst.src2] != byte(0)
-					{
-						vHasB[inst.dst] = byte(1)
-						vPosB[inst.dst] = maskToSize(preConst[inst.src2], inst.size)
-					}
-					else if preIsConst[inst.src1] != byte(0)
-					{
-						vHasB[inst.dst] = byte(1)
-						vPosB[inst.dst] = maskToSize(preConst[inst.src1], inst.size)
-					}
-				}
-				else if ((op0 >= OpCmpEq and op0 <= OpCmpUGe) or (op0 >= OpFCmpEq and op0 <= OpFCmpGe) or op0 == OpLogNot) and inst.dst >= 0
-				{
-					vHasB[inst.dst] = byte(1)
-					vPosB[inst.dst] = 1
-				}
-				else if op0 == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
+				if op0 == OpStoreLocal and inst.localIndex >= 0 and inst.localIndex < nLoc
 				{
 					idx = inst.localIndex
 					if inst.isVolatile or f.locals[idx].isVolatile
@@ -1230,6 +1130,114 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 					{
 						nextBad[idx] = true
 					}
+					continue
+				}
+				if inst.dst < 0 or defCount[inst.dst] != 1
+				{
+					continue
+				}
+				if op0 == OpConst
+				{
+					vHasB[inst.dst] = byte(1)
+					vPosB[inst.dst] = maskToSize(inst.imm, inst.size)
+				}
+				else if op0 == OpLoadLocal and !inst.isVolatile and !inst.isFloat and inst.localIndex >= f.paramCount and inst.localIndex < nLoc and !f.locals[inst.localIndex].isVolatile and !localAddrTaken[inst.localIndex] and localStoreCnt[inst.localIndex] > 0
+				{
+					vLoadIdx[inst.dst] = inst.localIndex + 1
+					if bp > 0 and !localBitsBad[inst.localIndex]
+					{
+						lb = maskToSize(localBits[inst.localIndex], inst.size)
+						sb:uint64 = 0
+						if !inst.isUnsigned and inst.size < 8
+						{
+							sb = uint64(1) << uint64(inst.size * 8 - 1)
+						}
+						if sb == uint64(0) or (lb & sb) == uint64(0)
+						{
+							vHasB[inst.dst] = byte(1)
+							vPosB[inst.dst] = lb
+						}
+					}
+				}
+				else if op0 == OpZeroExt and inst.src1 >= 0
+				{
+					if vHasB[inst.src1] != byte(0)
+					{
+						vHasB[inst.dst] = byte(1)
+						vPosB[inst.dst] = maskToSize(vPosB[inst.src1], inst.fromSize)
+					}
+					if vLoadIdx[inst.src1] > 0
+					{
+						vLoadIdx[inst.dst] = vLoadIdx[inst.src1]
+					}
+					if vSelfOrIdx[inst.src1] > 0
+					{
+						vSelfOrIdx[inst.dst] = vSelfOrIdx[inst.src1]
+						vSelfOrMask[inst.dst] = maskToSize(vSelfOrMask[inst.src1], inst.fromSize)
+					}
+				}
+				else if op0 == OpSignExt and inst.src1 >= 0
+				{
+					if vHasB[inst.src1] != byte(0)
+					{
+						sb = uint64(1) << uint64(inst.fromSize * 8 - 1)
+						pb = maskToSize(vPosB[inst.src1], inst.fromSize)
+						if (pb & sb) == uint64(0)
+						{
+							vHasB[inst.dst] = byte(1)
+							vPosB[inst.dst] = pb
+						}
+					}
+					if vLoadIdx[inst.src1] > 0
+					{
+						vLoadIdx[inst.dst] = vLoadIdx[inst.src1]
+					}
+					if vSelfOrIdx[inst.src1] > 0
+					{
+						vSelfOrIdx[inst.dst] = vSelfOrIdx[inst.src1]
+						vSelfOrMask[inst.dst] = maskToSize(vSelfOrMask[inst.src1], inst.fromSize)
+					}
+				}
+				else if op0 == OpOr and inst.src1 >= 0 and inst.src2 >= 0
+				{
+					if vHasB[inst.src1] != byte(0) and vHasB[inst.src2] != byte(0)
+					{
+						vHasB[inst.dst] = byte(1)
+						vPosB[inst.dst] = maskToSize(vPosB[inst.src1] | vPosB[inst.src2], inst.size)
+					}
+					if vLoadIdx[inst.src1] > 0 and preIsConst[inst.src2] != byte(0)
+					{
+						vSelfOrIdx[inst.dst] = vLoadIdx[inst.src1]
+						vSelfOrMask[inst.dst] = maskToSize(preConst[inst.src2], inst.size)
+					}
+					else if vLoadIdx[inst.src2] > 0 and preIsConst[inst.src1] != byte(0)
+					{
+						vSelfOrIdx[inst.dst] = vLoadIdx[inst.src2]
+						vSelfOrMask[inst.dst] = maskToSize(preConst[inst.src1], inst.size)
+					}
+				}
+				else if op0 == OpAnd and inst.src1 >= 0 and inst.src2 >= 0
+				{
+					if vHasB[inst.src1] != byte(0) and vHasB[inst.src2] != byte(0)
+					{
+						vHasB[inst.dst] = byte(1)
+						vPosB[inst.dst] = maskToSize(vPosB[inst.src1] & vPosB[inst.src2], inst.size)
+					}
+					else if preIsConst[inst.src2] != byte(0)
+					{
+						vHasB[inst.dst] = byte(1)
+						vPosB[inst.dst] = maskToSize(preConst[inst.src2], inst.size)
+					}
+					else if preIsConst[inst.src1] != byte(0)
+					{
+						vHasB[inst.dst] = byte(1)
+						vPosB[inst.dst] = maskToSize(preConst[inst.src1], inst.size)
+					}
+				}
+				else if (op0 >= OpCmpEq and op0 <= OpCmpUGe) or (op0 >= OpFCmpEq and op0 <= OpFCmpGe) or op0 == OpLogNot
+				{
+					vHasB[inst.dst] = byte(1)
+					vPosB[inst.dst] = 1
 				}
 			}
 			bpChanged = false
@@ -2261,17 +2269,21 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 					hasBits[inst.dst] = true
 					posBits[inst.dst] = maskToSize(posBits[inst.src1], inst.fromSize)
 				}
-				if inst.src1 >= 0 and hasRange[inst.src1] and minS[inst.src1] >= 0
+				maxU:int64 = 0
+				if inst.fromSize == 1 { maxU = 255 }
+				else if inst.fromSize == 2 { maxU = 65535 }
+				else if inst.fromSize == 4 { maxU = 4294967295 }
+				if inst.src1 >= 0 and hasRange[inst.src1] and minS[inst.src1] >= 0 and (maxU == 0 or maxS[inst.src1] <= maxU)
 				{
 					hasRange[inst.dst] = true
 					minS[inst.dst] = minS[inst.src1]
 					maxS[inst.dst] = maxS[inst.src1]
 				}
-				else if inst.fromSize == 1 or inst.fromSize == 2
+				else if maxU > 0
 				{
 					hasRange[inst.dst] = true
 					minS[inst.dst] = 0
-					if inst.fromSize == 1 { maxS[inst.dst] = 255 } else { maxS[inst.dst] = 65535 }
+					maxS[inst.dst] = maxU
 				}
 			}
 			else if op == OpSignExt and inst.fromSize >= 1 and inst.fromSize <= 4
@@ -2287,11 +2299,21 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 						posBits[inst.dst] = pb
 					}
 				}
-				if inst.src1 >= 0 and hasRange[inst.src1]
+				loS:int64 = -2147483648
+				hiS:int64 = 2147483647
+				if inst.fromSize == 1 { loS = -128; hiS = 127 }
+				else if inst.fromSize == 2 { loS = -32768; hiS = 32767 }
+				if inst.src1 >= 0 and hasRange[inst.src1] and minS[inst.src1] >= loS and maxS[inst.src1] <= hiS
 				{
 					hasRange[inst.dst] = true
 					minS[inst.dst] = minS[inst.src1]
 					maxS[inst.dst] = maxS[inst.src1]
+				}
+				else
+				{
+					hasRange[inst.dst] = true
+					minS[inst.dst] = loS
+					maxS[inst.dst] = hiS
 				}
 			}
 			else if op == OpOr and inst.src1 >= 0 and inst.src2 >= 0
