@@ -537,15 +537,17 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst, nextLbl:int64, isLast:bool)
 	if op == ir.OpSMulHi or op == ir.OpUMulHi
 	{
 		em.emitLoadVreg(regRAX, inst.src1)
-		em.emitLoadVreg(regRCX, inst.src2)
+		em.emitLoadVreg(regR10, inst.src2)
 		bs = new([]byte)
 		if op == ir.OpSMulHi
 		{
-			append(bs, 0x48); append(bs, 0xf7); append(bs, 0xe9)
+			// imul r10 (REX.WB=0x49, F7 /5 with rm=2 -> 0xea)
+			append(bs, 0x49); append(bs, 0xf7); append(bs, 0xea)
 		}
 		else
 		{
-			append(bs, 0x48); append(bs, 0xf7); append(bs, 0xe1)
+			// mul r10 (REX.WB=0x49, F7 /4 with rm=2 -> 0xe2)
+			append(bs, 0x49); append(bs, 0xf7); append(bs, 0xe2)
 		}
 		em.emitRawBytes(bs)
 		em.emitStoreVreg(regRDX, inst.dst)
@@ -553,12 +555,13 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst, nextLbl:int64, isLast:bool)
 	}
 	if op == ir.OpSelect
 	{
-		em.emitLoadVreg(regRCX, inst.src1)
+		em.emitLoadVreg(regR10, inst.src1)
 		em.emitLoadVreg(regRAX, inst.sretVreg)
-		em.emitLoadVreg(regRDX, inst.src2)
+		em.emitLoadVreg(regR11, inst.src2)
 		bs = new([]byte)
-		append(bs, 0x48); append(bs, 0x85); append(bs, 0xc9)
-		append(bs, 0x48); append(bs, 0x0f); append(bs, 0x45); append(bs, 0xc2)
+		// test r10, r10 ; cmovne rax, r11
+		append(bs, 0x4d); append(bs, 0x85); append(bs, 0xd2)
+		append(bs, 0x49); append(bs, 0x0f); append(bs, 0x45); append(bs, 0xc3)
 		em.emitRawBytes(bs)
 		em.emitStoreVreg(regRAX, inst.dst)
 		ret
@@ -742,7 +745,45 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst, nextLbl:int64, isLast:bool)
 	}
 	if op == ir.OpRet
 	{
-		if inst.src1 >= 0
+		if em.sretOffset != 0
+		{
+			if inst.src1 >= 0 and inst.size > 0
+			{
+				em.emitLoadSlot64(regR10, em.sretOffset)
+				em.emitLoadVreg(regR11, inst.src1)
+				off:int64 = 0
+				for off + 8 <= inst.size
+				{
+					ld = new amd64.Instruction
+					ld.opcode = amd64.MOVLoad
+					ld.destination = amd64.GPR(regRAX, 64)
+					ld.memory = em.memDisp(regR11, off)
+					em.emitInst(ld)
+					st = new amd64.Instruction
+					st.opcode = amd64.MOVStore
+					st.destination = amd64.GPR(regRAX, 64)
+					st.memory = em.memDisp(regR10, off)
+					em.emitInst(st)
+					off += 8
+				}
+				for off < inst.size
+				{
+					ld = new amd64.Instruction
+					ld.opcode = amd64.MOVLoad
+					ld.destination = amd64.GPR(regRAX, 8)
+					ld.memory = em.memDisp(regR11, off)
+					em.emitInst(ld)
+					st = new amd64.Instruction
+					st.opcode = amd64.MOVStore
+					st.destination = amd64.GPR(regRAX, 8)
+					st.memory = em.memDisp(regR10, off)
+					em.emitInst(st)
+					off += 1
+				}
+			}
+			em.emitLoadSlot64(regRAX, em.sretOffset)
+		}
+		else if inst.src1 >= 0
 		{
 			if inst.isFloat
 			{
@@ -785,6 +826,86 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst, nextLbl:int64, isLast:bool)
 	emitBinary(em, inst)
 }
 
+// emitAMD64ParallelIntMoves moves each srcVregs[k] into its distinct dstRegs[k]
+// without clobbering any source register still needed by another move (using R10 for cycles).
+fn emitAMD64ParallelIntMoves(em:emitter, dstRegs:[]int64, srcVregs:[]int64)
+{
+	regDst = new([]int64)
+	regSrc = new([]int64)
+	regDone = new([]bool)
+	spillDst = new([]int64)
+	spillVreg = new([]int64)
+	for k = 0; k < len(dstRegs); k += 1
+	{
+		d = dstRegs[k]
+		v = srcVregs[k]
+		sr = em.vregReg(v)
+		if sr >= 0 and !em.hasFoldedAddr(v)
+		{
+			if sr != d
+			{
+				append(regDst, d)
+				append(regSrc, sr)
+				append(regDone, false)
+			}
+		}
+		else
+		{
+			append(spillDst, d)
+			append(spillVreg, v)
+		}
+	}
+	remaining = len(regDst)
+	for remaining > 0
+	{
+		progressed = false
+		for j = 0; j < len(regDst); j += 1
+		{
+			if regDone[j] { continue }
+			d = regDst[j]
+			blocked = false
+			for m = 0; m < len(regDst); m += 1
+			{
+				if m != j and !regDone[m] and regSrc[m] == d
+				{
+					blocked = true
+					break
+				}
+			}
+			if !blocked
+			{
+				em.emitMovReg64(d, regSrc[j])
+				regDone[j] = true
+				remaining -= 1
+				progressed = true
+			}
+		}
+		if !progressed
+		{
+			for j = 0; j < len(regDst); j += 1
+			{
+				if !regDone[j]
+				{
+					oldSrc = regSrc[j]
+					em.emitMovReg64(regR10, oldSrc)
+					for m = 0; m < len(regDst); m += 1
+					{
+						if !regDone[m] and regSrc[m] == oldSrc
+						{
+							regSrc[m] = regR10
+						}
+					}
+					break
+				}
+			}
+		}
+	}
+	for k = 0; k < len(spillDst); k += 1
+	{
+		em.emitLoadVreg(spillDst[k], spillVreg[k])
+	}
+}
+
 fn emitCall(em:emitter, inst:ir.Inst)
 {
 	if em.tgt.os == target.OSWindows
@@ -795,6 +916,7 @@ fn emitCall(em:emitter, inst:ir.Inst)
 	intRegs = [regRDI, regRSI, regRDX, regRCX, regR8, regR9]
 	stackArgs = new([]int64)
 	intCount:int64 = 0
+	if inst.sretVreg >= 0 { intCount = 1 }
 	fpCount:int64 = 0
 	for i = 0; i < len(inst.args); i += 1
 	{
@@ -838,8 +960,16 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		em.emitInst(p)
 	}
 
-	// Load register arguments
+	// Load float register arguments first (uses RAX only), then parallel-move integer/sret/fnptr regs
 	intReg:int64 = 0
+	intDsts = new([]int64)
+	intSrcs = new([]int64)
+	if inst.sretVreg >= 0
+	{
+		append(intDsts, intRegs[0])
+		append(intSrcs, inst.sretVreg)
+		intReg = 1
+	}
 	fpReg:int64 = 0
 	for i = 0; i < len(inst.args); i += 1
 	{
@@ -860,11 +990,18 @@ fn emitCall(em:emitter, inst:ir.Inst)
 		{
 			if intReg < 6
 			{
-				em.emitLoadVreg(intRegs[intReg], inst.args[i])
+				append(intDsts, intRegs[intReg])
+				append(intSrcs, inst.args[i])
 				intReg += 1
 			}
 		}
 	}
+	if inst.op == ir.OpCallIndirect
+	{
+		append(intDsts, regR11)
+		append(intSrcs, inst.src1)
+	}
+	emitAMD64ParallelIntMoves(em, intDsts, intSrcs)
 
 	// SysV AMD64 ABI: AL holds number of XMM registers used for variadic calls
 	if inst.isVariadic
@@ -875,8 +1012,6 @@ fn emitCall(em:emitter, inst:ir.Inst)
 	callStart = em.textBytes - em.curFnStart
 	if inst.op == ir.OpCallIndirect
 	{
-		em.emitLoadVreg(regR11, inst.src1)
-		callStart = em.textBytes - em.curFnStart
 		callIns = new amd64.Instruction
 		callIns.opcode = amd64.CALLReg
 		callIns.destination = amd64.GPR(regR11, 64)
@@ -938,10 +1073,13 @@ fn emitCall(em:emitter, inst:ir.Inst)
 fn emitWin64Call(em:emitter, inst:ir.Inst)
 {
 	winRegs = [regRCX, regRDX, regR8, regR9]
+	slotShift:int64 = 0
+	if inst.sretVreg >= 0 { slotShift = 1 }
+	totalSlots = len(inst.args) + slotShift
 	stackCount:int64 = 0
-	if len(inst.args) > 4
+	if totalSlots > 4
 	{
-		stackCount = len(inst.args) - 4
+		stackCount = totalSlots - 4
 	}
 
 	// Maintain 16-byte RSP alignment before CALL (shadow space = 32 bytes is already 16-byte aligned)
@@ -956,7 +1094,8 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 		subPad.immediateWidth = 8
 		em.emitInst(subPad)
 	}
-	for k = len(inst.args) - 1; k >= 4; k -= 1
+	firstStackArg = 4 - slotShift
+	for k = len(inst.args) - 1; k >= firstStackArg; k -= 1
 	{
 		em.emitLoadVreg(regRAX, inst.args[k])
 		p = new amd64.Instruction
@@ -973,39 +1112,53 @@ fn emitWin64Call(em:emitter, inst:ir.Inst)
 	subShadow.immediateWidth = 8
 	em.emitInst(subShadow)
 
-	// Load positional register arguments 0..3
-	regLimit = len(inst.args)
-	if regLimit > 4
+	// Load float register args into XMM first (uses RAX only), then parallel-move GPR args/sret/fnptr
+	intDsts = new([]int64)
+	intSrcs = new([]int64)
+	if inst.sretVreg >= 0
 	{
-		regLimit = 4
+		append(intDsts, winRegs[0])
+		append(intSrcs, inst.sretVreg)
+	}
+	regLimit = len(inst.args)
+	if regLimit > firstStackArg
+	{
+		regLimit = firstStackArg
 	}
 	for i = 0; i < regLimit; i += 1
 	{
+		slot = i + slotShift
 		if inst.argIsFloat[i]
 		{
 			em.emitLoadVreg(regRAX, inst.args[i])
 			mv = new amd64.Instruction
 			mv.opcode = amd64.MOVQToXMM
-			mv.destination = amd64.XMM(i)
+			mv.destination = amd64.XMM(slot)
 			mv.source = amd64.GPR(regRAX, 64)
 			em.emitInst(mv)
 			// Win64 variadic ABI: mirror float/double args into matching GPR
 			if inst.isVariadic
 			{
-				em.emitMovReg64(winRegs[i], regRAX)
+				append(intDsts, winRegs[slot])
+				append(intSrcs, inst.args[i])
 			}
 		}
 		else
 		{
-			em.emitLoadVreg(winRegs[i], inst.args[i])
+			append(intDsts, winRegs[slot])
+			append(intSrcs, inst.args[i])
 		}
 	}
+	if inst.op == ir.OpCallIndirect
+	{
+		append(intDsts, regR11)
+		append(intSrcs, inst.src1)
+	}
+	emitAMD64ParallelIntMoves(em, intDsts, intSrcs)
 
 	callStart = em.textBytes - em.curFnStart
 	if inst.op == ir.OpCallIndirect
 	{
-		em.emitLoadVreg(regR11, inst.src1)
-		callStart = em.textBytes - em.curFnStart
 		callIns = new amd64.Instruction
 		callIns.opcode = amd64.CALLReg
 		callIns.destination = amd64.GPR(regR11, 64)

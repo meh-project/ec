@@ -193,6 +193,7 @@ class emitter
 
 	// Per-function frame state (RBP-relative negative offsets)
 	frameSize:int64
+	sretOffset:int64
 	omitFrame:bool
 	localOffsets:[]int64
 	volatileSlots:map[int64]bool
@@ -283,7 +284,7 @@ class emitter
 	fn emitInst(ins:amd64.Instruction)
 	{
 		append(self.text.items, amd64obj.Instruction(ins, nil))
-		if self.opts.debugInfo
+		if self.opts.debugInfo or self.curEHTrack
 		{
 			enc, err = amd64.Encode(ins)
 			if err == nil
@@ -304,7 +305,7 @@ class emitter
 	fn emitInstRef(ins:amd64.Instruction, sym:string)
 	{
 		append(self.text.items, amd64obj.Instruction(ins, new amd64obj.Expression(sym, 0)))
-		if self.opts.debugInfo
+		if self.opts.debugInfo or self.curEHTrack
 		{
 			enc, err = amd64.Encode(ins)
 			if err == nil
@@ -1474,8 +1475,8 @@ class emitter
 				}
 
 				isCallI = op == ir.OpCall or op == ir.OpCallIndirect or op == ir.OpHwCrypto or op == ir.OpInlineAsm
-				clobRDX = op == ir.OpSDiv or op == ir.OpUDiv or op == ir.OpSRem or op == ir.OpURem or op == ir.OpFCmpEq or op == ir.OpFCmpNe
-				clobRCX = op == ir.OpAtomicLoad or op == ir.OpAtomicStore or op == ir.OpAtomicRMW or op == ir.OpAtomicCAS
+				clobRDX = op == ir.OpSDiv or op == ir.OpUDiv or op == ir.OpSRem or op == ir.OpURem or op == ir.OpSMulHi or op == ir.OpUMulHi or op == ir.OpFCmpEq or op == ir.OpFCmpNe
+				clobRCX = op == ir.OpAtomicLoad or op == ir.OpAtomicStore or op == ir.OpAtomicRMW or op == ir.OpAtomicCAS or op == ir.OpClz or op == ir.OpCtz
 				if op == ir.OpShl or op == ir.OpLShr or op == ir.OpAShr
 				{
 					isConstShift = self.opts.optLevel > 0 and i > bbStart[b] and f.insts[i - 1].op == ir.OpConst and f.insts[i - 1].dst == inst.src2 and inst.src1 != inst.src2 and inst.src2 >= 0 and inst.src2 < nV and (live[inst.src2 / 64] & (uint64(1) << uint64(inst.src2 % 64))) == uint64(0)
@@ -1757,6 +1758,10 @@ class emitter
 				localUsed[inst.localIndex] = true
 			}
 		}
+		if f.sretLocal >= 0 and f.sretLocal < nLoc
+		{
+			localUsed[f.sretLocal] = true
+		}
 
 		// Allocate RBP-relative negative offsets: pushed savedRegs occupy [rbp-8 .. rbp-savedBytes],
 		// followed by hot scalar locals and frequency-ordered (and interval-packed) spill slots in
@@ -1935,9 +1940,20 @@ class emitter
 				self.volatileSlots[off] = true
 			}
 		}
+		self.sretOffset = 0
+		if f.sretLocal >= 0 and f.sretLocal < nLoc and self.localOffsets[f.sretLocal] < 0
+		{
+			self.sretOffset = self.localOffsets[f.sretLocal]
+		}
+		else if f.retIsSret or f.retSize > 16
+		{
+			cursor += 8
+			self.sretOffset = -cursor
+			self.rbpRawReads[self.sretOffset] = true
+		}
 		alignedCursor = ((cursor + 15) / 16) * 16
 		self.frameSize = alignedCursor - savedBytes
-		self.omitFrame = !self.opts.noOmitFramePointer and !f.ehEnabled and self.opts.optLevel > 0 and usedLocalCount == 0 and len(self.savedRegs) == 0 and spilledCount == 0 and !hasCall and !hasAllocaOrFrame
+		self.omitFrame = !self.opts.noOmitFramePointer and !f.ehEnabled and self.opts.optLevel > 0 and usedLocalCount == 0 and len(self.savedRegs) == 0 and spilledCount == 0 and self.sretOffset == 0 and !hasCall and !hasAllocaOrFrame
 		self.curEHTrack = f.ehEnabled
 		self.curFnStart = self.textBytes
 		self.curEHLabelOffs = new(map[int64]int64)
@@ -1981,31 +1997,39 @@ class emitter
 		if self.tgt.os == target.OSWindows
 		{
 			// Win64 ABI: positional slots 0..3 in RCX/RDX/R8/R9 or XMM0..XMM3;
+			// hidden sret occupies slot 0 (RCX), shifting explicit params by +1;
 			// stack args start at [rbp + 48] (16 = saved rbp + retaddr, 32 = shadow space).
 			winRegs = [regRCX, regRDX, regR8, regR9]
+			slotShift:int64 = 0
+			if self.sretOffset != 0
+			{
+				self.emitStoreSlot64(regRCX, self.sretOffset)
+				slotShift = 1
+			}
 			for pi = 0; pi < f.paramCount; pi += 1
 			{
 				if pi < nLoc and !localUsed[pi] { continue }
+				slot = pi + slotShift
 				isF = pi < len(f.paramIsFloat) and f.paramIsFloat[pi]
-				if pi < 4
+				if slot < 4
 				{
 					if isF
 					{
 						mv = new amd64.Instruction
 						mv.opcode = amd64.MOVQFromXMM
 						mv.destination = amd64.GPR(regRAX, 64)
-						mv.source = amd64.XMM(pi)
+						mv.source = amd64.XMM(slot)
 						self.emitInst(mv)
 						self.emitStoreSlot64(regRAX, self.localOffsets[pi])
 					}
 					else
 					{
-						self.emitStoreSlot64(winRegs[pi], self.localOffsets[pi])
+						self.emitStoreSlot64(winRegs[slot], self.localOffsets[pi])
 					}
 				}
 				else
 				{
-					self.emitLoadSlot64(regRAX, 48 + (pi - 4) * 8)
+					self.emitLoadSlot64(regRAX, 48 + (slot - 4) * 8)
 					self.emitStoreSlot64(regRAX, self.localOffsets[pi])
 				}
 			}
@@ -2013,11 +2037,16 @@ class emitter
 		else
 		{
 			// SysV AMD64 ABI:
-			// Integer/pointer: RDI, RSI, RDX, RCX, R8, R9 (6 regs)
+			// Integer/pointer: RDI, RSI, RDX, RCX, R8, R9 (6 regs; hidden sret uses RDI first)
 			// Float/double: XMM0..XMM7 (8 regs)
 			// Stack overflow args: [rbp + 16 + stackIdx*8]
 			intRegs = [regRDI, regRSI, regRDX, regRCX, regR8, regR9]
 			intIdx:int64 = 0
+			if self.sretOffset != 0
+			{
+				self.emitStoreSlot64(regRDI, self.sretOffset)
+				intIdx = 1
+			}
 			fpIdx:int64 = 0
 			stackIdx:int64 = 0
 			for pi = 0; pi < f.paramCount; pi += 1
@@ -2197,9 +2226,10 @@ class emitter
 			self.text.items = peepholeAMD64(self.text.items, funcItemStart, self.volatileSlots, self.spillSlots, self.rbpRawReads)
 		}
 		f.codeSize = self.textBytes - f.codeStart
-		if self.curEHTrack and f.codeSize > 0
+		ehCodeSize = self.textBytes - self.curFnStart
+		if self.curEHTrack and ehCodeSize > 0
 		{
-			ef = new backend.EHFunc(self.tgt.mangle(f.name), f.codeSize, false)
+			ef = new backend.EHFunc(self.tgt.mangle(f.name), ehCodeSize, false)
 			ef.prologueEndOff = ehPrologueEnd
 			ef.cfaReg = 6 // rbp
 			ef.cfaOffset = 16
@@ -2209,6 +2239,8 @@ class emitter
 				sr = self.savedRegs[si]
 				dwReg = sr
 				if sr == regRBX { dwReg = 3 }
+				else if sr == regRSI { dwReg = 4 }
+				else if sr == regRDI { dwReg = 5 }
 				else if sr == regRBP { dwReg = 6 }
 				append(ef.savedRegs, new backend.EHSavedReg(dwReg, -(24 + si * 8)))
 			}
