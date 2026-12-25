@@ -1566,9 +1566,15 @@ fn instantiateClassTemplate(c:checker, quals:[]string, name:string, rawArgs:[]cp
 		ret st, true
 	}
 
+	diagBeforeC = len(c.diags.items)
 	okComp = completeClassTemplateInst(c, st, entries, primary, concreteArgs, cacheKey, sp)
 	c.templateDepth -= 1
-	if !okComp { ret nil, false }
+	if !okComp or (c.inUnevaluated and len(c.diags.items) > diagBeforeC)
+	{
+		delete(c.instantiatedClasses, cacheKey)
+		delete(c.lazyClassInsts, cacheKey)
+		ret nil, false
+	}
 	ret st, true
 }
 
@@ -2070,6 +2076,7 @@ fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse
 	}
 	prevNs = c.nsPath
 	c.nsPath = chosenEntry.nsPath
+	diagBeforeV = len(c.diags.items)
 	vt = resolveType(c, substType(chosenDecl.type, chosenEnv), sp)
 	initE = substExpr(chosenDecl.initExpr, chosenEnv)
 	cv, okC = evalConstInt(c, initE)
@@ -2080,7 +2087,10 @@ fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse
 	sym.isConstExpr = chosenDecl.isConstexpr
 	sym.hasConstVal = okC
 	sym.constIntVal = cv
-	c.instantiatedVars[cacheKey] = sym
+	if len(c.diags.items) == diagBeforeV
+	{
+		c.instantiatedVars[cacheKey] = sym
+	}
 	ret sym, true
 }
 
@@ -2835,6 +2845,19 @@ fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cpppar
 
 	sig = buildFuncSig(c, instDecl, ownerCls)
 	sig.templateArgs = concreteArgs
+	sig.hasTemplateArgs = true
+	fnDeclOrig = entry.getDecl()
+	if fnDeclOrig != nil
+	{
+		for tpi = 0; tpi < len(fnDeclOrig.templateParams); tpi += 1
+		{
+			if fnDeclOrig.templateParams[tpi].isPack
+			{
+				sig.packStartIdx = tpi
+				break
+			}
+		}
+	}
 	sig.mangledName = cppmangle.MangleFunc(sig)
 	cached, hit = c.instantiatedFuncs[sig.mangledName]
 	if hit
@@ -2852,8 +2875,12 @@ fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cpppar
 	{
 		c.constexprBodies[sig.mangledName] = instDecl
 	}
-	if c.inUnevaluated and (sig.retType == nil or !containsAuto(sig.retType))
+	if c.inUnevaluated
 	{
+		if sig.retType != nil and containsAuto(sig.retType)
+		{
+			checkFuncBody(c, instDecl)
+		}
 		c.lambdaOuterClass = prevOuter
 		c.curClass = prevCls
 		c.nsPath = prevNs
