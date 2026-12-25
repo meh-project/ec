@@ -43,6 +43,7 @@ fn runPassTimed(p:FuncPass, f:Function, traceOpt:bool, passMs:[]int64, passKb:[]
 // avoiding per-function and per-basic-block slice/map churn (especially in arena mode).
 class optScratch
 {
+	strictAliasing:bool
 	bbGen:int64
 	lblGen:int64
 	vregMarkGen:int64
@@ -75,11 +76,15 @@ class optScratch
 	cseLoadSz:[]int64
 	cseLoadFlags:[]int64
 	cseLoadVal:[]int64
+	cseLoadTbaa:[]int64
+	cseLoadStruct:[]int64
 	cseLoadLen:int64
 	cseNarrowBase:[]int64
 	cseNarrowOff:[]int64
 	cseNarrowSz:[]int64
 	cseNarrowVal:[]int64
+	cseNarrowTbaa:[]int64
+	cseNarrowStruct:[]int64
 	cseNarrowLen:int64
 	csePureOp:[]int64
 	csePureS1:[]int64
@@ -106,11 +111,15 @@ class optScratch
 	savedLoadSz:[]int64
 	savedLoadFlags:[]int64
 	savedLoadVal:[]int64
+	savedLoadTbaa:[]int64
+	savedLoadStruct:[]int64
 	savedLoadLen:int64
 	savedNarrowBase:[]int64
 	savedNarrowOff:[]int64
 	savedNarrowSz:[]int64
 	savedNarrowVal:[]int64
+	savedNarrowTbaa:[]int64
+	savedNarrowStruct:[]int64
 	savedNarrowLen:int64
 	savedPureOp:[]int64
 	savedPureS1:[]int64
@@ -126,6 +135,8 @@ class optScratch
 	storeBases:[]int64
 	storeOffs:[]int64
 	storeSizes:[]int64
+	storeTbaa:[]int64
+	storeStruct:[]int64
 	claimed:[]bool
 
 	// foldAndSimplify reusable scratch buffers
@@ -186,6 +197,7 @@ class optScratch
 
 	fn init()
 	{
+		self.strictAliasing = true
 		self.bbGen = 1
 		self.lblGen = 1
 		self.vregMarkGen = 1
@@ -211,10 +223,14 @@ class optScratch
 		self.cseLoadSz = new([]int64)
 		self.cseLoadFlags = new([]int64)
 		self.cseLoadVal = new([]int64)
+		self.cseLoadTbaa = new([]int64)
+		self.cseLoadStruct = new([]int64)
 		self.cseNarrowBase = new([]int64)
 		self.cseNarrowOff = new([]int64)
 		self.cseNarrowSz = new([]int64)
 		self.cseNarrowVal = new([]int64)
+		self.cseNarrowTbaa = new([]int64)
+		self.cseNarrowStruct = new([]int64)
 		self.csePureOp = new([]int64)
 		self.csePureS1 = new([]int64)
 		self.csePureS2 = new([]int64)
@@ -233,10 +249,14 @@ class optScratch
 		self.savedLoadSz = new([]int64)
 		self.savedLoadFlags = new([]int64)
 		self.savedLoadVal = new([]int64)
+		self.savedLoadTbaa = new([]int64)
+		self.savedLoadStruct = new([]int64)
 		self.savedNarrowBase = new([]int64)
 		self.savedNarrowOff = new([]int64)
 		self.savedNarrowSz = new([]int64)
 		self.savedNarrowVal = new([]int64)
+		self.savedNarrowTbaa = new([]int64)
+		self.savedNarrowStruct = new([]int64)
 		self.savedPureOp = new([]int64)
 		self.savedPureS1 = new([]int64)
 		self.savedPureS2 = new([]int64)
@@ -249,6 +269,8 @@ class optScratch
 		self.storeBases = new([]int64)
 		self.storeOffs = new([]int64)
 		self.storeSizes = new([]int64)
+		self.storeTbaa = new([]int64)
+		self.storeStruct = new([]int64)
 		self.claimed = new([]bool)
 		self.preConst = new([]uint64)
 		self.preIsConst = bytes(64)
@@ -471,6 +493,7 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	}
 	constGlobals = buildConstGlobalsMap(mod)
 	sc = new optScratch
+	sc.strictAliasing = !mod.noStrictAliasing
 	corePasses = buildCorePasses(mod, constGlobals, sc)
 	for f = mod.functions
 	{
@@ -532,6 +555,7 @@ fn buildConstGlobalsMap(mod:Module) map[string]GlobalVar
 fn optimizeFunction(f:Function, mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool)
 {
 	sc = new optScratch
+	sc.strictAliasing = mod == nil or !mod.noStrictAliasing
 	optimizeFunctionTimed(f, mod, constGlobals, buildCorePasses(mod, constGlobals, sc), sc, optLevel, optSize, false, nil, nil)
 }
 
@@ -6387,6 +6411,8 @@ fn cloneCseStateFromScratch(sc:optScratch, vc:int64, defCount:[]int64) cseState
 			optPushInt(sc.savedLoadOff, n, sc.cseLoadOff[i])
 			optPushInt(sc.savedLoadSz, n, sc.cseLoadSz[i])
 			optPushInt(sc.savedLoadFlags, n, sc.cseLoadFlags[i])
+			optPushInt(sc.savedLoadTbaa, n, sc.cseLoadTbaa[i])
+			optPushInt(sc.savedLoadStruct, n, sc.cseLoadStruct[i])
 			n = optPushInt(sc.savedLoadVal, n, lv)
 		}
 	}
@@ -6404,6 +6430,8 @@ fn cloneCseStateFromScratch(sc:optScratch, vc:int64, defCount:[]int64) cseState
 			optPushInt(sc.savedNarrowBase, n, nb)
 			optPushInt(sc.savedNarrowOff, n, sc.cseNarrowOff[i])
 			optPushInt(sc.savedNarrowSz, n, sc.cseNarrowSz[i])
+			optPushInt(sc.savedNarrowTbaa, n, sc.cseNarrowTbaa[i])
+			optPushInt(sc.savedNarrowStruct, n, sc.cseNarrowStruct[i])
 			n = optPushInt(sc.savedNarrowVal, n, nv)
 		}
 	}
@@ -6490,14 +6518,29 @@ fn cseIntersectWithScratch(sc:optScratch, st:cseState) cseState
 		ls = sc.savedLoadSz[idx]
 		lf = sc.savedLoadFlags[idx]
 		lv = sc.savedLoadVal[idx]
+		lt = sc.savedLoadTbaa[idx]
+		lst = sc.savedLoadStruct[idx]
 		for j = 0; j < sc.cseLoadLen; j += 1
 		{
 			if sc.cseLoadBase[j] == lb and sc.cseLoadOff[j] == lo and sc.cseLoadSz[j] == ls and sc.cseLoadFlags[j] == lf and sc.cseLoadVal[j] == lv
 			{
+				mt = lt
+				mst = lst
+				if sc.cseLoadTbaa[j] != mt
+				{
+					mt = 0
+					mst = 0
+				}
+				else if sc.cseLoadStruct[j] != mst
+				{
+					mst = 0
+				}
 				optPushInt(sc.savedLoadBase, n, lb)
 				optPushInt(sc.savedLoadOff, n, lo)
 				optPushInt(sc.savedLoadSz, n, ls)
 				optPushInt(sc.savedLoadFlags, n, lf)
+				optPushInt(sc.savedLoadTbaa, n, mt)
+				optPushInt(sc.savedLoadStruct, n, mst)
 				n = optPushInt(sc.savedLoadVal, n, lv)
 				break
 			}
@@ -6515,13 +6558,28 @@ fn cseIntersectWithScratch(sc:optScratch, st:cseState) cseState
 		no = sc.savedNarrowOff[idx]
 		ns = sc.savedNarrowSz[idx]
 		nv = sc.savedNarrowVal[idx]
+		nt = sc.savedNarrowTbaa[idx]
+		nst = sc.savedNarrowStruct[idx]
 		for j = 0; j < sc.cseNarrowLen; j += 1
 		{
 			if sc.cseNarrowBase[j] == nb and sc.cseNarrowOff[j] == no and sc.cseNarrowSz[j] == ns and sc.cseNarrowVal[j] == nv
 			{
+				mt = nt
+				mst = nst
+				if sc.cseNarrowTbaa[j] != mt
+				{
+					mt = 0
+					mst = 0
+				}
+				else if sc.cseNarrowStruct[j] != mst
+				{
+					mst = 0
+				}
 				optPushInt(sc.savedNarrowBase, n, nb)
 				optPushInt(sc.savedNarrowOff, n, no)
 				optPushInt(sc.savedNarrowSz, n, ns)
+				optPushInt(sc.savedNarrowTbaa, n, mt)
+				optPushInt(sc.savedNarrowStruct, n, mst)
 				n = optPushInt(sc.savedNarrowVal, n, nv)
 				break
 			}
@@ -6610,6 +6668,8 @@ fn cseRestoreScratch(sc:optScratch, st:cseState) int64
 		optPushInt(sc.cseLoadOff, n, sc.savedLoadOff[idx])
 		optPushInt(sc.cseLoadSz, n, sc.savedLoadSz[idx])
 		optPushInt(sc.cseLoadFlags, n, sc.savedLoadFlags[idx])
+		optPushInt(sc.cseLoadTbaa, n, sc.savedLoadTbaa[idx])
+		optPushInt(sc.cseLoadStruct, n, sc.savedLoadStruct[idx])
 		n = optPushInt(sc.cseLoadVal, n, sc.savedLoadVal[idx])
 	}
 	sc.cseLoadLen = n
@@ -6620,6 +6680,8 @@ fn cseRestoreScratch(sc:optScratch, st:cseState) int64
 		optPushInt(sc.cseNarrowBase, n, sc.savedNarrowBase[idx])
 		optPushInt(sc.cseNarrowOff, n, sc.savedNarrowOff[idx])
 		optPushInt(sc.cseNarrowSz, n, sc.savedNarrowSz[idx])
+		optPushInt(sc.cseNarrowTbaa, n, sc.savedNarrowTbaa[idx])
+		optPushInt(sc.cseNarrowStruct, n, sc.savedNarrowStruct[idx])
 		n = optPushInt(sc.cseNarrowVal, n, sc.savedNarrowVal[idx])
 	}
 	sc.cseNarrowLen = n
@@ -6636,6 +6698,28 @@ fn cseRestoreScratch(sc:optScratch, st:cseState) int64
 	}
 	sc.csePureLen = n
 	ret g
+}
+
+fn optTbaaMayAlias(strict:bool, tag1:int64, st1:int64, sz1:int64, tag2:int64, st2:int64, sz2:int64) bool
+{
+	if !strict or tag1 == 0 or tag2 == 0
+	{
+		ret true
+	}
+	if tag1 != tag2
+	{
+		ret false
+	}
+	if st1 != 0 and st2 != 0 and (st1 >> 24) == (st2 >> 24)
+	{
+		o1 = st1 & 0xffffff
+		o2 = st2 & 0xffffff
+		if o1 + sz1 <= o2 or o2 + sz2 <= o1
+		{
+			ret false
+		}
+	}
+	ret true
 }
 
 fn cseCanonConst(sc:optScratch, g:int64, v:int64) int64
@@ -7155,7 +7239,11 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 					nb = sc.cseNarrowBase[ni]
 					no = sc.cseNarrowOff[ni]
 					ns = sc.cseNarrowSz[ni]
-					disjoint = !optBasesCanAlias(nb, stBase, vregLocal, nonEscaping, anyNonEscaping) or (stBase >= 0 and stBase < vc and defCount[stBase] == 1 and nb == stBase and (no + ns <= stOff or stOff + inst.size <= no))
+					sameBaseSingle = stBase >= 0 and stBase < vc and defCount[stBase] == 1 and nb == stBase
+					sameBaseDisjoint = sameBaseSingle and (no + ns <= stOff or stOff + inst.size <= no)
+					sameBaseOverlap = sameBaseSingle and !sameBaseDisjoint
+					tbaaDisjoint = !sameBaseOverlap and !optTbaaMayAlias(sc.strictAliasing, sc.cseNarrowTbaa[ni], sc.cseNarrowStruct[ni], ns, inst.tbaaTag, inst.tbaaStruct, inst.size)
+					disjoint = !optBasesCanAlias(nb, stBase, vregLocal, nonEscaping, anyNonEscaping) or sameBaseDisjoint or tbaaDisjoint
 					if disjoint
 					{
 						if wn != ni
@@ -7163,6 +7251,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 							sc.cseNarrowBase[wn] = nb
 							sc.cseNarrowOff[wn] = no
 							sc.cseNarrowSz[wn] = ns
+							sc.cseNarrowTbaa[wn] = sc.cseNarrowTbaa[ni]
+							sc.cseNarrowStruct[wn] = sc.cseNarrowStruct[ni]
 							sc.cseNarrowVal[wn] = sc.cseNarrowVal[ni]
 						}
 						wn += 1
@@ -7178,7 +7268,11 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 					lb = sc.cseLoadBase[li]
 					lo = sc.cseLoadOff[li]
 					ls = sc.cseLoadSz[li]
-					disjoint = !optBasesCanAlias(lb, stBase, vregLocal, nonEscaping, anyNonEscaping) or (stBase >= 0 and stBase < vc and defCount[stBase] == 1 and lb == stBase and (lo + ls <= stOff or stOff + inst.size <= lo))
+					sameBaseSingle = stBase >= 0 and stBase < vc and defCount[stBase] == 1 and lb == stBase
+					sameBaseDisjoint = sameBaseSingle and (lo + ls <= stOff or stOff + inst.size <= lo)
+					sameBaseOverlap = sameBaseSingle and !sameBaseDisjoint
+					tbaaDisjoint = !sameBaseOverlap and !optTbaaMayAlias(sc.strictAliasing, sc.cseLoadTbaa[li], sc.cseLoadStruct[li], ls, inst.tbaaTag, inst.tbaaStruct, inst.size)
+					disjoint = !optBasesCanAlias(lb, stBase, vregLocal, nonEscaping, anyNonEscaping) or sameBaseDisjoint or tbaaDisjoint
 					if disjoint
 					{
 						if w != li
@@ -7187,6 +7281,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 							sc.cseLoadOff[w] = lo
 							sc.cseLoadSz[w] = ls
 							sc.cseLoadFlags[w] = sc.cseLoadFlags[li]
+							sc.cseLoadTbaa[w] = sc.cseLoadTbaa[li]
+							sc.cseLoadStruct[w] = sc.cseLoadStruct[li]
 							sc.cseLoadVal[w] = sc.cseLoadVal[li]
 						}
 						w += 1
@@ -7207,6 +7303,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 						optPushInt(sc.cseLoadOff, ln, stOff)
 						optPushInt(sc.cseLoadSz, ln, inst.size)
 						optPushInt(sc.cseLoadFlags, ln, 2)
+						optPushInt(sc.cseLoadTbaa, ln, inst.tbaaTag)
+						optPushInt(sc.cseLoadStruct, ln, inst.tbaaStruct)
 						sc.cseLoadLen = optPushInt(sc.cseLoadVal, ln, valV)
 					}
 				}
@@ -7219,11 +7317,15 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 						optPushInt(sc.cseLoadOff, ln, stOff)
 						optPushInt(sc.cseLoadSz, ln, 8)
 						optPushInt(sc.cseLoadFlags, ln, 0)
+						optPushInt(sc.cseLoadTbaa, ln, inst.tbaaTag)
+						optPushInt(sc.cseLoadStruct, ln, inst.tbaaStruct)
 						ln = optPushInt(sc.cseLoadVal, ln, valV)
 						optPushInt(sc.cseLoadBase, ln, stBase)
 						optPushInt(sc.cseLoadOff, ln, stOff)
 						optPushInt(sc.cseLoadSz, ln, 8)
 						optPushInt(sc.cseLoadFlags, ln, 1)
+						optPushInt(sc.cseLoadTbaa, ln, inst.tbaaTag)
+						optPushInt(sc.cseLoadStruct, ln, inst.tbaaStruct)
 						sc.cseLoadLen = optPushInt(sc.cseLoadVal, ln, valV)
 					}
 				}
@@ -7236,6 +7338,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 						optPushInt(sc.cseLoadOff, ln, stOff)
 						optPushInt(sc.cseLoadSz, ln, 4)
 						optPushInt(sc.cseLoadFlags, ln, 1)
+						optPushInt(sc.cseLoadTbaa, ln, inst.tbaaTag)
+						optPushInt(sc.cseLoadStruct, ln, inst.tbaaStruct)
 						sc.cseLoadLen = optPushInt(sc.cseLoadVal, ln, valV)
 					}
 					if sc.bbSextGen[valV] == g and sc.cseLoadLen < 128
@@ -7245,6 +7349,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 						optPushInt(sc.cseLoadOff, ln, stOff)
 						optPushInt(sc.cseLoadSz, ln, 4)
 						optPushInt(sc.cseLoadFlags, ln, 0)
+						optPushInt(sc.cseLoadTbaa, ln, inst.tbaaTag)
+						optPushInt(sc.cseLoadStruct, ln, inst.tbaaStruct)
 						sc.cseLoadLen = optPushInt(sc.cseLoadVal, ln, valV)
 					}
 					if sc.cseNarrowLen < 64
@@ -7253,6 +7359,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 						optPushInt(sc.cseNarrowBase, nn, stBase)
 						optPushInt(sc.cseNarrowOff, nn, stOff)
 						optPushInt(sc.cseNarrowSz, nn, 4)
+						optPushInt(sc.cseNarrowTbaa, nn, inst.tbaaTag)
+						optPushInt(sc.cseNarrowStruct, nn, inst.tbaaStruct)
 						sc.cseNarrowLen = optPushInt(sc.cseNarrowVal, nn, valV)
 					}
 				}
@@ -7262,6 +7370,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 					optPushInt(sc.cseNarrowBase, nn, stBase)
 					optPushInt(sc.cseNarrowOff, nn, stOff)
 					optPushInt(sc.cseNarrowSz, nn, inst.size)
+					optPushInt(sc.cseNarrowTbaa, nn, inst.tbaaTag)
+					optPushInt(sc.cseNarrowStruct, nn, inst.tbaaStruct)
 					sc.cseNarrowLen = optPushInt(sc.cseNarrowVal, nn, valV)
 				}
 			}
@@ -7355,6 +7465,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 						optPushInt(sc.cseLoadOff, ln, off)
 						optPushInt(sc.cseLoadSz, ln, inst.size)
 						optPushInt(sc.cseLoadFlags, ln, flags)
+						optPushInt(sc.cseLoadTbaa, ln, inst.tbaaTag)
+						optPushInt(sc.cseLoadStruct, ln, inst.tbaaStruct)
 						sc.cseLoadLen = optPushInt(sc.cseLoadVal, ln, inst.dst)
 					}
 				}
@@ -7365,6 +7477,8 @@ fn cseIntraBlock(f:Function, sc:optScratch) bool
 					optPushInt(sc.cseLoadOff, ln, off)
 					optPushInt(sc.cseLoadSz, ln, inst.size)
 					optPushInt(sc.cseLoadFlags, ln, flags)
+					optPushInt(sc.cseLoadTbaa, ln, inst.tbaaTag)
+					optPushInt(sc.cseLoadStruct, ln, inst.tbaaStruct)
 					sc.cseLoadLen = optPushInt(sc.cseLoadVal, ln, inst.dst)
 				}
 			}
@@ -8425,6 +8539,16 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 					{
 						optPushInt(sc.storeBases, storeN, stBase)
 						optPushInt(sc.storeOffs, storeN, stOff)
+						optPushInt(sc.storeTbaa, storeN, inst.tbaaTag)
+						optPushInt(sc.storeStruct, storeN, inst.tbaaStruct)
+						storeN = optPushInt(sc.storeSizes, storeN, inst.size)
+					}
+					else if sc.strictAliasing and inst.tbaaTag != 0
+					{
+						optPushInt(sc.storeBases, storeN, -1)
+						optPushInt(sc.storeOffs, storeN, 0)
+						optPushInt(sc.storeTbaa, storeN, inst.tbaaTag)
+						optPushInt(sc.storeStruct, storeN, inst.tbaaStruct)
 						storeN = optPushInt(sc.storeSizes, storeN, inst.size)
 					}
 					else
@@ -8983,11 +9107,17 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 				{
 					continue
 				}
-				// Disjoint-offset alias proof against every OpStoreMem in the loop.
+				// Disjoint-offset / TBAA alias proof against every OpStoreMem in the loop.
 				aliased = false
 				for si = 0; si < storeN; si += 1
 				{
-					if sc.storeBases[si] != baseV or !(off + inst.size <= sc.storeOffs[si] or sc.storeOffs[si] + sc.storeSizes[si] <= off)
+					sb = sc.storeBases[si]
+					so = sc.storeOffs[si]
+					ss = sc.storeSizes[si]
+					sameBaseDisjoint = sb >= 0 and sb == baseV and (off + inst.size <= so or so + ss <= off)
+					sameBaseOverlap = sb >= 0 and sb == baseV and !(off + inst.size <= so or so + ss <= off)
+					tbaaDisjoint = !sameBaseOverlap and !optTbaaMayAlias(sc.strictAliasing, inst.tbaaTag, inst.tbaaStruct, inst.size, sc.storeTbaa[si], sc.storeStruct[si], ss)
+					if !sameBaseDisjoint and !tbaaDisjoint
 					{
 						aliased = true
 						break
@@ -9062,6 +9192,8 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 					lInst.size = inst.size
 					lInst.isUnsigned = inst.isUnsigned
 					lInst.isFloat = inst.isFloat
+					lInst.tbaaTag = inst.tbaaTag
+					lInst.tbaaStruct = inst.tbaaStruct
 					lInst.line = inst.line
 					append(hoisted, cInst)
 					append(hoisted, aInst)
@@ -9075,6 +9207,8 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 					lInst.size = inst.size
 					lInst.isUnsigned = inst.isUnsigned
 					lInst.isFloat = inst.isFloat
+					lInst.tbaaTag = inst.tbaaTag
+					lInst.tbaaStruct = inst.tbaaStruct
 					lInst.line = inst.line
 					append(hoisted, lInst)
 				}
@@ -9225,6 +9359,8 @@ fn cloneInstRemapVregs(src:Inst, vmap:map[int64]int64) Inst
 	dst.isUnsigned = src.isUnsigned
 	dst.isFloat = src.isFloat
 	dst.isVolatile = src.isVolatile
+	dst.tbaaTag = src.tbaaTag
+	dst.tbaaStruct = src.tbaaStruct
 	dst.isVariadic = src.isVariadic
 	dst.fixedArgCount = src.fixedArgCount
 	dst.localIndex = src.localIndex

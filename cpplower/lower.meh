@@ -89,6 +89,8 @@ class lowerer
 	stdBadCast:cppparse.Type
 	stdBadTypeid:cppparse.Type
 	dynInitGlobals:[]cppparse.Decl
+	tbaaStructIds:map[string]int64
+	nextTbaaStructId:int64
 
 	fn init(file:string)
 	{
@@ -112,6 +114,48 @@ class lowerer
 		self.dynInitGlobals = new([]cppparse.Decl)
 		self.deferredPads = new([]deferredPad)
 		self.deferredPadMap = new(map[string]int64)
+		self.tbaaStructIds = new(map[string]int64)
+		self.nextTbaaStructId = 1
+	}
+
+	fn internTbaaStruct(st:cppparse.Type) int64
+	{
+		if st == nil or st.kind != cppparse.TypeStruct or st.isUnion
+		{
+			ret 0
+		}
+		for b = st.bases
+		{
+			if b.isVirtual { ret 0 }
+		}
+		key = ""
+		if len(st.name) > 0
+		{
+			key = "C:" + st.name + ":" + st.size.str()
+		}
+		else if len(st.fields) > 0
+		{
+			key = "CA:" + st.size.str() + ":" + len(st.fields).str()
+			limit = len(st.fields)
+			if limit > 16 { limit = 16 }
+			for fi = 0; fi < limit; fi += 1
+			{
+				fld = st.fields[fi]
+				key += ":" + fld.name + "@" + fld.offset.str()
+			}
+		}
+		else
+		{
+			ret 0
+		}
+		id, ok = self.tbaaStructIds[key]
+		if !ok
+		{
+			id = self.nextTbaaStructId
+			self.nextTbaaStructId += 1
+			self.tbaaStructIds[key] = id
+		}
+		ret id
 	}
 
 	fn emitCall(inst:ir.Inst)
@@ -344,6 +388,11 @@ class lowerer
 
 	fn emitLoadMemVol(addrV:int64, size:int64, isUnsigned:bool, isFloat:bool, isVol:bool) int64
 	{
+		ret self.emitLoadMemTbaa(addrV, size, isUnsigned, isFloat, isVol, ir.TbaaAny, 0)
+	}
+
+	fn emitLoadMemTbaa(addrV:int64, size:int64, isUnsigned:bool, isFloat:bool, isVol:bool, tbaaTag:int64, tbaaStruct:int64) int64
+	{
 		v = self.fnCur.newVreg()
 		inst = new ir.Inst(ir.OpLoadMem)
 		inst.dst = v
@@ -352,6 +401,8 @@ class lowerer
 		inst.isUnsigned = isUnsigned
 		inst.isFloat = isFloat
 		inst.isVolatile = isVol
+		inst.tbaaTag = tbaaTag
+		inst.tbaaStruct = tbaaStruct
 		self.fnCur.emit(inst)
 		ret v
 	}
@@ -363,6 +414,11 @@ class lowerer
 
 	fn emitStoreMemVol(addrV:int64, valV:int64, size:int64, isFloat:bool, isVol:bool)
 	{
+		self.emitStoreMemTbaa(addrV, valV, size, isFloat, isVol, ir.TbaaAny, 0)
+	}
+
+	fn emitStoreMemTbaa(addrV:int64, valV:int64, size:int64, isFloat:bool, isVol:bool, tbaaTag:int64, tbaaStruct:int64)
+	{
 		if valV < 0 { valV = self.emitConst(0, size) }
 		inst = new ir.Inst(ir.OpStoreMem)
 		inst.src1 = addrV
@@ -370,6 +426,8 @@ class lowerer
 		inst.size = size
 		inst.isFloat = isFloat
 		inst.isVolatile = isVol
+		inst.tbaaTag = tbaaTag
+		inst.tbaaStruct = tbaaStruct
 		self.fnCur.emit(inst)
 	}
 
@@ -2550,4 +2608,176 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 		}
 		append(l.mod.globals, sgv)
 	}
+}
+
+fn cppStructFieldOverlapsUnion(st:cppparse.Type, fieldOff:int64, fieldSz:int64) bool
+{
+	for fld = st.fields
+	{
+		if fld.type != nil and fld.type.kind == cppparse.TypeStruct and fld.type.isUnion
+		{
+			uEnd = fld.offset + fld.type.size
+			if !(fieldOff + fieldSz <= fld.offset or uEnd <= fieldOff)
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+fn cppMemberHasUnionBase(l:lowerer, e:cppparse.Expr) bool
+{
+	cur = e
+	for cur != nil and cur.kind == cppparse.ExprMember
+	{
+		if cur.left == nil or cur.left.type == nil
+		{
+			ret true
+		}
+		bt = cur.left.type
+		if bt.isAnyRef() and bt.elem != nil
+		{
+			bt = bt.elem
+		}
+		if cur.isArrow and bt.kind == cppparse.TypePtr
+		{
+			bt = bt.elem
+		}
+		if bt == nil or bt.kind != cppparse.TypeStruct or bt.isUnion
+		{
+			ret true
+		}
+		fSz:int64 = 1
+		if cur.type != nil and cur.type.size > 0
+		{
+			fSz = cur.type.size
+		}
+		fOff:int64 = cur.baseOffset
+		if cur.resolvedField != nil
+		{
+			fOff += cur.resolvedField.offset
+		}
+		if cppStructFieldOverlapsUnion(bt, fOff, fSz)
+		{
+			ret true
+		}
+		if cur.isArrow
+		{
+			break
+		}
+		cur = cur.left
+	}
+	if cur != nil and cur.kind == cppparse.ExprIdent and cur.resolvedFieldIsThis
+	{
+		if l.curClass == nil or l.curClass.isUnion
+		{
+			ret true
+		}
+		fSz:int64 = 1
+		if cur.type != nil and cur.type.size > 0
+		{
+			fSz = cur.type.size
+		}
+		fOff:int64 = cur.baseOffset
+		if cur.resolvedField != nil
+		{
+			fOff += cur.resolvedField.offset
+		}
+		if cppStructFieldOverlapsUnion(l.curClass, fOff, fSz)
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
+fn cppExprTbaaTags(l:lowerer, e:cppparse.Expr) int64, int64
+{
+	if e == nil or e.type == nil
+	{
+		ret ir.TbaaAny, 0
+	}
+	t = e.type
+	if t.isAnyRef() and t.elem != nil
+	{
+		t = t.elem
+	}
+	if t.isVolatile
+	{
+		ret ir.TbaaAny, 0
+	}
+	isDirectMember = false
+	stTag:int64 = 0
+	if e.kind == cppparse.ExprMember and e.resolvedField != nil
+	{
+		if e.resolvedField.type != nil and e.resolvedField.type.isAnyRef()
+		{
+			// Access through a reference member targets external storage, not a struct field.
+			isDirectMember = false
+		}
+		else
+		{
+			if cppMemberHasUnionBase(l, e)
+			{
+				ret ir.TbaaAny, 0
+			}
+			isDirectMember = true
+			bt = e.left.type
+			if bt != nil and bt.isAnyRef() and bt.elem != nil { bt = bt.elem }
+			if e.isArrow and bt != nil and bt.kind == cppparse.TypePtr { bt = bt.elem }
+			fOff = e.baseOffset + e.resolvedField.offset
+			if bt != nil and bt.kind == cppparse.TypeStruct and !bt.isUnion and fOff >= 0 and fOff <= 0xffffff
+			{
+				sid = l.internTbaaStruct(bt)
+				if sid > 0
+				{
+					stTag = (sid << 24) | (fOff & 0xffffff)
+				}
+			}
+		}
+	}
+	else if e.kind == cppparse.ExprIdent and e.resolvedFieldIsThis and e.resolvedField != nil
+	{
+		if e.resolvedField.type == nil or !e.resolvedField.type.isAnyRef()
+		{
+			if cppMemberHasUnionBase(l, e)
+			{
+				ret ir.TbaaAny, 0
+			}
+			isDirectMember = true
+			fOff = e.baseOffset + e.resolvedField.offset
+			if l.curClass != nil and !l.curClass.isUnion and fOff >= 0 and fOff <= 0xffffff
+			{
+				sid = l.internTbaaStruct(l.curClass)
+				if sid > 0
+				{
+					stTag = (sid << 24) | (fOff & 0xffffff)
+				}
+			}
+		}
+	}
+	if t.kind == cppparse.TypePtr or t.kind == cppparse.TypeNullptr
+	{
+		ret ir.TbaaPtr, stTag
+	}
+	if t.kind == cppparse.TypeFloat
+	{
+		if t.size == 4 { ret ir.TbaaFloat, stTag }
+		if t.size >= 8 { ret ir.TbaaDouble, stTag }
+		ret ir.TbaaAny, 0
+	}
+	if t.kind == cppparse.TypeInt or t.kind == cppparse.TypeBool or t.kind == cppparse.TypeEnum
+	{
+		if t.size == 1
+		{
+			if isDirectMember { ret ir.TbaaStructChar, stTag }
+			ret ir.TbaaAny, 0
+		}
+		if t.size == 2 { ret ir.TbaaInt16, stTag }
+		if t.size == 4 { ret ir.TbaaInt32, stTag }
+		if t.size == 8 { ret ir.TbaaInt64, stTag }
+		ret ir.TbaaAny, 0
+	}
+	ret ir.TbaaAny, 0
 }

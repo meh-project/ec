@@ -70,6 +70,8 @@ class lowerer
 	cleanupScopes:[][]cleanupEntry
 	tlsGlobals:map[string]bool
 	regGlobals:map[string]string
+	tbaaStructIds:map[string]int64
+	nextTbaaStructId:int64
 
 	fn init(mod:Module)
 	{
@@ -80,6 +82,44 @@ class lowerer
 		self.cleanupScopes = new([][]cleanupEntry)
 		self.tlsGlobals = new(map[string]bool)
 		self.regGlobals = new(map[string]string)
+		self.tbaaStructIds = new(map[string]int64)
+		self.nextTbaaStructId = 1
+	}
+
+	fn internTbaaStruct(st:ast.Type) int64
+	{
+		if st == nil or !st.isStruct() or st.isUnion
+		{
+			ret 0
+		}
+		key = ""
+		if len(st.tagName) > 0
+		{
+			key = "S:" + st.tagName + ":" + st.size.str()
+		}
+		else if len(st.fields) > 0
+		{
+			key = "A:" + st.size.str() + ":" + len(st.fields).str()
+			limit = len(st.fields)
+			if limit > 16 { limit = 16 }
+			for fi = 0; fi < limit; fi += 1
+			{
+				fld = st.fields[fi]
+				key += ":" + fld.name + "@" + fld.offset.str()
+			}
+		}
+		else
+		{
+			ret 0
+		}
+		id, ok = self.tbaaStructIds[key]
+		if !ok
+		{
+			id = self.nextTbaaStructId
+			self.nextTbaaStructId += 1
+			self.tbaaStructIds[key] = id
+		}
+		ret id
 	}
 
 	fn pushCleanupScope()
@@ -715,6 +755,7 @@ class lowerer
 		inst.size = target.type.size
 		inst.isFloat = target.type.isFloat()
 		inst.isVolatile = exprIsVolatile(target)
+		setInstTbaa(self, inst, target)
 		self.fnCur.emit(inst)
 	}
 
@@ -731,6 +772,126 @@ fn exprIsAtomicScalar(e:ast.Expr) bool
 	}
 	sz = e.type.size
 	ret sz == 1 or sz == 2 or sz == 4 or sz == 8
+}
+
+fn structFieldOverlapsUnion(st:ast.Type, fieldOff:int64, fieldSz:int64) bool
+{
+	for fld = st.fields
+	{
+		if fld.type != nil and fld.type.isUnion
+		{
+			uEnd = fld.offset + fld.type.size
+			if !(fieldOff + fieldSz <= fld.offset or uEnd <= fieldOff)
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+fn memberHasUnionBase(e:ast.Expr) bool
+{
+	cur = e
+	for cur != nil and cur.kind == ast.ExprMember
+	{
+		if cur.left == nil or cur.left.type == nil
+		{
+			ret true
+		}
+		bt = cur.left.type
+		if cur.isArrow and bt.isPtr()
+		{
+			bt = bt.elem
+		}
+		if bt == nil or !bt.isStruct() or bt.isUnion
+		{
+			ret true
+		}
+		fSz:int64 = 1
+		if cur.type != nil and cur.type.size > 0
+		{
+			fSz = cur.type.size
+		}
+		if structFieldOverlapsUnion(bt, cur.fieldOffset, fSz)
+		{
+			ret true
+		}
+		if cur.isArrow
+		{
+			break
+		}
+		cur = cur.left
+	}
+	ret false
+}
+
+fn exprTbaaTags(l:lowerer, e:ast.Expr) int64, int64
+{
+	if e == nil or e.type == nil
+	{
+		ret TbaaAny, 0
+	}
+	t = e.type
+	if t.isVolatile or t.isAtomic
+	{
+		ret TbaaAny, 0
+	}
+	isMember = e.kind == ast.ExprMember
+	stTag:int64 = 0
+	if isMember
+	{
+		if memberHasUnionBase(e)
+		{
+			ret TbaaAny, 0
+		}
+		bt = e.left.type
+		if e.isArrow and bt != nil and bt.isPtr()
+		{
+			bt = bt.elem
+		}
+		if bt != nil and bt.isStruct() and !bt.isUnion and e.fieldOffset >= 0 and e.fieldOffset <= 0xffffff
+		{
+			sid = l.internTbaaStruct(bt)
+			if sid > 0
+			{
+				stTag = (sid << 24) | (e.fieldOffset & 0xffffff)
+			}
+		}
+	}
+	if t.isPtr()
+	{
+		ret TbaaPtr, stTag
+	}
+	if t.isFloat()
+	{
+		if t.size == 4 { ret TbaaFloat, stTag }
+		if t.size >= 8 { ret TbaaDouble, stTag }
+		ret TbaaAny, 0
+	}
+	if t.isInt()
+	{
+		if t.size == 1
+		{
+			if isMember { ret TbaaStructChar, stTag }
+			ret TbaaAny, 0
+		}
+		if t.size == 2 { ret TbaaInt16, stTag }
+		if t.size == 4 { ret TbaaInt32, stTag }
+		if t.size == 8 { ret TbaaInt64, stTag }
+		ret TbaaAny, 0
+	}
+	ret TbaaAny, 0
+}
+
+fn setInstTbaa(l:lowerer, inst:Inst, e:ast.Expr)
+{
+	if inst.op == OpLoadMem or inst.op == OpStoreMem
+	{
+		tag, st = exprTbaaTags(l, e)
+		inst.tbaaTag = tag
+		inst.tbaaStruct = st
+	}
 }
 
 fn exprIsVolatile(e:ast.Expr) bool
