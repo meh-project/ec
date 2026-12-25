@@ -199,6 +199,110 @@ fn lexRawStoreTok(rawKinds:uint64, rawMeta:uint64, idx:int64, kind:int64, bo:int
 	}
 }
 
+fn appendUTF8Codepoint(buf:[]byte, cp:int64)
+{
+	if cp < 0 or cp > 0x10FFFF { cp = 0xFFFD }
+	if cp < 0x80
+	{
+		append(buf, byte(cp))
+	}
+	else if cp < 0x800
+	{
+		append(buf, byte(0xC0 | (cp >> 6)))
+		append(buf, byte(0x80 | (cp & 0x3F)))
+	}
+	else if cp < 0x10000
+	{
+		append(buf, byte(0xE0 | (cp >> 12)))
+		append(buf, byte(0x80 | ((cp >> 6) & 0x3F)))
+		append(buf, byte(0x80 | (cp & 0x3F)))
+	}
+	else
+	{
+		append(buf, byte(0xF0 | (cp >> 18)))
+		append(buf, byte(0x80 | ((cp >> 12) & 0x3F)))
+		append(buf, byte(0x80 | ((cp >> 6) & 0x3F)))
+		append(buf, byte(0x80 | (cp & 0x3F)))
+	}
+}
+
+fn appendUTF16LECodepoint(buf:[]byte, cp:int64)
+{
+	if cp < 0 or cp > 0x10FFFF { cp = 0xFFFD }
+	if cp <= 0xFFFF
+	{
+		append(buf, byte(cp & 0xFF))
+		append(buf, byte((cp >> 8) & 0xFF))
+	}
+	else
+	{
+		u = cp - 0x10000
+		hi = 0xD800 + (u >> 10)
+		lo = 0xDC00 + (u & 0x3FF)
+		append(buf, byte(hi & 0xFF))
+		append(buf, byte((hi >> 8) & 0xFF))
+		append(buf, byte(lo & 0xFF))
+		append(buf, byte((lo >> 8) & 0xFF))
+	}
+}
+
+fn appendUTF32LECodepoint(buf:[]byte, cp:int64)
+{
+	u = uint64(cp)
+	append(buf, byte(u & uint64(0xFF)))
+	append(buf, byte((u >> uint64(8)) & uint64(0xFF)))
+	append(buf, byte((u >> uint64(16)) & uint64(0xFF)))
+	append(buf, byte((u >> uint64(24)) & uint64(0xFF)))
+}
+
+fn decodeUTF8Next(s:string, pos:int64, end:int64) int64, int64
+{
+	if pos >= end { ret 0, pos }
+	b0 = int64(s[pos]) & 0xFF
+	if b0 < 0x80 { ret b0, pos + 1 }
+	if (b0 & 0xE0) == 0xC0 and pos + 1 < end
+	{
+		b1 = int64(s[pos + 1]) & 0xFF
+		ret ((b0 & 0x1F) << 6) | (b1 & 0x3F), pos + 2
+	}
+	if (b0 & 0xF0) == 0xE0 and pos + 2 < end
+	{
+		b1 = int64(s[pos + 1]) & 0xFF
+		b2 = int64(s[pos + 2]) & 0xFF
+		ret ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), pos + 3
+	}
+	if (b0 & 0xF8) == 0xF0 and pos + 3 < end
+	{
+		b1 = int64(s[pos + 1]) & 0xFF
+		b2 = int64(s[pos + 2]) & 0xFF
+		b3 = int64(s[pos + 3]) & 0xFF
+		ret ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F), pos + 4
+	}
+	ret b0, pos + 1
+}
+
+fn encodeUTF8ToStrEnc(s:string, enc:int64) string
+{
+	if enc == StrEncNarrow or enc == StrEncUTF8 { ret s }
+	buf = bytes(0)
+	pos:int64 = 0
+	end = len(s)
+	for pos < end
+	{
+		cp, nextPos = decodeUTF8Next(s, pos, end)
+		pos = nextPos
+		if enc == StrEncUTF16
+		{
+			appendUTF16LECodepoint(buf, cp)
+		}
+		else
+		{
+			appendUTF32LECodepoint(buf, cp)
+		}
+	}
+	ret str(buf)
+}
+
 fn lexRawShiftToks(rawKinds:uint64, rawMeta:uint64, drop:int64, rem:int64) bool
 {
 	hasLit = false
@@ -681,29 +785,54 @@ class scanner
 		ret -1
 	}
 
-	fn scanEscape(sp:diag.Span) int64
+	fn scanEscape(sp:diag.Span) int64, bool
 	{
 		if self.atEnd()
 		{
 			self.diags.addError(sp, "unterminated escape sequence")
-			ret 0
+			ret 0, false
 		}
 		ch = self.advance()
-		if ch == 'n' { ret 10 }
-		if ch == 'r' { ret 13 }
-		if ch == 't' { ret 9 }
-		if ch == '\\' { ret 92 }
-		if ch == '\'' { ret 39 }
-		if ch == '"' { ret 34 }
-		if ch == '0' { ret 0 }
-		if ch == 'a' { ret 7 }
-		if ch == 'b' { ret 8 }
-		if ch == 'f' { ret 12 }
-		if ch == 'v' { ret 11 }
+		if ch == 'n' { ret 10, false }
+		if ch == 'r' { ret 13, false }
+		if ch == 't' { ret 9, false }
+		if ch == '\\' { ret 92, false }
+		if ch == '\'' { ret 39, false }
+		if ch == '"' { ret 34, false }
+		if ch == 'a' { ret 7, false }
+		if ch == 'b' { ret 8, false }
+		if ch == 'f' { ret 12, false }
+		if ch == 'v' { ret 11, false }
+		if ch >= '0' and ch <= '7'
+		{
+			val = ch - '0'
+			for di = 0; di < 2 and !self.atEnd(); di += 1
+			{
+				c2 = self.peek()
+				if c2 < '0' or c2 > '7' { break }
+				val = (val << 3) | (c2 - '0')
+				self.advance()
+			}
+			ret val, false
+		}
 		if ch == 'x'
 		{
 			val:int64 = 0
 			digits:int64 = 0
+			if !self.atEnd() and self.peek() == '{'
+			{
+				self.advance()
+				for !self.atEnd() and self.peek() != '}'
+				{
+					hv = hexVal(self.peek())
+					if hv < 0 { break }
+					val = (val << 4) | hv
+					digits += 1
+					self.advance()
+				}
+				if !self.atEnd() and self.peek() == '}' { self.advance() }
+				ret val, false
+			}
 			for !self.atEnd()
 			{
 				hv = hexVal(self.peek())
@@ -716,7 +845,7 @@ class scanner
 			{
 				self.diags.addError(sp, "expected hex digits in \\x escape")
 			}
-			ret val & 0xff
+			ret val, false
 		}
 		if ch == 'u' or ch == 'U'
 		{
@@ -734,7 +863,7 @@ class scanner
 					self.advance()
 				}
 				if !self.atEnd() and self.peek() == '}' { self.advance() }
-				ret val
+				ret val, true
 			}
 			for di = 0; di < maxD and !self.atEnd(); di += 1
 			{
@@ -743,12 +872,12 @@ class scanner
 				val = (val << 4) | hv
 				self.advance()
 			}
-			ret val
+			ret val, true
 		}
-		ret ch
+		ret ch, false
 	}
 
-	fn scanRawString(tf:string, tl:int64, tc:int64) Token
+	fn scanRawString(enc:int64, tf:string, tl:int64, tc:int64) Token
 	{
 		// Opening `R"` already verified; consume `R` and `"`
 		self.advance() // 'R'
@@ -794,10 +923,13 @@ class scanner
 		{
 			self.diags.addError(new diag.Span(tf, tl, tc), "unterminated raw string literal")
 		}
-		ret new Token(TokStringLit, str(buf), tf, tl, tc)
+		text = encodeUTF8ToStrEnc(str(buf), enc)
+		tok = new Token(TokStringLit, text, tf, tl, tc)
+		tok.strEnc = enc
+		ret tok
 	}
 
-	fn scanString(tf:string, tl:int64, tc:int64) Token
+	fn scanString(enc:int64, tf:string, tl:int64, tc:int64) Token
 	{
 		self.advance() // opening '"'
 		buf = bytes(0)
@@ -818,19 +950,55 @@ class scanner
 			if ch == '\\'
 			{
 				self.advance()
-				append(buf, byte(self.scanEscape(new diag.Span(tf, tl, tc))))
+				ev, isUni = self.scanEscape(new diag.Span(tf, tl, tc))
+				if enc == StrEncNarrow or enc == StrEncUTF8
+				{
+					if isUni { appendUTF8Codepoint(buf, ev) }
+					else { append(buf, byte(ev & 0xFF)) }
+				}
+				else if enc == StrEncUTF16
+				{
+					if isUni { appendUTF16LECodepoint(buf, ev) }
+					else
+					{
+						append(buf, byte(ev & 0xFF))
+						append(buf, byte((ev >> 8) & 0xFF))
+					}
+				}
+				else
+				{
+					appendUTF32LECodepoint(buf, ev)
+				}
 				continue
 			}
-			append(buf, byte(self.advance()))
+			if enc == StrEncNarrow or enc == StrEncUTF8
+			{
+				append(buf, byte(self.advance()))
+			}
+			else
+			{
+				cp, nextPos = decodeUTF8Next(self.src, self.pos, self.endPos)
+				for self.pos < nextPos { self.advance() }
+				if enc == StrEncUTF16
+				{
+					appendUTF16LECodepoint(buf, cp)
+				}
+				else
+				{
+					appendUTF32LECodepoint(buf, cp)
+				}
+			}
 		}
 		if !closed
 		{
 			self.diags.addError(new diag.Span(tf, tl, tc), "unterminated string literal")
 		}
-		ret new Token(TokStringLit, str(buf), tf, tl, tc)
+		tok = new Token(TokStringLit, str(buf), tf, tl, tc)
+		tok.strEnc = enc
+		ret tok
 	}
 
-	fn scanChar(tf:string, tl:int64, tc:int64) Token
+	fn scanChar(enc:int64, tf:string, tl:int64, tc:int64) Token
 	{
 		self.advance() // opening '\''
 		val:int64 = 0
@@ -839,11 +1007,20 @@ class scanner
 			if self.peek() == '\\'
 			{
 				self.advance()
-				val = self.scanEscape(new diag.Span(tf, tl, tc))
+				ev, _ = self.scanEscape(new diag.Span(tf, tl, tc))
+				if enc == StrEncNarrow or enc == StrEncUTF8 { val = ev & 0xFF }
+				else if enc == StrEncUTF16 { val = ev & 0xFFFF }
+				else { val = ev }
+			}
+			else if enc == StrEncNarrow or enc == StrEncUTF8
+			{
+				val = self.advance()
 			}
 			else
 			{
-				val = self.advance()
+				cp, nextPos = decodeUTF8Next(self.src, self.pos, self.endPos)
+				for self.pos < nextPos { self.advance() }
+				val = cp
 			}
 		}
 		if self.peek() == '\''
@@ -856,6 +1033,7 @@ class scanner
 		}
 		tok = new Token(TokCharLit, "", tf, tl, tc)
 		tok.intVal = uint64(val)
+		tok.strEnc = enc
 		ret tok
 	}
 
@@ -1110,24 +1288,27 @@ class scanner
 		ch = self.peek()
 		if ch == 'R' and self.peekAt(1) == '"'
 		{
-			ret self.scanRawString(tf, tl, tc)
+			ret self.scanRawString(StrEncNarrow, tf, tl, tc)
 		}
 		if (ch == 'L' or ch == 'u' or ch == 'U')
 		{
+			enc = StrEncWide
+			if ch == 'u' { enc = StrEncUTF16 }
+			else if ch == 'U' { enc = StrEncUTF32 }
 			if self.peekAt(1) == '\''
 			{
 				self.advance()
-				ret self.scanChar(tf, tl, tc)
+				ret self.scanChar(enc, tf, tl, tc)
 			}
 			if self.peekAt(1) == '"'
 			{
 				self.advance()
-				ret self.scanString(tf, tl, tc)
+				ret self.scanString(enc, tf, tl, tc)
 			}
 			if self.peekAt(1) == 'R' and self.peekAt(2) == '"'
 			{
 				self.advance()
-				ret self.scanRawString(tf, tl, tc)
+				ret self.scanRawString(enc, tf, tl, tc)
 			}
 			if ch == 'u' and self.peekAt(1) == '8'
 			{
@@ -1135,19 +1316,19 @@ class scanner
 				{
 					self.advance()
 					self.advance()
-					ret self.scanChar(tf, tl, tc)
+					ret self.scanChar(StrEncUTF8, tf, tl, tc)
 				}
 				if self.peekAt(2) == '"'
 				{
 					self.advance()
 					self.advance()
-					ret self.scanString(tf, tl, tc)
+					ret self.scanString(StrEncUTF8, tf, tl, tc)
 				}
 				if self.peekAt(2) == 'R' and self.peekAt(3) == '"'
 				{
 					self.advance()
 					self.advance()
-					ret self.scanRawString(tf, tl, tc)
+					ret self.scanRawString(StrEncUTF8, tf, tl, tc)
 				}
 			}
 		}
@@ -1201,11 +1382,11 @@ class scanner
 		}
 		if ch == '"'
 		{
-			ret self.scanString(tf, tl, tc)
+			ret self.scanString(StrEncNarrow, tf, tl, tc)
 		}
 		if ch == '\''
 		{
-			ret self.scanChar(tf, tl, tc)
+			ret self.scanChar(StrEncNarrow, tf, tl, tc)
 		}
 
 		// Multi-character and single-character operators/punctuation
@@ -1338,32 +1519,35 @@ class scanner
 	{
 		if ch == 'R' and self.peekAt(1) == '"'
 		{
-			t = self.scanRawString(self.file, int64(tl), int64(tc))
+			t = self.scanRawString(StrEncNarrow, self.file, int64(tl), int64(tc))
 			st.pushText(t.kind, t.text, bo, tl, tc, fid)
 			ret t.kind
 		}
 		if ch == 'L' or ch == 'u' or ch == 'U'
 		{
+			enc = StrEncWide
+			if ch == 'u' { enc = StrEncUTF16 }
+			else if ch == 'U' { enc = StrEncUTF32 }
 			n1c = self.peekAt(1)
 			if n1c == '\''
 			{
 				self.advance()
-				t = self.scanChar(self.file, int64(tl), int64(tc))
+				t = self.scanChar(enc, self.file, int64(tl), int64(tc))
 				st.pushLit(t, bo, tl, tc, fid)
 				ret t.kind
 			}
 			if n1c == '"'
 			{
 				self.advance()
-				t = self.scanString(self.file, int64(tl), int64(tc))
-				st.pushText(t.kind, t.text, bo, tl, tc, fid)
+				t = self.scanString(enc, self.file, int64(tl), int64(tc))
+				st.pushLit(t, bo, tl, tc, fid)
 				ret t.kind
 			}
 			if n1c == 'R' and self.peekAt(2) == '"'
 			{
 				self.advance()
-				t = self.scanRawString(self.file, int64(tl), int64(tc))
-				st.pushText(t.kind, t.text, bo, tl, tc, fid)
+				t = self.scanRawString(enc, self.file, int64(tl), int64(tc))
+				st.pushLit(t, bo, tl, tc, fid)
 				ret t.kind
 			}
 			if ch == 'u' and n1c == '8'
@@ -1372,28 +1556,28 @@ class scanner
 				if n2c == '\''
 				{
 					self.advance(); self.advance()
-					t = self.scanChar(self.file, int64(tl), int64(tc))
+					t = self.scanChar(StrEncUTF8, self.file, int64(tl), int64(tc))
 					st.pushLit(t, bo, tl, tc, fid)
 					ret t.kind
 				}
 				if n2c == '"'
 				{
 					self.advance(); self.advance()
-					t = self.scanString(self.file, int64(tl), int64(tc))
-					st.pushText(t.kind, t.text, bo, tl, tc, fid)
+					t = self.scanString(StrEncUTF8, self.file, int64(tl), int64(tc))
+					st.pushLit(t, bo, tl, tc, fid)
 					ret t.kind
 				}
 				if n2c == 'R' and self.peekAt(3) == '"'
 				{
 					self.advance(); self.advance()
-					t = self.scanRawString(self.file, int64(tl), int64(tc))
-					st.pushText(t.kind, t.text, bo, tl, tc, fid)
+					t = self.scanRawString(StrEncUTF8, self.file, int64(tl), int64(tc))
+					st.pushLit(t, bo, tl, tc, fid)
 					ret t.kind
 				}
 			}
 			ret -1
 		}
-		if (ch >= '0' and ch <= '9') or ch == '.'
+		if (ch >= '0' and ch <= '9') or (ch == '.' and self.peekAt(1) >= '0' and self.peekAt(1) <= '9')
 		{
 			t = self.scanNumber(self.file, int64(tl), int64(tc))
 			st.pushLit(t, bo, tl, tc, fid)
@@ -1401,13 +1585,13 @@ class scanner
 		}
 		if ch == '"'
 		{
-			t = self.scanString(self.file, int64(tl), int64(tc))
+			t = self.scanString(StrEncNarrow, self.file, int64(tl), int64(tc))
 			st.pushText(t.kind, t.text, bo, tl, tc, fid)
 			ret t.kind
 		}
 		if ch == '\''
 		{
-			t = self.scanChar(self.file, int64(tl), int64(tc))
+			t = self.scanChar(StrEncNarrow, self.file, int64(tl), int64(tc))
 			st.pushLit(t, bo, tl, tc, fid)
 			ret t.kind
 		}
@@ -1775,6 +1959,7 @@ class Stream
 		if t.isUnsigned { flags = flags | byte(2) }
 		if t.isLong { flags = flags | byte(4) }
 		if t.isLongLong { flags = flags | byte(8) }
+		if t.strEnc > 0 { flags = flags | byte((t.strEnc & 7) << 4) }
 		if li < len(self.litIntVals)
 		{
 			self.litIntVals[li] = t.intVal
@@ -1817,8 +2002,32 @@ class Stream
 				prevK = lexRawLoad32(self.rawKinds, (self.count - 2) << 2)
 				if prevK == TokStringLit
 				{
-					self.texts[self.count - 2] = self.texts[self.count - 2] + self.texts[self.count - 1]
-					self.texts[self.count - 1] = ""
+					pIdx = self.count - 2
+					cIdx = self.count - 1
+					pLi1 = lexRawLoad32(self.rawMeta, pIdx * 20 + 16)
+					cLi1 = lexRawLoad32(self.rawMeta, cIdx * 20 + 16)
+					pEnc:int64 = StrEncNarrow
+					if pLi1 > 0 { pEnc = int64((self.litFlags[pLi1 - 1] >> 4) & byte(7)) }
+					cEnc:int64 = StrEncNarrow
+					if cLi1 > 0 { cEnc = int64((self.litFlags[cLi1 - 1] >> 4) & byte(7)) }
+					if pEnc == cEnc
+					{
+						self.texts[pIdx] = self.texts[pIdx] + self.texts[cIdx]
+					}
+					else if pEnc == StrEncNarrow
+					{
+						self.texts[pIdx] = encodeUTF8ToStrEnc(self.texts[pIdx], cEnc) + self.texts[cIdx]
+						lexRawStore32(self.rawMeta, pIdx * 20 + 16, cLi1)
+					}
+					else if cEnc == StrEncNarrow
+					{
+						self.texts[pIdx] = self.texts[pIdx] + encodeUTF8ToStrEnc(self.texts[cIdx], pEnc)
+					}
+					else
+					{
+						self.texts[pIdx] = self.texts[pIdx] + self.texts[cIdx]
+					}
+					self.texts[cIdx] = ""
 					self.count -= 1
 					continue
 				}
@@ -1911,6 +2120,7 @@ class Stream
 			tok.isUnsigned = (fl & byte(2)) != byte(0)
 			tok.isLong = (fl & byte(4)) != byte(0)
 			tok.isLongLong = (fl & byte(8)) != byte(0)
+			tok.strEnc = int64((fl >> 4) & byte(7))
 		}
 		ret tok
 	}
@@ -1991,7 +2201,24 @@ fn tokeniseScanner(sc:scanner) []Token
 		tok.byteOff = sc.lastTokStart
 		if tok.kind == TokStringLit and len(out) > 0 and out[len(out) - 1].kind == TokStringLit
 		{
-			out[len(out) - 1].text = out[len(out) - 1].text + tok.text
+			prevT = out[len(out) - 1]
+			if prevT.strEnc == tok.strEnc
+			{
+				prevT.text = prevT.text + tok.text
+			}
+			else if prevT.strEnc == StrEncNarrow
+			{
+				prevT.text = encodeUTF8ToStrEnc(prevT.text, tok.strEnc) + tok.text
+				prevT.strEnc = tok.strEnc
+			}
+			else if tok.strEnc == StrEncNarrow
+			{
+				prevT.text = prevT.text + encodeUTF8ToStrEnc(tok.text, prevT.strEnc)
+			}
+			else
+			{
+				prevT.text = prevT.text + tok.text
+			}
 			continue
 		}
 		append(out, tok)
