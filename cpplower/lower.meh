@@ -26,6 +26,7 @@ class raiiEntry
 	structType:cppparse.Type
 	isEndCatch:bool
 	guardAbortGlobal:string
+	arrayCount:int64
 
 	fn init(slotIndex:int64, st:cppparse.Type)
 	{
@@ -193,12 +194,20 @@ class lowerer
 
 	fn registerRAII(slotIndex:int64, t:cppparse.Type)
 	{
-		if t == nil or t.kind != cppparse.TypeStruct or t.hasTrivialDtor or t.dtor == nil
+		if t == nil { ret }
+		if len(self.cleanupScopes) == 0 { ret }
+		top = len(self.cleanupScopes) - 1
+		if t.kind == cppparse.TypeArray and t.elem != nil and t.elem.kind == cppparse.TypeStruct and !t.elem.hasTrivialDtor and t.elem.dtor != nil and t.arrayLen > 0
+		{
+			ent = new raiiEntry(slotIndex, t.elem)
+			ent.arrayCount = t.arrayLen
+			append(self.cleanupScopes[top], ent)
+			ret
+		}
+		if t.kind != cppparse.TypeStruct or t.hasTrivialDtor or t.dtor == nil
 		{
 			ret
 		}
-		if len(self.cleanupScopes) == 0 { ret }
-		top = len(self.cleanupScopes) - 1
 		append(self.cleanupScopes[top], new raiiEntry(slotIndex, t))
 	}
 
@@ -216,6 +225,10 @@ class lowerer
 		}
 		if sz <= 0 { sz = 8 }
 		slot = new ir.LocalSlot(idx, name, sz, isU, isF)
+		if !isRef and t != nil and t.isVolatile
+		{
+			slot.isVolatile = true
+		}
 		append(self.fnCur.locals, slot)
 		if name != "" and len(self.scopes) > 0
 		{
@@ -301,6 +314,10 @@ class lowerer
 		inst.size = size
 		inst.isUnsigned = isUnsigned
 		inst.isFloat = isFloat
+		if slotIdx >= 0 and slotIdx < len(self.fnCur.locals) and self.fnCur.locals[slotIdx].isVolatile
+		{
+			inst.isVolatile = true
+		}
 		self.fnCur.emit(inst)
 		ret v
 	}
@@ -313,10 +330,19 @@ class lowerer
 		inst.src1 = srcV
 		inst.size = size
 		inst.isFloat = isFloat
+		if slotIdx >= 0 and slotIdx < len(self.fnCur.locals) and self.fnCur.locals[slotIdx].isVolatile
+		{
+			inst.isVolatile = true
+		}
 		self.fnCur.emit(inst)
 	}
 
 	fn emitLoadMem(addrV:int64, size:int64, isUnsigned:bool, isFloat:bool) int64
+	{
+		ret self.emitLoadMemVol(addrV, size, isUnsigned, isFloat, false)
+	}
+
+	fn emitLoadMemVol(addrV:int64, size:int64, isUnsigned:bool, isFloat:bool, isVol:bool) int64
 	{
 		v = self.fnCur.newVreg()
 		inst = new ir.Inst(ir.OpLoadMem)
@@ -325,11 +351,17 @@ class lowerer
 		inst.size = size
 		inst.isUnsigned = isUnsigned
 		inst.isFloat = isFloat
+		inst.isVolatile = isVol
 		self.fnCur.emit(inst)
 		ret v
 	}
 
 	fn emitStoreMem(addrV:int64, valV:int64, size:int64, isFloat:bool)
+	{
+		self.emitStoreMemVol(addrV, valV, size, isFloat, false)
+	}
+
+	fn emitStoreMemVol(addrV:int64, valV:int64, size:int64, isFloat:bool, isVol:bool)
 	{
 		if valV < 0 { valV = self.emitConst(0, size) }
 		inst = new ir.Inst(ir.OpStoreMem)
@@ -337,6 +369,7 @@ class lowerer
 		inst.src2 = valV
 		inst.size = size
 		inst.isFloat = isFloat
+		inst.isVolatile = isVol
 		self.fnCur.emit(inst)
 	}
 
@@ -379,8 +412,11 @@ class lowerer
 
 fn isNonTrivialVarStmt(s:cppparse.Stmt) bool
 {
-	if s == nil or s.kind != cppparse.StmtVarDecl { ret false }
-	ret s.varType != nil and !s.varType.isAnyRef() and s.varType.kind == cppparse.TypeStruct and !s.varType.hasTrivialDtor and s.varType.dtor != nil
+	if s == nil or s.kind != cppparse.StmtVarDecl or s.isStatic { ret false }
+	if s.varType == nil or s.varType.isAnyRef() { ret false }
+	if s.varType.kind == cppparse.TypeStruct and !s.varType.hasTrivialDtor and s.varType.dtor != nil { ret true }
+	if s.varType.kind == cppparse.TypeArray and s.varType.elem != nil and s.varType.elem.kind == cppparse.TypeStruct and !s.varType.elem.hasTrivialDtor and s.varType.elem.dtor != nil and s.varType.arrayLen > 0 { ret true }
+	ret false
 }
 
 fn cloneInt64Slice(xs:[]int64) []int64
@@ -472,6 +508,25 @@ fn prescanLabels(l:lowerer, s:cppparse.Stmt, curScopes:[]int64, curRaii:[]int64)
 		prescanLabels(l, s.thenBranch, rScopes, rRaii)
 		ret
 	}
+	if s.kind == cppparse.StmtTry
+	{
+		prescanLabels(l, s.thenBranch, curScopes, curRaii)
+		for cc = s.catchClauses
+		{
+			if cc == nil { continue }
+			cScopes = cloneInt64Slice(curScopes)
+			cRaii = cloneInt64Slice(curRaii)
+			append(cScopes, -1)
+			append(cRaii, 1)
+			prescanLabels(l, cc.body, cScopes, cRaii)
+		}
+		ret
+	}
+	if s.kind == cppparse.StmtTemplateFor
+	{
+		for sub = s.stmts { prescanLabels(l, sub, curScopes, curRaii) }
+		ret
+	}
 }
 
 fn emitCleanupScopeExcept(l:lowerer, depth:int64, skipSlot:int64)
@@ -500,7 +555,19 @@ fn emitCleanupScopeExcept(l:lowerer, depth:int64, skipSlot:int64)
 		if ent.structType != nil and ent.structType.dtor != nil
 		{
 			addr = l.emitAddrLocal(ent.slotIndex)
-			l.emitCallDtor(ent.structType.dtor.mangledName, addr)
+			if ent.arrayCount > 0
+			{
+				esz = ent.structType.size
+				if esz <= 0 { esz = 1 }
+				for ai = ent.arrayCount - 1; ai >= 0; ai -= 1
+				{
+					l.emitCallDtor(ent.structType.dtor.mangledName, l.emitPtrAddConst(addr, ai * esz))
+				}
+			}
+			else
+			{
+				l.emitCallDtor(ent.structType.dtor.mangledName, addr)
+			}
 		}
 	}
 }
@@ -2436,12 +2503,14 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 		l.definedSet[secName] = true
 		bn = len(baseT.vtableSlots)
 		if bn == 0 { continue }
-		sgv = new ir.GlobalVar(secName, hdrBytes + bn * 8, 8, false)
+		secHdrBytes:int64 = 0
+		if l.enableRTTI { secHdrBytes = 16 }
+		sgv = new ir.GlobalVar(secName, secHdrBytes + bn * 8, 8, false)
 		sgv.isWeak = true
 		sgv.isLinkOnce = true
 		sgv.isConst = true
 		sgv.hasInit = true
-		sgv.initData = bytes(hdrBytes + bn * 8)
+		sgv.initData = bytes(secHdrBytes + bn * 8)
 		if l.enableRTTI
 		{
 			writeLE64(sgv.initData, 0, -secOff)
@@ -2476,7 +2545,7 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 			if targetSym != ""
 			{
 				l.noteCallee(targetSym)
-				append(sgv.relocs, new ir.GlobalReloc(hdrBytes + si * 8, false, 0, targetSym))
+				append(sgv.relocs, new ir.GlobalReloc(secHdrBytes + si * 8, false, 0, targetSym))
 			}
 		}
 		append(l.mod.globals, sgv)

@@ -1223,7 +1223,8 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			isU = e.type.isUnsigned
 			isF = e.type.isFloat()
 		}
-		ret l.emitLoadMem(addr, sz, isU, isF)
+		isVol = e.type != nil and e.type.isVolatile
+		ret l.emitLoadMemVol(addr, sz, isU, isF, isVol)
 	}
 
 	if e.kind == cppparse.ExprThrow
@@ -1273,6 +1274,17 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		elemSz = rt.size
 		if elemSz <= 0 { elemSz = 1 }
 		ptrV:int64 = -1
+		cntV:int64 = -1
+		needsCookie = e.isArrayNewDel and rt.kind == cppparse.TypeStruct and !rt.hasTrivialDtor and rt.dtor != nil and e.placementExpr == nil
+		if e.arrayCountExpr != nil
+		{
+			cntV = lowerExpr(l, e.arrayCountExpr)
+			cntV = emitConvert(l, cntV, e.arrayCountExpr.type, cppparse.MakeIntType(cppparse.IntULong, 8, true))
+		}
+		else if e.isArrayNewDel
+		{
+			cntV = l.emitConst(len(e.args), 8)
+		}
 		if e.placementExpr != nil and e.resolvedAllocFunc == nil
 		{
 			if e.placementExpr.type != nil and e.placementExpr.type.kind == cppparse.TypeArray
@@ -1287,10 +1299,8 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		else
 		{
 			totalSz = l.emitConst(elemSz, 8)
-			if e.arrayCountExpr != nil
+			if e.isArrayNewDel and cntV >= 0
 			{
-				cntV = lowerExpr(l, e.arrayCountExpr)
-				cntV = emitConvert(l, cntV, e.arrayCountExpr.type, cppparse.MakeIntType(cppparse.IntULong, 8, true))
 				if elemSz > 1
 				{
 					mulV = l.fnCur.newVreg()
@@ -1305,6 +1315,17 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 				else
 				{
 					totalSz = cntV
+				}
+				if needsCookie
+				{
+					addV = l.fnCur.newVreg()
+					ai = new ir.Inst(ir.OpAdd)
+					ai.dst = addV
+					ai.src1 = totalSz
+					ai.src2 = l.emitConst(16, 8)
+					ai.size = 8
+					l.fnCur.emit(ai)
+					totalSz = addV
 				}
 			}
 			allocCallee = "malloc"
@@ -1363,8 +1384,85 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			mc.size = 8
 			l.emitCall(mc)
 			ptrV = mc.dst
+			if needsCookie
+			{
+				l.emitStoreMem(ptrV, cntV, 8, false)
+				ptrV = l.emitPtrAddConst(ptrV, 16)
+			}
 		}
-		if !e.isArrayNewDel
+		if e.isArrayNewDel
+		{
+			if len(e.args) > 0
+			{
+				for ai = 0; ai < len(e.args); ai += 1
+				{
+					elemAddr = l.emitPtrAddConst(ptrV, ai * elemSz)
+					argE = e.args[ai]
+					if rt.kind == cppparse.TypeStruct
+					{
+						if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc != nil
+						{
+							emitCtorCallOnAddr(l, argE.resolvedFunc, elemAddr, argE.args)
+						}
+						else if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc == nil
+						{
+							emitAggregateStructInit(l, rt, elemAddr, argE.args)
+						}
+						else
+						{
+							srcA = lowerAddr(l, argE)
+							if argE.isLValue or argE.valueCat == cppparse.ValXValue
+							{
+								emitCopyOrMoveConstruct(l, rt, elemAddr, srcA, argE.valueCat == cppparse.ValXValue)
+							}
+							else
+							{
+								l.emitCopyMem(elemAddr, srcA, elemSz)
+							}
+						}
+					}
+					else
+					{
+						av = lowerExpr(l, argE)
+						av = emitConvert(l, av, argE.type, rt)
+						l.emitStoreMem(elemAddr, av, elemSz, rt.isFloat())
+					}
+				}
+			}
+			if rt.kind == cppparse.TypeStruct and cntV >= 0
+			{
+				idxSlot = l.defineLocal("", cppparse.MakeIntType(cppparse.IntULong, 8, true), false)
+				l.emitStoreLocal(idxSlot, l.emitConst(len(e.args), 8), 8, false)
+				cCondLbl = l.fnCur.newLabel()
+				cBodyLbl = l.fnCur.newLabel()
+				cDoneLbl = l.fnCur.newLabel()
+				l.emitBr(cCondLbl)
+				l.emitLabel(cCondLbl)
+				curI = l.emitLoadLocal(idxSlot, 8, true, false)
+				cmpI = l.fnCur.newVreg()
+				ci = new ir.Inst(ir.OpCmpULt)
+				ci.dst = cmpI
+				ci.src1 = curI
+				ci.src2 = cntV
+				ci.size = 8
+				ci.isUnsigned = true
+				l.fnCur.emit(ci)
+				l.emitCondBr(cmpI, cBodyLbl, cDoneLbl)
+				l.emitLabel(cBodyLbl)
+				offV = curI
+				if elemSz > 1
+				{
+					offV = emitBinInst(l, ir.OpMul, curI, l.emitConst(elemSz, 8), 8, true)
+				}
+				elemAddr = emitBinInst(l, ir.OpAdd, ptrV, offV, 8, true)
+				emitDefaultConstruct(l, rt, elemAddr)
+				nextI = emitBinInst(l, ir.OpAdd, curI, l.emitConst(1, 8), 8, true)
+				l.emitStoreLocal(idxSlot, nextI, 8, false)
+				l.emitBr(cCondLbl)
+				l.emitLabel(cDoneLbl)
+			}
+		}
+		else
 		{
 			if rt.kind == cppparse.TypeStruct and e.resolvedFunc != nil
 			{
@@ -1413,7 +1511,44 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		l.emitCondBr(cmpV, nonNullLbl, doneLbl)
 		l.emitLabel(nonNullLbl)
 		didVirtualDelete = false
-		if !e.isArrayNewDel and e.targetType != nil and e.targetType.kind == cppparse.TypeStruct and !e.targetType.hasTrivialDtor and e.targetType.dtor != nil
+		freePtr = ptrV
+		if e.isArrayNewDel and e.targetType != nil and e.targetType.kind == cppparse.TypeStruct and !e.targetType.hasTrivialDtor and e.targetType.dtor != nil
+		{
+			freePtr = l.emitPtrAddConst(ptrV, -16)
+			cntV = l.emitLoadMem(freePtr, 8, true, false)
+			elemSz = e.targetType.size
+			if elemSz <= 0 { elemSz = 1 }
+			idxSlot = l.defineLocal("", cppparse.MakeIntType(cppparse.IntULong, 8, true), false)
+			l.emitStoreLocal(idxSlot, cntV, 8, false)
+			dCondLbl = l.fnCur.newLabel()
+			dBodyLbl = l.fnCur.newLabel()
+			dDoneLbl = l.fnCur.newLabel()
+			l.emitBr(dCondLbl)
+			l.emitLabel(dCondLbl)
+			curI = l.emitLoadLocal(idxSlot, 8, true, false)
+			cmpI = l.fnCur.newVreg()
+			ci2 = new ir.Inst(ir.OpCmpNe)
+			ci2.dst = cmpI
+			ci2.src1 = curI
+			ci2.src2 = l.emitConst(0, 8)
+			ci2.size = 8
+			ci2.isUnsigned = true
+			l.fnCur.emit(ci2)
+			l.emitCondBr(cmpI, dBodyLbl, dDoneLbl)
+			l.emitLabel(dBodyLbl)
+			prevI = emitBinInst(l, ir.OpSub, curI, l.emitConst(1, 8), 8, true)
+			l.emitStoreLocal(idxSlot, prevI, 8, false)
+			offV = prevI
+			if elemSz > 1
+			{
+				offV = emitBinInst(l, ir.OpMul, prevI, l.emitConst(elemSz, 8), 8, true)
+			}
+			elemAddr = emitBinInst(l, ir.OpAdd, ptrV, offV, 8, true)
+			l.emitCallDtor(e.targetType.dtor.mangledName, elemAddr)
+			l.emitBr(dCondLbl)
+			l.emitLabel(dDoneLbl)
+		}
+		else if !e.isArrayNewDel and e.targetType != nil and e.targetType.kind == cppparse.TypeStruct and !e.targetType.hasTrivialDtor and e.targetType.dtor != nil
 		{
 			if e.targetType.dtor.isVirtual and e.targetType.dtor.vtableSlot >= 0
 			{
@@ -1445,7 +1580,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			l.noteCallee(delCallee)
 			fc = new ir.Inst(ir.OpCall)
 			fc.callee = delCallee
-			append(fc.args, ptrV)
+			append(fc.args, freePtr)
 			append(fc.argIsFloat, false)
 			append(fc.argSizes, 8)
 			if e.resolvedAllocFunc != nil and len(e.resolvedAllocFunc.paramTypes) >= 2 and e.targetType != nil
@@ -1482,7 +1617,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 				ret ptr
 			}
 			if e.type == nil { ret l.emitConst(0, 8) }
-			ret l.emitLoadMem(ptr, e.type.size, e.type.isUnsigned, e.type.isFloat())
+			ret l.emitLoadMemVol(ptr, e.type.size, e.type.isUnsigned, e.type.isFloat(), e.type.isVolatile)
 		}
 		if e.op == cppparse.UnaryPlus
 		{
@@ -1542,7 +1677,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			}
 			else
 			{
-				oldV = l.emitLoadMem(addr, t.size, t.isUnsigned, t.isFloat())
+				oldV = l.emitLoadMemVol(addr, t.size, t.isUnsigned, t.isFloat(), t.isVolatile)
 			}
 			step:int64 = 1
 			if t.kind == cppparse.TypePtr and t.elem != nil and t.elem.size > 0
@@ -1568,7 +1703,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			}
 			else
 			{
-				l.emitStoreMem(addr, newV, t.size, t.isFloat())
+				l.emitStoreMemVol(addr, newV, t.size, t.isFloat(), t.isVolatile)
 			}
 			if e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec
 			{
@@ -1594,7 +1729,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			ret addr
 		}
 		if e.type == nil { ret l.emitConst(0, 8) }
-		ret l.emitLoadMem(addr, e.type.size, e.type.isUnsigned, e.type.isFloat())
+		ret l.emitLoadMemVol(addr, e.type.size, e.type.isUnsigned, e.type.isFloat(), e.type.isVolatile)
 	}
 
 	if e.kind == cppparse.ExprIndex
@@ -1616,7 +1751,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		{
 			ret l.emitConst(0, 8)
 		}
-		ret l.emitLoadMem(addr, e.type.size, e.type.isUnsigned, e.type.isFloat())
+		ret l.emitLoadMemVol(addr, e.type.size, e.type.isUnsigned, e.type.isFloat(), e.type.isVolatile)
 	}
 
 	if e.kind == cppparse.ExprAssign
@@ -1647,7 +1782,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			{
 				ret emitStoreBitfield(l, addr, e.left.resolvedField, rv)
 			}
-			l.emitStoreMem(addr, rv, lt.size, lt.isFloat())
+			l.emitStoreMemVol(addr, rv, lt.size, lt.isFloat(), lt.isVolatile)
 			ret rv
 		}
 		// Compound assignment
@@ -1658,7 +1793,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		}
 		else
 		{
-			curV = l.emitLoadMem(addr, lt.size, lt.isUnsigned, lt.isFloat())
+			curV = l.emitLoadMemVol(addr, lt.size, lt.isUnsigned, lt.isFloat(), lt.isVolatile)
 		}
 		rv = lowerExpr(l, e.right)
 		rv = emitConvert(l, rv, e.right.type, lt)
@@ -1680,7 +1815,7 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		{
 			ret emitStoreBitfield(l, addr, e.left.resolvedField, res)
 		}
-		l.emitStoreMem(addr, res, lt.size, lt.isFloat())
+		l.emitStoreMemVol(addr, res, lt.size, lt.isFloat(), lt.isVolatile)
 		ret res
 	}
 

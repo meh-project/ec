@@ -523,6 +523,23 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					}
 				}
 			}
+			l.registerRAII(slot, vt)
+			for extra = s.stmts { lowerStmt(l, extra) }
+			ret
+		}
+
+		if vt.kind == cppparse.TypeArray and vt.elem != nil and vt.elem.kind == cppparse.TypeStruct and vt.arrayLen > 0
+		{
+			slotAddr = l.emitAddrLocal(slot)
+			et = vt.elem
+			es:int64 = et.size
+			if es <= 0 { es = 1 }
+			for idx:int64 = 0; idx < vt.arrayLen; idx += 1
+			{
+				elemAddr = l.emitPtrAddConst(slotAddr, idx * es)
+				emitDefaultConstruct(l, et, elemAddr)
+			}
+			l.registerRAII(slot, vt)
 			for extra = s.stmts { lowerStmt(l, extra) }
 			ret
 		}
@@ -939,12 +956,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				entries = l.cleanupScopes[lca]
 				for ei = len(entries) - 1; ei >= tgtRaii[lca]; ei -= 1
 				{
-					ent = entries[ei]
-					if ent.structType != nil and ent.structType.dtor != nil
-					{
-						addr = l.emitAddrLocal(ent.slotIndex)
-						l.emitCallDtor(ent.structType.dtor.mangledName, addr)
-					}
+					emitOneCleanupEntry(l, entries[ei])
 				}
 			}
 			l.emitBr(lblId)
@@ -1186,7 +1198,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		else if elemBaseT.kind == cppparse.TypeStruct
 		{
 			dstAddr = l.emitAddrLocal(elemSlot)
-			l.emitCopyMem(dstAddr, curPtr, elemBaseT.size)
+			emitCopyOrMoveConstruct(l, elemBaseT, dstAddr, curPtr, false)
 			l.registerRAII(elemSlot, elemBaseT)
 		}
 		else
@@ -1373,7 +1385,14 @@ fn lowerSwitch(l:lowerer, s:cppparse.Stmt)
 	l.emitBr(defaultLbl)
 
 	// Emit body with break target
-	l.pushScope()
+	if s.thenBranch != nil and s.thenBranch.kind == cppparse.StmtBlock and s.thenBranch.scopeId > 0
+	{
+		l.pushScopeWithId(s.thenBranch.scopeId)
+	}
+	else
+	{
+		l.pushScope()
+	}
 	depth = len(l.cleanupScopes) - 1
 	append(l.ctrlStack, new ctrlTarget(endLbl, -1, depth, false))
 
