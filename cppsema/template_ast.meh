@@ -90,6 +90,11 @@ class substEnv
 		if self.hasValPacks { delete(self.valPacks, k) }
 	}
 
+	fn delConstPack(k:string)
+	{
+		if self.hasConstPacks { delete(self.constPacks, k) }
+	}
+
 	fn delDeferredPack(k:string)
 	{
 		if self.hasDeferredPacks { delete(self.deferredPacks, k) }
@@ -215,6 +220,26 @@ fn findPackInType(t:cppparse.Type, env:substEnv) string
 		p, _ = findPackInExpr(t.decltypeExpr, env)
 		if p != "" { ret p }
 	}
+	if t.arrayLenExpr != nil
+	{
+		p, _ = findPackInExpr(t.arrayLenExpr, env)
+		if p != "" { ret p }
+	}
+	if t.spliceExpr != nil
+	{
+		p, _ = findPackInExpr(t.spliceExpr, env)
+		if p != "" { ret p }
+	}
+	if t.packIndexExpr != nil
+	{
+		p, _ = findPackInExpr(t.packIndexExpr, env)
+		if p != "" { ret p }
+	}
+	if t.enclosingClass != nil
+	{
+		p = findPackInType(t.enclosingClass, env)
+		if p != "" { ret p }
+	}
 	ret ""
 }
 
@@ -250,6 +275,16 @@ fn findPackInExpr(e:cppparse.Expr, env:substEnv) string, bool
 		p, isV = findPackInExpr(e.cond, env)
 		if p != "" { ret p, isV }
 	}
+	if e.placementExpr != nil
+	{
+		p, isV = findPackInExpr(e.placementExpr, env)
+		if p != "" { ret p, isV }
+	}
+	if e.arrayCountExpr != nil
+	{
+		p, isV = findPackInExpr(e.arrayCountExpr, env)
+		if p != "" { ret p, isV }
+	}
 	for a = e.args
 	{
 		p, isV = findPackInExpr(a, env)
@@ -259,6 +294,31 @@ fn findPackInExpr(e:cppparse.Expr, env:substEnv) string, bool
 	{
 		tp = findPackInType(e.targetType, env)
 		if tp != "" { ret tp, false }
+	}
+	if e.lambdaRetType != nil
+	{
+		tp = findPackInType(e.lambdaRetType, env)
+		if tp != "" { ret tp, false }
+	}
+	for cap = e.captures
+	{
+		_, okC = env.valPacks[cap.name]
+		if okC { ret cap.name, true }
+	}
+	for rt = e.reqTypes
+	{
+		tp = findPackInType(rt, env)
+		if tp != "" { ret tp, false }
+	}
+	for re = e.reqExprs
+	{
+		p, isV = findPackInExpr(re, env)
+		if p != "" { ret p, isV }
+	}
+	for rce = e.reqCheckExprs
+	{
+		p, isV = findPackInExpr(rce, env)
+		if p != "" { ret p, isV }
 	}
 	for ta = e.templateArgs
 	{
@@ -284,6 +344,7 @@ fn findDeferredPacksInType(t:cppparse.Type, env:substEnv, out:map[string]bool)
 		if env.deferredPacks[t.name] { out[t.name] = true }
 	}
 	if t.elem != nil { findDeferredPacksInType(t.elem, env, out) }
+	if t.enclosingClass != nil { findDeferredPacksInType(t.enclosingClass, env, out) }
 	for ta = t.templateArgs
 	{
 		if ta.isType { findDeferredPacksInType(ta.typeArg, env, out) }
@@ -460,6 +521,9 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 		nt = new cppparse.Type(cppparse.TypeSplice)
 		nt.spliceExpr = substExpr(t.spliceExpr, env)
 		nt.isConst = t.isConst
+		nt.isVolatile = t.isVolatile
+		nt.isPack = t.isPack
+		nt.alignOverride = t.alignOverride
 		ret nt
 	}
 	if k == cppparse.TypePackIndex and t.elem != nil
@@ -475,7 +539,12 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 				if idxVal >= 0 and idxVal < len(tpPack)
 				{
 					chosen = tpPack[idxVal]
-					if t.isConst { chosen = chosen.withConst(true) }
+					if t.isConst and !chosen.isAnyRef() { chosen = chosen.withConst(true) }
+					if t.isVolatile and !chosen.isAnyRef() and !chosen.isVolatile
+					{
+						chosen = chosen.clone()
+						chosen.isVolatile = true
+					}
 					ret chosen
 				}
 				oobMsg = "pack index " + idxVal.str() + " out of bounds for type pack '" + t.elem.name + "' of size " + len(tpPack).str()
@@ -500,7 +569,7 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 		nt.elem = se
 		ret nt
 	}
-	if k == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and t.elem == nil
+	if k == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and !t.hasTemplateArgs and t.elem == nil
 	{
 		if len(t.name) > 11 and strings.HasPrefix(t.name, "__pack_idx_")
 		{
@@ -525,6 +594,11 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 					{
 						res = res.withConst(true)
 					}
+					if t.isVolatile and !res.isVolatile and !res.isAnyRef()
+					{
+						res = res.clone()
+						res.isVolatile = true
+					}
 					ret res
 				}
 			}
@@ -537,6 +611,11 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 			{
 				res = res.withConst(true)
 			}
+			if t.isVolatile and !res.isVolatile and !res.isAnyRef()
+			{
+				res = res.clone()
+				res.isVolatile = true
+			}
 			ret res
 		}
 		if t.arrayLenExpr == nil and t.decltypeExpr == nil and len(t.paramTypes) == 0
@@ -544,7 +623,7 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 			ret t
 		}
 	}
-	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 0 and len(t.templateArgs) > 0
+	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 0 and (len(t.templateArgs) > 0 or t.hasTemplateArgs)
 	{
 		bound, ok = env.typeParams[t.name]
 		if ok and (bound.kind == cppparse.TypeNamed or bound.kind == cppparse.TypeStruct)
@@ -557,6 +636,7 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 			}
 			nt.name = bound.name
 			nt.elem = bound.elem
+			nt.hasTemplateArgs = true
 			nt.templateArgs = substTemplateArgs(t.templateArgs, env)
 			ret nt
 		}
@@ -628,13 +708,23 @@ fn substType(t:cppparse.Type, env:substEnv) cppparse.Type
 				pName = findPackInType(pt, env)
 				if pName != ""
 				{
-					packTypes = env.typePacks[pName]
+					packLen:int64 = 0
+					cpListF, isCPF = env.constPacks[pName]
+					if isCPF { packLen = len(cpListF) }
+					else { packLen = len(env.typePacks[pName]) }
 					baseT = pt.clone()
 					baseT.isPack = false
-					for i = 0; i < len(packTypes); i += 1
+					for i = 0; i < packLen; i += 1
 					{
 						subEnv = env.clone()
-						subEnv.typeParams[pName] = packTypes[i]
+						for tpN, tpL = env.typePacks
+						{
+							if i < len(tpL) { subEnv.typeParams[tpN] = tpL[i] }
+						}
+						for cpN, cpL = env.constPacks
+						{
+							if i < len(cpL) { subEnv.setValParam(cpN, cpL[i]) }
+						}
 						append(nt.paramTypes, substType(baseT, subEnv))
 					}
 					continue
@@ -780,6 +870,18 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 		{
 			rt, okT = env.typeParams[e.name]
 			if okT and rt != nil { ne.targetType = rt }
+		}
+		else if len(e.qualifiers) > 0
+		{
+			bt, okQ = env.typeParams[e.qualifiers[0]]
+			if okQ and bt != nil and bt.name != ""
+			{
+				nq = new([]string)
+				for ns = bt.nsPath { append(nq, ns) }
+				append(nq, bt.name)
+				for qi = 1; qi < len(e.qualifiers); qi += 1 { append(nq, e.qualifiers[qi]) }
+				ne.qualifiers = nq
+			}
 		}
 		ret ne
 	}
@@ -1112,7 +1214,17 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 			ne.captures = new([]cppparse.LambdaCapture)
 			for cap = e.captures
 			{
+				vpNames, isVP = env.valPacks[cap.name]
+				if isVP
+				{
+					for vn = vpNames
+					{
+						append(ne.captures, new cppparse.LambdaCapture(vn, cap.byRef, cap.isThis, cap.span))
+					}
+					continue
+				}
 				nc = new cppparse.LambdaCapture(cap.name, cap.byRef, cap.isThis, cap.span)
+				nc.initExpr = substExpr(cap.initExpr, env)
 				append(ne.captures, nc)
 			}
 		}
@@ -1135,11 +1247,12 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 				lEnv.delValParam(ltp.name)
 				lEnv.delTypePack(ltp.name)
 				lEnv.delValPack(ltp.name)
+				lEnv.delConstPack(ltp.name)
 			}
 		}
 		lParams, lBodyEnv = substParams(e.lambdaParams, lEnv)
 		ne.lambdaParams = lParams
-		ne.lambdaRetType = substType(e.lambdaRetType, lEnv)
+		ne.lambdaRetType = substType(e.lambdaRetType, lBodyEnv)
 		ne.lambdaBody = substStmt(e.lambdaBody, lBodyEnv)
 	}
 
@@ -1182,6 +1295,10 @@ fn substStmt(s:cppparse.Stmt, env:substEnv) cppparse.Stmt
 	ns.elseBranch = substStmt(s.elseBranch, env)
 	ns.assertMsg = s.assertMsg
 	ns.assertMsgExpr = substExpr(s.assertMsgExpr, env)
+	if s.localDecl != nil
+	{
+		ns.localDecl = substDeclEx(nil, s.localDecl, env, false)
+	}
 	for st = s.stmts
 	{
 		append(ns.stmts, substStmt(st, env))
@@ -1205,14 +1322,24 @@ fn substParams(params:[]cppparse.Param, env:substEnv) []cppparse.Param, substEnv
 			pName = findPackInType(p.type, env)
 			if pName != ""
 			{
-				packTypes = env.typePacks[pName]
+				packLen:int64 = 0
+				cpListP, isCPP = env.constPacks[pName]
+				if isCPP { packLen = len(cpListP) }
+				else { packLen = len(env.typePacks[pName]) }
 				baseT = p.type.clone()
 				baseT.isPack = false
 				vpNames = new([]string)
-				for i = 0; i < len(packTypes); i += 1
+				for i = 0; i < packLen; i += 1
 				{
 					subEnv = env.clone()
-					subEnv.typeParams[pName] = packTypes[i]
+					for tpN, tpL = env.typePacks
+					{
+						if i < len(tpL) { subEnv.typeParams[tpN] = tpL[i] }
+					}
+					for cpN, cpL = env.constPacks
+					{
+						if i < len(cpL) { subEnv.setValParam(cpN, cpL[i]) }
+					}
 					pt = substType(baseT, subEnv)
 					expName = ""
 					if p.name != ""
@@ -1231,6 +1358,7 @@ fn substParams(params:[]cppparse.Param, env:substEnv) []cppparse.Param, substEnv
 			}
 		}
 		np = new cppparse.Param(p.name, substType(p.type, env), p.span)
+		np.isPack = p.isPack
 		np.isExplicitThis = p.isExplicitThis
 		np.defaultVal = substExpr(p.defaultVal, env)
 		append(out, np)
@@ -1405,6 +1533,19 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 	nd = new cppparse.Decl(-1, d.name, d.span)
 	nd.kind = d.kind
 	nd.qualifiers = d.qualifiers
+	if d.kind == cppparse.DeclUsingDecl and len(d.qualifiers) > 0
+	{
+		btU, okU = env.typeParams[d.qualifiers[0]]
+		if okU and btU != nil and btU.name != ""
+		{
+			nqU = new([]string)
+			for ns = btU.nsPath { append(nqU, ns) }
+			append(nqU, btU.name)
+			for qi = 1; qi < len(d.qualifiers); qi += 1 { append(nqU, d.qualifiers[qi]) }
+			nd.qualifiers = nqU
+			if d.name == d.qualifiers[0] { nd.name = btU.name }
+		}
+	}
 	nd.isExported = d.isExported
 	nd.isGlobalModuleFrag = d.isGlobalModuleFrag
 	nd.isExternC = d.isExternC
@@ -1484,7 +1625,26 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 			append(nd.baseIsVirtual, bv)
 		}
 	}
-	nd.friendDecl = substDeclEx(c, d.friendDecl, env, skipBody)
+	if d.friendDecl != nil
+	{
+		fEnv = env
+		if len(d.friendDecl.templateParams) > 0
+		{
+			fEnv = env.clone()
+			for ftp = d.friendDecl.templateParams
+			{
+				if ftp.name != ""
+				{
+					delete(fEnv.typeParams, ftp.name)
+					fEnv.delValParam(ftp.name)
+					fEnv.delTypePack(ftp.name)
+					fEnv.delValPack(ftp.name)
+					fEnv.delConstPack(ftp.name)
+				}
+			}
+		}
+		nd.friendDecl = substDeclEx(c, d.friendDecl, fEnv, skipBody)
+	}
 	nd.friendType = substType(d.friendType, env)
 	nd.isTemplateInst = true
 	nd.opKind = d.opKind
@@ -1527,8 +1687,12 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 	{
 		nd.specArgs = substTemplateArgs(d.specArgs, env)
 	}
+	if len(d.ownerTemplateArgs) > 0
+	{
+		nd.ownerTemplateArgs = substTemplateArgs(d.ownerTemplateArgs, env)
+	}
 	// Keep nested member template params intact if this is a member template inside a class template
-	if len(d.templateParams) > 0 and (d.kind == cppparse.DeclFunc or d.kind == cppparse.DeclUsing or d.kind == cppparse.DeclClass)
+	if len(d.templateParams) > 0 and (d.kind == cppparse.DeclFunc or d.kind == cppparse.DeclUsing or d.kind == cppparse.DeclClass or d.kind == cppparse.DeclVar or d.kind == cppparse.DeclConcept)
 	{
 		nd.templateParams = new([]cppparse.TemplateParam)
 		tpEnv = env.clone()
@@ -1539,6 +1703,8 @@ fn substDeclEx(c:checker, d:cppparse.Decl, env:substEnv, skipBody:bool) cppparse
 				delete(tpEnv.typeParams, tp.name)
 				tpEnv.delValParam(tp.name)
 				tpEnv.delTypePack(tp.name)
+				tpEnv.delValPack(tp.name)
+				tpEnv.delConstPack(tp.name)
 			}
 			ntp = new cppparse.TemplateParam(tp.name, tp.isType, tp.span)
 			ntp.isPack = tp.isPack
