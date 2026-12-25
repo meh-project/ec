@@ -170,120 +170,46 @@ fn lowerArithOverflow(l:lowerer, bn:string, aExpr:ast.Expr, bExpr:ast.Expr, resP
 		sz = 4
 	}
 	isUns = resT.isUnsigned
-	if sz < 8
-	{
-		a64T = ast.LongType(aExpr.type != nil and aExpr.type.isUnsigned)
-		b64T = ast.LongType(bExpr.type != nil and bExpr.type.isUnsigned)
-		a64 = l.emitConvert(aRaw, aExpr.type, a64T)
-		b64 = l.emitConvert(bRaw, bExpr.type, b64T)
-		op = OpAdd
-		if bn == "__builtin_sub_overflow"
-		{
-			op = OpSub
-		}
-		else if bn == "__builtin_mul_overflow"
-		{
-			op = OpMul
-		}
-		r64 = emitBinOp(l, op, a64, b64, 8, isUns)
-		st = new Inst(OpStoreMem)
-		st.src1 = resPtr
-		st.src2 = r64
-		st.size = sz
-		l.fnCur.emit(st)
-		rTrunc = l.emitConvert(r64, resT, ast.LongType(isUns))
-		ret emitBinOp(l, OpCmpNe, rTrunc, r64, 8, true)
-	}
-	a64 = l.emitConvert(aRaw, aExpr.type, resT)
-	b64 = l.emitConvert(bRaw, bExpr.type, resT)
-	if bn == "__builtin_add_overflow"
-	{
-		r = emitBinOp(l, OpAdd, a64, b64, 8, isUns)
-		st = new Inst(OpStoreMem)
-		st.src1 = resPtr
-		st.src2 = r
-		st.size = 8
-		l.fnCur.emit(st)
-		if isUns
-		{
-			ret emitBinOp(l, OpCmpULt, r, a64, 8, true)
-		}
-		xa = emitBinOp(l, OpXor, r, a64, 8, true)
-		xb = emitBinOp(l, OpXor, r, b64, 8, true)
-		both = emitBinOp(l, OpAnd, xa, xb, 8, true)
-		ret emitBinOp(l, OpLShr, both, l.emitConst(63, 8), 8, true)
-	}
+	// Compute exact mathematical result in 128-bit arithmetic from each operand's true
+	// signedness, store truncated result, and check exact representability in resT.
+	al, ah = scalarToInt128Parts(l, aRaw, aExpr.type)
+	bl, bh = scalarToInt128Parts(l, bRaw, bExpr.type)
+	aOp = ast.BinAdd
 	if bn == "__builtin_sub_overflow"
 	{
-		r = emitBinOp(l, OpSub, a64, b64, 8, isUns)
-		st = new Inst(OpStoreMem)
-		st.src1 = resPtr
-		st.src2 = r
-		st.size = 8
-		l.fnCur.emit(st)
-		if isUns
-		{
-			ret emitBinOp(l, OpCmpULt, a64, b64, 8, true)
-		}
-		xab = emitBinOp(l, OpXor, a64, b64, 8, true)
-		xar = emitBinOp(l, OpXor, a64, r, 8, true)
-		both = emitBinOp(l, OpAnd, xab, xar, 8, true)
-		ret emitBinOp(l, OpLShr, both, l.emitConst(63, 8), 8, true)
+		aOp = ast.BinSub
 	}
-	r = emitBinOp(l, OpMul, a64, b64, 8, isUns)
+	else if bn == "__builtin_mul_overflow"
+	{
+		aOp = ast.BinMul
+	}
+	rl, rh = emitInt128Arith(l, aOp, al, ah, bl, bh, isUns)
 	st = new Inst(OpStoreMem)
 	st.src1 = resPtr
-	st.src2 = r
-	st.size = 8
+	st.src2 = rl
+	st.size = sz
 	l.fnCur.emit(st)
-	ovfLoc = len(l.fnCur.locals)
-	append(l.fnCur.locals, new LocalSlot(ovfLoc, "__ovf_r", 4, false, false))
-	st0 = new Inst(OpStoreLocal)
-	st0.localIndex = ovfLoc
-	st0.src1 = l.emitConst(0, 4)
-	st0.size = 4
-	l.fnCur.emit(st0)
-	lblNonZero = l.fnCur.newLabel()
-	lblDiv = l.fnCur.newLabel()
-	lblSetOne = l.fnCur.newLabel()
-	lblDone = l.fnCur.newLabel()
-	aZero = emitBinOp(l, OpCmpEq, a64, l.emitConst(0, 8), 8, true)
-	l.emitCondBr(aZero, lblDone, lblNonZero)
-	l.emitLabel(lblNonZero)
-	if !isUns
-	{
-		isNeg1 = emitBinOp(l, OpCmpEq, a64, l.emitConst(uint64(0xffffffffffffffff), 8), 8, true)
-		isMin = emitBinOp(l, OpCmpEq, b64, l.emitConst(uint64(0x8000000000000000), 8), 8, true)
-		isTrap = emitBinOp(l, OpAnd, isNeg1, isMin, 4, true)
-		l.emitCondBr(isTrap, lblSetOne, lblDiv)
-		l.emitLabel(lblSetOne)
-		st1 = new Inst(OpStoreLocal)
-		st1.localIndex = ovfLoc
-		st1.src1 = l.emitConst(1, 4)
-		st1.size = 4
-		l.fnCur.emit(st1)
-		l.emitBr(lblDone)
-	}
-	l.emitLabel(lblDiv)
-	divOp = OpSDiv
+
 	if isUns
 	{
-		divOp = OpUDiv
+		hiBad = emitBinOp(l, OpCmpNe, rh, l.emitConst(0, 8), 8, true)
+		if sz == 8
+		{
+			ret hiBad
+		}
+		rTrunc = l.emitConvert(rl, resT, ast.LongType(true))
+		loBad = emitBinOp(l, OpCmpNe, rTrunc, rl, 8, true)
+		ret emitBinOp(l, OpOr, hiBad, loBad, 4, true)
 	}
-	q = emitBinOp(l, divOp, r, a64, 8, isUns)
-	ne = emitBinOp(l, OpCmpNe, q, b64, 8, true)
-	stN = new Inst(OpStoreLocal)
-	stN.localIndex = ovfLoc
-	stN.src1 = ne
-	stN.size = 4
-	l.fnCur.emit(stN)
-	l.emitLabel(lblDone)
-	ldO = new Inst(OpLoadLocal)
-	ldO.dst = l.fnCur.newVreg()
-	ldO.localIndex = ovfLoc
-	ldO.size = 4
-	l.fnCur.emit(ldO)
-	ret ldO.dst
+	expHi = emitBinOp(l, OpAShr, rl, l.emitConst(63, 8), 8, false)
+	hiBad = emitBinOp(l, OpCmpNe, rh, expHi, 8, true)
+	if sz == 8
+	{
+		ret hiBad
+	}
+	rTrunc = l.emitConvert(rl, resT, ast.LongType(false))
+	loBad = emitBinOp(l, OpCmpNe, rTrunc, rl, 8, true)
+	ret emitBinOp(l, OpOr, hiBad, loBad, 4, true)
 }
 
 fn lowerBitCountVal(l:lowerer, v:int64, bits:int64, isClz:bool) int64
