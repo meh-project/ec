@@ -871,7 +871,7 @@ fn peepholeSpForward(items:[]mcItem, ps:arm64PeepScratch, labelRefs:map[string]i
 		}
 
 		// Any other store (non-SP pointer store or narrow SP store) may alias stack slots: clear cache.
-		if op == arm64.STR or op == arm64.STRB or op == arm64.STRH or op == arm64.STP
+		if op == arm64.STR or op == arm64.STRB or op == arm64.STRH or op == arm64.STP or op == arm64.STUR or op == arm64.STURB or op == arm64.STURH
 		{
 			ps.clearSlots()
 			outN = peepPushItem(outBuf, outN, it)
@@ -3552,17 +3552,39 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 	// so dead stores to reused spill slots (e.g. after peepholeSpForward) are eliminated
 	// even when another live range elsewhere in the function loads the same spill slot.
 	canLiveness = true
+	hasSpAddrX17 = false
 	for it = items
 	{
-		if it.kind == mcKindInst and it.ins != nil
+		if it.kind == mcKindJumpTable
 		{
-			op = it.ins.opcode
-			if op == arm64.BR or (op == arm64.ADDImm and it.ins.rn != nil and mcIsSP(it.ins.rn) and it.ins.rd != nil and mcIsGPR(it.ins.rd) and it.ins.rd.number == 17)
+			canLiveness = false
+		}
+		else if it.kind == mcKindRaw and len(it.raw) == 4
+		{
+			w = uint32(it.raw[0]) | (uint32(it.raw[1]) << 8) | (uint32(it.raw[2]) << 16) | (uint32(it.raw[3]) << 24)
+			// Raw BR (used by switch jump tables) has indirect CFG edges.
+			if (w & uint32(0xfffffc1f)) == uint32(0xd61f0000)
 			{
 				canLiveness = false
-				break
 			}
 		}
+		else if it.kind == mcKindInst and it.ins != nil
+		{
+			op = it.ins.opcode
+			if op == arm64.BR
+			{
+				canLiveness = false
+			}
+			else if op == arm64.ADDImm and it.ins.rn != nil and mcIsSP(it.ins.rn) and it.ins.rd != nil and mcIsGPR(it.ins.rd) and it.ins.rd.number == 17
+			{
+				hasSpAddrX17 = true
+				canLiveness = false
+			}
+		}
+	}
+	if hasSpAddrX17
+	{
+		ret items, false
 	}
 
 	deadIdx = new(map[int64]bool)
@@ -3755,7 +3777,8 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 				liveIn[b] = useMask[b] | pinnedMask
 				liveOut[b] = pinnedMask
 			}
-			for iter = 0; iter < 32; iter += 1
+			converged = false
+			for iter = 0; iter < 64; iter += 1
 			{
 				ch = false
 				for b = numBB - 1; b >= 0; b -= 1
@@ -3771,9 +3794,15 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 						ch = true
 					}
 				}
-				if !ch { break }
+				if !ch
+				{
+					converged = true
+					break
+				}
 			}
 
+			if converged
+			{
 			for b = 0; b < numBB; b += 1
 			{
 				live = liveOut[b]
@@ -3816,6 +3845,7 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 						}
 					}
 				}
+			}
 			}
 		}
 	}
