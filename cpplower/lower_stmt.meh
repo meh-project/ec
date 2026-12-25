@@ -1432,7 +1432,19 @@ fn emitDefaultConstruct(l:lowerer, st:cppparse.Type, objAddr:int64)
 			ret
 		}
 	}
-	if st.isUnion { ret }
+	if st.isUnion
+	{
+		for fld = st.fields
+		{
+			if fld.isStatic { continue }
+			if fld.defaultInit != nil
+			{
+				emitFieldDefaultInit(l, fld, l.emitPtrAddConst(objAddr, fld.offset))
+				break
+			}
+		}
+		ret
+	}
 	for bs = st.bases
 	{
 		if bs.baseType == nil or isEmptyStructType(bs.baseType) { continue }
@@ -1442,40 +1454,23 @@ fn emitDefaultConstruct(l:lowerer, st:cppparse.Type, objAddr:int64)
 	{
 		emitStoreVptrs(l, st, objAddr)
 	}
+	initedUnionOffs = new(map[int64]bool)
 	for fld = st.fields
 	{
-		if fld.isStatic or fld.inUnion or fld.type == nil or fld.type.size <= 0 { continue }
+		if fld.isStatic or fld.type == nil or fld.type.size <= 0 { continue }
 		fAddr = l.emitPtrAddConst(objAddr, fld.offset)
+		if fld.inUnion
+		{
+			if fld.defaultInit != nil and !initedUnionOffs[fld.offset]
+			{
+				initedUnionOffs[fld.offset] = true
+				emitFieldDefaultInit(l, fld, fAddr)
+			}
+			continue
+		}
 		if fld.defaultInit != nil
 		{
-			if fld.type.kind == cppparse.TypeStruct
-			{
-				if fld.defaultInit.kind == cppparse.ExprConstruct and fld.defaultInit.resolvedFunc != nil
-				{
-					emitCtorCallOnAddr(l, fld.defaultInit.resolvedFunc, fAddr, fld.defaultInit.args)
-				}
-				else
-				{
-					srcA = lowerAddr(l, fld.defaultInit)
-					if !isEmptyStructType(fld.type)
-					{
-						if fld.defaultInit.isLValue or fld.defaultInit.valueCat == cppparse.ValXValue
-						{
-							emitCopyOrMoveConstruct(l, fld.type, fAddr, srcA, fld.defaultInit.valueCat == cppparse.ValXValue)
-						}
-						else
-						{
-							l.emitCopyMem(fAddr, srcA, fld.type.size)
-						}
-					}
-				}
-			}
-			else
-			{
-				v = lowerExpr(l, fld.defaultInit)
-				v = emitConvert(l, v, fld.defaultInit.type, fld.type)
-				l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
-			}
+			emitFieldDefaultInit(l, fld, fAddr)
 		}
 		else if fld.type.kind == cppparse.TypeStruct and !isEmptyStructType(fld.type)
 		{

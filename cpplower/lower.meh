@@ -1252,19 +1252,129 @@ fn emitZeroMem(l:lowerer, addr:int64, size:int64)
 	}
 }
 
+fn emitFieldDefaultInit(l:lowerer, fld:cppparse.Field, fAddr:int64)
+{
+	if fld == nil or fld.defaultInit == nil { ret }
+	if fld.type.kind == cppparse.TypeStruct
+	{
+		if fld.defaultInit.kind == cppparse.ExprConstruct and fld.defaultInit.resolvedFunc != nil
+		{
+			emitCtorCallOnAddr(l, fld.defaultInit.resolvedFunc, fAddr, fld.defaultInit.args)
+		}
+		else if fld.defaultInit.kind == cppparse.ExprConstruct and fld.defaultInit.resolvedFunc == nil
+		{
+			emitAggregateStructInit(l, fld.type, fAddr, fld.defaultInit.args)
+		}
+		else
+		{
+			srcA = lowerAddr(l, fld.defaultInit)
+			if !isEmptyStructType(fld.type)
+			{
+				if fld.defaultInit.isLValue or fld.defaultInit.valueCat == cppparse.ValXValue
+				{
+					emitCopyOrMoveConstruct(l, fld.type, fAddr, srcA, fld.defaultInit.valueCat == cppparse.ValXValue)
+				}
+				else
+				{
+					l.emitCopyMem(fAddr, srcA, fld.type.size)
+				}
+			}
+		}
+	}
+	else
+	{
+		v = lowerExpr(l, fld.defaultInit)
+		v = emitConvert(l, v, fld.defaultInit.type, fld.type)
+		if fld.isBitfield
+		{
+			_ = emitStoreBitfield(l, fAddr, fld, v)
+		}
+		else
+		{
+			l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
+		}
+	}
+}
+
 fn emitAggregateStructInit(l:lowerer, st:cppparse.Type, dstAddr:int64, args:[]cppparse.Expr)
 {
 	if st == nil or st.kind != cppparse.TypeStruct { ret }
 	emitZeroMem(l, dstAddr, st.size)
+	if st.isUnion
+	{
+		if len(args) > 0
+		{
+			for fld = st.fields
+			{
+				if fld.isStatic { continue }
+				fAddr = l.emitPtrAddConst(dstAddr, fld.offset)
+				argE = args[0]
+				if fld.type.isAnyRef()
+				{
+					refPtr = lowerRefBinding(l, argE, fld.type)
+					l.emitStoreMem(fAddr, refPtr, 8, false)
+				}
+				else if fld.type.kind == cppparse.TypeStruct
+				{
+					if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc != nil
+					{
+						emitCtorCallOnAddr(l, argE.resolvedFunc, fAddr, argE.args)
+					}
+					else if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc == nil
+					{
+						emitAggregateStructInit(l, fld.type, fAddr, argE.args)
+					}
+					else
+					{
+						srcA = lowerAddr(l, argE)
+						if !isEmptyStructType(fld.type)
+						{
+							emitCopyOrMoveConstruct(l, fld.type, fAddr, srcA, !argE.isLValue)
+						}
+					}
+				}
+				else
+				{
+					fv = lowerExpr(l, argE)
+					fv = emitConvert(l, fv, argE.type, fld.type)
+					if fld.isBitfield
+					{
+						_ = emitStoreBitfield(l, fAddr, fld, fv)
+					}
+					else
+					{
+						l.emitStoreMem(fAddr, fv, fld.type.size, fld.type.isFloat())
+					}
+				}
+				break
+			}
+		}
+		else
+		{
+			for fld = st.fields
+			{
+				if fld.isStatic { continue }
+				if fld.defaultInit != nil
+				{
+					emitFieldDefaultInit(l, fld, l.emitPtrAddConst(dstAddr, fld.offset))
+					break
+				}
+			}
+		}
+		ret
+	}
 	fi:int64 = 0
+	initedUnionOffs = new(map[int64]bool)
 	for fld = st.fields
 	{
 		if fld.isStatic { continue }
+		if fld.inUnion and initedUnionOffs[fld.offset] { continue }
 		fAddr = l.emitPtrAddConst(dstAddr, fld.offset)
 		if fi < len(args)
 		{
 			argE = args[fi]
 			fi += 1
+			if fld.inUnion { initedUnionOffs[fld.offset] = true }
 			if fld.type.isAnyRef()
 			{
 				refPtr = lowerRefBinding(l, argE, fld.type)
@@ -1303,7 +1413,19 @@ fn emitAggregateStructInit(l:lowerer, st:cppparse.Type, dstAddr:int64, args:[]cp
 				}
 			}
 		}
-		else if !fld.inUnion and fld.type != nil and fld.type.kind == cppparse.TypeStruct
+		else if fld.inUnion
+		{
+			if fld.defaultInit != nil
+			{
+				initedUnionOffs[fld.offset] = true
+				emitFieldDefaultInit(l, fld, fAddr)
+			}
+		}
+		else if fld.defaultInit != nil
+		{
+			emitFieldDefaultInit(l, fld, fAddr)
+		}
+		else if fld.type != nil and fld.type.kind == cppparse.TypeStruct
 		{
 			emitDefaultConstruct(l, fld.type, fAddr)
 		}
@@ -1382,6 +1504,25 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	}
 
 	// 3. Construct data members in declaration order
+	// Pre-scan which union offsets are explicitly initialised by memInits so we never
+	// overwrite an explicitly initialised union member with a sibling's NSDMI.
+	explicitUnionOffs = new(map[int64]bool)
+	for fld = ownerCls.fields
+	{
+		if fld.isStatic { continue }
+		if ownerCls.isUnion or fld.inUnion
+		{
+			for mi = d.memInits
+			{
+				if !mi.isBaseInit and (mi.fieldName == fld.name or (mi.resolvedField != nil and mi.resolvedField == fld))
+				{
+					explicitUnionOffs[fld.offset] = true
+					break
+				}
+			}
+		}
+	}
+	nsdmiUnionOffs = new(map[int64]bool)
 	for fld = ownerCls.fields
 	{
 		if fld.isStatic { continue }
@@ -1389,7 +1530,7 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		varMi:cppparse.MemInit = nil
 		for mi = d.memInits
 		{
-			if !mi.isBaseInit and mi.fieldName == fld.name
+			if !mi.isBaseInit and (mi.fieldName == fld.name or (mi.resolvedField != nil and mi.resolvedField == fld))
 			{
 				varMi = mi
 				break
@@ -1469,35 +1610,19 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 				}
 			}
 		}
-		else if !fld.inUnion and fld.defaultInit != nil
+		else if fld.defaultInit != nil
 		{
-			if fld.type.kind == cppparse.TypeStruct
+			if ownerCls.isUnion or fld.inUnion
 			{
-				if fld.defaultInit.kind == cppparse.ExprConstruct and fld.defaultInit.resolvedFunc != nil
+				if !explicitUnionOffs[fld.offset] and !nsdmiUnionOffs[fld.offset]
 				{
-					emitCtorCallOnAddr(l, fld.defaultInit.resolvedFunc, fAddr, fld.defaultInit.args)
-				}
-				else
-				{
-					srcA = lowerAddr(l, fld.defaultInit)
-					if !isEmptyStructType(fld.type)
-					{
-						l.emitCopyMem(fAddr, srcA, fld.type.size)
-					}
+					nsdmiUnionOffs[fld.offset] = true
+					emitFieldDefaultInit(l, fld, fAddr)
 				}
 			}
 			else
 			{
-				v = lowerExpr(l, fld.defaultInit)
-				v = emitConvert(l, v, fld.defaultInit.type, fld.type)
-				if fld.isBitfield
-				{
-					_ = emitStoreBitfield(l, fAddr, fld, v)
-				}
-				else
-				{
-					l.emitStoreMem(fAddr, v, fld.type.size, fld.type.isFloat())
-				}
+				emitFieldDefaultInit(l, fld, fAddr)
 			}
 		}
 		else if !ownerCls.isUnion and !fld.inUnion and fld.type.kind == cppparse.TypeStruct
