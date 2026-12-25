@@ -197,43 +197,66 @@ fn lexExprInto(kinds:[]int64, vals:[]int64, isU:[]bool, src:string) int64
 		}
 		if ch >= 48 and ch <= 57
 		{
-			val:int64 = 0
+			uval:uint64 = uint64(0)
 			if ch == 48 and i + 1 < n and (src[i + 1] == 120 or src[i + 1] == 88)
 			{
 				i += 2
 				for i < n
 				{
+					if src[i] == 39 and i + 1 < n and hexVal(int64(src[i + 1])) >= 0
+					{
+						i += 1
+						continue
+					}
 					d = hexVal(int64(src[i]))
 					if d < 0
 					{
 						break
 					}
-					val = val * 16 + d
+					uval = uval * uint64(16) + uint64(d)
 					i += 1
 				}
 			}
 			else if ch == 48 and i + 1 < n and (src[i + 1] == 98 or src[i + 1] == 66)
 			{
 				i += 2
-				for i < n and (src[i] == 48 or src[i] == 49)
+				for i < n
 				{
-					val = (val << 1) | int64(src[i] - 48)
+					if src[i] == 39 and i + 1 < n and (src[i + 1] == 48 or src[i + 1] == 49)
+					{
+						i += 1
+						continue
+					}
+					if src[i] != 48 and src[i] != 49 { break }
+					uval = (uval << uint64(1)) | uint64(src[i] - 48)
 					i += 1
 				}
 			}
-			else if ch == 48 and i + 1 < n and src[i + 1] >= 48 and src[i + 1] <= 55
+			else if ch == 48 and i + 1 < n and ((src[i + 1] >= 48 and src[i + 1] <= 55) or (src[i + 1] == 39 and i + 2 < n and src[i + 2] >= 48 and src[i + 2] <= 55))
 			{
-				for i < n and src[i] >= 48 and src[i] <= 55
+				for i < n
 				{
-					val = val * 8 + int64(src[i] - 48)
+					if src[i] == 39 and i + 1 < n and src[i + 1] >= 48 and src[i + 1] <= 55
+					{
+						i += 1
+						continue
+					}
+					if src[i] < 48 or src[i] > 55 { break }
+					uval = uval * uint64(8) + uint64(src[i] - 48)
 					i += 1
 				}
 			}
 			else
 			{
-				for i < n and src[i] >= 48 and src[i] <= 57
+				for i < n
 				{
-					val = val * 10 + int64(src[i] - 48)
+					if src[i] == 39 and i + 1 < n and src[i + 1] >= 48 and src[i + 1] <= 57
+					{
+						i += 1
+						continue
+					}
+					if src[i] < 48 or src[i] > 57 { break }
+					uval = uval * uint64(10) + uint64(src[i] - 48)
 					i += 1
 				}
 			}
@@ -246,6 +269,11 @@ fn lexExprInto(kinds:[]int64, vals:[]int64, isU:[]bool, src:string) int64
 				}
 				i += 1
 			}
+			if !uFlag and uval > uint64(9223372036854775807)
+			{
+				uFlag = true
+			}
+			val = int64(uval)
 			if cnt < len(kinds) { kinds[cnt] = exNum; vals[cnt] = val; isU[cnt] = uFlag }
 			else { append(kinds, exNum); append(vals, val); append(isU, uFlag) }
 			cnt += 1
@@ -260,21 +288,33 @@ fn lexExprInto(kinds:[]int64, vals:[]int64, isU:[]bool, src:string) int64
 				i += 1
 				esc = int64(src[i])
 				i += 1
-				if esc == 110
-				{
-					val = 10
-				}
-				else if esc == 116
-				{
-					val = 9
-				}
-				else if esc == 114
-				{
-					val = 13
-				}
-				else if esc == 48
+				if esc == 110 { val = 10 }
+				else if esc == 116 { val = 9 }
+				else if esc == 114 { val = 13 }
+				else if esc == 97 { val = 7 }
+				else if esc == 98 { val = 8 }
+				else if esc == 102 { val = 12 }
+				else if esc == 118 { val = 11 }
+				else if esc == 120
 				{
 					val = 0
+					for i < n
+					{
+						hv = hexVal(int64(src[i]))
+						if hv < 0 { break }
+						val = (val << 4) | hv
+						i += 1
+					}
+				}
+				else if esc >= 48 and esc <= 55
+				{
+					val = esc - 48
+					for od = 0; od < 2 and i < n; od += 1
+					{
+						if src[i] < 48 or src[i] > 55 { break }
+						val = (val << 3) | int64(src[i] - 48)
+						i += 1
+					}
 				}
 				else
 				{
@@ -873,7 +913,12 @@ fn evalIfExprLoc(ev:exprEval, expr:string, file:string, lineNo:int64) int64
 		if expr[s + 1] == 49 { ret 0 }
 	}
 	ev.resetLoc(expr, file, lineNo)
-	ret ev.parseTernary()
+	res = ev.parseTernary()
+	if ev.pos < ev.count - 1
+	{
+		ev.diags.addError(ev.errSpan(), "unexpected trailing tokens in #if expression")
+	}
+	ret res
 }
 
 fn evalIfExprWith(ev:exprEval, expr:string, span:diag.Span) int64
@@ -894,7 +939,12 @@ fn evalIfExprWith(ev:exprEval, expr:string, span:diag.Span) int64
 		if expr[s + 1] == 49 { ret 0 }
 	}
 	ev.reset(expr, span)
-	ret ev.parseTernary()
+	res = ev.parseTernary()
+	if ev.pos < ev.count - 1
+	{
+		ev.diags.addError(ev.errSpan(), "unexpected trailing tokens in #if expression")
+	}
+	ret res
 }
 
 fn evalIfExpr(expr:string, span:diag.Span, diags:diag.List) int64
