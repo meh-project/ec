@@ -975,6 +975,30 @@ fn evalConstMemberAddr(c:checker, m:ast.Expr) int64, bool
 	ret 0, false
 }
 
+fn clampConstToType(v:int64, t:ast.Type) int64
+{
+	if t == nil or !t.isInt()
+	{
+		ret v
+	}
+	if t.size == 1
+	{
+		if t.isUnsigned { ret int64(uint64(v) & uint64(0xff)) }
+		ret int64(int8(v))
+	}
+	if t.size == 2
+	{
+		if t.isUnsigned { ret int64(uint64(v) & uint64(0xffff)) }
+		ret int64(int16(v))
+	}
+	if t.size == 4
+	{
+		if t.isUnsigned { ret int64(uint64(v) & uint64(0xffffffff)) }
+		ret int64(int32(v))
+	}
+	ret v
+}
+
 fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 {
 	if e == nil
@@ -1050,7 +1074,12 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 		v, ok = c.evalConstInt(e.left)
 		if !ok
 		{
-			ret 0, false
+			fv, fok = c.evalConstFloat(e.left)
+			if !fok
+			{
+				ret 0, false
+			}
+			v = int64(fv)
 		}
 		if e.type != nil
 		{
@@ -1061,21 +1090,7 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 			}
 			if e.type.isInt()
 			{
-				if e.type.size == 1
-				{
-					if e.type.isUnsigned { ret int64(uint64(v) & uint64(0xff)), true }
-					ret int64(int8(v)), true
-				}
-				if e.type.size == 2
-				{
-					if e.type.isUnsigned { ret int64(uint64(v) & uint64(0xffff)), true }
-					ret int64(int16(v)), true
-				}
-				if e.type.size == 4
-				{
-					if e.type.isUnsigned { ret int64(uint64(v) & uint64(0xffffffff)), true }
-					ret int64(int32(v)), true
-				}
+				ret clampConstToType(v, e.type), true
 			}
 		}
 		ret v, true
@@ -1101,15 +1116,15 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 		}
 		if e.op == ast.UnaryPos
 		{
-			ret v, true
+			ret clampConstToType(v, e.type), true
 		}
 		if e.op == ast.UnaryNeg
 		{
-			ret -v, true
+			ret clampConstToType(-v, e.type), true
 		}
 		if e.op == ast.UnaryBitNot
 		{
-			ret -1 ^ v, true
+			ret clampConstToType(-1 ^ v, e.type), true
 		}
 		if e.op == ast.UnaryNot
 		{
@@ -1158,7 +1173,7 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 			{
 				ret l * e.right.type.elem.size + r, true
 			}
-			ret l + r, true
+			ret clampConstToType(l + r, e.type), true
 		}
 		if e.op == ast.BinSub
 		{
@@ -1170,40 +1185,52 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 				}
 				ret l - r * e.left.type.elem.size, true
 			}
-			ret l - r, true
+			ret clampConstToType(l - r, e.type), true
 		}
-		if e.op == ast.BinMul { ret l * r, true }
+		if e.op == ast.BinMul { ret clampConstToType(l * r, e.type), true }
 		isUns = isUnsignedConstExprSema(e.left) or isUnsignedConstExprSema(e.right)
+		isArithUns = isUns
+		if e.type != nil and e.type.isInt()
+		{
+			isArithUns = e.type.isUnsigned
+		}
 		if e.op == ast.BinDiv and r != 0
 		{
-			if isUns
+			if isArithUns
 			{
-				ret int64(uint64(l) / uint64(r)), true
+				ul = uint64(clampConstToType(l, e.type))
+				ur = uint64(clampConstToType(r, e.type))
+				if ur == 0 { ret 0, false }
+				ret clampConstToType(int64(ul / ur), e.type), true
 			}
-			if l == -9223372036854775807 - 1 and r == -1 { ret l, true }
-			ret l / r, true
+			if l == -9223372036854775807 - 1 and r == -1 { ret clampConstToType(l, e.type), true }
+			ret clampConstToType(l / r, e.type), true
 		}
 		if e.op == ast.BinMod and r != 0
 		{
-			if isUns
+			if isArithUns
 			{
-				ret int64(uint64(l) % uint64(r)), true
+				ul = uint64(clampConstToType(l, e.type))
+				ur = uint64(clampConstToType(r, e.type))
+				if ur == 0 { ret 0, false }
+				ret clampConstToType(int64(ul % ur), e.type), true
 			}
 			if l == -9223372036854775807 - 1 and r == -1 { ret 0, true }
-			ret l % r, true
+			ret clampConstToType(l % r, e.type), true
 		}
-		if e.op == ast.BinShl { ret l << r, true }
+		if e.op == ast.BinShl { ret clampConstToType(l << r, e.type), true }
 		if e.op == ast.BinShr
 		{
-			if isUnsignedConstExprSema(e.left)
+			if isUnsignedConstExprSema(e.left) or (e.type != nil and e.type.isInt() and e.type.isUnsigned)
 			{
-				ret int64(uint64(l) >> uint64(r)), true
+				ul = uint64(clampConstToType(l, e.type))
+				ret clampConstToType(int64(ul >> uint64(r)), e.type), true
 			}
-			ret l >> r, true
+			ret clampConstToType(l >> r, e.type), true
 		}
-		if e.op == ast.BinBitOr { ret l | r, true }
-		if e.op == ast.BinBitAnd { ret l & r, true }
-		if e.op == ast.BinBitXor { ret l ^ r, true }
+		if e.op == ast.BinBitOr { ret clampConstToType(l | r, e.type), true }
+		if e.op == ast.BinBitAnd { ret clampConstToType(l & r, e.type), true }
+		if e.op == ast.BinBitXor { ret clampConstToType(l ^ r, e.type), true }
 		if e.op == ast.BinEq { if l == r { ret 1, true } ret 0, true }
 		if e.op == ast.BinNe { if l != r { ret 1, true } ret 0, true }
 		if e.op == ast.BinLt

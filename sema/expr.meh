@@ -23,6 +23,26 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 			else
 			{
 				subT = c.resolveType(c.checkExpr(e.left))
+				if subT.isArray() and subT.arrayLen < 0 and subT.dimExpr != nil
+				{
+					// C99 VLA sizeof: rewrite to runtime `((size_t)dimExpr) * elemSize`
+					dimCast = new ast.Expr(ast.ExprCast, e.span)
+					dimCast.type = c.types.longU
+					dimCast.left = subT.dimExpr
+					elemSz:int64 = 1
+					if subT.elem != nil and subT.elem.size > 0 { elemSz = subT.elem.size }
+					szLit = new ast.Expr(ast.ExprIntLit, e.span)
+					szLit.intVal = uint64(elemSz)
+					szLit.isUnsigned = true
+					szLit.isLong = true
+					szLit.type = c.types.longU
+					e.kind = ast.ExprBinary
+					e.op = ast.BinMul
+					e.left = dimCast
+					e.right = szLit
+					e.type = c.types.longU
+					ret e.type
+				}
 				if subT.isVoid()
 				{
 					e.intVal = 1
@@ -45,6 +65,25 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		else if e.op == ast.IntLitOpSizeofType and e.type != nil
 		{
 			rt = c.resolveType(e.type)
+			if rt.isArray() and rt.arrayLen < 0 and rt.dimExpr != nil
+			{
+				dimCast = new ast.Expr(ast.ExprCast, e.span)
+				dimCast.type = c.types.longU
+				dimCast.left = rt.dimExpr
+				elemSz:int64 = 1
+				if rt.elem != nil and rt.elem.size > 0 { elemSz = rt.elem.size }
+				szLit = new ast.Expr(ast.ExprIntLit, e.span)
+				szLit.intVal = uint64(elemSz)
+				szLit.isUnsigned = true
+				szLit.isLong = true
+				szLit.type = c.types.longU
+				e.kind = ast.ExprBinary
+				e.op = ast.BinMul
+				e.left = dimCast
+				e.right = szLit
+				e.type = c.types.longU
+				ret e.type
+			}
 			if rt.isVoid()
 			{
 				e.intVal = 1
@@ -169,11 +208,15 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 	if e.kind == ast.ExprGeneric
 	{
 		ctrlT = decayArray(c.checkExpr(e.cond))
+		if ctrlT.kind == ast.TypeFunc
+		{
+			ctrlT = ast.PtrType(ctrlT)
+		}
 		selected:ast.Expr = nil
 		for i = 0; i < len(e.genericTypes); i += 1
 		{
 			gt = c.resolveType(e.genericTypes[i])
-			if ast.SameType(ctrlT, gt)
+			if ast.GenericTypeMatches(ctrlT, gt)
 			{
 				selected = e.genericExprs[i]
 				break
@@ -335,6 +378,19 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 	}
 	if e.kind == ast.ExprIdent
 	{
+		if e.isEnumConst
+		{
+			ev0 = int64(e.intVal)
+			if ev0 < -2147483648 or ev0 > 2147483647
+			{
+				e.type = c.types.longS
+			}
+			else
+			{
+				e.type = c.types.intS
+			}
+			ret e.type
+		}
 		sym, found = c.lookupVar(e.name)
 		if found
 		{
@@ -367,7 +423,14 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		{
 			e.isEnumConst = true
 			e.intVal = uint64(ev)
-			e.type = c.types.intS
+			if ev < -2147483648 or ev > 2147483647
+			{
+				e.type = c.types.longS
+			}
+			else
+			{
+				e.type = c.types.intS
+			}
 			ret e.type
 		}
 		g, isGlob = c.globals[e.name]
@@ -484,7 +547,7 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 			e.type = t
 			ret e.type
 		}
-		if t.isInt() and t.size < 4
+		if t.isInt() and (t.size < 4 or (e.left != nil and e.left.fieldBitWidth > 0 and e.left.fieldBitWidth < 32 and t.size <= 4))
 		{
 			e.type = c.types.intS
 		}
@@ -546,7 +609,11 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		rt = c.checkExpr(e.right)
 		if lt.isArithmetic() and rt.isArithmetic()
 		{
-			e.type = ast.CommonArithType(lt, rt)
+			plt = lt
+			prt = rt
+			if e.left != nil and e.left.fieldBitWidth > 0 and e.left.fieldBitWidth < 32 and plt.isInt() and plt.size <= 4 { plt = c.types.intS }
+			if e.right != nil and e.right.fieldBitWidth > 0 and e.right.fieldBitWidth < 32 and prt.isInt() and prt.size <= 4 { prt = c.types.intS }
+			e.type = ast.CommonArithType(plt, prt)
 		}
 		else if lt.isInt() and rt.isPtr()
 		{
@@ -980,6 +1047,14 @@ fn checkExprImpl(c:checker, e:ast.Expr) ast.Type
 		}
 		lt = decayArray(c.checkExpr(e.left))
 		rt = decayArray(c.checkExpr(e.right))
+		if e.left != nil and e.left.fieldBitWidth > 0 and e.left.fieldBitWidth < 32 and lt.isInt() and lt.size <= 4
+		{
+			lt = c.types.intS
+		}
+		if e.right != nil and e.right.fieldBitWidth > 0 and e.right.fieldBitWidth < 32 and rt.isInt() and rt.size <= 4
+		{
+			rt = c.types.intS
+		}
 		if e.op == ast.BinEq or e.op == ast.BinNe or e.op == ast.BinLt or e.op == ast.BinLe or e.op == ast.BinGt or e.op == ast.BinGe or e.op == ast.BinLogAnd or e.op == ast.BinLogOr
 		{
 			if (e.op == ast.BinEq or e.op == ast.BinNe) and (lt.isComplex or rt.isComplex)
