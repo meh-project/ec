@@ -101,19 +101,26 @@ fn writeBlobType(w:writer, t:cppparse.Type)
 	if t.isPack { cF = cF | 4 }
 	if t.packIndexExpr != nil { cF = cF | 8 }
 	if t.spliceExpr != nil { cF = cF | 16 }
+	if t.isVolatile { cF = cF | 32 }
+	if t.isClass { cF = cF | 64 }
+	if t.hasTemplateArgs { cF = cF | 128 }
 	w.u8(cF)
 	w.i64(t.size)
 	w.i64(t.align)
 	w.i64(t.alignOverride)
 	w.u8(t.intKind)
 	uF:int64 = 0
-	if t.isUnsigned { uF = 1 }
+	if t.isUnsigned { uF = uF | 1 }
+	if t.isVariadic { uF = uF | 2 }
+	if t.isElaborated { uF = uF | 4 }
+	if t.enclosingClass != nil { uF = uF | 8 }
 	w.u8(uF)
 	w.i64(t.arrayLen)
 	writeBlobExpr(w, t.arrayLenExpr)
 	writeBlobExpr(w, t.decltypeExpr)
 	if t.packIndexExpr != nil { writeBlobExpr(w, t.packIndexExpr) }
 	if t.spliceExpr != nil { writeBlobExpr(w, t.spliceExpr) }
+	if t.enclosingClass != nil { writeBlobType(w, t.enclosingClass) }
 	writeInlineStr(w, t.name)
 	writeInlineStrList(w, t.qualifiers)
 	writeInlineStr(w, t.ownerModule)
@@ -141,16 +148,23 @@ fn readBlobType(r:reader) cppparse.Type
 	t.isConst = (cF & 1) != 0
 	t.isUnion = (cF & 2) != 0
 	t.isPack = (cF & 4) != 0
+	t.isVolatile = (cF & 32) != 0
+	t.isClass = (cF & 64) != 0
+	t.hasTemplateArgs = (cF & 128) != 0
 	t.size = r.i64()
 	t.align = r.i64()
 	t.alignOverride = r.i64()
 	t.intKind = r.u8()
-	t.isUnsigned = r.u8() != 0
+	uF = r.u8()
+	t.isUnsigned = (uF & 1) != 0
+	t.isVariadic = (uF & 2) != 0
+	t.isElaborated = (uF & 4) != 0
 	t.arrayLen = r.i64()
 	t.arrayLenExpr = readBlobExpr(r)
 	t.decltypeExpr = readBlobExpr(r)
 	if (cF & 8) != 0 { t.packIndexExpr = readBlobExpr(r) }
 	if (cF & 16) != 0 { t.spliceExpr = readBlobExpr(r) }
+	if (uF & 8) != 0 { t.enclosingClass = readBlobType(r) }
 	t.name = readInlineStr(r)
 	t.qualifiers = readInlineStrList(r)
 	t.ownerModule = readInlineStr(r)
@@ -172,13 +186,22 @@ fn readBlobType(r:reader) cppparse.Type
 
 fn blobF64ToBits(v:float64) uint64
 {
-	if v == 0.0 { ret uint64(0) }
+	if v != v { ret uint64(0x7FF8000000000000) }
+	if v == 0.0
+	{
+		if 1.0 / v < 0.0 { ret uint64(1) << uint64(63) }
+		ret uint64(0)
+	}
 	sign:uint64 = 0
 	x = v
 	if x < 0.0
 	{
 		sign = uint64(1) << uint64(63)
 		x = -x
+	}
+	if x > 1.7976931348623157e308
+	{
+		ret sign | (uint64(0x7FF) << uint64(52))
 	}
 	exp:int64 = 1023
 	for x >= 2.0
@@ -187,22 +210,57 @@ fn blobF64ToBits(v:float64) uint64
 		exp += 1
 		if exp >= 2047 { ret sign | (uint64(0x7FF) << uint64(52)) }
 	}
-	for x < 1.0
+	for x < 1.0 and exp > 0
 	{
 		x = x * 2.0
 		exp -= 1
-		if exp <= 0 { ret sign }
 	}
-	mant = uint64((x - 1.0) * 4503599627370496.0)
+	if exp == 0
+	{
+		// Subnormal: value = mant * 2^-1074; x is scaled by 2^1023 so x * 2^51 = mant
+		mant = uint64(x * 2251799813685248.0 + 0.5)
+		ret sign | (mant & uint64(0x000FFFFFFFFFFFFF))
+	}
+	mant = uint64((x - 1.0) * 4503599627370496.0 + 0.5)
+	if mant >= uint64(4503599627370496)
+	{
+		mant = uint64(0)
+		exp += 1
+	}
 	ret sign | (uint64(exp) << uint64(52)) | (mant & uint64(0x000FFFFFFFFFFFFF))
 }
 
 fn blobBitsToF64(bits:uint64) float64
 {
-	if bits == uint64(0) { ret 0.0 }
 	neg = (bits >> uint64(63)) != uint64(0)
-	exp = int64((bits >> uint64(52)) & uint64(0x7FF)) - 1023
+	expRaw = int64((bits >> uint64(52)) & uint64(0x7FF))
 	mant = bits & uint64(0x000FFFFFFFFFFFFF)
+	if expRaw == 0x7FF
+	{
+		if mant != uint64(0)
+		{
+			z:float64 = 0.0
+			ret z / z
+		}
+		o:float64 = 1.0
+		z:float64 = 0.0
+		if neg { ret -o / z }
+		ret o / z
+	}
+	if expRaw == 0
+	{
+		if mant == uint64(0)
+		{
+			z:float64 = 0.0
+			if neg { ret -z }
+			ret z
+		}
+		val = float64(mant) / 4503599627370496.0
+		for k = 0; k < 1022; k += 1 { val = val * 0.5 }
+		if neg { val = -val }
+		ret val
+	}
+	exp = expRaw - 1023
 	val = 1.0 + float64(mant) / 4503599627370496.0
 	for exp > 0
 	{
@@ -242,6 +300,9 @@ fn writeBlobExpr(w:writer, e:cppparse.Expr)
 	if e.isArrayNewDel { flags = flags | 64 }
 	if e.isChar { flags = flags | 128 }
 	w.u8(flags)
+	ef2:int64 = (e.strEnc & 7)
+	if e.isParen { ef2 = ef2 | 8 }
+	w.u8(ef2)
 	writeInlineStr(w, e.strVal)
 	writeInlineStr(w, e.name)
 	writeInlineStrList(w, e.qualifiers)
@@ -268,7 +329,9 @@ fn writeBlobExpr(w:writer, e:cppparse.Expr)
 			cf:int64 = 0
 			if cap.byRef { cf = cf | 1 }
 			if cap.isThis { cf = cf | 2 }
+			if cap.initExpr != nil { cf = cf | 4 }
 			w.u8(cf)
+			if cap.initExpr != nil { writeBlobExpr(w, cap.initExpr) }
 		}
 		w.u32(len(e.lambdaParams))
 		for lp = e.lambdaParams { writeBlobParam(w, lp) }
@@ -310,6 +373,9 @@ fn readBlobExpr(r:reader) cppparse.Expr
 	e.isArrow = (flags & 32) != 0
 	e.isArrayNewDel = (flags & 64) != 0
 	e.isChar = (flags & 128) != 0
+	ef2 = r.u8()
+	e.strEnc = ef2 & 7
+	e.isParen = (ef2 & 8) != 0
 	e.strVal = readInlineStr(r)
 	e.name = readInlineStr(r)
 	e.qualifiers = readInlineStrList(r)
@@ -338,7 +404,9 @@ fn readBlobExpr(r:reader) cppparse.Expr
 			if r.hasErr() { break }
 			cn = readInlineStr(r)
 			cf = r.u8()
-			append(e.captures, new cppparse.LambdaCapture(cn, (cf & 1) != 0, (cf & 2) != 0, new diag.Span("<bmi>", 0, 0)))
+			lc = new cppparse.LambdaCapture(cn, (cf & 1) != 0, (cf & 2) != 0, new diag.Span("<bmi>", 0, 0))
+			if (cf & 4) != 0 { lc.initExpr = readBlobExpr(r) }
+			append(e.captures, lc)
 		}
 		nLP = r.u32()
 		for i = 0; i < nLP; i += 1
@@ -528,11 +596,14 @@ fn writeBlobTemplateParam(w:writer, tp:cppparse.TemplateParam)
 	flags:int64 = 0
 	if tp.isType { flags = flags | 1 }
 	if tp.isPack { flags = flags | 2 }
+	if tp.isTemplateTemplate { flags = flags | 4 }
+	if tp.conceptType != nil { flags = flags | 8 }
 	w.u8(flags)
 	writeInlineStr(w, tp.name)
 	writeBlobType(w, tp.valueType)
 	writeBlobType(w, tp.defaultType)
 	writeBlobExpr(w, tp.defaultExpr)
+	if tp.conceptType != nil { writeBlobType(w, tp.conceptType) }
 }
 
 fn readBlobTemplateParam(r:reader) cppparse.TemplateParam
@@ -541,9 +612,11 @@ fn readBlobTemplateParam(r:reader) cppparse.TemplateParam
 	name = readInlineStr(r)
 	tp = new cppparse.TemplateParam(name, (flags & 1) != 0, new diag.Span("<bmi>", 0, 0))
 	tp.isPack = (flags & 2) != 0
+	tp.isTemplateTemplate = (flags & 4) != 0
 	tp.valueType = readBlobType(r)
 	tp.defaultType = readBlobType(r)
 	tp.defaultExpr = readBlobExpr(r)
+	if (flags & 8) != 0 { tp.conceptType = readBlobType(r) }
 	ret tp
 }
 
@@ -573,6 +646,11 @@ fn readBlobParam(r:reader) cppparse.Param
 fn writeBlobMemInit(w:writer, mi:cppparse.MemInit)
 {
 	writeInlineStr(w, mi.fieldName)
+	mf:int64 = 0
+	if mi.isPack { mf = mf | 1 }
+	if mi.baseType != nil { mf = mf | 2 }
+	w.u8(mf)
+	if mi.baseType != nil { writeBlobType(w, mi.baseType) }
 	w.u32(len(mi.args))
 	for a = mi.args { writeBlobExpr(w, a) }
 }
@@ -581,6 +659,9 @@ fn readBlobMemInit(r:reader) cppparse.MemInit
 {
 	fnm = readInlineStr(r)
 	mi = new cppparse.MemInit(fnm, new diag.Span("<bmi>", 0, 0))
+	mf = r.u8()
+	mi.isPack = (mf & 1) != 0
+	if (mf & 2) != 0 { mi.baseType = readBlobType(r) }
 	n = r.u32()
 	for i = 0; i < n; i += 1
 	{
@@ -627,11 +708,36 @@ fn writeBlobDecl(w:writer, d:cppparse.Decl)
 	if d.hasExplicitThis { flags = flags | 8388608 }
 	if len(d.deleteReason) > 0 { flags = flags | 16777216 }
 	if len(d.contracts) > 0 { flags = flags | 33554432 }
+	if d.isExplicit { flags = flags | 67108864 }
+	if d.isExplicitSpec { flags = flags | 134217728 }
+	if d.isMutable { flags = flags | 268435456 }
+	if d.noUniqueAddress { flags = flags | 536870912 }
+	if d.isAnonFlat { flags = flags | 1073741824 }
 	w.u32(flags)
+	df2:int64 = 0
+	if d.isForwardDecl { df2 = df2 | 1 }
+	if d.bitWidthExpr != nil { df2 = df2 | 2 }
+	if len(d.ownerTemplateArgs) > 0 { df2 = df2 | 4 }
+	if d.assertMsgExpr != nil { df2 = df2 | 8 }
+	if len(d.enumItems) > 0 { df2 = df2 | 16 }
+	w.u8(df2)
+	w.u8(d.refQual)
 	w.u8(d.access)
 	w.u8(d.opKind)
 	writeBlobType(w, d.type)
 	writeBlobExpr(w, d.initExpr)
+	if d.bitWidthExpr != nil { writeBlobExpr(w, d.bitWidthExpr) }
+	if len(d.ownerTemplateArgs) > 0 { writeBlobTemplateArgList(w, d.ownerTemplateArgs) }
+	if d.assertMsgExpr != nil { writeBlobExpr(w, d.assertMsgExpr) }
+	if len(d.enumItems) > 0
+	{
+		w.u32(len(d.enumItems))
+		for ei = d.enumItems
+		{
+			writeInlineStr(w, ei.name)
+			writeBlobExpr(w, ei.valueExpr)
+		}
+	}
 	w.u32(len(d.initArgs))
 	for a = d.initArgs { writeBlobExpr(w, a) }
 	w.u32(len(d.params))
@@ -654,6 +760,7 @@ fn writeBlobDecl(w:writer, d:cppparse.Decl)
 		writeBlobType(w, d.baseTypes[i])
 		bAcc:int64 = 0
 		if i < len(d.baseAccesses) { bAcc = d.baseAccesses[i] }
+		if i < len(d.baseIsVirtual) and d.baseIsVirtual[i] { bAcc = bAcc | 128 }
 		w.u8(bAcc)
 	}
 	writeBlobDecl(w, d.friendDecl)
@@ -710,10 +817,34 @@ fn readBlobDecl(r:reader) cppparse.Decl
 	d.isConsteval = (flags & 2097152) != 0
 	d.isConstinit = (flags & 4194304) != 0
 	d.hasExplicitThis = (flags & 8388608) != 0
+	d.isExplicit = (flags & 67108864) != 0
+	d.isExplicitSpec = (flags & 134217728) != 0
+	d.isMutable = (flags & 268435456) != 0
+	d.noUniqueAddress = (flags & 536870912) != 0
+	d.isAnonFlat = (flags & 1073741824) != 0
+	df2 = r.u8()
+	d.isForwardDecl = (df2 & 1) != 0
+	d.refQual = r.u8()
 	d.access = r.u8()
 	d.opKind = r.u8()
 	d.type = readBlobType(r)
 	d.initExpr = readBlobExpr(r)
+	if (df2 & 2) != 0 { d.bitWidthExpr = readBlobExpr(r) }
+	if (df2 & 4) != 0 { d.ownerTemplateArgs = readBlobTemplateArgList(r) }
+	if (df2 & 8) != 0 { d.assertMsgExpr = readBlobExpr(r) }
+	if (df2 & 16) != 0
+	{
+		nEI = r.u32()
+		for i = 0; i < nEI; i += 1
+		{
+			if r.hasErr() { break }
+			eName = readInlineStr(r)
+			eInit = readBlobExpr(r)
+			eItem = new cppparse.EnumItem(eName, new diag.Span("<bmi>", 0, 0))
+			eItem.valueExpr = eInit
+			append(d.enumItems, eItem)
+		}
+	}
 	nInit = r.u32()
 	if nInit > 0 { d.initArgs = new([]cppparse.Expr) }
 	for i = 0; i < nInit; i += 1
@@ -755,12 +886,15 @@ fn readBlobDecl(r:reader) cppparse.Decl
 	{
 		d.baseTypes = new([]cppparse.Type)
 		d.baseAccesses = new([]int64)
+		d.baseIsVirtual = new([]bool)
 	}
 	for i = 0; i < nBases; i += 1
 	{
 		if r.hasErr() { break }
 		append(d.baseTypes, readBlobType(r))
-		append(d.baseAccesses, r.u8())
+		bAccByte = r.u8()
+		append(d.baseAccesses, bAccByte & 127)
+		append(d.baseIsVirtual, (bAccByte & 128) != 0)
 	}
 	d.friendDecl = readBlobDecl(r)
 	d.friendType = readBlobType(r)

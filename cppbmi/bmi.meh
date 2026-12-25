@@ -5,7 +5,7 @@ const BmiMagic0:int64 = 0x45 // 'E'
 const BmiMagic1:int64 = 0x43 // 'C'
 const BmiMagic2:int64 = 0x42 // 'B'
 const BmiMagic3:int64 = 0x4D // 'M'
-const BmiVersion:int64 = 5
+const BmiVersion:int64 = 6
 
 // TargetHash computes a deterministic 64-bit FNV-1a hash of a target triple string.
 fn TargetHash(triple:string) int64
@@ -214,9 +214,14 @@ class writer
 		cFlag:int64 = 0
 		if t.isConst { cFlag = cFlag | 1 }
 		if t.isUnion { cFlag = cFlag | 2 }
+		if t.isVolatile { cFlag = cFlag | 4 }
+		if t.isVariadic { cFlag = cFlag | 8 }
+		if t.enclosingClass != nil { cFlag = cFlag | 16 }
 		self.u8(cFlag)
 		self.i64(t.size)
 		self.i64(t.align)
+		self.i64(t.alignOverride)
+		self.i64(t.packStartIdx)
 		self.u8(t.intKind)
 		uFlag:int64 = 0
 		if t.isUnsigned { uFlag = 1 }
@@ -226,6 +231,10 @@ class writer
 		self.strRef(t.ownerModule)
 		self.strList(t.nsPath)
 		self.writeTemplateArgsRef(t.templateArgs)
+		if t.enclosingClass != nil
+		{
+			self.writeTypeRef(t.enclosingClass)
+		}
 		if t.elem != nil
 		{
 			self.u8(1)
@@ -284,12 +293,17 @@ class writer
 		if f.isVariadic { flags = flags | 65536 }
 		if f.isConsteval { flags = flags | 131072 }
 		if f.hasExplicitThis { flags = flags | 262144 }
+		if f.isExplicit { flags = flags | 524288 }
+		if f.hasTemplateArgs { flags = flags | 1048576 }
 		self.u32(flags)
 		self.u8(f.access)
 		self.u8(f.opKind)
+		self.u8(f.refQual)
 		self.i64(f.vtableSlot)
 		self.i64(f.baseOffset)
 		self.i64(f.bodyBlobIdx)
+		self.i64(f.packStartIdx)
+		self.strRef(f.deleteReason)
 		self.writeTemplateArgsRef(f.templateArgs)
 		self.writeTemplateArgsRef(f.ownerClassTArgs)
 	}
@@ -320,7 +334,9 @@ class writer
 			for bs = t.bases
 			{
 				self.writeTypeRef(bs.baseType)
-				self.u8(bs.access)
+				bAccByte = bs.access
+				if bs.isVirtual { bAccByte = bAccByte | 128 }
+				self.u8(bAccByte)
 				self.i64(bs.offset)
 			}
 			self.strList(t.friendClasses)
@@ -334,6 +350,10 @@ class writer
 				sf:int64 = 0
 				if fld.isStatic { sf = sf | 1 }
 				if fld.isBitfield { sf = sf | 2 }
+				if fld.isMutable { sf = sf | 4 }
+				if fld.noUniqueAddress { sf = sf | 8 }
+				if fld.inUnion { sf = sf | 16 }
+				if fld.defaultInit != nil { sf = sf | 32 }
 				self.u8(sf)
 				if fld.isBitfield
 				{
@@ -342,6 +362,10 @@ class writer
 				}
 				self.strRef(fld.mangledName)
 				self.writeTypeRef(fld.type)
+				if fld.defaultInit != nil
+				{
+					writeBlobExpr(self, fld.defaultInit)
+				}
 			}
 			self.u32(len(t.ctors))
 			for ct = t.ctors
@@ -624,8 +648,12 @@ class reader
 		cFlag = self.u8()
 		t.isConst = (cFlag & 1) != 0
 		t.isUnion = (cFlag & 2) != 0
+		t.isVolatile = (cFlag & 4) != 0
+		t.isVariadic = (cFlag & 8) != 0
 		t.size = self.i64()
 		t.align = self.i64()
+		t.alignOverride = self.i64()
+		t.packStartIdx = self.i64()
 		t.intKind = self.u8()
 		t.isUnsigned = self.u8() != 0
 		t.arrayLen = self.i64()
@@ -633,6 +661,10 @@ class reader
 		t.ownerModule = self.strRef()
 		t.nsPath = self.strList()
 		t.templateArgs = self.readTemplateArgsRef()
+		if (cFlag & 16) != 0
+		{
+			t.enclosingClass = self.readTypeRef()
+		}
 		hasElem = self.u8()
 		if hasElem != 0
 		{
@@ -698,11 +730,16 @@ class reader
 		f.isVariadic = (flags & 65536) != 0
 		f.isConsteval = (flags & 131072) != 0
 		f.hasExplicitThis = (flags & 262144) != 0
+		f.isExplicit = (flags & 524288) != 0
+		f.hasTemplateArgs = (flags & 1048576) != 0
 		f.access = self.u8()
 		f.opKind = self.u8()
+		f.refQual = self.u8()
 		f.vtableSlot = self.i64()
 		f.baseOffset = self.i64()
 		f.bodyBlobIdx = self.i64()
+		f.packStartIdx = self.i64()
+		f.deleteReason = self.strRef()
 		f.templateArgs = self.readTemplateArgsRef()
 		f.ownerClassTArgs = self.readTemplateArgsRef()
 		ret f
@@ -736,9 +773,13 @@ class reader
 			{
 				if self.hasErr() { break }
 				bt = self.readTypeRef()
-				bAcc = self.u8()
+				bAccByte = self.u8()
+				bAcc = bAccByte & 127
+				bVirt = (bAccByte & 128) != 0
 				bOff = self.i64()
-				append(t.bases, new cppparse.BaseSpec(bt, bAcc, bOff))
+				bsR = new cppparse.BaseSpec(bt, bAcc, bOff)
+				bsR.isVirtual = bVirt
+				append(t.bases, bsR)
 			}
 			t.friendClasses = self.strList()
 			t.friendFuncs = self.strList()
@@ -753,6 +794,10 @@ class reader
 				sf = self.u8()
 				isSt = (sf & 1) != 0
 				isBf = (sf & 2) != 0
+				isMut = (sf & 4) != 0
+				isNUA = (sf & 8) != 0
+				inUn = (sf & 16) != 0
+				hasDI = (sf & 32) != 0
 				bfW:int64 = 0
 				bfO:int64 = 0
 				if isBf
@@ -766,9 +811,16 @@ class reader
 				fld.offset = off
 				fld.isStatic = isSt
 				fld.isBitfield = isBf
+				fld.isMutable = isMut
+				fld.noUniqueAddress = isNUA
+				fld.inUnion = inUn
 				fld.bitWidth = bfW
 				fld.bitOffset = bfO
 				fld.mangledName = mname
+				if hasDI
+				{
+					fld.defaultInit = readBlobExpr(self)
+				}
 				append(t.fields, fld)
 			}
 			nCtors = self.u32()
