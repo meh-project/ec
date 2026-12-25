@@ -527,7 +527,7 @@ fn expandLineIntoScratch(pp:engine, text:string, hide:map[string]bool) bool
 					m.cachedBluePaint = false
 					m.cachedEpoch = pp.macroEpoch
 				}
-				// If an object-like macro expands to a function-like macro name and '(' follows in the outer stream, invoke it.
+				// If an object-like macro expands to a function-like macro name (or ends with one) and '(' follows in the outer stream, invoke it.
 				if len(exp) > 0
 				{
 					j = i
@@ -537,24 +537,36 @@ fn expandLineIntoScratch(pp:engine, text:string, hide:map[string]bool) bool
 					}
 					if j < n and text[j] == 40
 					{
-						trimmed = strings.Trim(exp)
-						m2, ok2 = pp.macros[trimmed]
-						if ok2 and m2.isFunc and !hide[trimmed] and trimmed != word
+						tailEnd = len(exp)
+						for tailEnd > 0 and (exp[tailEnd - 1] == 32 or exp[tailEnd - 1] == 9) { tailEnd -= 1 }
+						tailStart = tailEnd
+						for tailStart > 0 and isIdentChar(int64(exp[tailStart - 1])) { tailStart -= 1 }
+						if tailStart < tailEnd
 						{
-							aBase2, aCnt2, afterParen, okArgs = parseMacroArgsInto(pp, text, j + 1)
-							if okArgs
+							lastW = strings.Substring(exp, tailStart, tailEnd - tailStart)
+							m2, ok2 = pp.macros[lastW]
+							if ok2 and m2.isFunc and !hide[lastW] and lastW != word
 							{
-								i = afterParen
-								substituted = substituteFuncMacro(pp, m2, aBase2, aCnt2, hide)
+								aBase2, aCnt2, afterParen, okArgs = parseMacroArgsInto(pp, text, j + 1)
+								if okArgs
+								{
+									i = afterParen
+									substituted = substituteFuncMacro(pp, m2, aBase2, aCnt2, hide)
+									pp.argDepth = aBase2
+									prevH1 = hide[word]
+									if !prevH1 { hide[word] = true; pp.hideDepth += 1 }
+									prevH2 = hide[lastW]
+									if !prevH2 { hide[lastW] = true; pp.hideDepth += 1 }
+									exp2 = expandLine(pp, substituted, hide)
+									if !prevH2 { hide[lastW] = false; pp.hideDepth -= 1 }
+									if !prevH1 { hide[word] = false; pp.hideDepth -= 1 }
+									if tailStart > 0 { pp.scratchPutSub(exp, 0, tailStart) }
+									pp.scratchPutStr(exp2)
+									verbatimStart = i
+									continue
+								}
 								pp.argDepth = aBase2
-								prevH2 = hide[trimmed]
-								if !prevH2 { hide[trimmed] = true; pp.hideDepth += 1 }
-								pp.scratchPutStr(expandLine(pp, substituted, hide))
-								if !prevH2 { hide[trimmed] = false; pp.hideDepth -= 1 }
-								verbatimStart = i
-								continue
 							}
-							pp.argDepth = aBase2
 						}
 					}
 				}
@@ -743,10 +755,17 @@ fn substituteFuncMacro(pp:engine, m:macro, argBase:int64, argCount:int64, hide:m
 	body = m.body
 	if m.isVariadic and strings.Contains(body, "__VA_OPT__")
 	{
-		body = expandVaOpt(body, len(strings.Trim(vaRaw)) > 0)
+		hasVaTokens = false
+		if len(strings.Trim(vaRaw)) > 0
+		{
+			vaExp = strings.Trim(stripBluePaint(expandLine(pp, vaRaw, hide)))
+			hasVaTokens = len(vaExp) > 0
+		}
+		body = expandVaOpt(body, hasVaTokens)
 	}
 	n = len(body)
 	base = pp.scratchLen
+	pasteFloor = base
 	i:int64 = 0
 	lastWasEmptyParam:bool = false
 	for i < n
@@ -773,19 +792,22 @@ fn substituteFuncMacro(pp:engine, m:macro, argBase:int64, argCount:int64, hide:m
 			}
 			pp.scratchPutSub(body, start, i)
 			lastWasEmptyParam = false
+			pasteFloor = base
 			continue
 		}
 		if ch == 35 and i + 1 < n and body[i + 1] == 35
 		{
-			// Token paste ##: trim trailing spaces from scratch (unless left operand was empty placemarker) and leading spaces after ##
-			if !lastWasEmptyParam
+			// Token paste ##: trim trailing spaces from scratch down to pasteFloor
+			// (preserves spaces before an empty left placemarker while still trimming
+			// spaces between an empty placemarker and a subsequent ##).
+			trimLim = base
+			if lastWasEmptyParam { trimLim = pasteFloor }
+			for pp.scratchLen > trimLim and (pp.scratch[pp.scratchLen - 1] == 32 or pp.scratch[pp.scratchLen - 1] == 9)
 			{
-				for pp.scratchLen > base and (pp.scratch[pp.scratchLen - 1] == 32 or pp.scratch[pp.scratchLen - 1] == 9)
-				{
-					pp.scratchLen -= 1
-				}
+				pp.scratchLen -= 1
 			}
 			lastWasEmptyParam = false
+			pasteFloor = base
 			i += 2
 			for i < n and (body[i] == 32 or body[i] == 9)
 			{
@@ -828,6 +850,7 @@ fn substituteFuncMacro(pp:engine, m:macro, argBase:int64, argCount:int64, hide:m
 						if len(sv) == 0
 						{
 							lastWasEmptyParam = true
+							pasteFloor = pp.scratchLen
 						}
 					}
 				}
@@ -890,11 +913,13 @@ fn substituteFuncMacro(pp:engine, m:macro, argBase:int64, argCount:int64, hide:m
 					sv = stripBluePaint(pp.argRaw[argBase + pIdx])
 					pp.scratchPutStr(sv)
 					lastWasEmptyParam = len(sv) == 0
+					if lastWasEmptyParam { pasteFloor = pp.scratchLen } else { pasteFloor = base }
 				}
 				else
 				{
 					pp.scratchPutStr(w)
 					lastWasEmptyParam = false
+					pasteFloor = base
 				}
 			}
 			else
@@ -1165,10 +1190,35 @@ fn stripBytesInto(src:[]byte, n:int64, reuseBuf:[]byte) strippedLines
 			bufLen += 1
 			if ch == 92 and i + 1 < n
 			{
-				i += 1
-				buf[bufLen] = src[i]
-				bufLen += 1
-				i += 1
+				// Skip any phase-2 backslash-newline splices before consuming the escaped char
+				// (e.g. `"C:\\\nUsers"` splices `\\\n` before the first `\` escapes `U`).
+				j = i + 1
+				for j + 1 < n and src[j] == 92
+				{
+					if src[j + 1] == 10
+					{
+						pendingNewlines += 1
+						j += 2
+						continue
+					}
+					if j + 2 < n and src[j + 1] == 13 and src[j + 2] == 10
+					{
+						pendingNewlines += 1
+						j += 3
+						continue
+					}
+					break
+				}
+				if j < n
+				{
+					buf[bufLen] = src[j]
+					bufLen += 1
+					i = j + 1
+				}
+				else
+				{
+					i = j
+				}
 				continue
 			}
 			if int64(ch) == inQuote
@@ -1412,11 +1462,13 @@ fn stripBluePaint(s:string) string
 
 fn escapeString(s:string) string
 {
-	// C11 6.10.3.2p2: insert '\' before '"' and '\' only inside string literals
-	// and character constants (including delimiting quotes). Outside literals,
-	// backslashes are preserved verbatim (critical for GNU asm macro \arg).
+	// C11 6.10.3.2p2: trim outer whitespace, collapse internal whitespace runs
+	// outside quotes to a single space, and insert '\' before '"' and '\' only
+	// inside string literals and character constants.
+	s = strings.Trim(s)
 	buf = bytes(0)
 	inQuote:int64 = 0
+	prevSpace = false
 	for i = 0; i < len(s); i += 1
 	{
 		ch = int64(s[i])
@@ -1476,6 +1528,16 @@ fn escapeString(s:string) string
 			}
 			continue
 		}
+		if ch == 32 or ch == 9
+		{
+			if !prevSpace
+			{
+				append(buf, byte(32))
+				prevSpace = true
+			}
+			continue
+		}
+		prevSpace = false
 		if ch == 34
 		{
 			inQuote = 34
@@ -1484,7 +1546,12 @@ fn escapeString(s:string) string
 		}
 		else if ch == 39
 		{
-			inQuote = 39
+			// Do not enter quote mode for C++14/C23 numeric digit separators like 1'000
+			isDigitSep = i > 0 and i + 1 < len(s) and isIdentChar(int64(s[i - 1])) and isIdentChar(int64(s[i + 1]))
+			if !isDigitSep
+			{
+				inQuote = 39
+			}
 			append(buf, byte(39))
 		}
 		else
