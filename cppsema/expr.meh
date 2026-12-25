@@ -969,6 +969,14 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			base = base.elem
 		}
 		base = resolveType(c, base, e.span)
+		if base.kind == cppparse.TypeStruct and e.name != "" and base.name != "" and e.name != base.name
+		{
+			dtorNamed = resolveType(c, cppparse.MakeNamedType(e.qualifiers, e.name), e.span)
+			if dtorNamed == nil or !cppparse.TypesEqualIgnoringTopConst(dtorNamed.stripRef(), base)
+			{
+				c.diags.addError(e.span, "destructor name '~" + e.name + "' does not match type '" + base.name + "'")
+			}
+		}
 		if base.kind == cppparse.TypeStruct and base.dtor != nil and !base.hasTrivialDtor
 		{
 			e.resolvedFunc = base.dtor
@@ -3122,10 +3130,8 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if len(id.qualifiers) == 0 and id.name == "__builtin_is_constant_evaluated"
 		{
-			e.kind = cppparse.ExprBoolLit
-			e.boolVal = false
-			e.left = nil
-			e.args = new([]cppparse.Expr)
+			// Do not mutate the AST node in-place: constexpr functions share this AST
+			// between compile-time evaluation (true) and runtime lowering (false).
 			e.type = cppparse.MakeBoolType()
 			e.isLValue = false
 			ret e.type
@@ -4231,6 +4237,53 @@ fn evalRequiresExpr(c:checker, e:cppparse.Expr) bool
 	ret true
 }
 
+fn clampCppConstToType(v:int64, t:cppparse.Type) int64
+{
+	if t == nil { ret v }
+	st = t.stripRef()
+	if st.kind == cppparse.TypeBool
+	{
+		if v != 0 { ret 1 }
+		ret 0
+	}
+	if !st.isIntegral() { ret v }
+	if st.size == 1
+	{
+		if st.isUnsigned { ret int64(uint64(v) & uint64(0xff)) }
+		ret int64(int8(v))
+	}
+	if st.size == 2
+	{
+		if st.isUnsigned { ret int64(uint64(v) & uint64(0xffff)) }
+		ret int64(int16(v))
+	}
+	if st.size == 4
+	{
+		if st.isUnsigned { ret int64(uint64(v) & uint64(0xffffffff)) }
+		ret int64(int32(v))
+	}
+	ret v
+}
+
+fn isCppConstExprUnsigned(e:cppparse.Expr) bool
+{
+	if e == nil { ret false }
+	if e.type != nil and e.type.stripRef().isIntegral()
+	{
+		ret e.type.stripRef().isUnsigned
+	}
+	if e.kind == cppparse.ExprIntLit { ret e.isUnsigned }
+	if e.kind == cppparse.ExprSizeofType or e.kind == cppparse.ExprSizeofExpr or e.kind == cppparse.ExprAlignofType or e.kind == cppparse.ExprSizeofPack
+	{
+		ret true
+	}
+	if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.stripRef().isIntegral()
+	{
+		ret e.targetType.stripRef().isUnsigned
+	}
+	ret false
+}
+
 fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 {
 	if e == nil { ret 0, false }
@@ -4419,7 +4472,9 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 	{
 		v, ok = evalConstInt(c, e.left)
 		if !ok { ret 0, false }
-		ret v, true
+		ct = e.type
+		if ct == nil and e.targetType != nil { ct = resolveType(c, e.targetType, e.span) }
+		ret clampCppConstToType(v, ct), true
 	}
 	if e.kind == cppparse.ExprInitList
 	{
@@ -4431,17 +4486,26 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 	if e.kind == cppparse.ExprConstruct
 	{
 		if len(e.args) == 0 { ret 0, true }
-		if len(e.args) == 1 { ret evalConstInt(c, e.args[0]) }
+		if len(e.args) == 1
+		{
+			v, ok = evalConstInt(c, e.args[0])
+			if !ok { ret 0, false }
+			ct = e.type
+			if ct == nil and e.targetType != nil { ct = resolveType(c, e.targetType, e.span) }
+			ret clampCppConstToType(v, ct), true
+		}
 		ret 0, false
 	}
 	if e.kind == cppparse.ExprUnary
 	{
 		v, ok = evalConstInt(c, e.left)
 		if !ok { ret 0, false }
-		if e.op == cppparse.UnaryNeg { ret -v, true }
-		if e.op == cppparse.UnaryPlus { ret v, true }
+		ut = e.type
+		if ut == nil and e.left != nil { ut = e.left.type }
+		if e.op == cppparse.UnaryNeg { ret clampCppConstToType(-v, ut), true }
+		if e.op == cppparse.UnaryPlus { ret clampCppConstToType(v, ut), true }
 		if e.op == cppparse.UnaryNot { if v == 0 { ret 1, true }; ret 0, true }
-		if e.op == cppparse.UnaryBitNot { ret ~v, true }
+		if e.op == cppparse.UnaryBitNot { ret clampCppConstToType(~v, ut), true }
 		ret 0, false
 	}
 	if e.kind == cppparse.ExprBinary
@@ -4474,22 +4538,61 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		lv, okL = evalConstInt(c, e.left)
 		rv, okR = evalConstInt(c, e.right)
 		if !okL or !okR { ret 0, false }
-		if e.op == cppparse.BinAdd { ret lv + rv, true }
-		if e.op == cppparse.BinSub { ret lv - rv, true }
-		if e.op == cppparse.BinMul { ret lv * rv, true }
-		if e.op == cppparse.BinDiv { if rv == 0 or (lv == -9223372036854775807 - 1 and rv == -1) { ret 0, false }; ret lv / rv, true }
-		if e.op == cppparse.BinMod { if rv == 0 or (lv == -9223372036854775807 - 1 and rv == -1) { ret 0, false }; ret lv % rv, true }
-		if e.op == cppparse.BinBitAnd { ret lv & rv, true }
-		if e.op == cppparse.BinBitOr { ret lv | rv, true }
-		if e.op == cppparse.BinBitXor { ret lv ^ rv, true }
-		if e.op == cppparse.BinShl { if rv < 0 or rv >= 64 { ret 0, false }; ret lv << rv, true }
-		if e.op == cppparse.BinShr { if rv < 0 or rv >= 64 { ret 0, false }; ret lv >> rv, true }
+		isUnsL = isCppConstExprUnsigned(e.left)
+		isUnsR = isCppConstExprUnsigned(e.right)
+		isUnsCmp = isUnsL or isUnsR
+		bt = e.type
+		isUnsArith = isUnsCmp
+		if bt != nil and bt.isIntegral() { isUnsArith = bt.isUnsigned }
+		if e.op == cppparse.BinAdd { ret clampCppConstToType(lv + rv, bt), true }
+		if e.op == cppparse.BinSub { ret clampCppConstToType(lv - rv, bt), true }
+		if e.op == cppparse.BinMul { ret clampCppConstToType(lv * rv, bt), true }
+		if e.op == cppparse.BinDiv
+		{
+			if rv == 0 { ret 0, false }
+			if isUnsArith
+			{
+				ul = uint64(clampCppConstToType(lv, bt))
+				ur = uint64(clampCppConstToType(rv, bt))
+				if ur == 0 { ret 0, false }
+				ret clampCppConstToType(int64(ul / ur), bt), true
+			}
+			if lv == -9223372036854775807 - 1 and rv == -1 { ret 0, false }
+			ret clampCppConstToType(lv / rv, bt), true
+		}
+		if e.op == cppparse.BinMod
+		{
+			if rv == 0 { ret 0, false }
+			if isUnsArith
+			{
+				ul = uint64(clampCppConstToType(lv, bt))
+				ur = uint64(clampCppConstToType(rv, bt))
+				if ur == 0 { ret 0, false }
+				ret clampCppConstToType(int64(ul % ur), bt), true
+			}
+			if lv == -9223372036854775807 - 1 and rv == -1 { ret 0, false }
+			ret clampCppConstToType(lv % rv, bt), true
+		}
+		if e.op == cppparse.BinBitAnd { ret clampCppConstToType(lv & rv, bt), true }
+		if e.op == cppparse.BinBitOr { ret clampCppConstToType(lv | rv, bt), true }
+		if e.op == cppparse.BinBitXor { ret clampCppConstToType(lv ^ rv, bt), true }
+		if e.op == cppparse.BinShl { if rv < 0 or rv >= 64 { ret 0, false }; ret clampCppConstToType(lv << rv, bt), true }
+		if e.op == cppparse.BinShr
+		{
+			if rv < 0 or rv >= 64 { ret 0, false }
+			if isUnsL or (bt != nil and bt.isIntegral() and bt.isUnsigned)
+			{
+				ul = uint64(clampCppConstToType(lv, bt))
+				ret clampCppConstToType(int64(ul >> uint64(rv)), bt), true
+			}
+			ret clampCppConstToType(lv >> rv, bt), true
+		}
 		if e.op == cppparse.BinEq { if lv == rv { ret 1, true }; ret 0, true }
 		if e.op == cppparse.BinNe { if lv != rv { ret 1, true }; ret 0, true }
-		if e.op == cppparse.BinLt { if lv < rv { ret 1, true }; ret 0, true }
-		if e.op == cppparse.BinLe { if lv <= rv { ret 1, true }; ret 0, true }
-		if e.op == cppparse.BinGt { if lv > rv { ret 1, true }; ret 0, true }
-		if e.op == cppparse.BinGe { if lv >= rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLt { if isUnsCmp { if uint64(lv) < uint64(rv) { ret 1, true }; ret 0, true }; if lv < rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLe { if isUnsCmp { if uint64(lv) <= uint64(rv) { ret 1, true }; ret 0, true }; if lv <= rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinGt { if isUnsCmp { if uint64(lv) > uint64(rv) { ret 1, true }; ret 0, true }; if lv > rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinGe { if isUnsCmp { if uint64(lv) >= uint64(rv) { ret 1, true }; ret 0, true }; if lv >= rv { ret 1, true }; ret 0, true }
 		if e.op == cppparse.BinLogAnd { if lv != 0 and rv != 0 { ret 1, true }; ret 0, true }
 		if e.op == cppparse.BinLogOr { if lv != 0 or rv != 0 { ret 1, true }; ret 0, true }
 		ret 0, false
