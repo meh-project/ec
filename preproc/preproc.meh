@@ -1,5 +1,6 @@
 @mod preproc
 @inc diag
+@inc mem
 @inc os
 @inc strings
 @inc target
@@ -2671,12 +2672,70 @@ fn dumpEngineMacros(eng:engine) string
 	ret joinLines(lines)
 }
 
+// packMacroOrigins serializes a string->string map into a persistent rawAlloc buffer
+// so it can survive mem.Rewind under --memory=arena without leaking.
+fn packMacroOrigins(m:map[string]string) uint64, int64
+{
+	total:int64 = 0
+	for k, v = m
+	{
+		total += 16 + len(k) + len(v)
+	}
+	if total == 0 { ret 0, 0 }
+	p:uint64 = 0
+	unsafe { p = rawAlloc(uint64(total)) }
+	off:int64 = 0
+	for k, v = m
+	{
+		kn = len(k)
+		vn = len(v)
+		unsafe
+		{
+			rawStore64(p, off, kn)
+			rawStore64(p, off + 8, vn)
+			for j = 0; j < kn; j += 1 { rawStore8(p, off + 16 + j, int64(k[j])) }
+			for j = 0; j < vn; j += 1 { rawStore8(p, off + 16 + kn + j, int64(v[j])) }
+		}
+		off += 16 + kn + vn
+	}
+	ret p, total
+}
+
+fn unpackMacroOrigins(p:uint64, total:int64) map[string]string
+{
+	m = new(map[string]string)
+	if p == 0 or total <= 0 { ret m }
+	off:int64 = 0
+	for off < total
+	{
+		kn:int64 = 0
+		vn:int64 = 0
+		unsafe
+		{
+			kn = rawLoad64(p, off)
+			vn = rawLoad64(p, off + 8)
+		}
+		kb = bytes(kn)
+		vb = bytes(vn)
+		unsafe
+		{
+			if kn > 0 { rawCopyToBytes(p + uint64(off + 16), kb, kn) }
+			if vn > 0 { rawCopyToBytes(p + uint64(off + 16 + kn), vb, vn) }
+		}
+		m[str(kb)] = str(vb)
+		off += 16 + kn + vn
+	}
+	unsafe { rawFree(p) }
+	ret m
+}
+
 fn runEngine(file:string, src:string, srcBytes:[]byte, useBytes:bool, opts:Options, diags:diag.List) string
 {
 	if opts == nil
 	{
 		opts = new Options
 	}
+	ppMark = mem.Mark()
 	eng = new engine(opts, diags)
 	if useBytes
 	{
@@ -2689,6 +2748,38 @@ fn runEngine(file:string, src:string, srcBytes:[]byte, useBytes:bool, opts:Optio
 	if eng.trace
 	{
 		println("ECP_PREPROC files=" + eng.nFiles.str() + " lines=" + eng.nLines.str() + " inact=" + eng.nInactive.str() + " dir=" + eng.nDir.str() + " pass=" + eng.nPass.str() + " exp=" + eng.nExpand.str() + " stripMs=" + eng.tStrip.str() + " ioMs=" + eng.tIO.str() + " dirMs=" + eng.tDir.str() + " scanMs=" + eng.tScan.str() + " expMs=" + eng.tExpand.str())
+	}
+	if mem.Active() and !opts.dumpMacros and !opts.collectDeps and (diags == nil or len(diags.items) == 0)
+	{
+		rawOut = eng.rawOutBuf
+		outLen = eng.outLen
+		eng.rawOutBuf = 0
+		eng.outLen = 0
+		eng.outCap = 0
+		eng.close()
+		moPtr:uint64 = 0
+		moLen:int64 = 0
+		if diags != nil and len(diags.macroOrigins) > 0
+		{
+			moPtr, moLen = packMacroOrigins(diags.macroOrigins)
+		}
+		mem.Rewind(ppMark)
+		if diags != nil and moPtr != 0
+		{
+			diags.macroOrigins = unpackMacroOrigins(moPtr, moLen)
+		}
+		if outLen == 0
+		{
+			ppRawFree(rawOut)
+			ret ""
+		}
+		resBuf = bytes(outLen)
+		unsafe
+		{
+			rawCopyToBytes(rawOut, resBuf, outLen)
+			rawFree(rawOut)
+		}
+		ret str(resBuf)
 	}
 	out = ""
 	if opts.dumpMacros

@@ -10,6 +10,7 @@
 @inc backend
 @inc target
 @inc diag
+@inc mem
 @inc os
 @inc strings
 
@@ -637,6 +638,20 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			continue
 		}
 
+		isLinkTU = opts.mode != driver.ModePreprocessOnly and opts.mode != driver.ModeAssemblyOnly and opts.mode != driver.ModeCompileOnly
+		tmpPath = ""
+		if isLinkTU
+		{
+			tp, terr2 = ws.TempFile(inPath, objExtForTarget(tgt))
+			if terr2 != nil
+			{
+				ret terr2
+			}
+			tmpPath = tp
+		}
+		tuMark = mem.Mark()
+		canRewindTU = !opts.saveTemps
+
 		diags = new diag.List
 		tpEnv, tpOk = os.Getenv("ECP_TRACE_PHASES")
 		tracePhases = tpOk and tpEnv != ""
@@ -662,6 +677,7 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			{
 				print(srcText)
 			}
+			if canRewindTU { mem.Rewind(tuMark) }
 			continue
 		}
 		if opts.saveTemps
@@ -697,6 +713,7 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 		unit.isDarwin = tgt.os == target.OSDarwin
 		for imp = unit.imports
 		{
+			canRewindTU = false
 			bmi, berr = findAndLoadBMI(imp, searchDirs, thash, bmiCache)
 			if berr != "" and (imp == "std" or strings.HasPrefix(imp, "std:"))
 			{
@@ -735,6 +752,7 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 		// Emit .bmi for `export module M;`
 		if res.bmi != nil
 		{
+			canRewindTU = false
 			bmiCache[res.bmi.moduleName] = res.bmi
 			bmiPath = resolveBMIOutputPath(res.bmi.moduleName, opts)
 			bmiBytes = cppbmi.Encode(res.bmi)
@@ -776,6 +794,7 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			{
 				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
 			}
+			if canRewindTU { mem.Rewind(tuMark) }
 			continue
 		}
 
@@ -801,19 +820,16 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			{
 				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
 			}
+			if canRewindTU { mem.Rewind(tuMark) }
 			continue
 		}
 
-		tmpPath, terr2 = ws.TempFile(inPath, objExtForTarget(tgt))
-		if terr2 != nil
-		{
-			ret terr2
-		}
 		werr = backend.WriteBytes(tmpPath, objBytes, 0644)
 		if werr != nil
 		{
 			ret error("ecp: failed to write temporary object '" + tmpPath + "': " + werr.str())
 		}
+		if canRewindTU { mem.Rewind(tuMark) }
 		append(objPaths, tmpPath)
 	}
 
