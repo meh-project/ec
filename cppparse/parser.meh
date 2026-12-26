@@ -12,6 +12,7 @@ class parser
 	file:string
 	tokens:[]cpplex.Token
 	stream:cpplex.Stream
+	kindTexts:[]string
 	basePos:int64
 	pos:int64
 	diags:diag.List
@@ -41,6 +42,7 @@ class parser
 	{
 		self.file = file
 		self.tokens = tokens
+		self.kindTexts = cpplex.KindTextTable()
 		self.pos = 0
 		self.diags = diags
 		self.longSize = longSize
@@ -168,26 +170,53 @@ class parser
 		ret self.tokenAt(idx).kind
 	}
 
-	fn peekText() string
+	fn peekText() borrow(self) string
 	{
 		if self.pendingGT { ret ">" }
 		if self.stream != nil
 		{
 			rel = self.pos - self.stream.basePos
-			if rel >= 0 and rel < self.stream.count
+			if rel < 0 or rel >= self.stream.count
 			{
-				s = self.stream.texts[rel]
-				if len(s) > 0 { ret s }
-				k = pRawLoad32(self.stream.rawKinds, rel << 2)
-				if k == cpplex.TokStringLit or k == cpplex.TokEOF { ret s }
-				ret cpplex.KindText(k)
+				rel = self.stream.slotFor(self.pos)
 			}
-			ret self.stream.textAt(self.pos)
+			s = self.stream.texts[rel]
+			if len(s) > 0 { ret s }
+			k = pRawLoad32(self.stream.rawKinds, rel << 2)
+			if k == cpplex.TokStringLit or k == cpplex.TokEOF { ret s }
+			if k >= 0 and k < len(self.kindTexts) { ret self.kindTexts[k] }
+			ret ""
 		}
-		ret self.tokenAt(self.pos).text
+		rel = self.pos - self.basePos
+		if rel < 0 { rel = 0 }
+		if rel >= len(self.tokens) { rel = len(self.tokens) - 1 }
+		ret self.tokens[rel].text
 	}
 
-	fn peekAtText(off:int64) string
+	fn peekTextOwned() string
+	{
+		if self.pendingGT { ret ">" }
+		if self.stream != nil
+		{
+			rel = self.pos - self.stream.basePos
+			if rel < 0 or rel >= self.stream.count
+			{
+				rel = self.stream.slotFor(self.pos)
+			}
+			s = self.stream.texts[rel]
+			if len(s) > 0 { ret s }
+			k = pRawLoad32(self.stream.rawKinds, rel << 2)
+			if k == cpplex.TokStringLit or k == cpplex.TokEOF { ret s }
+			if k >= 0 and k < len(self.kindTexts) { ret self.kindTexts[k] }
+			ret ""
+		}
+		rel = self.pos - self.basePos
+		if rel < 0 { rel = 0 }
+		if rel >= len(self.tokens) { rel = len(self.tokens) - 1 }
+		ret self.tokens[rel].text
+	}
+
+	fn peekAtText(off:int64) borrow(self) string
 	{
 		if self.pendingGT
 		{
@@ -197,20 +226,54 @@ class parser
 		idx = self.pos + off
 		if self.stream != nil
 		{
-			rel = idx - self.stream.basePos
-			if rel >= 0 and rel < self.stream.count
-			{
-				s = self.stream.texts[rel]
-				if len(s) > 0 { ret s }
-				k = pRawLoad32(self.stream.rawKinds, rel << 2)
-				if k == cpplex.TokStringLit or k == cpplex.TokEOF { ret s }
-				ret cpplex.KindText(k)
-			}
 			if idx < self.stream.basePos { idx = self.stream.basePos }
-			ret self.stream.textAt(idx)
+			rel = idx - self.stream.basePos
+			if rel < 0 or rel >= self.stream.count
+			{
+				rel = self.stream.slotFor(idx)
+			}
+			s = self.stream.texts[rel]
+			if len(s) > 0 { ret s }
+			k = pRawLoad32(self.stream.rawKinds, rel << 2)
+			if k == cpplex.TokStringLit or k == cpplex.TokEOF { ret s }
+			if k >= 0 and k < len(self.kindTexts) { ret self.kindTexts[k] }
+			ret ""
 		}
-		if idx < 0 { ret self.tokenAt(self.basePos).text }
-		ret self.tokenAt(idx).text
+		if idx < 0 { idx = self.basePos }
+		rel = idx - self.basePos
+		if rel < 0 { rel = 0 }
+		if rel >= len(self.tokens) { rel = len(self.tokens) - 1 }
+		ret self.tokens[rel].text
+	}
+
+	fn peekAtTextOwned(off:int64) string
+	{
+		if self.pendingGT
+		{
+			if off == 0 { ret ">" }
+			off -= 1
+		}
+		idx = self.pos + off
+		if self.stream != nil
+		{
+			if idx < self.stream.basePos { idx = self.stream.basePos }
+			rel = idx - self.stream.basePos
+			if rel < 0 or rel >= self.stream.count
+			{
+				rel = self.stream.slotFor(idx)
+			}
+			s = self.stream.texts[rel]
+			if len(s) > 0 { ret s }
+			k = pRawLoad32(self.stream.rawKinds, rel << 2)
+			if k == cpplex.TokStringLit or k == cpplex.TokEOF { ret s }
+			if k >= 0 and k < len(self.kindTexts) { ret self.kindTexts[k] }
+			ret ""
+		}
+		if idx < 0 { idx = self.basePos }
+		rel = idx - self.basePos
+		if rel < 0 { rel = 0 }
+		if rel >= len(self.tokens) { rel = len(self.tokens) - 1 }
+		ret self.tokens[rel].text
 	}
 
 	fn peekByteOff() int64
@@ -262,14 +325,14 @@ class parser
 
 	fn advanceText() string
 	{
-		s = self.peekText()
+		s = self.peekTextOwned()
 		self.skip()
 		ret s
 	}
 
 	fn expectText(kind:int64, what:string) string
 	{
-		s = self.peekText()
+		s = self.peekTextOwned()
 		if self.peekKind() == kind
 		{
 			self.skip()
@@ -442,6 +505,7 @@ class parser
 						self.skip()
 						break
 					}
+					hitNoUniq = false
 					if k2 == cpplex.TokIdent
 					{
 						t2 = self.peekText()
@@ -451,8 +515,12 @@ class parser
 						}
 						else if t2 == "no_unique_address" or t2 == "__no_unique_address__"
 						{
-							self.lastNoUniqueAddr = true
+							hitNoUniq = true
 						}
+					}
+					if hitNoUniq
+					{
+						self.lastNoUniqueAddr = true
 					}
 					self.skip()
 				}
@@ -460,6 +528,7 @@ class parser
 			}
 			if k == cpplex.TokIdent
 			{
+				attrAction:int64 = 0
 				txt = self.peekText()
 				nTxt = len(txt)
 				if nTxt >= 3
@@ -467,54 +536,48 @@ class parser
 					c0 = txt[0]
 					if c0 == 95
 					{
-						if txt == "__attribute__" or txt == "__attribute"
+						if txt == "__attribute__" or txt == "__attribute" { attrAction = 1 }
+						else if txt == "__asm" or txt == "__asm__" { attrAction = 2 }
+						else if txt == "__extension__" or txt == "__restrict" or txt == "__restrict__" { attrAction = 3 }
+					}
+					else if c0 == 97 and txt == "asm" { attrAction = 2 }
+					else if c0 == 114 and txt == "restrict" { attrAction = 3 }
+				}
+				if attrAction == 1
+				{
+					self.skip()
+					if self.eat(cpplex.TokLParen)
+					{
+						depth:int64 = 1
+						for depth > 0
 						{
-							self.skip()
-							if self.eat(cpplex.TokLParen)
+							k2 = self.peekKind()
+							if k2 == cpplex.TokEOF { break }
+							if k2 == cpplex.TokLParen { depth += 1 }
+							else if k2 == cpplex.TokRParen { depth -= 1 }
+							else if k2 == cpplex.TokIdent
 							{
-								depth:int64 = 1
-								for depth > 0
+								t2 = self.peekText()
+								if len(t2) >= 8 and (t2 == "noreturn" or t2 == "__noreturn__")
 								{
-									k2 = self.peekKind()
-									if k2 == cpplex.TokEOF { break }
-									if k2 == cpplex.TokLParen { depth += 1 }
-									else if k2 == cpplex.TokRParen { depth -= 1 }
-									else if k2 == cpplex.TokIdent
-									{
-										t2 = self.peekText()
-										if len(t2) >= 8 and (t2 == "noreturn" or t2 == "__noreturn__")
-										{
-											isNoReturn = true
-										}
-									}
-									self.skip()
+									isNoReturn = true
 								}
 							}
-							continue
-						}
-						if txt == "__asm" or txt == "__asm__"
-						{
 							self.skip()
-							self.skipBalancedParens()
-							continue
-						}
-						if txt == "__extension__" or txt == "__restrict" or txt == "__restrict__"
-						{
-							self.skip()
-							continue
 						}
 					}
-					else if c0 == 97 and txt == "asm"
-					{
-						self.skip()
-						self.skipBalancedParens()
-						continue
-					}
-					else if c0 == 114 and txt == "restrict"
-					{
-						self.skip()
-						continue
-					}
+					continue
+				}
+				if attrAction == 2
+				{
+					self.skip()
+					self.skipBalancedParens()
+					continue
+				}
+				if attrAction == 3
+				{
+					self.skip()
+					continue
 				}
 			}
 			break
