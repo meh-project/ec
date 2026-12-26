@@ -1,6 +1,6 @@
 # EC / ECP Roadmap
 
-- **`ecp` C++20/26 compiler (M8)**: Tracked in [docs/ecp-roadmap.md](docs/ecp-roadmap.md).
+- **`ecp` C++20/26 compiler (M8)**: Large real-world C++ codebase gauntlet — expand `libecxx` and C++17–26 compatibility to compile large external C++ codebases (including Qt and other real-world libraries/applications).
 
 ## Compile-Time & ARC Optimisations (Pending `mehc` Updates)
 
