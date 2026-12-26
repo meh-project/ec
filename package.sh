@@ -29,8 +29,6 @@ TARGETS=(
 )
 
 echo "Packaging ec v${VERSION} into ${DIST_DIR}/"
-STAGE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/ec-package.XXXXXX")"
-trap 'rm -rf "$STAGE_ROOT"' EXIT
 
 for entry in "${TARGETS[@]}"; do
 	IFS='|' read -r target label fmt <<< "$entry"
@@ -38,16 +36,7 @@ for entry in "${TARGETS[@]}"; do
 	echo "==> ${label} (${target}) -> $(basename "$out")"
 	mehc package --static -T "$target" --format "$fmt" -F -o "$out" .
 
-	if [ "$fmt" = "zip" ]; then
-		# Replace mehc's generic .cmd shims with mode-forwarding wrappers (--ecp / --ecup)
-		# because Windows .cmd launchers pass ec.exe as argv[0].
-		stage="${STAGE_ROOT}/${label}"
-		rm -rf "$stage"
-		mkdir -p "$stage/ec/bin"
-		cp "$ROOT/scripts/win/ecp.cmd" "$stage/ec/bin/ecp.cmd"
-		cp "$ROOT/scripts/win/ecup.cmd" "$stage/ec/bin/ecup.cmd"
-		(cd "$stage" && zip -rq "$out" ec/bin/ecp.cmd ec/bin/ecup.cmd)
-	elif [ "$(uname -s)" = "Darwin" ] && [[ "$target" == darwin/* ]]; then
+	if [ "$fmt" != "zip" ] && [ "$(uname -s)" = "Darwin" ] && [[ "$target" == darwin/* ]]; then
 		pkg_arch="${target#darwin/}"
 		pkg_out="${DIST_DIR}/ec-${VERSION}-${label}.pkg"
 		rm -f "$pkg_out"
