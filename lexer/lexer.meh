@@ -35,6 +35,9 @@ class scanner
 	kwMap:map[string]int64
 	identIntern:map[string]string
 	scratch:[]byte
+	hasAstArena:bool
+	astArena:mem.Arena
+	cacheLineSpans:bool
 
 	fn init(file:string, src:string, diags:diag.List)
 	{
@@ -114,15 +117,49 @@ class scanner
 		ret ch
 	}
 
+	fn copyStrToAst(s:string) string
+	{
+		if !self.hasAstArena or len(s) == 0 { ret s }
+		prev = mem.SwitchArena(self.astArena)
+		b = bytes(len(s))
+		for i = 0; i < len(s); i += 1 { b[i] = s[i] }
+		out = str(b)
+		mem.SwitchArena(prev)
+		ret out
+	}
+
+	fn copyBytesToAst(src:[]byte) []byte
+	{
+		if !self.hasAstArena { ret src }
+		prev = mem.SwitchArena(self.astArena)
+		n = len(src)
+		out = make([]byte, n, n)
+		for i = 0; i < n; i += 1 { out[i] = src[i] }
+		mem.SwitchArena(prev)
+		ret out
+	}
+
 	fn span() diag.Span
 	{
-		if self.inSystemHeader and self.cachedSpan != nil and self.cachedSpanLine == self.line and self.cachedSpanFile == self.file
+		useCache = self.inSystemHeader or self.cacheLineSpans
+		if useCache and self.cachedSpan != nil and self.cachedSpanLine == self.line and self.cachedSpanFile == self.file
 		{
 			ret self.cachedSpan
 		}
-		sp = new diag.Span(self.file, self.line, self.col)
-		sp.inSystemHeader = self.inSystemHeader
-		if self.inSystemHeader
+		sp:diag.Span = nil
+		if self.hasAstArena
+		{
+			prev = mem.SwitchArena(self.astArena)
+			sp = new diag.Span(self.file, self.line, self.col)
+			sp.inSystemHeader = self.inSystemHeader
+			mem.SwitchArena(prev)
+		}
+		else
+		{
+			sp = new diag.Span(self.file, self.line, self.col)
+			sp.inSystemHeader = self.inSystemHeader
+		}
+		if useCache
 		{
 			self.cachedSpan = sp
 			self.cachedSpanLine = self.line
@@ -211,7 +248,7 @@ class scanner
 			{
 				self.advance()
 			}
-			newFile = str(fbuf)
+			newFile = self.copyStrToAst(str(fbuf))
 		}
 		sawFlag3 = false
 		for !self.eof() and self.peek() != 10
@@ -544,7 +581,7 @@ class scanner
 			self.diags.addError(sp, "unterminated string literal")
 		}
 		tok = new Token(TokString, "", sp)
-		tok.strVal = buf
+		tok.strVal = self.copyBytesToAst(buf)
 		ret tok
 	}
 
@@ -989,6 +1026,7 @@ class scanner
 			}
 			else
 			{
+				text = self.copyStrToAst(text)
 				self.identIntern[text] = text
 			}
 			ret new Token(kind, text, sp)
@@ -1354,8 +1392,25 @@ fn Tokenise(file:string, src:string, diags:diag.List) []Token
 
 fn TokeniseWithOpts(file:string, src:string, diags:diag.List, shortWchar:bool) []Token
 {
+	ret tokeniseImpl(file, src, diags, shortWchar, false, nil)
+}
+
+// TokeniseToArena scans C source into tokens in the caller's active arena while
+// placing AST-retained strings, byte literals, and Spans in astArena so the
+// token arena can be destroyed immediately after parsing.
+fn TokeniseToArena(file:string, src:string, diags:diag.List, shortWchar:bool, astArena:mem.Arena) []Token
+{
+	ret tokeniseImpl(file, src, diags, shortWchar, true, astArena)
+}
+
+fn tokeniseImpl(file:string, src:string, diags:diag.List, shortWchar:bool, hasAstArena:bool, astArena:mem.Arena) []Token
+{
 	s = new scanner(file, src, diags)
 	s.shortWchar = shortWchar
+	s.hasAstArena = hasAstArena
+	s.astArena = astArena
+	s.cacheLineSpans = len(src) > 100000
+	if hasAstArena { s.file = s.copyStrToAst(file) }
 	out = new([]Token)
 	for
 	{
@@ -1368,9 +1423,21 @@ fn TokeniseWithOpts(file:string, src:string, diags:diag.List, shortWchar:bool) [
 			{
 				prev.wideKind = tok.wideKind
 			}
-			for b = tok.strVal
+			if hasAstArena
 			{
-				append(prev.strVal, b)
+				prevA = mem.SwitchArena(astArena)
+				for b = tok.strVal
+				{
+					append(prev.strVal, b)
+				}
+				mem.SwitchArena(prevA)
+			}
+			else
+			{
+				for b = tok.strVal
+				{
+					append(prev.strVal, b)
+				}
 			}
 			continue
 		}

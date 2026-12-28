@@ -350,9 +350,10 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, me
 		opts.lastDeps = nd
 		mem.ExitPersistent()
 	}
+	lexArena = mem.NewArena()
 	feArena = mem.NewArena()
-	mem.SwitchArena(feArena)
-	// Copy preprocessed source (~9 MB for sqlite3.c) into feArena and destroy ppArena
+	mem.SwitchArena(lexArena)
+	// Copy preprocessed source (~9 MB for sqlite3.c) into lexArena and destroy ppArena
 	// before lexing so preproc's ~118 MB slabs are returned to the OS first.
 	ppCopyBytes = bytes(len(preprocessed))
 	for pi = 0; pi < len(preprocessed); pi += 1 { ppCopyBytes[pi] = preprocessed[pi] }
@@ -360,15 +361,18 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, me
 	ppCopyBytes = nil
 	ppDiags = nil
 	ppArena.Destroy()
+	mem.SwitchArena(feArena)
 	diags = new diag.List
+	mem.SwitchArena(lexArena)
 	t1 = clock()
-	tokens = lexer.TokeniseWithOpts(path, preprocessed, diags, opts.shortWchar)
+	tokens = lexer.TokeniseToArena(path, preprocessed, diags, opts.shortWchar, feArena)
 	preprocessed = ""
 	if tracePhases { println("EC_PHASE lex " + (clock() - t1).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if diags.hasErrors()
 	{
 		diags.printAll()
 		mem.SwitchArena(origArena)
+		lexArena.Destroy()
 		feArena.Destroy()
 		ret nil, nil, error("compilation failed")
 	}
@@ -377,9 +381,11 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, me
 	{
 		ldSize = 16
 	}
+	mem.SwitchArena(feArena)
 	t2 = clock()
 	tu = parser.ParseWithOpts(path, tokens, diags, ldSize, resolveUnsignedChar(opts, tgt))
 	tokens = nil
+	lexArena.Destroy()
 	if tracePhases { println("EC_PHASE parse " + (clock() - t2).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if diags.hasErrors()
 	{
