@@ -710,6 +710,140 @@ fn persistFunctionIR(f:Function)
 	mem.ExitPersistent()
 }
 
+fn persistIRBytes(src:[]byte) []byte
+{
+	if src == nil { ret nil }
+	n = len(src)
+	out = bytes(n)
+	for i = 0; i < n; i += 1
+	{
+		out[i] = src[i]
+	}
+	ret out
+}
+
+// PersistModule deep-copies a lowered Module into persistent memory so the caller
+// can rewind arena memory allocated during preprocessing, lexing, parsing, sema, and lowering.
+fn PersistModule(src:Module) Module
+{
+	if src == nil { ret nil }
+	mem.EnterPersistent()
+	dst = new Module(persistIRStr(src.file))
+	dst.hasInlineAsm = src.hasInlineAsm
+	dst.keepLinkOnce = src.keepLinkOnce
+	dst.noStrictAliasing = src.noStrictAliasing
+	dst.enableEH = src.enableEH
+	if len(src.ehPersonality) > 0 { dst.ehPersonality = persistIRStr(src.ehPersonality) }
+
+	nStr = len(src.strings)
+	dst.strings = make([]StringConst, nStr, nStr)
+	for i = 0; i < nStr; i += 1
+	{
+		s = src.strings[i]
+		ns = new StringConst(s.index, persistIRBytes(s.data))
+		ns.wideKind = s.wideKind
+		dst.strings[i] = ns
+	}
+
+	nGlob = len(src.globals)
+	dst.globals = make([]GlobalVar, nGlob, nGlob)
+	for i = 0; i < nGlob; i += 1
+	{
+		g = src.globals[i]
+		ng = new GlobalVar(persistIRStr(g.name), g.size, g.align, g.isStatic)
+		ng.isWeak = g.isWeak
+		ng.isLinkOnce = g.isLinkOnce
+		ng.isConst = g.isConst
+		if len(g.sectionName) > 0 { ng.sectionName = persistIRStr(g.sectionName) }
+		ng.hasInit = g.hasInit
+		if len(g.initData) > 0 { ng.initData = persistIRBytes(g.initData) }
+		nRel = len(g.relocs)
+		if nRel > 0
+		{
+			ng.relocs = make([]GlobalReloc, nRel, nRel)
+			for ri = 0; ri < nRel; ri += 1
+			{
+				r = g.relocs[ri]
+				nr = new GlobalReloc(r.offset, r.isStr, r.strIndex, persistIRStr(r.symName))
+				nr.addend = r.addend
+				ng.relocs[ri] = nr
+			}
+		}
+		dst.globals[i] = ng
+	}
+
+	dst.externs = persistIRStrs(src.externs)
+	for k, v = src.weakExterns
+	{
+		if v { dst.weakExterns[persistIRStr(k)] = true }
+	}
+	for k, v = src.readOnlyGlobals
+	{
+		if v { dst.readOnlyGlobals[persistIRStr(k)] = true }
+	}
+
+	nAl = len(src.aliases)
+	dst.aliases = make([]SymbolAlias, nAl, nAl)
+	for i = 0; i < nAl; i += 1
+	{
+		a = src.aliases[i]
+		na = new SymbolAlias(persistIRStr(a.name), persistIRStr(a.target), a.isWeak, a.isStatic)
+		na.isLinkOnce = a.isLinkOnce
+		dst.aliases[i] = na
+	}
+
+	dst.topLevelAsms = persistIRStrs(src.topLevelAsms)
+	for k, v = src.rawAsms
+	{
+		dst.rawAsms[persistIRStr(k)] = persistIRStr(v)
+	}
+
+	nFn = len(src.functions)
+	dst.functions = make([]Function, nFn, nFn)
+	for fi = 0; fi < nFn; fi += 1
+	{
+		f = src.functions[fi]
+		nf = new Function(persistIRStr(f.name), f.isStatic, f.retSize, f.retIsFloat)
+		nf.isConstructor = f.isConstructor
+		nf.isDestructor = f.isDestructor
+		nf.retIsUnsigned = f.retIsUnsigned
+		nf.retIsSret = f.retIsSret
+		nf.sretLocal = f.sretLocal
+		nf.paramCount = f.paramCount
+		nf.paramIsFloat = persistIRBools(f.paramIsFloat)
+		nf.paramSizes = persistIRInts(f.paramSizes)
+		nf.vregCount = f.vregCount
+		nf.labelCount = f.labelCount
+		nf.isWeak = f.isWeak
+		nf.isLinkOnce = f.isLinkOnce
+		nf.isInline = f.isInline
+		nf.isAlwaysInline = f.isAlwaysInline
+		nf.isNoInline = f.isNoInline
+		if len(f.sectionName) > 0 { nf.sectionName = persistIRStr(f.sectionName) }
+		nf.declLine = f.declLine
+		nf.curLine = f.curLine
+		nf.ehEnabled = f.ehEnabled
+		nLoc = len(f.locals)
+		nf.locals = make([]LocalSlot, nLoc, nLoc)
+		for li = 0; li < nLoc; li += 1
+		{
+			loc = f.locals[li]
+			nl = new LocalSlot(loc.index, persistIRStr(loc.name), loc.size, loc.isUnsigned, loc.isFloat)
+			nl.isVolatile = loc.isVolatile
+			nf.locals[li] = nl
+		}
+		nIns = len(f.insts)
+		nf.insts = make([]Inst, nIns, nIns)
+		for ii = 0; ii < nIns; ii += 1
+		{
+			nf.insts[ii] = persistIRInst(f.insts[ii])
+		}
+		dst.functions[fi] = nf
+	}
+	mem.ExitPersistent()
+	ret dst
+}
+
 fn buildCorePasses(mod:Module, constGlobals:map[string]GlobalVar, sc:optScratch) []FuncPass
 {
 	ret [
