@@ -652,15 +652,19 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 		tuMark = mem.Mark()
 		canRewindTU = !opts.saveTemps
 
-		diags = new diag.List
+		ppArena = mem.NewArena()
+		origArena = mem.SwitchArena(ppArena)
+		ppDiags = new diag.List
 		tpEnv, tpOk = os.Getenv("ECP_TRACE_PHASES")
 		tracePhases = tpOk and tpEnv != ""
 		t0 = clock()
-		srcText, perr = preprocessCppFile(inPath, opts, tgt, diags)
+		srcText, perr = preprocessCppFile(inPath, opts, tgt, ppDiags)
 		t1 = clock()
 		if tracePhases { println("ECP_PHASE preproc " + (t1 - t0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 		if perr != nil
 		{
+			mem.SwitchArena(origArena)
+			ppArena.Destroy()
 			ret perr
 		}
 		if opts.mode == driver.ModePreprocessOnly
@@ -670,6 +674,8 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 				werr = os.Writefile(opts.outputPath, srcText)
 				if werr != nil
 				{
+					mem.SwitchArena(origArena)
+					ppArena.Destroy()
 					ret error("ecp: failed to write '" + opts.outputPath + "': " + werr.str())
 				}
 			}
@@ -677,6 +683,8 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			{
 				print(srcText)
 			}
+			mem.SwitchArena(origArena)
+			ppArena.Destroy()
 			if canRewindTU { mem.Rewind(tuMark) }
 			continue
 		}
@@ -688,6 +696,15 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 				_ = os.Writefile(iiPath, srcText)
 			}
 		}
+		feArena = mem.NewArena()
+		mem.SwitchArena(feArena)
+		srcCopy = bytes(len(srcText))
+		for sci = 0; sci < len(srcText); sci += 1 { srcCopy[sci] = srcText[sci] }
+		srcText = str(srcCopy)
+		srcCopy = nil
+		ppDiags = nil
+		ppArena.Destroy()
+		diags = new diag.List
 		t2 = clock()
 		unit = cppparse.ParseSource(inPath, srcText, diags, longSize)
 		t4 = clock()
@@ -700,6 +717,8 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 		if diags.hasErrors()
 		{
 			diags.printAll()
+			mem.SwitchArena(origArena)
+			feArena.Destroy()
 			ret error("ecp: compilation failed for '" + inPath + "'")
 		}
 
@@ -720,6 +739,7 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 				cDir, sObjs, sErr = ensureBundledStdBuilt(opts, tgt, longSize, thash, bmiCache)
 				if sErr != nil
 				{
+					mem.SwitchArena(origArena)
 					ret sErr
 				}
 				newDirs = new([]string)
@@ -732,6 +752,7 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			}
 			if berr != ""
 			{
+				mem.SwitchArena(origArena)
 				ret error(berr)
 			}
 			append(checkOpts.importedBMIs, bmi)
@@ -746,6 +767,8 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 		if diags.hasErrors()
 		{
 			diags.printAll()
+			mem.SwitchArena(origArena)
+			if canRewindTU { feArena.Destroy() }
 			ret error("ecp: compilation failed for '" + inPath + "'")
 		}
 
@@ -759,6 +782,7 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			werr = backend.WriteBytes(bmiPath, bmiBytes, 0644)
 			if werr != nil
 			{
+				mem.SwitchArena(origArena)
 				ret error("ecp: failed to write '" + bmiPath + "': " + werr.str())
 			}
 		}
@@ -772,13 +796,41 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 		t8 = clock()
 		rLow = os.PeakRSS() / 1048576
 		ir.PruneDeadSymbols(irMod)
-		driver.OptimizeIR(irMod, opts)
+		liveArena:mem.Arena = nil
+		if canRewindTU
+		{
+			irArena = mem.NewArena()
+			irMod = ir.PersistModuleToArena(irMod, irArena, false)
+			mem.SwitchArena(origArena)
+			feArena.Destroy()
+			liveArena = irArena
+			if opts.optLevel > 0
+			{
+				optArena = mem.NewArena()
+				optScratch = mem.NewArena()
+				mem.SwitchArena(optScratch)
+				irMod.noStrictAliasing = opts.noStrictAliasing
+				ir.OptimizeToArena(irMod, opts.optLevel, opts.optSize, opts.noInline, optArena)
+				irMod = ir.PersistModuleToArena(irMod, optArena, false)
+				mem.SwitchArena(origArena)
+				optScratch.Destroy()
+				irArena.Destroy()
+				liveArena = optArena
+			}
+		}
+		else
+		{
+			mem.SwitchArena(origArena)
+			driver.OptimizeIR(irMod, opts)
+		}
 		t9 = clock()
 		if tracePhases { println("ECP_PHASE lower " + (t8 - t7).str() + "ms(rss=" + rLow.str() + "MB) opt " + (t9 - t8).str() + "ms(rss=" + (os.PeakRSS() / 1048576).str() + "MB)") }
 
 		if opts.mode == driver.ModeAssemblyOnly
 		{
 			asmText, aerr = driver.EmitAssemblyFromIR(irMod, tgt, opts)
+			irMod = nil
+			if liveArena != nil { liveArena.Destroy() }
 			if aerr != nil
 			{
 				ret aerr
@@ -800,6 +852,8 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 
 		t10 = clock()
 		objBytes, oerr = driver.EmitObjectFromIR(irMod, inPath, tgt, opts)
+		irMod = nil
+		if liveArena != nil { liveArena.Destroy() }
 		t11 = clock()
 		if tracePhases { println("ECP_PHASE codegen " + (t11 - t10).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 		if oerr != nil
