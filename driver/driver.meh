@@ -320,19 +320,47 @@ fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List)
 	ret out, nil
 }
 
-fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, error
+fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, mem.Arena, error
 {
 	tpEnv, tpOk = os.Getenv("EC_TRACE_PHASES")
 	tracePhases = tpOk and tpEnv != ""
-	feMark = mem.Mark()
-	diags = new diag.List
+	ppArena = mem.NewArena()
+	origArena = mem.SwitchArena(ppArena)
+	ppDiags = new diag.List
 	t0 = clock()
-	preprocessed, e = preprocessFile(path, opts, tgt, diags)
+	preprocessed, e = preprocessFile(path, opts, tgt, ppDiags)
 	if tracePhases { println("EC_PHASE preproc " + (clock() - t0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if e != nil
 	{
-		ret nil, e
+		mem.SwitchArena(origArena)
+		ppArena.Destroy()
+		ret nil, nil, e
 	}
+	if len(opts.lastDeps) > 0
+	{
+		mem.EnterPersistent()
+		nd = make([]string, len(opts.lastDeps), len(opts.lastDeps))
+		for di = 0; di < len(opts.lastDeps); di += 1
+		{
+			s = opts.lastDeps[di]
+			sb = bytes(len(s))
+			for si = 0; si < len(s); si += 1 { sb[si] = s[si] }
+			nd[di] = str(sb)
+		}
+		opts.lastDeps = nd
+		mem.ExitPersistent()
+	}
+	feArena = mem.NewArena()
+	mem.SwitchArena(feArena)
+	// Copy preprocessed source (~9 MB for sqlite3.c) into feArena and destroy ppArena
+	// before lexing so preproc's ~118 MB slabs are returned to the OS first.
+	ppCopyBytes = bytes(len(preprocessed))
+	for pi = 0; pi < len(preprocessed); pi += 1 { ppCopyBytes[pi] = preprocessed[pi] }
+	preprocessed = str(ppCopyBytes)
+	ppCopyBytes = nil
+	ppDiags = nil
+	ppArena.Destroy()
+	diags = new diag.List
 	t1 = clock()
 	tokens = lexer.TokeniseWithOpts(path, preprocessed, diags, opts.shortWchar)
 	preprocessed = ""
@@ -340,7 +368,9 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 	if diags.hasErrors()
 	{
 		diags.printAll()
-		ret nil, error("compilation failed")
+		mem.SwitchArena(origArena)
+		feArena.Destroy()
+		ret nil, nil, error("compilation failed")
 	}
 	ldSize:int64 = 8
 	if tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD
@@ -354,7 +384,9 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 	if diags.hasErrors()
 	{
 		diags.printAll()
-		ret nil, error("compilation failed")
+		mem.SwitchArena(origArena)
+		feArena.Destroy()
+		ret nil, nil, error("compilation failed")
 	}
 	t3 = clock()
 	sema.Check(tu, diags)
@@ -362,39 +394,50 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, er
 	if diags.hasErrors()
 	{
 		diags.printAll()
-		ret nil, error("compilation failed")
+		mem.SwitchArena(origArena)
+		feArena.Destroy()
+		ret nil, nil, error("compilation failed")
 	}
+	irArena = mem.NewArena()
 	t4 = clock()
-	irMod = ir.LowerPersistent(tu, opts.optLevel, opts.optSize, opts.noInline)
+	irMod = ir.LowerToArena(tu, opts.optLevel, opts.optSize, opts.noInline, irArena)
 	tu = nil
+	liveArena:mem.Arena = irArena
 	if !irMod.enableEH
 	{
-		if len(opts.lastDeps) > 0
-		{
-			mem.EnterPersistent()
-			nd = make([]string, len(opts.lastDeps), len(opts.lastDeps))
-			for di = 0; di < len(opts.lastDeps); di += 1
-			{
-				s = opts.lastDeps[di]
-				sb = bytes(len(s))
-				for si = 0; si < len(s); si += 1 { sb[si] = s[si] }
-				nd[di] = str(sb)
-			}
-			opts.lastDeps = nd
-			mem.ExitPersistent()
-		}
-		irMod = ir.PersistModule(irMod)
-		mem.Rewind(feMark)
+		irMod = ir.PersistModuleToArena(irMod, irArena, true)
+		mem.SwitchArena(origArena)
+		feArena.Destroy()
+	}
+	else
+	{
+		mem.SwitchArena(origArena)
+		liveArena = nil
 	}
 	if tracePhases { println("EC_PHASE lower " + (clock() - t4).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if opts.optLevel > 0
 	{
 		t5 = clock()
 		irMod.noStrictAliasing = opts.noStrictAliasing
-		ir.OptimizeWithOpts(irMod, opts.optLevel, opts.optSize, opts.noInline)
+		if !irMod.enableEH and liveArena != nil
+		{
+			optArena = mem.NewArena()
+			optScratch = mem.NewArena()
+			mem.SwitchArena(optScratch)
+			ir.OptimizeToArena(irMod, opts.optLevel, opts.optSize, opts.noInline, optArena)
+			irMod = ir.PersistModuleToArena(irMod, optArena, false)
+			mem.SwitchArena(origArena)
+			optScratch.Destroy()
+			irArena.Destroy()
+			liveArena = optArena
+		}
+		else
+		{
+			ir.OptimizeWithOpts(irMod, opts.optLevel, opts.optSize, opts.noInline)
+		}
 		if tracePhases { println("EC_PHASE opt " + (clock() - t5).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	}
-	ret irMod, nil
+	ret irMod, liveArena, nil
 }
 
 fn buildARM64EmitOpts(opts:Options) arm64cg.EmitOptions
@@ -759,12 +802,15 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	{
 		eprintln("ec: compile: " + path + " (" + tgt.triple + ")")
 	}
-	irMod, e = compileSourceToIR(path, opts, tgt)
+	irMod, irArena, e = compileSourceToIR(path, opts, tgt)
 	if e != nil
 	{
 		ret nil, e
 	}
-	ret EmitObjectFromIR(irMod, path, tgt, opts)
+	objBytes, objErr = EmitObjectFromIR(irMod, path, tgt, opts)
+	irMod = nil
+	if irArena != nil { irArena.Destroy() }
+	ret objBytes, objErr
 }
 
 fn writeDepFile(opts:Options, defaultTarget:string, input:string) error
@@ -931,7 +977,7 @@ fn runWithWorkspace(opts:Options, ws:ScratchWorkspace) error
 		for input = opts.inputs
 		{
 			tuMark = mem.Mark()
-			irMod, err = compileSourceToIR(input, opts, tgt)
+			irMod, irArena, err = compileSourceToIR(input, opts, tgt)
 			if err != nil
 			{
 				if err.str() == "preprocessing failed" and !opts.noStdInc
@@ -941,6 +987,8 @@ fn runWithWorkspace(opts:Options, ws:ScratchWorkspace) error
 				ret err
 			}
 			asmText, err = EmitAssemblyFromIR(irMod, tgt, opts)
+			irMod = nil
+			if irArena != nil { irArena.Destroy() }
 			if err != nil
 			{
 				ret err

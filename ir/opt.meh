@@ -513,6 +513,18 @@ fn OptimizeEx(mod:Module, optLevel:int64, optSize:bool)
 // OptimizeWithOpts runs mid-end IR optimisation passes with explicit size and inlining controls.
 fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 {
+	optimizeWithOptsImpl(mod, optLevel, optSize, noInline, false, nil)
+}
+
+// OptimizeToArena runs mid-end IR optimisation passes while persisting each optimised
+// Function into outArena so the caller can destroy the pre-opt IR arena afterwards.
+fn OptimizeToArena(mod:Module, optLevel:int64, optSize:bool, noInline:bool, outArena:mem.Arena)
+{
+	optimizeWithOptsImpl(mod, optLevel, optSize, noInline, true, outArena)
+}
+
+fn optimizeWithOptsImpl(mod:Module, optLevel:int64, optSize:bool, noInline:bool, useOutArena:bool, outArena:mem.Arena)
+{
 	if mod == nil or optLevel <= 0
 	{
 		ret
@@ -537,17 +549,45 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 		}
 	}
 	constGlobals = buildConstGlobalsMap(mod)
-	for f = mod.functions
+	for fi = 0; fi < len(mod.functions); fi += 1
 	{
+		f = mod.functions[fi]
 		if len(f.ehPads) == 0
 		{
-			optMark = mem.Mark()
-			sc = new optScratch
-			sc.strictAliasing = !mod.noStrictAliasing
-			corePasses = buildCorePasses(mod, constGlobals, sc)
-			optimizeFunctionTimed(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb)
-			persistFunctionIR(f)
-			mem.Rewind(optMark)
+			if useOutArena and len(f.insts) >= 2000
+			{
+				bigScratch = mem.NewArena()
+				bigPrev = mem.SwitchArena(bigScratch)
+				sc = new optScratch
+				sc.strictAliasing = !mod.noStrictAliasing
+				corePasses = buildCorePasses(mod, constGlobals, sc)
+				optimizeFunctionTimed(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb)
+				mem.SwitchArena(outArena)
+				pf = persistFunctionFull(f)
+				mem.SwitchArena(bigPrev)
+				mod.functions[fi] = pf
+				bigScratch.Destroy()
+			}
+			else
+			{
+				optMark = mem.Mark()
+				sc = new optScratch
+				sc.strictAliasing = !mod.noStrictAliasing
+				corePasses = buildCorePasses(mod, constGlobals, sc)
+				optimizeFunctionTimed(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb)
+				if useOutArena
+				{
+					prevA = mem.SwitchArena(outArena)
+					pf = persistFunctionFull(f)
+					mem.SwitchArena(prevA)
+					mod.functions[fi] = pf
+				}
+				else
+				{
+					persistFunctionIR(f)
+				}
+				mem.Rewind(optMark)
+			}
 		}
 		else
 		{
@@ -726,8 +766,21 @@ fn persistIRBytes(src:[]byte) []byte
 // can rewind arena memory allocated during preprocessing, lexing, parsing, sema, and lowering.
 fn PersistModule(src:Module) Module
 {
+	ret persistModuleImpl(src, false, nil, true)
+}
+
+// PersistModuleToArena deep-copies a Module into outArena so the caller can destroy
+// the source arena immediately afterwards. When reuseStrings is true and src.persistStrings
+// is set, existing StringConst objects are assumed to already live in outArena.
+fn PersistModuleToArena(src:Module, outArena:mem.Arena, reuseStrings:bool) Module
+{
+	ret persistModuleImpl(src, true, outArena, reuseStrings)
+}
+
+fn persistModuleImpl(src:Module, useOutArena:bool, outArena:mem.Arena, reuseStrings:bool) Module
+{
 	if src == nil { ret nil }
-	mem.EnterPersistent()
+	prevA = enterIRPersist(useOutArena, outArena)
 	dst = new Module(persistIRStr(src.file))
 	dst.hasInlineAsm = src.hasInlineAsm
 	dst.keepLinkOnce = src.keepLinkOnce
@@ -735,7 +788,7 @@ fn PersistModule(src:Module) Module
 	dst.enableEH = src.enableEH
 	if len(src.ehPersonality) > 0 { dst.ehPersonality = persistIRStr(src.ehPersonality) }
 
-	if src.persistStrings
+	if reuseStrings and src.persistStrings
 	{
 		nStr = len(src.strings)
 		dst.strings = make([]StringConst, nStr, nStr)
@@ -825,7 +878,7 @@ fn PersistModule(src:Module) Module
 			dst.functions[fi] = persistFunctionFull(f)
 		}
 	}
-	mem.ExitPersistent()
+	exitIRPersist(useOutArena, prevA)
 	ret dst
 }
 

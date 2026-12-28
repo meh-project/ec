@@ -74,6 +74,8 @@ class lowerer
 	tbaaStructIds:map[string]int64
 	nextTbaaStructId:int64
 	persistMode:bool
+	useOutArena:bool
+	outArena:mem.Arena
 
 	fn init(mod:Module)
 	{
@@ -121,9 +123,9 @@ class lowerer
 			self.nextTbaaStructId += 1
 			if self.persistMode
 			{
-				mem.EnterPersistent()
+				prevA = enterIRPersist(self.useOutArena, self.outArena)
 				self.tbaaStructIds[persistIRStr(key)] = id
-				mem.ExitPersistent()
+				exitIRPersist(self.useOutArena, prevA)
 			}
 			else
 			{
@@ -540,10 +542,10 @@ class lowerer
 		f.emit(retInst)
 		if self.persistMode
 		{
-			mem.EnterPersistent()
+			prevA = enterIRPersist(self.useOutArena, self.outArena)
 			pf = persistFunctionFull(f)
 			append(self.mod.functions, pf)
-			mem.ExitPersistent()
+			exitIRPersist(self.useOutArena, prevA)
 			self.fnCur = nil
 			self.fnRetType = nil
 			self.loops = nil
@@ -1073,7 +1075,7 @@ fn Lower(tu:ast.TranslationUnit) Module
 // LowerEx converts a semantically checked AST TranslationUnit into an IR Module with optimisation flags.
 fn LowerEx(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool) Module
 {
-	ret lowerExImpl(tu, optLevel, optSize, noInline, false)
+	ret lowerExImpl(tu, optLevel, optSize, noInline, false, false, nil)
 }
 
 // LowerPersistent lowers a TranslationUnit while persisting each function and string
@@ -1081,13 +1083,23 @@ fn LowerEx(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool) 
 // full copies of the IR module simultaneously.
 fn LowerPersistent(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool) Module
 {
-	ret lowerExImpl(tu, optLevel, optSize, noInline, true)
+	ret lowerExImpl(tu, optLevel, optSize, noInline, true, false, nil)
 }
 
-fn lowerExImpl(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool, persistFuncs:bool) Module
+// LowerToArena lowers a TranslationUnit while persisting each lowered Function and
+// StringConst directly into outArena and rewinding per-function temporaries in the
+// caller's active arena.
+fn LowerToArena(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool, outArena:mem.Arena) Module
+{
+	ret lowerExImpl(tu, optLevel, optSize, noInline, true, true, outArena)
+}
+
+fn lowerExImpl(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool, persistFuncs:bool, useOutArena:bool, outArena:mem.Arena) Module
 {
 	mod = new Module(tu.file)
 	mod.persistStrings = persistFuncs
+	mod.hasOutArena = useOutArena
+	mod.outArena = outArena
 	for asmStr = tu.topLevelAsms
 	{
 		append(mod.topLevelAsms, asmStr)
@@ -1293,6 +1305,8 @@ fn lowerExImpl(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bo
 	}
 	l = new lowerer(mod)
 	l.persistMode = persistFuncs
+	l.useOutArena = useOutArena
+	l.outArena = outArena
 	l.tlsGlobals = tlsGlobals
 	l.regGlobals = regGlobals
 	// Per C99 6.7.4p6, a non-static inline definition provides an external definition
