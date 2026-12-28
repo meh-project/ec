@@ -1,5 +1,6 @@
 @mod ir
 @inc ast
+@inc mem
 
 class cleanupEntry
 {
@@ -72,6 +73,7 @@ class lowerer
 	regGlobals:map[string]string
 	tbaaStructIds:map[string]int64
 	nextTbaaStructId:int64
+	persistMode:bool
 
 	fn init(mod:Module)
 	{
@@ -117,7 +119,16 @@ class lowerer
 		{
 			id = self.nextTbaaStructId
 			self.nextTbaaStructId += 1
-			self.tbaaStructIds[key] = id
+			if self.persistMode
+			{
+				mem.EnterPersistent()
+				self.tbaaStructIds[persistIRStr(key)] = id
+				mem.ExitPersistent()
+			}
+			else
+			{
+				self.tbaaStructIds[key] = id
+			}
 		}
 		ret id
 	}
@@ -459,6 +470,14 @@ class lowerer
 
 	fn lowerFunction(fnDecl:ast.FunctionDecl)
 	{
+		lowMark:uint64 = 0
+		if self.persistMode
+		{
+			lowMark = mem.Mark()
+			self.loops = new([]loopLabels)
+			self.switches = new([]switchCtx)
+			self.cleanupScopes = new([][]cleanupEntry)
+		}
 		retSize:int64 = 0
 		retIsFloat = false
 		if !fnDecl.retType.isVoid()
@@ -519,8 +538,24 @@ class lowerer
 			retInst.size = retSize
 		}
 		f.emit(retInst)
-		append(self.mod.functions, f)
-		self.fnCur = nil
+		if self.persistMode
+		{
+			mem.EnterPersistent()
+			pf = persistFunctionFull(f)
+			append(self.mod.functions, pf)
+			mem.ExitPersistent()
+			self.fnCur = nil
+			self.fnRetType = nil
+			self.loops = nil
+			self.switches = nil
+			self.cleanupScopes = nil
+			mem.Rewind(lowMark)
+		}
+		else
+		{
+			append(self.mod.functions, f)
+			self.fnCur = nil
+		}
 	}
 
 	fn collectSwitchCases(s:ast.Stmt, ctx:switchCtx) { collectSwitchCasesImpl(self, s, ctx) }
@@ -1038,7 +1073,21 @@ fn Lower(tu:ast.TranslationUnit) Module
 // LowerEx converts a semantically checked AST TranslationUnit into an IR Module with optimisation flags.
 fn LowerEx(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool) Module
 {
+	ret lowerExImpl(tu, optLevel, optSize, noInline, false)
+}
+
+// LowerPersistent lowers a TranslationUnit while persisting each function and string
+// incrementally and rewinding per-function lowering temporaries to avoid holding two
+// full copies of the IR module simultaneously.
+fn LowerPersistent(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool) Module
+{
+	ret lowerExImpl(tu, optLevel, optSize, noInline, true)
+}
+
+fn lowerExImpl(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool, persistFuncs:bool) Module
+{
 	mod = new Module(tu.file)
+	mod.persistStrings = persistFuncs
 	for asmStr = tu.topLevelAsms
 	{
 		append(mod.topLevelAsms, asmStr)
@@ -1243,6 +1292,7 @@ fn LowerEx(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool) 
 		emitTLSAddrFunc(mod, helperName, stateName, keyName, gv.size, gv.isStatic, initSym)
 	}
 	l = new lowerer(mod)
+	l.persistMode = persistFuncs
 	l.tlsGlobals = tlsGlobals
 	l.regGlobals = regGlobals
 	// Per C99 6.7.4p6, a non-static inline definition provides an external definition
