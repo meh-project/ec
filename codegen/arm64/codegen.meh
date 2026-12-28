@@ -139,6 +139,42 @@ fn persistExpr(e:arm64obj.Expression) arm64obj.Expression
 	ret ne
 }
 
+fn encodeIntraFnBranch(ins:arm64.Instruction, deltaBytes:int64) uint32, bool
+{
+	if ins == nil or (deltaBytes & 3) != 0 { ret uint32(0), false }
+	imm = deltaBytes >> 2
+	op = ins.opcode
+	if op == arm64.B
+	{
+		if imm < -33554432 or imm > 33554431 { ret uint32(0), false }
+		ret uint32(0x14000000) | (uint32(imm) & uint32(0x03ffffff)), true
+	}
+	if op == arm64.BCond
+	{
+		if imm < -262144 or imm > 262143 { ret uint32(0), false }
+		ret uint32(0x54000000) | ((uint32(imm) & uint32(0x7ffff)) << 5) | (uint32(ins.condition) & uint32(0xf)), true
+	}
+	if op == arm64.CBZ or op == arm64.CBNZ
+	{
+		if ins.rd == nil or imm < -262144 or imm > 262143 { ret uint32(0), false }
+		sf:uint32 = 0
+		if ins.rd.width == 64 { sf = uint32(1) << 31 }
+		opBit:uint32 = 0
+		if op == arm64.CBNZ { opBit = uint32(1) << 24 }
+		ret sf | (uint32(0x34) << 24) | opBit | ((uint32(imm) & uint32(0x7ffff)) << 5) | (uint32(ins.rd.number) & uint32(31)), true
+	}
+	if op == arm64.TBZ or op == arm64.TBNZ
+	{
+		if ins.rd == nil or imm < -8192 or imm > 8191 { ret uint32(0), false }
+		b5 = (uint32(ins.bit) >> 5) & uint32(1)
+		b40 = uint32(ins.bit) & uint32(31)
+		opBit:uint32 = 0
+		if op == arm64.TBNZ { opBit = uint32(1) << 24 }
+		ret (b5 << 31) | (uint32(0x36) << 24) | opBit | (b40 << 19) | ((uint32(imm) & uint32(0x3fff)) << 5) | (uint32(ins.rd.number) & uint32(31)), true
+	}
+	ret uint32(0), false
+}
+
 // EmitOptions configures ARM64 code generation gates from driver flags.
 class EmitOptions
 {
@@ -495,7 +531,9 @@ class emitter
 			}
 		}
 		labelOffs = self.flushLabelOffs
-		needLabelOffs = hasJT or (self.mod != nil and self.mod.enableEH and f.ehEnabled)
+		needLabelOffs = self.eopts.preEncodePlain or hasJT or (self.mod != nil and self.mod.enableEH and f.ehEnabled)
+		keepLabel = new(map[string]bool)
+		hasKeepLabel = false
 		if needLabelOffs
 		{
 			for lki = 0; lki < self.flushLabelKeysLen; lki += 1 { delete(labelOffs, self.flushLabelKeys[lki]) }
@@ -518,6 +556,45 @@ class emitter
 				}
 			}
 			self.flushLabelKeysLen = lLen
+			if self.eopts.preEncodePlain
+			{
+				hasKeepLabel = true
+				scanOff = 0
+				for it = opt
+				{
+					if it.kind == mcKindLabel
+					{
+						if scanOff == 0 or self.declaredSyms[it.label]
+						{
+							keepLabel[it.label] = true
+						}
+					}
+					else if it.kind == mcKindJumpTable
+					{
+						scanOff += len(it.jtLabels) * 4
+					}
+					else
+					{
+						if it.kind == mcKindInst and it.expr != nil and len(it.expr.symbol) > 0
+						{
+							tOff, okT = labelOffs[it.expr.symbol]
+							if okT
+							{
+								preOk = false
+								if it.expr.addend == 0 and !self.declaredSyms[it.expr.symbol]
+								{
+									_, preOk = encodeIntraFnBranch(it.ins, tOff - scanOff)
+								}
+								if !preOk
+								{
+									keepLabel[it.expr.symbol] = true
+								}
+							}
+						}
+						scanOff += 4
+					}
+				}
+			}
 		}
 		hasDebug = len(f.debugLines) > 0
 		trackEH = self.mod != nil and self.mod.enableEH and f.ehEnabled
@@ -544,6 +621,10 @@ class emitter
 		{
 			if it.kind == mcKindLabel
 			{
+				if hasKeepLabel and !keepLabel[it.label]
+				{
+					continue
+				}
 				if len(chunk) > 0
 				{
 					append(self.text.items, arm64obj.Data(chunk))
@@ -591,10 +672,28 @@ class emitter
 					append(ehCallOffs, curOff)
 					append(ehCallPads, it.ehPadLabel)
 				}
-				if self.eopts.preEncodePlain and it.expr == nil and it.ins != nil
+				if self.eopts.preEncodePlain and it.ins != nil
 				{
-					wEnc, encErr = arm64.Encode(it.ins)
-					if encErr == nil
+					encodedOk = false
+					wEnc:uint32 = 0
+					if it.expr == nil
+					{
+						w0, encErr = arm64.Encode(it.ins)
+						if encErr == nil
+						{
+							wEnc = w0
+							encodedOk = true
+						}
+					}
+					else if it.expr.addend == 0 and len(it.expr.symbol) > 0 and !self.declaredSyms[it.expr.symbol]
+					{
+						tOff, okT = labelOffs[it.expr.symbol]
+						if okT
+						{
+							wEnc, encodedOk = encodeIntraFnBranch(it.ins, tOff - curOff)
+						}
+					}
+					if encodedOk
 					{
 						if chunk == nil { chunk = make([]byte, 0, 64) }
 						append(chunk, byte(wEnc & uint32(0xff)))
@@ -610,8 +709,13 @@ class emitter
 							chunk = nil
 						}
 						insOut = it.ins
-						if doPersist { insOut = persistInst(insOut) }
-						append(self.text.items, arm64obj.Instruction(insOut, nil))
+						exprOut = it.expr
+						if doPersist
+						{
+							insOut = persistInst(insOut)
+							exprOut = persistExpr(exprOut)
+						}
+						append(self.text.items, arm64obj.Instruction(insOut, exprOut))
 					}
 				}
 				else
