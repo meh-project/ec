@@ -157,6 +157,9 @@ class emitter
 	deadableSlots:map[int64]bool
 	deadableKeys:[]int64
 	deadableKeysLen:int64
+	flushLabelOffs:map[string]int64
+	flushLabelKeys:[]string
+	flushLabelKeysLen:int64
 	ehFuncs:[]backend.EHFunc
 	curFnIdx:int64
 	raScratch:arm64RegAllocScratch
@@ -203,6 +206,8 @@ class emitter
 		self.bbAddrDrop = new([]int64)
 		self.deadableSlots = new(map[int64]bool)
 		self.deadableKeys = new([]int64)
+		self.flushLabelOffs = new(map[string]int64)
+		self.flushLabelKeys = new([]string)
 		self.customSecIsBss = new(map[string]bool)
 		self.localOffsets = new([]int64)
 		self.vregOffsets = new([]int64)
@@ -313,7 +318,8 @@ class emitter
 		if !self.hasAlloca
 		{
 			hasAsm = false
-			addrLocals = new(map[int64]bool)
+			numLoc = len(f.locals)
+			addrLocals = make([]bool, numLoc, numLoc)
 			for inst = f.insts
 			{
 				if inst.op == ir.OpInlineAsm
@@ -323,7 +329,10 @@ class emitter
 				}
 				if inst.op == ir.OpAddrLocal or inst.op == ir.OpVaStart
 				{
-					addrLocals[inst.localIndex] = true
+					if inst.localIndex >= 0 and inst.localIndex < numLoc
+					{
+						addrLocals[inst.localIndex] = true
+					}
 				}
 			}
 			if !hasAsm and len(f.ehPads) == 0
@@ -339,7 +348,7 @@ class emitter
 				}
 				for li = 0; li < len(self.localOffsets); li += 1
 				{
-					if !addrLocals[li] and li < len(f.locals) and f.locals[li].size <= 8
+					if li < numLoc and !addrLocals[li] and f.locals[li].size <= 8
 					{
 						off = self.localOffsets[li]
 						if off >= 0 and !self.volatileSlots[off] and !deadableSlots[off]
@@ -361,16 +370,19 @@ class emitter
 				break
 			}
 		}
-		labelOffs = new(map[string]int64)
+		labelOffs = self.flushLabelOffs
 		needLabelOffs = hasJT or (self.mod != nil and self.mod.enableEH and f.ehEnabled)
 		if needLabelOffs
 		{
+			for lki = 0; lki < self.flushLabelKeysLen; lki += 1 { delete(labelOffs, self.flushLabelKeys[lki]) }
+			lLen:int64 = 0
 			scanOff:int64 = 0
 			for it = opt
 			{
 				if it.kind == mcKindLabel
 				{
 					labelOffs[it.label] = scanOff
+					lLen = peepPushStr(self.flushLabelKeys, lLen, it.label)
 				}
 				else if it.kind == mcKindJumpTable
 				{
@@ -381,14 +393,25 @@ class emitter
 					scanOff += 4
 				}
 			}
+			self.flushLabelKeysLen = lLen
 		}
 		hasDebug = len(f.debugLines) > 0
 		trackEH = self.mod != nil and self.mod.enableEH and f.ehEnabled
 		ehPrologueEnd:int64 = 0
-		ehCallOffs = new([]int64)
-		ehCallPads = new([]int64)
-		origOffs = new([]int64)
-		newOffs = new([]int64)
+		ehCallOffs:[]int64 = nil
+		ehCallPads:[]int64 = nil
+		if trackEH
+		{
+			ehCallOffs = new([]int64)
+			ehCallPads = new([]int64)
+		}
+		origOffs:[]int64 = nil
+		newOffs:[]int64 = nil
+		if hasDebug
+		{
+			origOffs = new([]int64)
+			newOffs = new([]int64)
+		}
 		curOff:int64 = 0
 		for it = opt
 		{
@@ -2658,11 +2681,7 @@ class emitter
 				}
 			}
 		}
-		self.skipEntryInst = new([]bool)
-		for k = 0; k < prefixLen; k += 1
-		{
-			append(self.skipEntryInst, false)
-		}
+		self.skipEntryInst = make([]bool, prefixLen, prefixLen)
 		for pi = 0; pi < f.paramCount; pi += 1
 		{
 			if directParamInst[pi] >= 0 and directParamInst[pi] < len(self.skipEntryInst)
@@ -2672,14 +2691,15 @@ class emitter
 		}
 
 		// Allocate local slots (skip dead locals and direct-moved entry params)
-		self.localOffsets = new([]int64)
+		numLocs = len(f.locals)
+		self.localOffsets = make([]int64, numLocs, numLocs)
 		self.volatileSlots = new(map[int64]bool)
 		self.emitVolatile = false
-		for li = 0; li < len(f.locals); li += 1
+		for li = 0; li < numLocs; li += 1
 		{
 			if localRefs[li] == 0 or (li < f.paramCount and directParamInst[li] >= 0)
 			{
-				append(self.localOffsets, -1)
+				self.localOffsets[li] = -1
 				continue
 			}
 			loc = f.locals[li]
@@ -2689,7 +2709,7 @@ class emitter
 				sz = 8
 			}
 			sz = ((sz + 7) / 8) * 8
-			append(self.localOffsets, cursor)
+			self.localOffsets[li] = cursor
 			if loc.isVolatile
 			{
 				self.volatileSlots[cursor] = true
@@ -2698,16 +2718,15 @@ class emitter
 		}
 		// Identify spilled single-def constants/addresses to rematerialise at use sites.
 		self.curInsts = f.insts
-		self.vregRemat = new([]int64)
-		rematCnt = new([]int64)
-		rematIdx = new([]int64)
-		usedInAsm = new([]bool)
-		for i = 0; i < f.vregCount; i += 1
+		vc = f.vregCount
+		self.vregRemat = make([]int64, vc, vc)
+		rematCnt = make([]int64, vc, vc)
+		rematIdx = make([]int64, vc, vc)
+		usedInAsm = make([]bool, vc, vc)
+		for i = 0; i < vc; i += 1
 		{
-			append(self.vregRemat, -1)
-			append(rematCnt, 0)
-			append(rematIdx, -1)
-			append(usedInAsm, false)
+			self.vregRemat[i] = -1
+			rematIdx[i] = -1
 		}
 		for ii = 0; ii < len(f.insts); ii += 1
 		{
@@ -2754,22 +2773,22 @@ class emitter
 			}
 		}
 
-		self.vregOffsets = new([]int64)
+		self.vregOffsets = make([]int64, vc, vc)
 		spillBase = cursor
 		cursor += ra.numSpillSlots * 8
-		for i = 0; i < f.vregCount; i += 1
+		for i = 0; i < vc; i += 1
 		{
 			if self.vregRegs[i] >= 0 or self.vregFloatRegs[i] >= 0 or self.vregRemat[i] >= 0
 			{
-				append(self.vregOffsets, -1)
+				self.vregOffsets[i] = -1
 			}
 			else if i < len(ra.spillSlot) and ra.spillSlot[i] >= 0
 			{
-				append(self.vregOffsets, spillBase + ra.spillSlot[i] * 8)
+				self.vregOffsets[i] = spillBase + ra.spillSlot[i] * 8
 			}
 			else
 			{
-				append(self.vregOffsets, cursor)
+				self.vregOffsets[i] = cursor
 				cursor += 8
 			}
 		}

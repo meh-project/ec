@@ -2,6 +2,7 @@
 @inc asm/arm64
 @inc asm/arm64obj
 @inc ir
+@inc mem
 
 const mcKindInst:int64 = 0
 const mcKindRaw:int64 = 1
@@ -2984,10 +2985,32 @@ fn relaxFarTbz(items:[]mcItem) []mcItem
 	{
 		ret items
 	}
+	hasTbz = false
+	totalWords:int64 = 0
+	for it = items
+	{
+		if it.kind == mcKindJumpTable
+		{
+			totalWords += len(it.jtLabels)
+		}
+		else if it.kind != mcKindLabel
+		{
+			if !hasTbz and it.kind == mcKindInst and it.ins != nil and it.expr != nil and (it.ins.opcode == arm64.TBZ or it.ins.opcode == arm64.TBNZ)
+			{
+				hasTbz = true
+			}
+			totalWords += 1
+		}
+	}
+	if !hasTbz or totalWords < 7500
+	{
+		ret items
+	}
 	cur = items
 	seq:int64 = 0
 	for round:int64 = 0; round < 3; round += 1
 	{
+		tMark = mem.Mark()
 		labelWord = new(map[string]int64)
 		wordPos:int64 = 0
 		for it = cur
@@ -3064,11 +3087,12 @@ fn relaxFarTbz(items:[]mcItem) []mcItem
 				wordPos += 1
 			}
 		}
-		cur = out
 		if !changed
 		{
+			mem.Rewind(tMark)
 			break
 		}
+		cur = out
 	}
 	ret cur
 }
@@ -3214,6 +3238,7 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 	// registers v16/v17 (never allocated by regalloc), and also caller-saved
 	// v18..v20 for 4x unrolling when the function does not touch them.
 	canUnroll4 = !mcFnUsesSIMD18to20(items)
+	nMark = mem.Mark()
 	labelRefs = mcBuildLabelRefs(items)
 
 	out = new([]mcItem)
@@ -3504,6 +3529,11 @@ fn peepholeArm64NeonSaturatingSub16(items:[]mcItem) []mcItem
 		append(out, it)
 		i += 1
 	}
+	if vecSeq == 0
+	{
+		mem.Rewind(nMark)
+		ret items
+	}
 	ret out
 }
 
@@ -3587,6 +3617,11 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 		ret items, false
 	}
 
+	if len(ps.buf) < len(items)
+	{
+		ps.buf = make([]mcItem, len(items), len(items))
+	}
+	dMark = mem.Mark()
 	deadIdx = new(map[int64]bool)
 	hasDead = false
 	for idx = 0; idx < len(items); idx += 1
@@ -3852,15 +3887,18 @@ fn peepholeDeadSpStores(items:[]mcItem, ps:arm64PeepScratch, deadableSlots:map[i
 
 	if !hasDead
 	{
+		mem.Rewind(dMark)
 		ret items, false
 	}
-	out = new([]mcItem)
+	w:int64 = 0
 	for i = 0; i < len(items); i += 1
 	{
 		if deadIdx[i] { continue }
-		append(out, items[i])
+		ps.buf[w] = items[i]
+		w += 1
 	}
-	ret out, true
+	mem.Rewind(dMark)
+	ret ps.buf[:w], true
 }
 
 // peepholeArm64PostBranch runs after the CSel/peephole fixpoint loop so it cannot
