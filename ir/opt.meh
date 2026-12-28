@@ -537,15 +537,30 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 		}
 	}
 	constGlobals = buildConstGlobalsMap(mod)
-	sc = new optScratch
-	sc.strictAliasing = !mod.noStrictAliasing
-	corePasses = buildCorePasses(mod, constGlobals, sc)
 	for f = mod.functions
 	{
-		optimizeFunctionTimed(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb)
+		if len(f.ehPads) == 0
+		{
+			optMark = mem.Mark()
+			sc = new optScratch
+			sc.strictAliasing = !mod.noStrictAliasing
+			corePasses = buildCorePasses(mod, constGlobals, sc)
+			optimizeFunctionTimed(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb)
+			persistFunctionIR(f)
+			mem.Rewind(optMark)
+		}
+		else
+		{
+			sc = new optScratch
+			sc.strictAliasing = !mod.noStrictAliasing
+			corePasses = buildCorePasses(mod, constGlobals, sc)
+			optimizeFunctionTimed(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb)
+		}
 	}
 	if optLevel >= 2 and !noInline
 	{
+		sc = new optScratch
+		sc.strictAliasing = !mod.noStrictAliasing
 		tPost0 = clock()
 		rPost0 = os.PeakRSS()
 		inlinePostOptTiny(mod, constGlobals, sc)
@@ -562,6 +577,137 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	{
 		println("ECP_OPT inline=" + tInline.str() + "ms(" + (kbInline >> 10).str() + "M) fold=" + passMs[0].str() + "ms(" + (passKb[0] >> 10).str() + "M) addr=" + passMs[1].str() + "ms(" + (passKb[1] >> 10).str() + "M) sroa=" + passMs[2].str() + "ms(" + (passKb[2] >> 10).str() + "M) sroaP=" + passMs[3].str() + "ms(" + (passKb[3] >> 10).str() + "M) prom=" + passMs[4].str() + "ms(" + (passKb[4] >> 10).str() + "M) zero=" + passMs[5].str() + "ms(" + (passKb[5] >> 10).str() + "M) thr=" + passMs[6].str() + "ms(" + (passKb[6] >> 10).str() + "M) unreach=" + passMs[7].str() + "ms(" + (passKb[7] >> 10).str() + "M) dce=" + passMs[8].str() + "ms(" + (passKb[8] >> 10).str() + "M) rot=" + passMs[9].str() + "ms(" + (passKb[9] >> 10).str() + "M) promV=" + passMs[10].str() + "ms(" + (passKb[10] >> 10).str() + "M) ext=" + passMs[11].str() + "ms(" + (passKb[11] >> 10).str() + "M) cseDom=" + passMs[12].str() + "ms(" + (passKb[12] >> 10).str() + "M) cseIB=" + passMs[13].str() + "ms(" + (passKb[13] >> 10).str() + "M) licm=" + passMs[14].str() + "ms(" + (passKb[14] >> 10).str() + "M) compL=" + passMs[15].str() + "ms(" + (passKb[15] >> 10).str() + "M) compV=" + passMs[16].str() + "ms(" + (passKb[16] >> 10).str() + "M)")
 	}
+}
+
+fn persistIRStr(s:string) string
+{
+	n = len(s)
+	if n == 0 { ret "" }
+	b = bytes(n)
+	for i = 0; i < n; i += 1
+	{
+		b[i] = s[i]
+	}
+	ret str(b)
+}
+
+fn persistIRInts(src:[]int64) []int64
+{
+	if src == nil { ret nil }
+	n = len(src)
+	out = make([]int64, n, n)
+	for i = 0; i < n; i += 1
+	{
+		out[i] = src[i]
+	}
+	ret out
+}
+
+fn persistIRBools(src:[]bool) []bool
+{
+	if src == nil { ret nil }
+	n = len(src)
+	out = make([]bool, n, n)
+	for i = 0; i < n; i += 1
+	{
+		out[i] = src[i]
+	}
+	ret out
+}
+
+fn persistIRStrs(src:[]string) []string
+{
+	if src == nil { ret nil }
+	n = len(src)
+	out = make([]string, n, n)
+	for i = 0; i < n; i += 1
+	{
+		out[i] = persistIRStr(src[i])
+	}
+	ret out
+}
+
+fn persistIRAsmArgs(src:[]AsmArg) []AsmArg
+{
+	if src == nil { ret nil }
+	n = len(src)
+	out = make([]AsmArg, n, n)
+	for i = 0; i < n; i += 1
+	{
+		a = src[i]
+		na = new AsmArg(persistIRStr(a.symName), persistIRStr(a.constraint), a.size)
+		na.isOutput = a.isOutput
+		na.isReadWrite = a.isReadWrite
+		na.isMem = a.isMem
+		na.isImm = a.isImm
+		na.hasImmVal = a.hasImmVal
+		na.immVal = a.immVal
+		na.immSym = persistIRStr(a.immSym)
+		out[i] = na
+	}
+	ret out
+}
+
+fn persistIRInst(src:Inst) Inst
+{
+	ni = new Inst(src.op)
+	ni.dst = src.dst
+	ni.dst2 = src.dst2
+	ni.src1 = src.src1
+	ni.src2 = src.src2
+	ni.sretVreg = src.sretVreg
+	ni.imm = src.imm
+	ni.size = src.size
+	ni.fromSize = src.fromSize
+	ni.isUnsigned = src.isUnsigned
+	ni.isFloat = src.isFloat
+	ni.isVolatile = src.isVolatile
+	ni.tbaaTag = src.tbaaTag
+	ni.tbaaStruct = src.tbaaStruct
+	ni.localIndex = src.localIndex
+	ni.strIndex = src.strIndex
+	if len(src.globalName) > 0 { ni.globalName = persistIRStr(src.globalName) }
+	ni.labelId = src.labelId
+	ni.falseLabel = src.falseLabel
+	if len(src.callee) > 0 { ni.callee = persistIRStr(src.callee) }
+	if src.args != nil { ni.args = persistIRInts(src.args) }
+	if src.argIsFloat != nil { ni.argIsFloat = persistIRBools(src.argIsFloat) }
+	if src.argSizes != nil { ni.argSizes = persistIRInts(src.argSizes) }
+	ni.fixedArgCount = src.fixedArgCount
+	ni.isVariadic = src.isVariadic
+	if len(src.asmTemplate) > 0 { ni.asmTemplate = persistIRStr(src.asmTemplate) }
+	if src.asmArgs != nil { ni.asmArgs = persistIRAsmArgs(src.asmArgs) }
+	if src.asmClobbers != nil { ni.asmClobbers = persistIRStrs(src.asmClobbers) }
+	if src.asmLabels != nil { ni.asmLabels = persistIRInts(src.asmLabels) }
+	if src.asmGotoNames != nil { ni.asmGotoNames = persistIRStrs(src.asmGotoNames) }
+	ni.switchMin = src.switchMin
+	if src.switchLabels != nil { ni.switchLabels = persistIRInts(src.switchLabels) }
+	ni.landingPad = src.landingPad
+	ni.line = src.line
+	ret ni
+}
+
+fn persistFunctionIR(f:Function)
+{
+	mem.EnterPersistent()
+	nInsts = len(f.insts)
+	pInsts = make([]Inst, nInsts, nInsts)
+	for i = 0; i < nInsts; i += 1
+	{
+		pInsts[i] = persistIRInst(f.insts[i])
+	}
+	f.insts = pInsts
+	nLocs = len(f.locals)
+	pLocs = make([]LocalSlot, nLocs, nLocs)
+	for i = 0; i < nLocs; i += 1
+	{
+		loc = f.locals[i]
+		nl = new LocalSlot(loc.index, persistIRStr(loc.name), loc.size, loc.isUnsigned, loc.isFloat)
+		nl.isVolatile = loc.isVolatile
+		pLocs[i] = nl
+	}
+	f.locals = pLocs
+	mem.ExitPersistent()
 }
 
 fn buildCorePasses(mod:Module, constGlobals:map[string]GlobalVar, sc:optScratch) []FuncPass
