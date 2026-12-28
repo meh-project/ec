@@ -2565,3 +2565,154 @@ fn allocateARM64FloatRegs(f:ir.Function, res:regAllocResult, sc:arm64RegAllocScr
 	}
 	mem.Rewind(fltMark)
 }
+
+// allocateARM64FastO0 is an O(N) -O0 allocator that skips CFG liveness and
+// graph colouring, spilling all vregs while reusing stack slots for single-def
+// intra-block temporaries to keep stack frames compact.
+fn allocateARM64FastO0(f:ir.Function) regAllocResult
+{
+	vc = f.vregCount
+	res = new regAllocResult(vc)
+	if vc <= 0 or len(f.insts) == 0
+	{
+		ret res
+	}
+	defBB = make([]int64, vc, vc)
+	defCnt = make([]int64, vc, vc)
+	lastUse = make([]int64, vc, vc)
+	multiBB = make([]bool, vc, vc)
+	for i = 0; i < vc; i += 1
+	{
+		defBB[i] = -1
+		lastUse[i] = -1
+	}
+	curBB:int64 = 0
+	nInst = len(f.insts)
+	for ii = 0; ii < nInst; ii += 1
+	{
+		inst = f.insts[ii]
+		op = inst.op
+		if op == ir.OpLabel
+		{
+			curBB += 1
+		}
+		v = inst.src1
+		if v >= 0 and v < vc
+		{
+			if defBB[v] != curBB { multiBB[v] = true }
+			lastUse[v] = ii
+		}
+		v = inst.src2
+		if v >= 0 and v < vc
+		{
+			if defBB[v] != curBB { multiBB[v] = true }
+			lastUse[v] = ii
+		}
+		v = inst.sretVreg
+		if v >= 0 and v < vc
+		{
+			if defBB[v] != curBB { multiBB[v] = true }
+			lastUse[v] = ii
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < vc
+			{
+				if defBB[a] != curBB { multiBB[a] = true }
+				lastUse[a] = ii
+			}
+		}
+		dv = inst.dst
+		if dv >= 0 and dv < vc
+		{
+			defCnt[dv] += 1
+			if defBB[dv] < 0
+			{
+				defBB[dv] = curBB
+			}
+			else
+			{
+				multiBB[dv] = true
+			}
+		}
+		dv2 = inst.dst2
+		if dv2 >= 0 and dv2 < vc
+		{
+			defCnt[dv2] += 2
+			multiBB[dv2] = true
+		}
+		if op == ir.OpInlineAsm
+		{
+			if dv >= 0 and dv < vc { multiBB[dv] = true }
+			for a = inst.args
+			{
+				if a >= 0 and a < vc { multiBB[a] = true }
+			}
+		}
+		if op == ir.OpBr or op == ir.OpCondBr or op == ir.OpRet or op == ir.OpIndirectBr or op == ir.OpSwitch or (op == ir.OpInlineAsm and len(inst.asmLabels) > 0) or inst.landingPad >= 0
+		{
+			curBB += 1
+		}
+	}
+	freeSlots = make([]int64, 0, 64)
+	released = make([]bool, vc, vc)
+	nextSlot:int64 = 0
+	for ii = 0; ii < nInst; ii += 1
+	{
+		inst = f.insts[ii]
+		deadSlot:int64 = -1
+		dv = inst.dst
+		if dv >= 0 and dv < vc and !multiBB[dv] and defCnt[dv] == 1
+		{
+			slot:int64 = 0
+			fl = len(freeSlots)
+			if fl > 0
+			{
+				slot = freeSlots[fl - 1]
+				freeSlots = freeSlots[:fl - 1]
+			}
+			else
+			{
+				slot = nextSlot
+				nextSlot += 1
+			}
+			res.spillSlot[dv] = slot
+			if lastUse[dv] < 0
+			{
+				deadSlot = slot
+			}
+		}
+		v = inst.src1
+		if v >= 0 and v < vc and res.spillSlot[v] >= 0 and lastUse[v] == ii and !released[v]
+		{
+			released[v] = true
+			append(freeSlots, res.spillSlot[v])
+		}
+		v = inst.src2
+		if v >= 0 and v < vc and res.spillSlot[v] >= 0 and lastUse[v] == ii and !released[v]
+		{
+			released[v] = true
+			append(freeSlots, res.spillSlot[v])
+		}
+		v = inst.sretVreg
+		if v >= 0 and v < vc and res.spillSlot[v] >= 0 and lastUse[v] == ii and !released[v]
+		{
+			released[v] = true
+			append(freeSlots, res.spillSlot[v])
+		}
+		for a = inst.args
+		{
+			if a >= 0 and a < vc and res.spillSlot[a] >= 0 and lastUse[a] == ii and !released[a]
+			{
+				released[a] = true
+				append(freeSlots, res.spillSlot[a])
+			}
+		}
+		if deadSlot >= 0
+		{
+			append(freeSlots, deadSlot)
+		}
+	}
+	res.numSpillSlots = nextSlot
+	ret res
+}
