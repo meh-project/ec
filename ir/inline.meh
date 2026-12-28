@@ -574,7 +574,7 @@ fn buildInlineSummaryMap(mod:Module) map[string]inlineSummary
 	ret fnSummary
 }
 
-fn inlineOneRound(mod:Module, fnByName:map[string]Function, aliasToFn:map[string]string, fnSummary:map[string]inlineSummary, globalAddrTaken:map[string]bool, inlSeq:[]int64, allowSmallStatic:bool, optSize:bool, noInline:bool) bool
+fn inlineOneRound(mod:Module, fnByName:map[string]Function, aliasToFn:map[string]string, fnSummary:map[string]inlineSummary, globalAddrTaken:map[string]bool, inlSeq:[]int64, allowSmallStatic:bool, optSize:bool, noInline:bool, useKeepArena:bool, keepArena:mem.Arena) bool
 {
 	callCount = new(map[string]int64)
 	fnAddrTaken = new(map[string]bool)
@@ -711,6 +711,20 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, aliasToFn:map[string
 				sretOk = ok and ((!callee.retIsSret and inst.sretVreg < 0) or (callee.retIsSret and callee.sretLocal >= 0 and callee.sretLocal < len(callee.locals) and inst.sretVreg >= 0 and inst.dst < 0 and inst.dst2 < 0))
 				if sretOk and len(callee.ehPads) == 0 and (mustInline or len(newInsts) <= maxNew) and canInlineFuncFast(caller, callee, sum, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
 				{
+					// Pre-reserve capacity in newInsts while inlTmp is active so
+					// appending inlined instructions while keepArena is active never
+					// reallocates newInsts's backing array inside keepArena.
+					needCap = len(newInsts) + len(callee.insts) + callee.paramCount + 16
+					if cap(newInsts) < needCap
+					{
+						growCap = cap(newInsts) * 2
+						if growCap < needCap { growCap = needCap }
+						grown = make([]Inst, len(newInsts), growCap)
+						for gi = 0; gi < len(newInsts); gi += 1 { grown[gi] = newInsts[gi] }
+						newInsts = grown
+					}
+					prevS:mem.Arena = nil
+					if useKeepArena { prevS = mem.SwitchArena(keepArena) }
 					vregBase = caller.vregCount
 					slotBase = len(caller.locals)
 					lblBase = caller.labelCount
@@ -847,6 +861,7 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, aliasToFn:map[string
 						ldRet.isFloat = callee.retIsFloat
 						append(newInsts, ldRet)
 					}
+					if useKeepArena { mem.SwitchArena(prevS) }
 					callerChanged = true
 					anyChanged = true
 					continue
@@ -856,8 +871,22 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, aliasToFn:map[string
 		}
 		if callerChanged
 		{
-			caller.insts = newInsts
-			caller.persisted = false
+			if useKeepArena
+			{
+				prevK = mem.SwitchArena(keepArena)
+				nNew = len(newInsts)
+				keptInsts = make([]Inst, nNew, nNew)
+				for ki = 0; ki < nNew; ki += 1 { keptInsts[ki] = newInsts[ki] }
+				caller.insts = keptInsts
+				mem.SwitchArena(prevK)
+				caller.persisted = false
+				mem.Rewind(cMark)
+			}
+			else
+			{
+				caller.insts = newInsts
+				caller.persisted = false
+			}
 			_, hasSum = fnSummary[caller.name]
 			if hasSum
 			{
@@ -1422,7 +1451,7 @@ fn inlineAndPruneEx(mod:Module, optSize:bool, noInline:bool)
 	append(inlSeq, 0)
 	for round = 0; round < 4; round += 1
 	{
-		if !inlineOneRound(mod, fnByName, aliasToFn, fnSummary, globalAddrTaken, inlSeq, false, optSize, noInline)
+		if !inlineOneRound(mod, fnByName, aliasToFn, fnSummary, globalAddrTaken, inlSeq, false, optSize, noInline, false, nil)
 		{
 			break
 		}
@@ -1448,6 +1477,20 @@ fn inlineAndPruneEx(mod:Module, optSize:bool, noInline:bool)
 
 fn inlineSmallStaticsAtO2(mod:Module, optSize:bool)
 {
+	inlineSmallStaticsAtO2Impl(mod, optSize, false, nil)
+}
+
+fn inlineSmallStaticsAtO2ToArena(mod:Module, optSize:bool, keepArena:mem.Arena)
+{
+	inlTmp = mem.NewArena()
+	prev = mem.SwitchArena(inlTmp)
+	inlineSmallStaticsAtO2Impl(mod, optSize, true, keepArena)
+	mem.SwitchArena(prev)
+	inlTmp.Destroy()
+}
+
+fn inlineSmallStaticsAtO2Impl(mod:Module, optSize:bool, useKeepArena:bool, keepArena:mem.Arena)
+{
 	if mod == nil or len(mod.functions) == 0
 	{
 		ret
@@ -1464,7 +1507,7 @@ fn inlineSmallStaticsAtO2(mod:Module, optSize:bool)
 	append(inlSeq, 100000)
 	for round = 0; round < 4; round += 1
 	{
-		if !inlineOneRound(mod, fnByName, aliasToFn, fnSummary, globalAddrTaken, inlSeq, true, optSize, false)
+		if !inlineOneRound(mod, fnByName, aliasToFn, fnSummary, globalAddrTaken, inlSeq, true, optSize, false, useKeepArena, keepArena)
 		{
 			break
 		}
