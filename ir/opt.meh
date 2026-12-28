@@ -13,6 +13,17 @@ fn runRewindIfUnchanged(f:Function, passFn:fn(Function) bool) bool
 	ret changed
 }
 
+fn runRewindIfUnchangedSc(f:Function, sc:optScratch, passFn:fn(Function, optScratch) bool) bool
+{
+	m = mem.Mark()
+	changed = passFn(f, sc)
+	if !changed
+	{
+		mem.Rewind(m)
+	}
+	ret changed
+}
+
 // FuncPass is the interface satisfied by each per-function IR optimisation pass.
 interface FuncPass
 {
@@ -810,29 +821,31 @@ fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalV
 		{
 			if hasLoop
 			{
-				widenSignedLoopIVs(f, sc)
+				runRewindIfUnchangedSc(f, sc, widenSignedLoopIVs)
 				if unrollRuntimeInnerLoopsWithScratch(f, sc)
 				{
 					foldAndSimplify(f, mod, constGlobals, sc)
 					eliminateRedundantExtendsAndMasksWithScratch(f, sc)
 					eliminateDeadCodeWithScratch(f, sc)
 				}
-				if scaleShiftedLoopIVs(f, sc)
+				if runRewindIfUnchangedSc(f, sc, scaleShiftedLoopIVs)
 				{
 					foldAndSimplify(f, mod, constGlobals, sc)
 					eliminateDeadCodeWithScratch(f, sc)
 				}
 			}
+			mMerge = mem.Mark()
 			mergeExtendedNarrowLiveRanges(f, sc)
+			mem.Rewind(mMerge)
 			if runRewindIfUnchanged(f, eliminateRedundantMasks)
 			{
 				eliminateDeadCodeWithScratch(f, sc)
 			}
-			if reassocAddrConstAdd(f, sc)
+			if runRewindIfUnchangedSc(f, sc, reassocAddrConstAdd)
 			{
 				eliminateDeadCodeWithScratch(f, sc)
 			}
-			if unshareScaledIndexShift(f, sc)
+			if runRewindIfUnchangedSc(f, sc, unshareScaledIndexShift)
 			{
 				eliminateDeadCodeWithScratch(f, sc)
 			}
@@ -8671,13 +8684,19 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 		}
 	}
 
+	sc.claimed = optEnsureBool(sc.claimed, n)
+	sc.storeBases = optEnsureInt(sc.storeBases, n, 0)
+	sc.storeOffs = optEnsureInt(sc.storeOffs, n, 0)
+	sc.storeTbaa = optEnsureInt(sc.storeTbaa, n, 0)
+	sc.storeStruct = optEnsureInt(sc.storeStruct, n, 0)
+	sc.storeSizes = optEnsureInt(sc.storeSizes, n, 0)
+	hMark = mem.Mark()
 	hoistBefore = new(map[int64][]Inst)
 	preHdrOfHdr = new(map[int64]int64)
 	hdrLoopStart = new(map[int64]int64)
 	hdrLoopEnd = new(map[int64]int64)
 	removeIdx = new(map[int64]bool)
 	hoistAlias = new(map[int64]int64)
-	sc.claimed = optEnsureBool(sc.claimed, n)
 	claimed = sc.claimed
 	changed = false
 
@@ -9521,6 +9540,7 @@ fn hoistReadOnlyLoopLoads(f:Function, mod:Module, sc:optScratch) bool
 
 	if !changed
 	{
+		mem.Rewind(hMark)
 		ret false
 	}
 
