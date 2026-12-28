@@ -2969,6 +2969,7 @@ fn foldAddrLocalMem(f:Function) bool
 	{
 		ret false
 	}
+	faMark = mem.Mark()
 	defCount = optComputeDefCounts(f)
 	localStoreCount = new(map[int64]int64)
 	localAddrTaken = new(map[int64]bool)
@@ -3022,10 +3023,71 @@ fn foldAddrLocalMem(f:Function) bool
 	}
 	if len(addrOf) == 0
 	{
+		mem.Rewind(faMark)
 		ret false
 	}
+	needRebuild = false
+	for inst = f.insts
+	{
+		if inst.op == OpLoadMem and !inst.isVolatile
+		{
+			li, ok = addrOf[inst.src1]
+			if ok
+			{
+				loc = f.locals[li]
+				if !loc.isVolatile and !(inst.size == loc.size and inst.isFloat == loc.isFloat and (loc.isFloat or inst.isUnsigned == loc.isUnsigned or loc.size == 8)) and !loc.isFloat and !inst.isFloat and (inst.size == 1 or inst.size == 2 or inst.size == 4) and inst.size <= loc.size
+				{
+					needRebuild = true
+					break
+				}
+			}
+		}
+	}
 	changed = false
-	out = new([]Inst)
+	if !needRebuild
+	{
+		for inst = f.insts
+		{
+			if inst.op == OpLoadMem and !inst.isVolatile
+			{
+				li, ok = addrOf[inst.src1]
+				if ok
+				{
+					loc = f.locals[li]
+					if !loc.isVolatile and inst.size == loc.size and inst.isFloat == loc.isFloat and (loc.isFloat or inst.isUnsigned == loc.isUnsigned or loc.size == 8)
+					{
+						inst.op = OpLoadLocal
+						inst.localIndex = li
+						inst.src1 = -1
+						if !loc.isFloat and loc.size == 8
+						{
+							inst.isUnsigned = loc.isUnsigned
+						}
+						changed = true
+					}
+				}
+			}
+			else if inst.op == OpStoreMem and !inst.isVolatile
+			{
+				li, ok = addrOf[inst.src1]
+				if ok
+				{
+					loc = f.locals[li]
+					if inst.size == loc.size and inst.isFloat == loc.isFloat
+					{
+						inst.op = OpStoreLocal
+						inst.localIndex = li
+						inst.src1 = inst.src2
+						inst.src2 = -1
+						changed = true
+					}
+				}
+			}
+		}
+		mem.Rewind(faMark)
+		ret changed
+	}
+	out = make([]Inst, 0, len(f.insts) + 8)
 	for inst = f.insts
 	{
 		if inst.op == OpLoadMem and !inst.isVolatile
@@ -3694,12 +3756,12 @@ fn sroaSmallStructs(f:Function) bool
 	memTargetOff = new(map[int64]int64)
 
 	// Track which multi-def vregs cross basic block boundaries.
-	vregDefBB = new([]int64)
-	vregCrossesBB = new([]bool)
-	for vi = 0; vi < f.vregCount; vi += 1
+	vcS = f.vregCount
+	vregDefBB = make([]int64, vcS, vcS)
+	vregCrossesBB = make([]bool, vcS, vcS)
+	for vi = 0; vi < vcS; vi += 1
 	{
-		append(vregDefBB, -1)
-		append(vregCrossesBB, false)
+		vregDefBB[vi] = -1
 	}
 	curBB:int64 = 0
 	for ii = 0; ii < n; ii += 1
@@ -4057,8 +4119,60 @@ fn sroaSmallStructs(f:Function) bool
 		ret false
 	}
 
+	hasZeroExpand = false
+	if len(zeroStoreIndices) > 0
+	{
+		for zii, _ = zeroStoreIndices
+		{
+			li, ok = memTargetLi[zii]
+			if ok and splitStructs[li]
+			{
+				hasZeroExpand = true
+				break
+			}
+		}
+	}
 	changed = false
-	out = new([]Inst)
+	if !hasZeroExpand
+	{
+		for ii = 0; ii < n; ii += 1
+		{
+			inst = f.insts[ii]
+			if inst.op == OpLoadMem
+			{
+				li, ok = memTargetLi[ii]
+				if ok and splitStructs[li]
+				{
+					fkey = li * 64 + memTargetOff[ii]
+					target = fieldSlot[fkey]
+					inst.op = OpLoadLocal
+					inst.localIndex = target
+					inst.src1 = -1
+					if !f.locals[target].isFloat and f.locals[target].size == 8
+					{
+						inst.isUnsigned = true
+					}
+					changed = true
+				}
+			}
+			else if inst.op == OpStoreMem and !inst.isVolatile
+			{
+				li, ok = memTargetLi[ii]
+				if ok and splitStructs[li]
+				{
+					fkey = li * 64 + memTargetOff[ii]
+					target = fieldSlot[fkey]
+					inst.op = OpStoreLocal
+					inst.localIndex = target
+					inst.src1 = inst.src2
+					inst.src2 = -1
+					changed = true
+				}
+			}
+		}
+		ret changed
+	}
+	out = make([]Inst, 0, n + 16)
 	for ii = 0; ii < n; ii += 1
 	{
 		inst = f.insts[ii]
