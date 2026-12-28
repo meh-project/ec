@@ -3234,25 +3234,20 @@ fn isLow32OnlyUse(inst:Inst, v:int64) bool
 // register across calls/loops alongside ext.
 fn mergeExtendedNarrowLiveRanges(f:Function, sc:optScratch) bool
 {
-	n = len(f.insts)
+	insts = f.insts
+	n = len(insts)
 	vc = f.vregCount
 	if n < 3 or vc <= 0 { ret false }
 
-	defCount = makeSlice[int64](vc, 0)
-	for i = 0; i < n; i += 1
-	{
-		inst = f.insts[i]
-		if inst.dst >= 0 and inst.dst < vc { defCount[inst.dst] += 1 }
-		if inst.dst2 >= 0 and inst.dst2 < vc { defCount[inst.dst2] += 1 }
-	}
-
-	alias = makeSlice[int64](vc, -1)
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.notSrc = optEnsureInt(sc.notSrc, vc, -1)
+	alias = sc.notSrc
 	hasAlias = false
 	for i = 0; i + 1 < n; i += 1
 	{
-		a = f.insts[i]
+		a = insts[i]
 		if a.isFloat or a.size != 4 or a.op == OpConst or a.dst < 0 or a.dst >= vc or defCount[a.dst] != 1 { continue }
-		b = f.insts[i + 1]
+		b = insts[i + 1]
 		if (b.op == OpSignExt or b.op == OpZeroExt) and !b.isFloat and b.fromSize == 4 and b.size == 8 and b.src1 == a.dst and b.dst >= 0 and b.dst < vc and b.dst != a.dst and defCount[b.dst] == 1
 		{
 			alias[a.dst] = b.dst
@@ -3264,7 +3259,7 @@ fn mergeExtendedNarrowLiveRanges(f:Function, sc:optScratch) bool
 	changed = false
 	for i = 0; i < n; i += 1
 	{
-		inst = f.insts[i]
+		inst = insts[i]
 		// Do not rewrite the extending instruction itself.
 		if (inst.op == OpSignExt or inst.op == OpZeroExt) and !inst.isFloat and inst.fromSize == 4 and inst.size == 8 and inst.src1 >= 0 and inst.src1 < vc and alias[inst.src1] == inst.dst
 		{
@@ -3611,20 +3606,40 @@ fn scaleShiftedLoopIVs(f:Function, sc:optScratch) bool
 // whose access sizes accept constOff as a folded load/store immediate offset.
 fn reassocAddrConstAdd(f:Function, sc:optScratch) bool
 {
-	n = len(f.insts)
+	insts = f.insts
+	n = len(insts)
 	vc = f.vregCount
 	if n < 4 or vc <= 0 { ret false }
 
-	defCount = makeSlice[int64](vc, 0)
-	useCount = makeSlice[int64](vc, 0)
-	isConstV = makeSlice[bool](vc, false)
-	constValV = makeSlice[uint64](vc, 0)
-	memOnly = makeSlice[bool](vc, true)
-	memMinAlign = makeSlice[int64](vc, 1)
+	hasAdd8 = false
+	for i = 0; i < n; i += 1
+	{
+		ins = insts[i]
+		if ins.op == OpAdd and !ins.isFloat and ins.size == 8
+		{
+			hasAdd8 = true
+			break
+		}
+	}
+	if !hasAdd8 { ret false }
+
+	sc.defCount = optEnsureInt(sc.defCount, vc, 0)
+	defCount = sc.defCount
+	sc.vLoadIdx = optEnsureInt(sc.vLoadIdx, vc, 0)
+	useCount = sc.vLoadIdx
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
+	sc.hasBits = optEnsureBool(sc.hasBits, vc)
+	memOnly = sc.hasBits
+	for v = 0; v < vc; v += 1 { memOnly[v] = true }
+	sc.vSelfOrIdx = optEnsureInt(sc.vSelfOrIdx, vc, 1)
+	memMinAlign = sc.vSelfOrIdx
 
 	for i = 0; i < n; i += 1
 	{
-		inst = f.insts[i]
+		inst = insts[i]
 		if inst.dst >= 0 and inst.dst < vc
 		{
 			defCount[inst.dst] += 1
@@ -3674,16 +3689,24 @@ fn reassocAddrConstAdd(f:Function, sc:optScratch) bool
 	}
 
 	// Track per-block p1 = base + constOff candidates.
-	p1Base = makeSlice[int64](vc, -1)
-	p1Off = makeSlice[int64](vc, 0)
-	p1Idx = makeSlice[int64](vc, -1)
-	p1Block = makeSlice[int64](vc, -1)
+	sc.notSrc = optEnsureInt(sc.notSrc, vc, -1)
+	p1Base = sc.notSrc
+	sc.minS = optEnsureInt(sc.minS, vc, 0)
+	p1Off = sc.minS
+	sc.maxS = optEnsureInt(sc.maxS, vc, -1)
+	p1Idx = sc.maxS
+	sc.addBaseVreg = optEnsureInt(sc.addBaseVreg, vc, -1)
+	p1Block = sc.addBaseVreg
 	curBlock:int64 = 0
 
-	dead = makeSlice[bool](n, false)
-	reassocBase = makeSlice[int64](n, -1)
-	reassocDyn = makeSlice[int64](n, -1)
-	reassocOff = makeSlice[int64](n, 0)
+	sc.claimed = optEnsureBool(sc.claimed, n)
+	dead = sc.claimed
+	sc.cvFirstPos = optEnsureInt(sc.cvFirstPos, n, -1)
+	reassocBase = sc.cvFirstPos
+	sc.cvLastPos = optEnsureInt(sc.cvLastPos, n, -1)
+	reassocDyn = sc.cvLastPos
+	sc.cvDefBB = optEnsureInt(sc.cvDefBB, n, 0)
+	reassocOff = sc.cvDefBB
 	changed = false
 
 	for i = 0; i < n; i += 1
@@ -3816,21 +3839,40 @@ fn reassocAddrConstAdd(f:Function, sc:optScratch) bool
 // for free, eliminating the standalone shift instruction and freeing a register.
 fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 {
-	n = len(f.insts)
+	insts = f.insts
+	n = len(insts)
 	vc = f.vregCount
 	if n < 5 or vc <= 0 { ret false }
 
-	defCount = makeSlice[int64](vc, 0)
-	defIdx = makeSlice[int64](vc, -1)
-	defBlock = makeSlice[int64](vc, -1)
-	useCount = makeSlice[int64](vc, 0)
-	isConstV = makeSlice[bool](vc, false)
-	constValV = makeSlice[uint64](vc, 0)
+	hasShl8 = false
+	for i = 0; i < n; i += 1
+	{
+		ins = insts[i]
+		if ins.op == OpShl and !ins.isFloat and ins.size == 8
+		{
+			hasShl8 = true
+			break
+		}
+	}
+	if !hasShl8 { ret false }
+
+	sc.defCount = optEnsureInt(sc.defCount, vc, 0)
+	defCount = sc.defCount
+	sc.notSrc = optEnsureInt(sc.notSrc, vc, -1)
+	defIdx = sc.notSrc
+	sc.minS = optEnsureInt(sc.minS, vc, -1)
+	defBlock = sc.minS
+	sc.vLoadIdx = optEnsureInt(sc.vLoadIdx, vc, 0)
+	useCount = sc.vLoadIdx
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
 
 	curDefBlk:int64 = 0
 	for i = 0; i < n; i += 1
 	{
-		inst = f.insts[i]
+		inst = insts[i]
 		if inst.op == OpLabel { curDefBlk += 1 }
 		if inst.dst >= 0 and inst.dst < vc
 		{
@@ -3857,16 +3899,22 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 		if defCount[v] != 1 { isConstV[v] = false }
 	}
 
-	shIdx = makeSlice[int64](vc, -1)
-	shSrc = makeSlice[int64](vc, -1)
-	shK = makeSlice[int64](vc, 0)
-	shBlock = makeSlice[int64](vc, -1)
-	shOK = makeSlice[bool](vc, false)
+	sc.maxS = optEnsureInt(sc.maxS, vc, -1)
+	shIdx = sc.maxS
+	sc.addBaseVreg = optEnsureInt(sc.addBaseVreg, vc, -1)
+	shSrc = sc.addBaseVreg
+	sc.truncSrc = optEnsureInt(sc.truncSrc, vc, 0)
+	shK = sc.truncSrc
+	sc.vSelfOrIdx = optEnsureInt(sc.vSelfOrIdx, vc, -1)
+	shBlock = sc.vSelfOrIdx
+	sc.hasBits = optEnsureBool(sc.hasBits, vc)
+	shOK = sc.hasBits
 
 	curBlock:int64 = 0
+	hasCandSh = false
 	for i = 0; i < n; i += 1
 	{
-		inst = f.insts[i]
+		inst = insts[i]
 		if inst.op == OpLabel { curBlock += 1; continue }
 		if inst.op == OpShl and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1 and useCount[inst.dst] >= 2 and inst.src1 >= 0 and inst.src1 < vc and inst.src2 >= 0 and inst.src2 < vc and isConstV[inst.src2] and inst.src1 != inst.dst
 		{
@@ -3878,17 +3926,20 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 				shK[inst.dst] = kv
 				shBlock[inst.dst] = curBlock
 				shOK[inst.dst] = true
+				hasCandSh = true
 			}
 		}
 	}
+	if !hasCandSh { ret false }
 
 	// Verify every use of each candidate sh is a same-block OpAdd(8, base, sh) + OpLoadMem/OpStoreMem(size == 1<<k)
 	// and that shSrc is not redefined between shIdx and the use.
 	curBlock = 0
-	addUnshare = makeSlice[int64](n, -1)
+	sc.cvFirstPos = optEnsureInt(sc.cvFirstPos, n, -1)
+	addUnshare = sc.cvFirstPos
 	for i = 0; i < n; i += 1
 	{
-		inst = f.insts[i]
+		inst = insts[i]
 		if inst.op == OpLabel { curBlock += 1; continue }
 		if inst.sretVreg >= 0 and inst.sretVreg < vc { shOK[inst.sretVreg] = false }
 		for a = inst.args
@@ -3908,7 +3959,7 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 				invariantDef = defCount[sv] == 1 and defBlock[sv] == shBlock[v] and defIdx[sv] < shIdx[v]
 				if sameBlk or invariantDef
 				{
-					mInst = f.insts[i + 1]
+					mInst = insts[i + 1]
 					wantSz = int64(1) << shK[v]
 					if mInst.size == wantSz and ((mInst.op == OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
 					{
@@ -3918,7 +3969,7 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 						{
 							for k = shIdx[v] + 1; k < i; k += 1
 							{
-								if f.insts[k].dst == sv or f.insts[k].dst2 == sv
+								if insts[k].dst == sv or insts[k].dst2 == sv
 								{
 									srcSafe = false
 									break
@@ -3941,7 +3992,8 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 	}
 
 	anyChanged = false
-	dead = makeSlice[bool](n, false)
+	sc.claimed = optEnsureBool(sc.claimed, n)
+	dead = sc.claimed
 	for v = 0; v < vc; v += 1
 	{
 		if shOK[v]
