@@ -195,6 +195,11 @@ class optScratch
 	notSrc:[]int64
 	hasCmpDef:[]byte
 	cmpDefInst:[]Inst
+	nonNullAddr:[]byte
+	hasAndConst:[]byte
+	andConstSrc:[]int64
+	andConstMask:[]uint64
+	andConstSize:[]byte
 	hasAddBase:[]byte
 	activeAddBases:[]int64
 	addBaseVreg:[]int64
@@ -327,6 +332,11 @@ class optScratch
 		self.notSrc = new([]int64)
 		self.hasCmpDef = bytes(64)
 		self.cmpDefInst = new([]Inst)
+		self.nonNullAddr = bytes(64)
+		self.hasAndConst = bytes(64)
+		self.andConstSrc = new([]int64)
+		self.andConstMask = new([]uint64)
+		self.andConstSize = bytes(64)
 		self.hasAddBase = bytes(64)
 		self.activeAddBases = new([]int64)
 		self.addBaseVreg = new([]int64)
@@ -510,14 +520,21 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	traceOptEnv, traceOptOk = os.Getenv("ECP_TRACE_OPT")
 	traceOpt = traceOptOk and len(traceOptEnv) > 0 and traceOptEnv != "0"
 	tInline:int64 = 0
+	kbInline:int64 = 0
 	passMs = makeSlice[int64](17, 0)
 	passKb = makeSlice[int64](17, 0)
 	if optLevel >= 2 and !noInline
 	{
 		t0 = clock()
+		r0 = os.PeakRSS()
 		inlineSmallStaticsAtO2(mod, optSize)
 		pruneDeadStaticInlines(mod)
-		if traceOpt { tInline = clock() - t0 }
+		if traceOpt
+		{
+			tInline = clock() - t0
+			r1 = os.PeakRSS()
+			if r1 > r0 { kbInline += (r1 - r0) >> 10 }
+		}
 	}
 	constGlobals = buildConstGlobalsMap(mod)
 	sc = new optScratch
@@ -530,14 +547,20 @@ fn OptimizeWithOpts(mod:Module, optLevel:int64, optSize:bool, noInline:bool)
 	if optLevel >= 2 and !noInline
 	{
 		tPost0 = clock()
-		inlinePostOptTiny(mod, constGlobals)
-		if traceOpt { tInline += clock() - tPost0 }
+		rPost0 = os.PeakRSS()
+		inlinePostOptTiny(mod, constGlobals, sc)
+		if traceOpt
+		{
+			tInline += clock() - tPost0
+			rPost1 = os.PeakRSS()
+			if rPost1 > rPost0 { kbInline += (rPost1 - rPost0) >> 10 }
+		}
 	}
 	pruneDeadStaticInlines(mod)
 	pruneDeadStaticGlobals(mod)
 	if traceOpt
 	{
-		println("ECP_OPT inline=" + tInline.str() + "ms fold=" + passMs[0].str() + "ms(" + (passKb[0] >> 10).str() + "M) addr=" + passMs[1].str() + "ms(" + (passKb[1] >> 10).str() + "M) sroa=" + passMs[2].str() + "ms(" + (passKb[2] >> 10).str() + "M) sroaP=" + passMs[3].str() + "ms(" + (passKb[3] >> 10).str() + "M) prom=" + passMs[4].str() + "ms(" + (passKb[4] >> 10).str() + "M) zero=" + passMs[5].str() + "ms(" + (passKb[5] >> 10).str() + "M) thr=" + passMs[6].str() + "ms(" + (passKb[6] >> 10).str() + "M) unreach=" + passMs[7].str() + "ms(" + (passKb[7] >> 10).str() + "M) dce=" + passMs[8].str() + "ms(" + (passKb[8] >> 10).str() + "M) rot=" + passMs[9].str() + "ms(" + (passKb[9] >> 10).str() + "M) promV=" + passMs[10].str() + "ms(" + (passKb[10] >> 10).str() + "M) ext=" + passMs[11].str() + "ms(" + (passKb[11] >> 10).str() + "M) cseDom=" + passMs[12].str() + "ms(" + (passKb[12] >> 10).str() + "M) cseIB=" + passMs[13].str() + "ms(" + (passKb[13] >> 10).str() + "M) licm=" + passMs[14].str() + "ms(" + (passKb[14] >> 10).str() + "M) compL=" + passMs[15].str() + "ms(" + (passKb[15] >> 10).str() + "M) compV=" + passMs[16].str() + "ms(" + (passKb[16] >> 10).str() + "M)")
+		println("ECP_OPT inline=" + tInline.str() + "ms(" + (kbInline >> 10).str() + "M) fold=" + passMs[0].str() + "ms(" + (passKb[0] >> 10).str() + "M) addr=" + passMs[1].str() + "ms(" + (passKb[1] >> 10).str() + "M) sroa=" + passMs[2].str() + "ms(" + (passKb[2] >> 10).str() + "M) sroaP=" + passMs[3].str() + "ms(" + (passKb[3] >> 10).str() + "M) prom=" + passMs[4].str() + "ms(" + (passKb[4] >> 10).str() + "M) zero=" + passMs[5].str() + "ms(" + (passKb[5] >> 10).str() + "M) thr=" + passMs[6].str() + "ms(" + (passKb[6] >> 10).str() + "M) unreach=" + passMs[7].str() + "ms(" + (passKb[7] >> 10).str() + "M) dce=" + passMs[8].str() + "ms(" + (passKb[8] >> 10).str() + "M) rot=" + passMs[9].str() + "ms(" + (passKb[9] >> 10).str() + "M) promV=" + passMs[10].str() + "ms(" + (passKb[10] >> 10).str() + "M) ext=" + passMs[11].str() + "ms(" + (passKb[11] >> 10).str() + "M) cseDom=" + passMs[12].str() + "ms(" + (passKb[12] >> 10).str() + "M) cseIB=" + passMs[13].str() + "ms(" + (passKb[13] >> 10).str() + "M) licm=" + passMs[14].str() + "ms(" + (passKb[14] >> 10).str() + "M) compL=" + passMs[15].str() + "ms(" + (passKb[15] >> 10).str() + "M) compV=" + passMs[16].str() + "ms(" + (passKb[16] >> 10).str() + "M)")
 	}
 }
 
@@ -1434,13 +1457,16 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 	hasCmpDef = oscr.hasCmpDef
 	oscr.cmpDefInst = optEnsureInst(oscr.cmpDefInst, vc)
 	cmpDefInst = oscr.cmpDefInst
-	nonNullAddr = bytes(vc)
-	hasAndConst = bytes(vc)
-	andConstSrc = new([]int64)
-	andConstMask = new([]uint64)
-	andConstSize = bytes(vc)
-	for len(andConstSrc) < vc { append(andConstSrc, -1) }
-	for len(andConstMask) < vc { append(andConstMask, uint64(0)) }
+	oscr.nonNullAddr = optEnsureBytes(oscr.nonNullAddr, vc)
+	nonNullAddr = oscr.nonNullAddr
+	oscr.hasAndConst = optEnsureBytes(oscr.hasAndConst, vc)
+	hasAndConst = oscr.hasAndConst
+	oscr.andConstSrc = optEnsureInt(oscr.andConstSrc, vc, -1)
+	andConstSrc = oscr.andConstSrc
+	oscr.andConstMask = optEnsureUint(oscr.andConstMask, vc)
+	andConstMask = oscr.andConstMask
+	oscr.andConstSize = optEnsureBytes(oscr.andConstSize, vc)
+	andConstSize = oscr.andConstSize
 	oscr.hasAddBase = optEnsureBytes(oscr.hasAddBase, vc)
 	hasAddBase = oscr.hasAddBase
 	activeAddBases = oscr.activeAddBases
@@ -1458,7 +1484,7 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 
 	for inst = f.insts
 	{
-		rewriteInstUses(inst, alias)
+		if len(alias) > 0 { rewriteInstUses(inst, alias) }
 		op = inst.op
 		dstSingle = inst.dst >= 0 and (inst.dst >= vc or defCount[inst.dst] == 1)
 
@@ -6335,7 +6361,7 @@ fn promoteLocalsToVregsWithScratch(f:Function, sc:optScratch)
 		}
 	}
 
-	out = new([]Inst)
+	out = make([]Inst, 0, n + f.paramCount)
 	// Load promoted parameters once on function entry.
 	for li = 0; li < f.paramCount and li < nLoc; li += 1
 	{
@@ -7036,7 +7062,7 @@ fn computeNonEscapingLocals(f:Function, defCount:[]int64) []int64, []bool
 	vc = f.vregCount
 	if nLoc == 0 or vc <= 0
 	{
-		ret new([]int64), new([]bool)
+		ret nil, nil
 	}
 	hasAddrLocal = false
 	for inst = f.insts
@@ -7049,8 +7075,9 @@ fn computeNonEscapingLocals(f:Function, defCount:[]int64) []int64, []bool
 	}
 	if !hasAddrLocal
 	{
-		ret new([]int64), new([]bool)
+		ret nil, nil
 	}
+	neMark = mem.Mark()
 	vregLocal = optMakeIntSlice(vc, -1)
 	escaped = optMakeBoolSlice(nLoc)
 	for li = 0; li < nLoc; li += 1
@@ -7181,7 +7208,8 @@ fn computeNonEscapingLocals(f:Function, defCount:[]int64) []int64, []bool
 	}
 	if !anyNE
 	{
-		ret new([]int64), new([]bool)
+		mem.Rewind(neMark)
+		ret nil, nil
 	}
 	ret vregLocal, nonEscaping
 }
@@ -8245,6 +8273,10 @@ fn lowerLoopConstDiv64(f:Function, sc:optScratch) bool
 			sc.labelPos[inst.labelId] = i
 		}
 	}
+	sc.ensureVregCap(vc)
+	defCount = optEnsureInt(sc.defCount, vc, 0)
+	sc.defCount = defCount
+	ldMark = mem.Mark()
 	inLoop = bytes(n)
 	hasLoop = false
 	for i = 0; i < n; i += 1
@@ -8298,11 +8330,8 @@ fn lowerLoopConstDiv64(f:Function, sc:optScratch) bool
 			}
 		}
 	}
-	if !hasLoop { ret false }
+	if !hasLoop { mem.Rewind(ldMark); ret false }
 
-	sc.ensureVregCap(vc)
-	defCount = optEnsureInt(sc.defCount, vc, 0)
-	sc.defCount = defCount
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
@@ -8370,9 +8399,9 @@ fn lowerLoopConstDiv64(f:Function, sc:optScratch) bool
 			}
 		}
 	}
-	if !matched { ret false }
+	if !matched { mem.Rewind(ldMark); ret false }
 
-	out = new([]Inst)
+	out = make([]Inst, 0, n + 16)
 	bbGen += 1
 	for i = 0; i < n; i += 1
 	{
