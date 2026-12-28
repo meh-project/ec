@@ -89,6 +89,7 @@ class EmitOptions
 	optDebug:bool
 	generalRegsOnly:bool
 	noOmitFramePointer:bool
+	preEncodePlain:bool
 
 	fn init()
 	{
@@ -222,14 +223,38 @@ class emitter
 		self.fnItems = new([]mcItem)
 	}
 
+	fn allocFnItem(kind:int64, origOff:int64) mcItem
+	{
+		idx = self.fnItemsLen
+		if idx < len(self.fnItems) and self.fnItems[idx] != nil
+		{
+			it = self.fnItems[idx]
+			it.kind = kind
+			it.ins = nil
+			it.expr = nil
+			it.raw = nil
+			it.label = ""
+			it.jtLabels = nil
+			it.origOff = origOff
+			it.isVolatile = false
+			it.ehPadLabel = -1
+			it.isPrologueEnd = false
+			self.fnItemsLen = idx + 1
+			ret it
+		}
+		it = new mcItem(kind, origOff)
+		if idx < len(self.fnItems) { self.fnItems[idx] = it } else { append(self.fnItems, it) }
+		self.fnItemsLen = idx + 1
+		ret it
+	}
+
 	fn emitInst(ins:arm64.Instruction)
 	{
 		if self.fnBuffering
 		{
-			it = new mcItem(mcKindInst, self.textBytes - self.fnCodeStart)
+			it = self.allocFnItem(mcKindInst, self.textBytes - self.fnCodeStart)
 			it.ins = ins
 			it.isVolatile = self.emitVolatile
-			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			self.textBytes += 4
 			ret
 		}
@@ -239,17 +264,16 @@ class emitter
 
 	fn emitRawInst(w:uint32)
 	{
-		b = new([]byte)
-		append(b, byte(w & 0xff))
-		append(b, byte((w >> 8) & 0xff))
-		append(b, byte((w >> 16) & 0xff))
-		append(b, byte((w >> 24) & 0xff))
+		b = bytes(4)
+		b[0] = byte(w & 0xff)
+		b[1] = byte((w >> 8) & 0xff)
+		b[2] = byte((w >> 16) & 0xff)
+		b[3] = byte((w >> 24) & 0xff)
 		if self.fnBuffering
 		{
-			it = new mcItem(mcKindRaw, self.textBytes - self.fnCodeStart)
+			it = self.allocFnItem(mcKindRaw, self.textBytes - self.fnCodeStart)
 			it.raw = b
 			it.isVolatile = self.emitVolatile
-			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			self.textBytes += 4
 			ret
 		}
@@ -261,10 +285,9 @@ class emitter
 	{
 		if self.fnBuffering
 		{
-			it = new mcItem(mcKindInst, self.textBytes - self.fnCodeStart)
+			it = self.allocFnItem(mcKindInst, self.textBytes - self.fnCodeStart)
 			it.ins = ins
 			it.expr = expr
-			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			self.textBytes += 4
 			ret
 		}
@@ -281,9 +304,8 @@ class emitter
 	{
 		if self.fnBuffering
 		{
-			it = new mcItem(mcKindLabel, self.textBytes - self.fnCodeStart)
+			it = self.allocFnItem(mcKindLabel, self.textBytes - self.fnCodeStart)
 			it.label = name
-			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			ret
 		}
 		append(self.text.items, arm64obj.Label(name))
@@ -293,9 +315,8 @@ class emitter
 	{
 		if self.fnBuffering
 		{
-			it = new mcItem(mcKindJumpTable, self.textBytes - self.fnCodeStart)
+			it = self.allocFnItem(mcKindJumpTable, self.textBytes - self.fnCodeStart)
 			it.jtLabels = labels
-			self.fnItemsLen = peepPushItem(self.fnItems, self.fnItemsLen, it)
 			self.textBytes += len(labels) * 4
 			ret
 		}
@@ -413,10 +434,16 @@ class emitter
 			newOffs = new([]int64)
 		}
 		curOff:int64 = 0
+		chunk:[]byte = nil
 		for it = opt
 		{
 			if it.kind == mcKindLabel
 			{
+				if len(chunk) > 0
+				{
+					append(self.text.items, arm64obj.Data(chunk))
+					chunk = nil
+				}
 				append(self.text.items, arm64obj.Label(it.label))
 			}
 			else if it.kind == mcKindRaw
@@ -426,23 +453,23 @@ class emitter
 					append(origOffs, it.origOff)
 					append(newOffs, curOff)
 				}
-				append(self.text.items, arm64obj.Data(it.raw))
+				if chunk == nil { chunk = make([]byte, 0, 64) }
+				for rb = it.raw { append(chunk, rb) }
 				curOff += 4
 			}
 			else if it.kind == mcKindJumpTable
 			{
 				tableOff = curOff
-				tb = new([]byte)
+				if chunk == nil { chunk = make([]byte, 0, len(it.jtLabels) * 4) }
 				for lbl = it.jtLabels
 				{
 					targetOff = labelOffs[lbl]
 					delta = uint32(int32(targetOff - tableOff))
-					append(tb, byte(delta & 0xff))
-					append(tb, byte((delta >> 8) & 0xff))
-					append(tb, byte((delta >> 16) & 0xff))
-					append(tb, byte((delta >> 24) & 0xff))
+					append(chunk, byte(delta & 0xff))
+					append(chunk, byte((delta >> 8) & 0xff))
+					append(chunk, byte((delta >> 16) & 0xff))
+					append(chunk, byte((delta >> 24) & 0xff))
 				}
-				append(self.text.items, arm64obj.Data(tb))
 				curOff += len(it.jtLabels) * 4
 			}
 			else
@@ -457,13 +484,46 @@ class emitter
 					append(ehCallOffs, curOff)
 					append(ehCallPads, it.ehPadLabel)
 				}
-				append(self.text.items, arm64obj.Instruction(it.ins, it.expr))
+				if self.eopts.preEncodePlain and it.expr == nil and it.ins != nil
+				{
+					wEnc, encErr = arm64.Encode(it.ins)
+					if encErr == nil
+					{
+						if chunk == nil { chunk = make([]byte, 0, 64) }
+						append(chunk, byte(wEnc & uint32(0xff)))
+						append(chunk, byte((wEnc >> 8) & uint32(0xff)))
+						append(chunk, byte((wEnc >> 16) & uint32(0xff)))
+						append(chunk, byte((wEnc >> 24) & uint32(0xff)))
+					}
+					else
+					{
+						if len(chunk) > 0
+						{
+							append(self.text.items, arm64obj.Data(chunk))
+							chunk = nil
+						}
+						append(self.text.items, arm64obj.Instruction(it.ins, nil))
+					}
+				}
+				else
+				{
+					if len(chunk) > 0
+					{
+						append(self.text.items, arm64obj.Data(chunk))
+						chunk = nil
+					}
+					append(self.text.items, arm64obj.Instruction(it.ins, it.expr))
+				}
 				curOff += 4
 				if trackEH and it.isPrologueEnd
 				{
 					ehPrologueEnd = curOff
 				}
 			}
+		}
+		if len(chunk) > 0
+		{
+			append(self.text.items, arm64obj.Data(chunk))
 		}
 		if trackEH and curOff > 0
 		{
