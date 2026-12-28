@@ -81,6 +81,64 @@ fn cgZR(w:int64) arm64.Register
 	ret arm64.ZR(w)
 }
 
+fn persistStr(s:string) string
+{
+	n = len(s)
+	if n == 0 { ret "" }
+	b = bytes(n)
+	for i = 0; i < n; i += 1
+	{
+		b[i] = s[i]
+	}
+	ret str(b)
+}
+
+fn persistReg(r:arm64.Register) arm64.Register
+{
+	if r == nil { ret nil }
+	k = int64(r.kind)
+	if k == mcRegKindGPR() { ret cgGPR(r.number, r.width) }
+	if k == mcRegKindSP() { ret cgSP(r.width) }
+	if k == mcRegKindZR() { ret cgZR(r.width) }
+	if k == mcRegKindSIMD() { ret arm64.SIMD(r.number, r.width) }
+	ret arm64.GPR(r.number, r.width)
+}
+
+fn persistMem(m:arm64.MemoryOperand) arm64.MemoryOperand
+{
+	if m == nil { ret nil }
+	nm = new arm64.MemoryOperand(persistReg(m.base), m.mode, m.offset)
+	nm.index = persistReg(m.index)
+	ret nm
+}
+
+fn persistInst(ins:arm64.Instruction) arm64.Instruction
+{
+	if ins == nil { ret nil }
+	ni = new arm64.Instruction
+	ni.opcode = ins.opcode
+	ni.rd = persistReg(ins.rd)
+	ni.rn = persistReg(ins.rn)
+	ni.rm = persistReg(ins.rm)
+	ni.ra = persistReg(ins.ra)
+	ni.rt2 = persistReg(ins.rt2)
+	ni.immediate = ins.immediate
+	ni.shift = ins.shift
+	ni.bit = ins.bit
+	ni.condition = ins.condition
+	ni.extension = ins.extension
+	ni.memory = persistMem(ins.memory)
+	ret ni
+}
+
+fn persistExpr(e:arm64obj.Expression) arm64obj.Expression
+{
+	if e == nil { ret nil }
+	ne = new arm64obj.Expression(persistStr(e.symbol), e.addend)
+	ne.flavour = e.flavour
+	ret ne
+}
+
 // EmitOptions configures ARM64 code generation gates from driver flags.
 class EmitOptions
 {
@@ -165,6 +223,7 @@ class emitter
 	curFnIdx:int64
 	raScratch:arm64RegAllocScratch
 	peepScratch:arm64PeepScratch
+	fnRewindActive:bool
 
 	fn init(tgt:target.Target)
 	{
@@ -221,6 +280,50 @@ class emitter
 		self.raScratch = new arm64RegAllocScratch
 		self.peepScratch = new arm64PeepScratch
 		self.fnItems = new([]mcItem)
+	}
+
+	fn resetFnScratch()
+	{
+		self.bbAddrBase = new(map[int64]int64)
+		self.bbAddrOff = new(map[int64]int64)
+		self.bbAddrKeys = new([]int64)
+		self.bbAddrDrop = new([]int64)
+		self.deadableSlots = new(map[int64]bool)
+		self.deadableKeys = new([]int64)
+		self.deadableKeysLen = 0
+		self.flushLabelOffs = new(map[string]int64)
+		self.flushLabelKeys = new([]string)
+		self.flushLabelKeysLen = 0
+		self.fnItems = new([]mcItem)
+		self.fnItemsLen = 0
+		self.raScratch = new arm64RegAllocScratch
+		self.peepScratch = new arm64PeepScratch
+	}
+
+	fn clearFnScratchRefs()
+	{
+		self.localOffsets = nil
+		self.vregOffsets = nil
+		self.vregRegs = nil
+		self.vregFloatRegs = nil
+		self.vregRemat = nil
+		self.zeroConstVreg = nil
+		self.curInsts = nil
+		self.skipEntryInst = nil
+		self.isTailCall = nil
+		self.epilogueUsedRegs = nil
+		self.epilogueUsedFloatRegs = nil
+		self.epilogueLabel = ""
+		self.fnItems = nil
+		self.fnItemsLen = 0
+		self.bbAddrKeys = nil
+		self.bbAddrDrop = nil
+		self.deadableKeys = nil
+		self.deadableKeysLen = 0
+		self.flushLabelKeys = nil
+		self.flushLabelKeysLen = 0
+		self.raScratch = nil
+		self.peepScratch = nil
 	}
 
 	fn allocFnItem(kind:int64, origOff:int64) mcItem
@@ -435,6 +538,8 @@ class emitter
 		}
 		curOff:int64 = 0
 		chunk:[]byte = nil
+		doPersist = self.fnRewindActive
+		if doPersist { mem.EnterPersistent() }
 		for it = opt
 		{
 			if it.kind == mcKindLabel
@@ -444,7 +549,9 @@ class emitter
 					append(self.text.items, arm64obj.Data(chunk))
 					chunk = nil
 				}
-				append(self.text.items, arm64obj.Label(it.label))
+				lbl = it.label
+				if doPersist { lbl = persistStr(lbl) }
+				append(self.text.items, arm64obj.Label(lbl))
 			}
 			else if it.kind == mcKindRaw
 			{
@@ -502,7 +609,9 @@ class emitter
 							append(self.text.items, arm64obj.Data(chunk))
 							chunk = nil
 						}
-						append(self.text.items, arm64obj.Instruction(it.ins, nil))
+						insOut = it.ins
+						if doPersist { insOut = persistInst(insOut) }
+						append(self.text.items, arm64obj.Instruction(insOut, nil))
 					}
 				}
 				else
@@ -512,7 +621,14 @@ class emitter
 						append(self.text.items, arm64obj.Data(chunk))
 						chunk = nil
 					}
-					append(self.text.items, arm64obj.Instruction(it.ins, it.expr))
+					insOut = it.ins
+					exprOut = it.expr
+					if doPersist
+					{
+						insOut = persistInst(insOut)
+						exprOut = persistExpr(exprOut)
+					}
+					append(self.text.items, arm64obj.Instruction(insOut, exprOut))
 				}
 				curOff += 4
 				if trackEH and it.isPrologueEnd
@@ -525,6 +641,7 @@ class emitter
 		{
 			append(self.text.items, arm64obj.Data(chunk))
 		}
+		if doPersist { mem.ExitPersistent() }
 		if trackEH and curOff > 0
 		{
 			ef = new backend.EHFunc(self.tgt.mangle(f.name), curOff, true)
@@ -610,12 +727,16 @@ class emitter
 		{
 			ret
 		}
-		self.declaredSyms[name] = true
+		if self.fnRewindActive { mem.EnterPersistent() }
+		pname = name
+		if self.fnRewindActive { pname = persistStr(name) }
+		self.declaredSyms[pname] = true
 		s = new macho.Symbol
-		s.name = name
+		s.name = pname
 		s.kind = macho.SymbolSection
 		s.external = external
 		append(self.prog.symbols, s)
+		if self.fnRewindActive { mem.ExitPersistent() }
 	}
 
 	fn declareWeakSectionSym(name:string)
@@ -624,13 +745,17 @@ class emitter
 		{
 			ret
 		}
-		self.declaredSyms[name] = true
+		if self.fnRewindActive { mem.EnterPersistent() }
+		pname = name
+		if self.fnRewindActive { pname = persistStr(name) }
+		self.declaredSyms[pname] = true
 		s = new macho.Symbol
-		s.name = name
+		s.name = pname
 		s.kind = macho.SymbolSection
 		s.external = true
 		s.descriptor = macho.SymbolWeakDefinition
 		append(self.prog.symbols, s)
+		if self.fnRewindActive { mem.ExitPersistent() }
 	}
 
 	fn declareWeakHiddenSectionSym(name:string)
@@ -639,13 +764,17 @@ class emitter
 		{
 			ret
 		}
-		self.declaredSyms[name] = true
+		if self.fnRewindActive { mem.EnterPersistent() }
+		pname = name
+		if self.fnRewindActive { pname = persistStr(name) }
+		self.declaredSyms[pname] = true
 		s = new macho.Symbol
-		s.name = name
+		s.name = pname
 		s.kind = macho.SymbolSection
 		s.external = true
 		s.descriptor = macho.SymbolWeakDefinition | macho.SymbolWeakReference
 		append(self.prog.symbols, s)
+		if self.fnRewindActive { mem.ExitPersistent() }
 	}
 
 	fn declareExternSym(name:string)
@@ -654,12 +783,16 @@ class emitter
 		{
 			ret
 		}
-		self.declaredSyms[name] = true
+		if self.fnRewindActive { mem.EnterPersistent() }
+		pname = name
+		if self.fnRewindActive { pname = persistStr(name) }
+		self.declaredSyms[pname] = true
 		s = new macho.Symbol
-		s.name = name
+		s.name = pname
 		s.kind = macho.SymbolUndefined
 		s.external = true
 		append(self.prog.symbols, s)
+		if self.fnRewindActive { mem.ExitPersistent() }
 	}
 
 	fn strLabel(index:int64) string
@@ -2441,6 +2574,14 @@ class emitter
 
 	fn emitFunction(fnIdx:int64, f:ir.Function)
 	{
+		canRewind = !self.eopts.optDebug and (self.mod == nil or !self.mod.enableEH)
+		fnMark:uint64 = 0
+		if canRewind
+		{
+			fnMark = mem.Mark()
+			self.fnRewindActive = true
+			self.resetFnScratch()
+		}
 		self.curFnIdx = fnIdx
 		mangled = self.tgt.mangle(f.name)
 		self.epilogueLabel = "L_.ec.epilogue." + fnIdx.str()
@@ -2931,11 +3072,19 @@ class emitter
 		}
 		if f.isConstructor
 		{
-			append(self.initSec.items, arm64obj.Address(8, new arm64obj.Expression(mangled, 0)))
+			if self.fnRewindActive { mem.EnterPersistent() }
+			cSym = mangled
+			if self.fnRewindActive { cSym = persistStr(mangled) }
+			append(self.initSec.items, arm64obj.Address(8, new arm64obj.Expression(cSym, 0)))
+			if self.fnRewindActive { mem.ExitPersistent() }
 		}
 		if f.isDestructor
 		{
-			append(self.termSec.items, arm64obj.Address(8, new arm64obj.Expression(mangled, 0)))
+			if self.fnRewindActive { mem.EnterPersistent() }
+			dSym = mangled
+			if self.fnRewindActive { dSym = persistStr(mangled) }
+			append(self.termSec.items, arm64obj.Address(8, new arm64obj.Expression(dSym, 0)))
+			if self.fnRewindActive { mem.ExitPersistent() }
 		}
 
 		// Prologue
@@ -3358,6 +3507,12 @@ class emitter
 		self.flushFnItems(f)
 		f.codeSize = self.textBytes - f.codeStart
 		f.insts = nil
+		if canRewind
+		{
+			self.fnRewindActive = false
+			self.clearFnScratchRefs()
+			mem.Rewind(fnMark)
+		}
 	}
 
 	fn emitCalleeSaveRegs(regs:[]int64, baseOff:int64, omitFP:bool, fpSaveOffset:int64, isFloat:bool, isSave:bool)
