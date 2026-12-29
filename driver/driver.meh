@@ -768,6 +768,159 @@ fn LinkObjects(objPaths:[]string, tgt:target.Target, opts:Options, missingTC:str
 	ret backend.LinkDarwinExecutable(linkOpts)
 }
 
+fn compileToObjectBytesStreamingO0(path:string, tgt:target.Target, opts:Options) []byte, error
+{
+	tpEnv, tpOk = os.Getenv("EC_TRACE_PHASES")
+	tracePhases = tpOk and tpEnv != "" and tpEnv != "0"
+	ppArena = mem.NewArena()
+	origArena = mem.SwitchArena(ppArena)
+	ppDiags = new diag.List
+	t0 = clock()
+	preprocessed, e = preprocessFile(path, opts, tgt, ppDiags)
+	if tracePhases { println("EC_PHASE preproc " + (clock() - t0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
+	if e != nil
+	{
+		mem.SwitchArena(origArena)
+		ppArena.Destroy()
+		ret nil, e
+	}
+	if len(opts.lastDeps) > 0
+	{
+		mem.EnterPersistent()
+		nd = make([]string, len(opts.lastDeps), len(opts.lastDeps))
+		for di = 0; di < len(opts.lastDeps); di += 1
+		{
+			s = opts.lastDeps[di]
+			sb = bytes(len(s))
+			for si = 0; si < len(s); si += 1 { sb[si] = s[si] }
+			nd[di] = str(sb)
+		}
+		opts.lastDeps = nd
+		mem.ExitPersistent()
+	}
+	lexArena = mem.NewArena()
+	feArena = mem.NewArena()
+	mem.SwitchArena(lexArena)
+	ppCopyBytes = bytes(len(preprocessed))
+	for pi = 0; pi < len(preprocessed); pi += 1 { ppCopyBytes[pi] = preprocessed[pi] }
+	preprocessed = str(ppCopyBytes)
+	ppCopyBytes = nil
+	ppDiags = nil
+	ppArena.Destroy()
+	mem.SwitchArena(feArena)
+	diags = new diag.List
+	mem.SwitchArena(lexArena)
+	t1 = clock()
+	tokens = lexer.TokeniseToArena(path, preprocessed, diags, opts.shortWchar, feArena)
+	preprocessed = ""
+	if tracePhases { println("EC_PHASE lex " + (clock() - t1).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		mem.SwitchArena(origArena)
+		lexArena.Destroy()
+		feArena.Destroy()
+		ret nil, error("compilation failed")
+	}
+	ldSize:int64 = 8
+	if tgt.os == target.OSLinux or tgt.os == target.OSFreeBSD
+	{
+		ldSize = 16
+	}
+	mem.SwitchArena(feArena)
+	t2 = clock()
+	tu = parser.ParseWithOpts(path, tokens, diags, ldSize, resolveUnsignedChar(opts, tgt))
+	tokens = nil
+	lexArena.Destroy()
+	if tracePhases { println("EC_PHASE parse " + (clock() - t2).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		mem.SwitchArena(origArena)
+		feArena.Destroy()
+		ret nil, error("compilation failed")
+	}
+	t3 = clock()
+	sema.Check(tu, diags)
+	if tracePhases { println("EC_PHASE sema " + (clock() - t3).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
+	if diags.hasErrors()
+	{
+		diags.printAll()
+		mem.SwitchArena(origArena)
+		feArena.Destroy()
+		ret nil, error("compilation failed")
+	}
+	if !ir.CanStreamLower(tu)
+	{
+		irArena = mem.NewArena()
+		t4 = clock()
+		irMod = ir.LowerToArena(tu, opts.optLevel, opts.optSize, opts.noInline, irArena)
+		tu = nil
+		liveArena:mem.Arena = irArena
+		if !irMod.enableEH
+		{
+			irMod = ir.PersistModuleToArena(irMod, irArena, true)
+			mem.SwitchArena(origArena)
+			feArena.Destroy()
+		}
+		else
+		{
+			mem.SwitchArena(origArena)
+			liveArena = nil
+		}
+		if tracePhases { println("EC_PHASE lower " + (clock() - t4).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
+		objBytes, objErr = EmitObjectFromIR(irMod, path, tgt, opts)
+		irMod = nil
+		if liveArena != nil { liveArena.Destroy() }
+		ret objBytes, objErr
+	}
+
+	modArena = mem.NewArena()
+	fnIrArena = mem.NewArena()
+	tStream0:int64 = 0
+	if tracePhases { tStream0 = clock() }
+	mem.SwitchArena(modArena)
+	sl = ir.BeginStreamLower(tu, opts.optLevel, opts.optSize, opts.noInline, modArena)
+	mem.SwitchArena(origArena)
+	se = arm64cg.BeginStreamEmit(sl.mod, tgt, buildARM64EmitOpts(opts), sl.defined)
+	for
+	{
+		mem.SwitchArena(fnIrArena)
+		fnIrMark = mem.Mark()
+		f, fnIdx, ok = sl.nextFunction()
+		if !ok
+		{
+			mem.Rewind(fnIrMark)
+			break
+		}
+		mem.SwitchArena(origArena)
+		se.emitFunction(fnIdx, f)
+		mem.SwitchArena(fnIrArena)
+		mem.Rewind(fnIrMark)
+	}
+	mem.SwitchArena(modArena)
+	sl.finish()
+	mem.SwitchArena(origArena)
+	fnIrArena.Destroy()
+	prog = se.finish()
+	if tracePhases { println("EC_PHASE lower+codegen " + (clock() - tStream0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
+	if opts.verbose
+	{
+		eprintln("ec: emit (arm64obj -> Mach-O): " + path)
+	}
+	tEnc0:int64 = 0
+	if tracePhases { tEnc0 = clock() }
+	resBytes, resErr = backend.EncodeMachO(prog)
+	if tracePhases { println("EC_PHASE encode " + (clock() - tEnc0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
+	prog = nil
+	se = nil
+	sl = nil
+	tu = nil
+	modArena.Destroy()
+	feArena.Destroy()
+	ret resBytes, resErr
+}
+
 fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, error
 {
 	isAsmWithCpp = strings.HasSuffix(path, ".S") or opts.inputLang == "assembler-with-cpp"
@@ -807,6 +960,10 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	if opts.verbose
 	{
 		eprintln("ec: compile: " + path + " (" + tgt.triple + ")")
+	}
+	if opts.optLevel == 0 and !opts.debugInfo and !opts.emitPooka and tgt.arch == target.ArchARM64 and tgt.objectFormat == target.FormatMachO and (len(opts.assembler) == 0 or opts.assembler == "internal")
+	{
+		ret compileToObjectBytesStreamingO0(path, tgt, opts)
 	}
 	irMod, irArena, e = compileSourceToIR(path, opts, tgt)
 	if e != nil

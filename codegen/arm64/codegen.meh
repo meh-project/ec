@@ -289,6 +289,8 @@ class emitter
 	prog:arm64obj.Program
 	declaredSyms:map[string]bool
 	externSet:map[string]bool
+	useDefinedForExtern:bool
+	definedSet:map[string]bool
 	aliasesByTarget:map[string][]ir.SymbolAlias
 	mod:ir.Module
 	rawAsmSeq:int64
@@ -1485,7 +1487,7 @@ class emitter
 		}
 		if op == ir.OpAddrGlobal
 		{
-			if self.tgt.os == target.OSDarwin and self.externSet[inst.globalName]
+			if self.tgt.os == target.OSDarwin and self.isExternName(inst.globalName)
 			{
 				emitGOTAddrSymbolReg(self, self.tgt.mangle(inst.globalName), dstReg)
 			}
@@ -1500,6 +1502,15 @@ class emitter
 			self.emitSlotAddr(dstReg, self.localOffsets[inst.localIndex])
 			ret
 		}
+	}
+
+	fn isExternName(name:string) bool
+	{
+		if self.useDefinedForExtern
+		{
+			ret !self.definedSet[name]
+		}
+		ret self.externSet[name]
 	}
 
 	fn loadVregReg(vreg:int64, scratchReg:int64) int64
@@ -4014,6 +4025,81 @@ fn EmitWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj.Pr
 		backend.AttachMachOEH(em.prog, ehFrameSym, persSym, em.ehFuncs)
 	}
 	ret em.prog
+}
+
+// StreamEmitter emits ARM64 Mach-O functions one at a time as they are lowered,
+// then emits strings, globals, and extern declarations on finish().
+class StreamEmitter
+{
+	em:emitter
+
+	fn init(em:emitter)
+	{
+		self.em = em
+	}
+
+	fn emitFunction(fnIdx:int64, f:ir.Function)
+	{
+		self.em.emitFunction(fnIdx, f)
+	}
+
+	fn finish() arm64obj.Program
+	{
+		em = self.em
+		mod = em.mod
+		em.emitStrings(mod)
+		em.emitGlobals(mod)
+		for ext = mod.externs
+		{
+			em.externSet[ext] = true
+			em.declareExternSym(em.tgt.mangle(ext))
+		}
+		append(em.prog.sections, em.text)
+		if len(em.cstr.items) > 0
+		{
+			append(em.prog.sections, em.cstr)
+		}
+		if len(em.constSec.items) > 0
+		{
+			append(em.prog.sections, em.constSec)
+		}
+		if len(em.dataConstSec.items) > 0
+		{
+			append(em.prog.sections, em.dataConstSec)
+		}
+		if len(em.dataSec.items) > 0
+		{
+			append(em.prog.sections, em.dataSec)
+		}
+		if len(em.bssSec.items) > 0
+		{
+			append(em.prog.sections, em.bssSec)
+		}
+		if len(em.initSec.items) > 0
+		{
+			append(em.prog.sections, em.initSec)
+		}
+		if len(em.termSec.items) > 0
+		{
+			append(em.prog.sections, em.termSec)
+		}
+		ret em.prog
+	}
+}
+
+// BeginStreamEmit initializes a StreamEmitter for streaming -O0 ARM64 Mach-O codegen.
+fn BeginStreamEmit(mod:ir.Module, tgt:target.Target, eopts:EmitOptions, definedSet:map[string]bool) StreamEmitter
+{
+	em = new emitter(tgt)
+	if eopts != nil
+	{
+		em.eopts = eopts
+	}
+	em.mod = mod
+	em.aliasesByTarget = buildAliasMap(mod)
+	em.useDefinedForExtern = true
+	em.definedSet = definedSet
+	ret new StreamEmitter(em)
 }
 
 fn resolveAliasRoot(mod:ir.Module, targetName:string) string

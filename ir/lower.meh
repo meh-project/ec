@@ -76,6 +76,7 @@ class lowerer
 	persistMode:bool
 	useOutArena:bool
 	outArena:mem.Arena
+	skipTbaa:bool
 
 	fn init(mod:Module)
 	{
@@ -92,7 +93,7 @@ class lowerer
 
 	fn internTbaaStruct(st:ast.Type) int64
 	{
-		if st == nil or !st.isStruct() or st.isUnion
+		if self.skipTbaa or st == nil or !st.isStruct() or st.isUnion
 		{
 			ret 0
 		}
@@ -558,6 +559,79 @@ class lowerer
 			append(self.mod.functions, f)
 			self.fnCur = nil
 		}
+	}
+
+	fn lowerFunctionDirect(fnDecl:ast.FunctionDecl) Function
+	{
+		self.loops = new([]loopLabels)
+		self.switches = new([]switchCtx)
+		self.cleanupScopes = new([][]cleanupEntry)
+		retSize:int64 = 0
+		retIsFloat = false
+		if !fnDecl.retType.isVoid()
+		{
+			retSize = fnDecl.retType.size
+			retIsFloat = fnDecl.retType.isFloat()
+		}
+		f = new Function(fnDecl.name, fnDecl.isStatic, retSize, retIsFloat)
+		if fnDecl.span != nil and fnDecl.span.line > 0
+		{
+			f.declLine = fnDecl.span.line
+			f.curLine = fnDecl.span.line
+		}
+		if !fnDecl.retType.isVoid()
+		{
+			f.retIsUnsigned = fnDecl.retType.isUnsigned
+		}
+		f.isInline = fnDecl.isInline
+		f.isAlwaysInline = fnDecl.isAlwaysInline
+		f.isNoInline = fnDecl.isNoInline
+		f.sectionName = fnDecl.sectionName
+		f.isConstructor = fnDecl.isConstructor
+		f.isDestructor = fnDecl.isDestructor
+		f.paramCount = len(fnDecl.params)
+		for p = fnDecl.params
+		{
+			append(f.paramIsFloat, p.type.isFloat())
+			append(f.paramSizes, p.type.size)
+		}
+		for loc = fnDecl.locals
+		{
+			slot = new LocalSlot(loc.index, loc.name, loc.type.size, loc.type.isUnsigned, loc.type.isFloat())
+			slot.isVolatile = loc.type.isVolatile
+			append(f.locals, slot)
+		}
+		self.fnCur = f
+		self.fnRetType = fnDecl.retType
+		self.gotoLabels = new(map[string]int64)
+		self.lowerStmt(fnDecl.body)
+		retInst = new Inst(OpRet)
+		retInst.isFloat = retIsFloat
+		if retSize > 0
+		{
+			if retIsFloat
+			{
+				zv = self.fnCur.newVreg()
+				fc = new Inst(OpFConst)
+				fc.dst = zv
+				fc.imm = 0
+				fc.size = retSize
+				self.fnCur.emit(fc)
+				retInst.src1 = zv
+			}
+			else
+			{
+				retInst.src1 = self.emitConst(0, retSize)
+			}
+			retInst.size = retSize
+		}
+		f.emit(retInst)
+		self.fnCur = nil
+		self.fnRetType = nil
+		self.loops = nil
+		self.switches = nil
+		self.cleanupScopes = nil
+		ret f
 	}
 
 	fn collectSwitchCases(s:ast.Stmt, ctx:switchCtx) { collectSwitchCasesImpl(self, s, ctx) }
@@ -1503,6 +1577,500 @@ fn lowerExImpl(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bo
 		}
 	}
 	ret mod
+}
+
+fn stmtHasAsm(s:ast.Stmt) bool
+{
+	if s == nil { ret false }
+	if s.kind == ast.StmtAsm { ret true }
+	if s.initStmt != nil and stmtHasAsm(s.initStmt) { ret true }
+	if s.thenBranch != nil and stmtHasAsm(s.thenBranch) { ret true }
+	if s.elseBranch != nil and stmtHasAsm(s.elseBranch) { ret true }
+	if s.body != nil and stmtHasAsm(s.body) { ret true }
+	for sub = s.stmts
+	{
+		if stmtHasAsm(sub) { ret true }
+	}
+	ret false
+}
+
+// CanStreamLower reports whether tu can be lowered function-by-function at -O0
+// without whole-module inlining.
+fn CanStreamLower(tu:ast.TranslationUnit) bool
+{
+	for fnDecl = tu.functions
+	{
+		if !fnDecl.isDefinition
+		{
+			continue
+		}
+		if fnDecl.isAlwaysInline
+		{
+			ret false
+		}
+		if fnDecl.isInline and stmtHasAsm(fnDecl.body)
+		{
+			ret false
+		}
+	}
+	ret true
+}
+
+// StreamLowerer lowers a TranslationUnit one function at a time at -O0 so callers
+// can codegen and rewind each function's IR arena immediately without holding the
+// full IR module in memory.
+class StreamLowerer
+{
+	mod:Module
+	outArena:mem.Arena
+	l:lowerer
+	defined:map[string]bool
+	weakSyms:map[string]bool
+	seenExtern:map[string]bool
+	globalAddrTakenLbls:map[string]bool
+	inlineDefs:map[string]ast.FunctionDecl
+	emittedInline:map[string]bool
+	tlsFuncs:[]Function
+	tlsIdx:int64
+	directDecls:[]ast.FunctionDecl
+	directIdx:int64
+	inlineQueue:[]ast.FunctionDecl
+	inlineIdx:int64
+	emittedCount:int64
+
+	fn init(mod:Module, outArena:mem.Arena)
+	{
+		self.mod = mod
+		self.outArena = outArena
+		self.defined = new(map[string]bool)
+		self.weakSyms = new(map[string]bool)
+		self.seenExtern = new(map[string]bool)
+		self.globalAddrTakenLbls = new(map[string]bool)
+		self.inlineDefs = new(map[string]ast.FunctionDecl)
+		self.emittedInline = new(map[string]bool)
+		self.tlsFuncs = new([]Function)
+		self.directDecls = new([]ast.FunctionDecl)
+		self.inlineQueue = new([]ast.FunctionDecl)
+	}
+
+	// nextFunction lowers the next function into the currently active arena and
+	// returns (fn, fnIndex, true), or (nil, -1, false) when all functions are done.
+	fn nextFunction() Function, int64, bool
+	{
+		f:Function = nil
+		if self.tlsIdx < len(self.tlsFuncs)
+		{
+			f = self.tlsFuncs[self.tlsIdx]
+			self.tlsIdx += 1
+		}
+		else if self.directIdx < len(self.directDecls)
+		{
+			fnDecl = self.directDecls[self.directIdx]
+			self.directIdx += 1
+			f = self.l.lowerFunctionDirect(fnDecl)
+		}
+		else if self.inlineIdx < len(self.inlineQueue)
+		{
+			fnDecl = self.inlineQueue[self.inlineIdx]
+			self.inlineIdx += 1
+			f = self.l.lowerFunctionDirect(fnDecl)
+		}
+		else
+		{
+			ret nil, -1, false
+		}
+
+		// Strip globalName from OpLabels whose address is never taken.
+		localAddrTaken = new(map[string]bool)
+		hasAddrTaken = false
+		hasAsm = false
+		for inst = f.insts
+		{
+			if (inst.op == OpAddrLabel or inst.op == OpAddrGlobal) and len(inst.globalName) > 0
+			{
+				localAddrTaken[inst.globalName] = true
+				hasAddrTaken = true
+			}
+			else if inst.op == OpInlineAsm
+			{
+				hasAsm = true
+			}
+		}
+		for inst = f.insts
+		{
+			if inst.op == OpLabel and len(inst.globalName) > 0
+			{
+				if !self.globalAddrTakenLbls[inst.globalName] and (!hasAddrTaken or !localAddrTaken[inst.globalName])
+				{
+					inst.globalName = ""
+				}
+			}
+		}
+		if hasAsm
+		{
+			propagateAsmImmediates(f)
+		}
+		resolveRemainingIsConst(f)
+		if self.weakSyms[f.name]
+		{
+			f.isWeak = true
+		}
+
+		// Record any remaining address-taken label symbols as defined before
+		// collecting external references and referenced inline definitions.
+		for inst = f.insts
+		{
+			if inst.op == OpLabel and len(inst.globalName) > 0
+			{
+				prevA = mem.SwitchArena(self.outArena)
+				self.defined[inst.globalName] = true
+				mem.SwitchArena(prevA)
+			}
+		}
+		for inst = f.insts
+		{
+			refName = ""
+			if inst.op == OpCall
+			{
+				refName = inst.callee
+			}
+			else if inst.op == OpAddrGlobal
+			{
+				refName = inst.globalName
+			}
+			if len(refName) == 0
+			{
+				continue
+			}
+			if !self.emittedInline[refName]
+			{
+				inl, ok = self.inlineDefs[refName]
+				if ok
+				{
+					prevA = mem.SwitchArena(self.outArena)
+					self.emittedInline[refName] = true
+					inl.isStatic = true
+					append(self.inlineQueue, inl)
+					mem.SwitchArena(prevA)
+				}
+			}
+			if !self.defined[refName] and !self.seenExtern[refName]
+			{
+				prevA = mem.SwitchArena(self.outArena)
+				self.seenExtern[refName] = true
+				append(self.mod.externs, refName)
+				mem.SwitchArena(prevA)
+			}
+		}
+		idx = self.emittedCount
+		self.emittedCount += 1
+		ret f, idx, true
+	}
+
+	// finish populates any remaining externs from global relocations and weakExterns.
+	fn finish()
+	{
+		for gv = self.mod.globals
+		{
+			for r = gv.relocs
+			{
+				if !r.isStr and len(r.symName) > 0 and !self.defined[r.symName] and !self.seenExtern[r.symName]
+				{
+					self.seenExtern[r.symName] = true
+					append(self.mod.externs, r.symName)
+				}
+			}
+		}
+		for ext = self.mod.externs
+		{
+			if self.weakSyms[ext]
+			{
+				self.mod.weakExterns[ext] = true
+			}
+		}
+	}
+}
+
+// BeginStreamLower prepares module-level globals, aliases, and function queues
+// in outArena for streaming -O0 function-by-function lowering.
+fn BeginStreamLower(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool, outArena:mem.Arena) StreamLowerer
+{
+	mod = new Module(tu.file)
+	mod.persistStrings = true
+	mod.hasOutArena = true
+	mod.outArena = outArena
+	sl = new StreamLowerer(mod, outArena)
+	for asmStr = tu.topLevelAsms
+	{
+		append(mod.topLevelAsms, asmStr)
+	}
+	seenAlias = new(map[string]bool)
+	for fnDecl = tu.functions
+	{
+		if fnDecl.isWeak
+		{
+			sl.weakSyms[fnDecl.name] = true
+		}
+		if len(fnDecl.aliasTarget) > 0 and !seenAlias[fnDecl.name]
+		{
+			seenAlias[fnDecl.name] = true
+			sl.defined[fnDecl.name] = true
+			append(mod.aliases, new SymbolAlias(fnDecl.name, fnDecl.aliasTarget, fnDecl.isWeak, fnDecl.isStatic))
+		}
+		if fnDecl.isDefinition
+		{
+			sl.defined[fnDecl.name] = true
+		}
+	}
+	tlsGlobals = new(map[string]bool)
+	regGlobals = new(map[string]string)
+	for g = tu.globals
+	{
+		if g.isThreadLocal
+		{
+			tlsGlobals[g.name] = true
+		}
+		if g.isWeak
+		{
+			sl.weakSyms[g.name] = true
+		}
+		if len(g.aliasTarget) > 0 and !seenAlias[g.name]
+		{
+			seenAlias[g.name] = true
+			sl.defined[g.name] = true
+			append(mod.aliases, new SymbolAlias(g.name, g.aliasTarget, g.isWeak, g.isStatic))
+		}
+	}
+	globalIdx = new(map[string]int64)
+	tlsDefs = new(map[string]GlobalVar)
+	tlsDefNames = new([]string)
+	for g = tu.globals
+	{
+		if len(g.asmReg) > 0
+		{
+			regGlobals[g.name] = g.asmReg
+			sl.defined[g.name] = true
+			continue
+		}
+		if g.type != nil and g.type.kind != ast.TypeFunc and !sl.weakSyms[g.name] and !g.isThreadLocal and typeIsReadOnlyGlobal(g.type)
+		{
+			mod.readOnlyGlobals[g.name] = true
+		}
+		if (g.isExtern and !g.hasInit) or len(g.aliasTarget) > 0 or (g.type != nil and g.type.kind == ast.TypeFunc)
+		{
+			continue
+		}
+		sl.defined[g.name] = true
+		gv = new GlobalVar(g.name, g.type.size, g.type.align, g.isStatic)
+		gv.isWeak = sl.weakSyms[g.name]
+		gv.isConst = typeIsConstData(g.type)
+		gv.sectionName = g.sectionName
+		if g.hasInit
+		{
+			gv.hasInit = true
+			if g.hasInitBytes
+			{
+				gv.initData = g.initBytes
+				if len(g.initBytes) > gv.size
+				{
+					gv.size = len(g.initBytes)
+				}
+				for r = g.initRelocs
+				{
+					if r.isStr
+					{
+						sidx = mod.addStringWide(r.strVal, r.wideKind)
+						gr = new GlobalReloc(r.offset, true, sidx, "")
+						gr.addend = r.addend
+						append(gv.relocs, gr)
+					}
+					else
+					{
+						gr = new GlobalReloc(r.offset, false, -1, r.symName)
+						gr.addend = r.addend
+						append(gv.relocs, gr)
+					}
+				}
+				if len(gv.relocs) > 1
+				{
+					for ri = 1; ri < len(gv.relocs); ri += 1
+					{
+						cur = gv.relocs[ri]
+						rj = ri - 1
+						for rj >= 0 and gv.relocs[rj].offset > cur.offset
+						{
+							gv.relocs[rj + 1] = gv.relocs[rj]
+							rj -= 1
+						}
+						gv.relocs[rj + 1] = cur
+					}
+					dedup = new([]GlobalReloc)
+					for ri = 0; ri < len(gv.relocs); ri += 1
+					{
+						if ri + 1 < len(gv.relocs) and gv.relocs[ri + 1].offset == gv.relocs[ri].offset
+						{
+							continue
+						}
+						append(dedup, gv.relocs[ri])
+					}
+					gv.relocs = dedup
+				}
+			}
+			else if g.type.isArray() and len(g.initListVals) > 0
+			{
+				buf = bytes(g.type.size)
+				elemSize = g.type.elem.size
+				for i = 0; i < len(g.initListVals) and i < g.type.arrayLen; i += 1
+				{
+					v = g.initListVals[i]
+					for b = 0; b < elemSize; b += 1
+					{
+						buf[i * elemSize + b] = byte((v >> uint64(b * 8)) & uint64(255))
+					}
+				}
+				gv.initData = buf
+			}
+			else if g.type.isFloat()
+			{
+				if g.type.size == 4
+				{
+					gv.initData = encodeLE(f64BitsToF32Bits(g.initFloatBits), 4)
+				}
+				else
+				{
+					gv.initData = encodeLE(g.initFloatBits, 8)
+				}
+			}
+			else
+			{
+				gv.initData = encodeLE(g.initIntVal, g.type.size)
+			}
+		}
+		if tlsGlobals[g.name]
+		{
+			prevTls, hasPrevTls = tlsDefs[g.name]
+			if hasPrevTls
+			{
+				if gv.hasInit or gv.size > prevTls.size
+				{
+					tlsDefs[g.name] = gv
+				}
+			}
+			else
+			{
+				tlsDefs[g.name] = gv
+				append(tlsDefNames, g.name)
+			}
+			continue
+		}
+		prevIdx, hasPrev = globalIdx[g.name]
+		if hasPrev
+		{
+			if gv.hasInit or gv.size > mod.globals[prevIdx].size
+			{
+				mod.globals[prevIdx] = gv
+			}
+		}
+		else
+		{
+			globalIdx[g.name] = len(mod.globals)
+			append(mod.globals, gv)
+		}
+	}
+	for gName = tlsDefNames
+	{
+		gv = tlsDefs[gName]
+		stateName = "__ec_tls_state_" + gName
+		keyName = "__ec_tls_key_" + gName
+		sl.defined[stateName] = true
+		sl.defined[keyName] = true
+		append(mod.globals, new GlobalVar(stateName, 8, 8, true))
+		append(mod.globals, new GlobalVar(keyName, 8, 8, true))
+		initSym = ""
+		if gv.hasInit and len(gv.initData) > 0
+		{
+			initSym = "__ec_tls_init_" + gName
+			gv.name = initSym
+			gv.isStatic = true
+			sl.defined[initSym] = true
+			append(mod.globals, gv)
+		}
+		helperName = "__ec_tls_addr_" + gName
+		sl.defined[helperName] = true
+		emitTLSAddrFunc(mod, helperName, stateName, keyName, gv.size, gv.isStatic, initSym)
+	}
+	if len(mod.functions) > 0
+	{
+		sl.tlsFuncs = mod.functions
+		mod.functions = new([]Function)
+	}
+	l = new lowerer(mod)
+	l.persistMode = false
+	l.useOutArena = true
+	l.outArena = outArena
+	l.skipTbaa = true
+	l.tlsGlobals = tlsGlobals
+	l.regGlobals = regGlobals
+	sl.l = l
+	hasExternDecl = new(map[string]bool)
+	for fnDecl = tu.functions
+	{
+		if !fnDecl.isStatic and (!fnDecl.isInline or (fnDecl.isExtern and !fnDecl.isGnuInline))
+		{
+			hasExternDecl[fnDecl.name] = true
+		}
+	}
+	for fnDecl = tu.functions
+	{
+		if !fnDecl.isDefinition
+		{
+			continue
+		}
+		if fnDecl.isInline and (fnDecl.isStatic or (fnDecl.isGnuInline and fnDecl.isExtern) or (!fnDecl.isGnuInline and !hasExternDecl[fnDecl.name]))
+		{
+			sl.inlineDefs[fnDecl.name] = fnDecl
+			continue
+		}
+		append(sl.directDecls, fnDecl)
+	}
+	for gv = mod.globals
+	{
+		for r = gv.relocs
+		{
+			if !r.isStr and len(r.symName) > 0
+			{
+				sl.globalAddrTakenLbls[r.symName] = true
+				if !sl.emittedInline[r.symName]
+				{
+					inl, ok = sl.inlineDefs[r.symName]
+					if ok
+					{
+						sl.emittedInline[r.symName] = true
+						inl.isStatic = true
+						append(sl.inlineQueue, inl)
+					}
+				}
+			}
+		}
+	}
+	for al = mod.aliases
+	{
+		if len(al.target) > 0
+		{
+			sl.globalAddrTakenLbls[al.target] = true
+			if !sl.emittedInline[al.target]
+			{
+				inl, ok = sl.inlineDefs[al.target]
+				if ok
+				{
+					sl.emittedInline[al.target] = true
+					inl.isStatic = true
+					append(sl.inlineQueue, inl)
+				}
+			}
+		}
+	}
+	ret sl
 }
 
 fn emitTLSAddrFunc(mod:Module, helperName:string, stateName:string, keyName:string, sz:int64, isStatic:bool, initSym:string)
