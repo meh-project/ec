@@ -8,7 +8,6 @@
 
 ## Compile-Time Parallelism & Throughput
 
-- **Intra-TU function-level parallelism (lower / opt / codegen)**: Fan out per-function IR optimisation (`optimizeOneFunc`), machine codegen (`emitFunction`), and (for `-O0`) function lowering across CPU cores using per-worker arenas and deterministic output merging. Targets a ~4–5× speedup on large single translation units (e.g. `sqlite3.c -O2` from ~7 s toward ~1.5 s) with byte-for-byte identical output.
 - **Dead `static` / `static inline` function pruning before lowering**: Run a lightweight call/address-taken reachability BFS over AST/sema declarations (starting from externally visible functions, constructors/destructors, and global initialisers) to skip lowering, optimising, and emitting unreachable `static` / `static inline` helpers from headers.
 - **Batch / daemon mode with shared header caching (automatic multi-PCH)**: Support compiling multiple translation units in one process or a warm local daemon that caches preprocessed/parsed header state across TUs to avoid re-lexing and re-parsing common system and project headers.
 - **Structural brace indexing for parallel parsing**: Pre-scan `{ ... }` pairs to parse top-level declarations first, then parse independent function bodies in parallel across worker threads to reduce serial frontend time (`lex + parse + sema`).

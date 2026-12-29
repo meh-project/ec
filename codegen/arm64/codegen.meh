@@ -4200,6 +4200,100 @@ fn EmitWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj.Pr
 	ret em.prog
 }
 
+class streamFuncResult
+{
+	items:[]arm64obj.Item
+	symbols:[]macho.Symbol
+	addrLabels:[]string
+	refNames:[]string
+
+	fn init(items:[]arm64obj.Item, symbols:[]macho.Symbol, addrLabels:[]string, refNames:[]string)
+	{
+		self.items = items
+		self.symbols = symbols
+		self.addrLabels = addrLabels
+		self.refNames = refNames
+	}
+}
+
+fn sortStreamBatchDesc(sl:ir.StreamLowerer, isInline:bool, startIdx:int64, count:int64) []int64
+{
+	order = make([]int64, count, count)
+	weights = make([]int64, count, count)
+	for i:int64 = 0; i < count; i += 1
+	{
+		order[i] = i
+		weights[i] = sl.batchDeclWeight(isInline, startIdx + i)
+	}
+	gap = count >> 1
+	for gap > 0
+	{
+		for i = gap; i < count; i += 1
+		{
+			oi = order[i]
+			wi = weights[oi]
+			j = i
+			for j >= gap
+			{
+				prev = order[j - gap]
+				if weights[prev] >= wi
+				{
+					break
+				}
+				order[j] = prev
+				j -= gap
+			}
+			order[j] = oi
+		}
+		gap = gap >> 1
+	}
+	ret order
+}
+
+fn streamO0Worker(master:emitter, sl:ir.StreamLowerer, isInline:bool, startIdx:int64, baseFnIdx:int64, order:[]int64, nextPos:[]int64, mu:mutex, results:[]streamFuncResult, wg:waitgroup)
+{
+	defer wg.done()
+	scratch = mem.NewArena()
+	orig = mem.SwitchArena(scratch)
+	lw = sl.newWorker()
+	wem = new emitter(master.tgt)
+	wem.eopts = master.eopts
+	wem.mod = master.mod
+	wem.aliasesByTarget = master.aliasesByTarget
+	wem.useDefinedForExtern = master.useDefinedForExtern
+	wem.definedSet = master.definedSet
+	wem.hasBaseDeclaredSyms = true
+	wem.baseDeclaredSyms = master.declaredSyms
+	n = int64(len(order))
+	for
+	{
+		mu.lock()
+		pos = nextPos[0]
+		nextPos[0] = pos + 1
+		mu.unlock()
+		if pos >= n
+		{
+			break
+		}
+		relIdx = order[pos]
+		loopMark = mem.Mark()
+		f, addrLabels, refNames = lw.lowerBatchItem(isInline, startIdx + relIdx)
+		mem.EnterPersistent()
+		wem.text.items = new([]arm64obj.Item)
+		wem.prog.symbols = new([]macho.Symbol)
+		mem.ExitPersistent()
+		wem.declaredSyms = new(map[string]bool)
+		wem.textBytes = 0
+		wem.emitFunction(baseFnIdx + relIdx, f)
+		mem.EnterPersistent()
+		results[relIdx] = new streamFuncResult(wem.text.items, wem.prog.symbols, addrLabels, refNames)
+		mem.ExitPersistent()
+		mem.Rewind(loopMark)
+	}
+	mem.SwitchArena(orig)
+	scratch.Destroy()
+}
+
 // StreamEmitter emits ARM64 Mach-O functions one at a time as they are lowered,
 // then emits strings, globals, and extern declarations on finish().
 class StreamEmitter
@@ -4214,6 +4308,70 @@ class StreamEmitter
 	fn emitFunction(fnIdx:int64, f:ir.Function)
 	{
 		self.em.emitFunction(fnIdx, f)
+	}
+
+	// emitParallelStream runs fused parallel lowering + ARM64 Mach-O codegen
+	// across worker coroutines and merges results in deterministic order.
+	fn emitParallelStream(sl:ir.StreamLowerer, jobs:int64)
+	{
+		cgInitRegs()
+		_ = mcRegKindGPR()
+		_ = mcRegKindSP()
+		_ = mcRegKindZR()
+		_ = mcRegKindSIMD()
+		sl.mod.enableStringLock()
+		baseFnIdx:int64 = 0
+		self.runStreamWave(sl, false, 0, sl.directCount(), baseFnIdx, jobs)
+		baseFnIdx += sl.directCount()
+		inlineDone:int64 = 0
+		for inlineDone < sl.inlineCount()
+		{
+			cnt = sl.inlineCount() - inlineDone
+			self.runStreamWave(sl, true, inlineDone, cnt, baseFnIdx, jobs)
+			baseFnIdx += cnt
+			inlineDone += cnt
+		}
+	}
+
+	fn runStreamWave(sl:ir.StreamLowerer, isInline:bool, startIdx:int64, count:int64, baseFnIdx:int64, jobs:int64)
+	{
+		if count <= 0
+		{
+			ret
+		}
+		order = sortStreamBatchDesc(sl, isInline, startIdx, count)
+		nWorkers = jobs
+		if nWorkers > count
+		{
+			nWorkers = count
+		}
+		results = make([]streamFuncResult, count, count)
+		nextPos = make([]int64, 1, 1)
+		mu = new mutex
+		wg = new waitgroup
+		wg.add(nWorkers)
+		for w:int64 = 0; w < nWorkers; w += 1
+		{
+			_ = co streamO0Worker(self.em, sl, isInline, startIdx, baseFnIdx, order, nextPos, mu, results, wg)
+		}
+		wg.join()
+		for i:int64 = 0; i < count; i += 1
+		{
+			r = results[i]
+			sl.recordMeta(r.addrLabels, r.refNames)
+			for it = r.items
+			{
+				append(self.em.text.items, it)
+			}
+			for sym = r.symbols
+			{
+				if !self.em.declaredSyms[sym.name]
+				{
+					self.em.declaredSyms[sym.name] = true
+					append(self.em.prog.symbols, sym)
+				}
+			}
+		}
 	}
 
 	fn finish() arm64obj.Program

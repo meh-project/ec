@@ -1789,6 +1789,173 @@ class StreamLowerer
 			}
 		}
 	}
+
+	// canParallelStream reports whether this TU can run parallel streaming -O0
+	// lowering + codegen across worker coroutines.
+	fn canParallelStream() bool
+	{
+		if len(self.directDecls) < 16 or len(self.tlsFuncs) > 0
+		{
+			ret false
+		}
+		for d = self.directDecls
+		{
+			if stmtHasAsm(d.body)
+			{
+				ret false
+			}
+		}
+		ret true
+	}
+
+	fn directCount() int64
+	{
+		ret int64(len(self.directDecls))
+	}
+
+	fn inlineCount() int64
+	{
+		ret int64(len(self.inlineQueue))
+	}
+
+	fn batchDeclWeight(isInline:bool, idx:int64) int64
+	{
+		d:ast.FunctionDecl = nil
+		if isInline
+		{
+			d = self.inlineQueue[idx]
+		}
+		else
+		{
+			d = self.directDecls[idx]
+		}
+		if d == nil or d.body == nil
+		{
+			ret 0
+		}
+		ret int64(len(d.body.stmts))
+	}
+
+	fn newWorker() StreamLowerWorker
+	{
+		ret new StreamLowerWorker(self)
+	}
+
+	// recordMeta merges per-function address-taken labels and external/inline
+	// references collected by a parallel worker in deterministic function order.
+	fn recordMeta(addrLabels:[]string, refNames:[]string)
+	{
+		prevA = mem.SwitchArena(self.outArena)
+		for lbl = addrLabels
+		{
+			self.defined[lbl] = true
+		}
+		for refName = refNames
+		{
+			if !self.emittedInline[refName]
+			{
+				inl, ok = self.inlineDefs[refName]
+				if ok
+				{
+					self.emittedInline[refName] = true
+					inl.isStatic = true
+					append(self.inlineQueue, inl)
+				}
+			}
+			if !self.defined[refName] and !self.seenExtern[refName]
+			{
+				self.seenExtern[refName] = true
+				append(self.mod.externs, refName)
+			}
+		}
+		mem.SwitchArena(prevA)
+	}
+}
+
+// StreamLowerWorker holds per-worker lowering state for parallel streaming -O0.
+class StreamLowerWorker
+{
+	sl:StreamLowerer
+	l:lowerer
+
+	fn init(sl:StreamLowerer)
+	{
+		self.sl = sl
+		self.l = new lowerer(sl.mod)
+		self.l.tlsGlobals = sl.l.tlsGlobals
+		self.l.regGlobals = sl.l.regGlobals
+		self.l.skipTbaa = true
+	}
+
+	// lowerBatchItem lowers one function declaration into the active arena and
+	// returns (fn, addrLabels, refNames) with metadata persisted so it survives
+	// per-function arena rewind.
+	fn lowerBatchItem(isInline:bool, idx:int64) Function, []string, []string
+	{
+		fnDecl:ast.FunctionDecl = nil
+		if isInline
+		{
+			fnDecl = self.sl.inlineQueue[idx]
+		}
+		else
+		{
+			fnDecl = self.sl.directDecls[idx]
+		}
+		f = self.l.lowerFunctionDirect(fnDecl)
+		localAddrTaken = new(map[string]bool)
+		hasAddrTaken = false
+		for inst = f.insts
+		{
+			if (inst.op == OpAddrLabel or inst.op == OpAddrGlobal) and len(inst.globalName) > 0
+			{
+				localAddrTaken[inst.globalName] = true
+				hasAddrTaken = true
+			}
+		}
+		for inst = f.insts
+		{
+			if inst.op == OpLabel and len(inst.globalName) > 0
+			{
+				if !self.sl.globalAddrTakenLbls[inst.globalName] and (!hasAddrTaken or !localAddrTaken[inst.globalName])
+				{
+					inst.globalName = ""
+				}
+			}
+		}
+		resolveRemainingIsConst(f)
+		if self.sl.weakSyms[f.name]
+		{
+			f.isWeak = true
+		}
+		mem.EnterPersistent()
+		addrLabels = new([]string)
+		refNames = new([]string)
+		for inst = f.insts
+		{
+			if inst.op == OpLabel and len(inst.globalName) > 0
+			{
+				append(addrLabels, persistIRStr(inst.globalName))
+			}
+		}
+		for inst = f.insts
+		{
+			refName = ""
+			if inst.op == OpCall
+			{
+				refName = inst.callee
+			}
+			else if inst.op == OpAddrGlobal
+			{
+				refName = inst.globalName
+			}
+			if len(refName) > 0
+			{
+				append(refNames, persistIRStr(refName))
+			}
+		}
+		mem.ExitPersistent()
+		ret f, addrLabels, refNames
+	}
 }
 
 // BeginStreamLower prepares module-level globals, aliases, and function queues
