@@ -65,12 +65,7 @@ class scanner
 		{
 			ret ""
 		}
-		self.scratch = self.scratch[:0]
-		for i = start; i < end; i += 1
-		{
-			append(self.scratch, self.src[i])
-		}
-		ret str(self.scratch)
+		ret self.src[start:end]
 	}
 
 	fn eof() bool
@@ -354,52 +349,94 @@ class scanner
 
 	fn skipWhitespaceAndComments()
 	{
-		for !self.eof()
+		src = self.src
+		n = len(src)
+		p = self.pos
+		line = self.line
+		col = self.col
+		for p < n
 		{
-			ch = self.peek()
-			if ch == 35 and self.col == 1
+			ch = int64(src[p])
+			if ch == 32 or ch == 9 or ch == 13 or ch == 12
 			{
+				p += 1
+				col += 1
+				continue
+			}
+			if ch == 10
+			{
+				p += 1
+				line += 1
+				col = 1
+				continue
+			}
+			if ch == 35 and col == 1
+			{
+				self.pos = p
+				self.line = line
+				self.col = col
 				self.parseLineMarker()
+				p = self.pos
+				line = self.line
+				col = self.col
 				continue
 			}
-			if ch == 32 or ch == 9 or ch == 10 or ch == 13 or ch == 12
+			if ch == 47 and p + 1 < n
 			{
-				self.advance()
-				continue
-			}
-			if ch == 47 and self.peekAt(1) == 47
-			{
-				for !self.eof() and self.peek() != 10
+				nxt = int64(src[p + 1])
+				if nxt == 47
 				{
-					self.advance()
-				}
-				continue
-			}
-			if ch == 47 and self.peekAt(1) == 42
-			{
-				startSpan = self.span()
-				self.advance()
-				self.advance()
-				closed = false
-				for !self.eof()
-				{
-					if self.peek() == 42 and self.peekAt(1) == 47
+					p += 2
+					col += 2
+					for p < n and src[p] != 10
 					{
-						self.advance()
-						self.advance()
-						closed = true
-						break
+						p += 1
+						col += 1
 					}
-					self.advance()
+					continue
 				}
-				if !closed
+				if nxt == 42
 				{
-					self.diags.addError(startSpan, "unterminated block comment")
+					self.pos = p
+					self.line = line
+					self.col = col
+					startSpan = self.span()
+					p += 2
+					col += 2
+					closed = false
+					for p < n
+					{
+						c = int64(src[p])
+						if c == 42 and p + 1 < n and src[p + 1] == 47
+						{
+							p += 2
+							col += 2
+							closed = true
+							break
+						}
+						p += 1
+						if c == 10
+						{
+							line += 1
+							col = 1
+						}
+						else
+						{
+							col += 1
+						}
+					}
+					if !closed
+					{
+						self.diags.addError(startSpan, "unterminated block comment")
+					}
+					continue
 				}
-				continue
 			}
 			break
 		}
+		self.pos = p
+		self.line = line
+		self.col = col
 	}
 
 	fn readEscape(sp:diag.Span) int64
@@ -621,7 +658,45 @@ class scanner
 
 	fn readNumber(sp:diag.Span) Token
 	{
+		src = self.src
+		n = len(src)
 		start = self.pos
+		c0 = int64(src[start])
+		// Fast path for plain decimal integers (e.g. 0, 1, 42, 255) with no suffix/float/base.
+		if c0 >= 49 and c0 <= 57
+		{
+			val = uint64(c0 - 48)
+			i = start + 1
+			for i < n
+			{
+				d = int64(src[i])
+				if d >= 48 and d <= 57
+				{
+					val = val * 10 + uint64(d - 48)
+					i += 1
+					continue
+				}
+				break
+			}
+			if i == n or (src[i] != 46 and src[i] != 101 and src[i] != 69 and src[i] != 39 and src[i] != 117 and src[i] != 85 and src[i] != 108 and src[i] != 76 and src[i] != 102 and src[i] != 70 and src[i] != 119 and src[i] != 87)
+			{
+				self.col += i - start
+				self.pos = i
+				tok = new Token(TokInt, src[start:i], sp)
+				tok.intVal = val
+				if val > uint64(2147483647)
+				{
+					tok.isLong = true
+				}
+				ret tok
+			}
+		}
+		else if c0 == 48 and (start + 1 == n or (src[start + 1] < 48 or src[start + 1] > 57) and src[start + 1] != 120 and src[start + 1] != 88 and src[start + 1] != 98 and src[start + 1] != 66 and src[start + 1] != 46 and src[start + 1] != 101 and src[start + 1] != 69 and src[start + 1] != 39 and src[start + 1] != 117 and src[start + 1] != 85 and src[start + 1] != 108 and src[start + 1] != 76 and src[start + 1] != 102 and src[start + 1] != 70 and src[start + 1] != 119 and src[start + 1] != 87)
+		{
+			self.pos = start + 1
+			self.col += 1
+			ret new Token(TokInt, "0", sp)
+		}
 		if self.peek() == 48 and (self.peekAt(1) == 120 or self.peekAt(1) == 88)
 		{
 			val:uint64 = 0
@@ -966,26 +1041,31 @@ class scanner
 	{
 		self.skipWhitespaceAndComments()
 		sp = self.span()
-		if self.eof()
+		src = self.src
+		n = len(src)
+		if self.pos >= n
 		{
 			ret new Token(TokEOF, "", sp)
 		}
-		ch = self.peek()
+		ch = int64(src[self.pos])
 		if isIdentStart(ch)
 		{
 			start = self.pos
-			for !self.eof() and isIdentContinue(self.peek())
+			i = start + 1
+			for i < n and isIdentContinue(int64(src[i]))
 			{
-				self.advance()
+				i += 1
 			}
-			text = self.sliceSrc(start, self.pos)
-			if (text == "L" or text == "u" or text == "U" or text == "u8") and !self.eof()
+			self.col += i - start
+			self.pos = i
+			text = src[start:i]
+			if i < n and (i - start <= 2) and (text == "L" or text == "u" or text == "U" or text == "u8")
 			{
-				if self.peek() == 39
+				if src[i] == 39
 				{
 					ret self.readChar(sp, true)
 				}
-				if self.peek() == 34
+				if src[i] == 34
 				{
 					st = self.readString(sp)
 					if text == "L"
@@ -1010,13 +1090,12 @@ class scanner
 					ret st
 				}
 			}
-			kind = TokIdent
-			if ch >= 95 and len(text) >= 2
+			if ch >= 95 and (i - start) >= 2
 			{
 				kw, isKw = self.kwMap[text]
 				if isKw
 				{
-					kind = kw
+					ret new Token(kw, text, sp)
 				}
 			}
 			interned, hasIntern = self.identIntern[text]
@@ -1029,12 +1108,20 @@ class scanner
 				text = self.copyStrToAst(text)
 				self.identIntern[text] = text
 			}
-			ret new Token(kind, text, sp)
+			ret new Token(TokIdent, text, sp)
 		}
-		if isDigit(ch) or (ch == 46 and isDigit(self.peekAt(1)))
+		if (ch >= 48 and ch <= 57) or (ch == 46 and self.pos + 1 < n and isDigit(int64(src[self.pos + 1])))
 		{
 			ret self.readNumber(sp)
 		}
+		if ch == 40 { self.pos += 1; self.col += 1; ret new Token(TokLParen, "(", sp) }
+		if ch == 41 { self.pos += 1; self.col += 1; ret new Token(TokRParen, ")", sp) }
+		if ch == 59 { self.pos += 1; self.col += 1; ret new Token(TokSemi, ";", sp) }
+		if ch == 44 { self.pos += 1; self.col += 1; ret new Token(TokComma, ",", sp) }
+		if ch == 123 { self.pos += 1; self.col += 1; ret new Token(TokLBrace, "{", sp) }
+		if ch == 125 { self.pos += 1; self.col += 1; ret new Token(TokRBrace, "}", sp) }
+		if ch == 91 { self.pos += 1; self.col += 1; ret new Token(TokLBracket, "[", sp) }
+		if ch == 93 { self.pos += 1; self.col += 1; ret new Token(TokRBracket, "]", sp) }
 		if ch == 34
 		{
 			ret self.readString(sp)
@@ -1411,35 +1498,40 @@ fn tokeniseImpl(file:string, src:string, diags:diag.List, shortWchar:bool, hasAs
 	s.astArena = astArena
 	s.cacheLineSpans = len(src) > 100000
 	if hasAstArena { s.file = s.copyStrToAst(file) }
-	out = new([]Token)
+	out = make([]Token, 0, len(src) / 6 + 64)
+	hasWideString = false
 	for
 	{
 		tok = s.nextToken()
 		tok.packAlign = s.curPack
-		if tok.kind == TokString and len(out) > 0 and out[len(out) - 1].kind == TokString
+		if tok.kind == TokString
 		{
-			prev = out[len(out) - 1]
-			if prev.wideKind == 0 and tok.wideKind > 0
+			if tok.wideKind > 0 { hasWideString = true }
+			if len(out) > 0 and out[len(out) - 1].kind == TokString
 			{
-				prev.wideKind = tok.wideKind
-			}
-			if hasAstArena
-			{
-				prevA = mem.SwitchArena(astArena)
-				for b = tok.strVal
+				prev = out[len(out) - 1]
+				if prev.wideKind == 0 and tok.wideKind > 0
 				{
-					append(prev.strVal, b)
+					prev.wideKind = tok.wideKind
 				}
-				mem.SwitchArena(prevA)
-			}
-			else
-			{
-				for b = tok.strVal
+				if hasAstArena
 				{
-					append(prev.strVal, b)
+					prevA = mem.SwitchArena(astArena)
+					for b = tok.strVal
+					{
+						append(prev.strVal, b)
+					}
+					mem.SwitchArena(prevA)
 				}
+				else
+				{
+					for b = tok.strVal
+					{
+						append(prev.strVal, b)
+					}
+				}
+				continue
 			}
-			continue
 		}
 		append(out, tok)
 		if tok.kind == TokEOF
@@ -1447,11 +1539,23 @@ fn tokeniseImpl(file:string, src:string, diags:diag.List, shortWchar:bool, hasAs
 			break
 		}
 	}
-	for t = out
+	if hasWideString
 	{
-		if t.kind == TokString and t.wideKind > 0
+		for t = out
 		{
-			t.strVal = encodeWideStringBytes(t.strVal, t.wideKind)
+			if t.kind == TokString and t.wideKind > 0
+			{
+				if hasAstArena
+				{
+					prevA = mem.SwitchArena(astArena)
+					t.strVal = encodeWideStringBytes(t.strVal, t.wideKind)
+					mem.SwitchArena(prevA)
+				}
+				else
+				{
+					t.strVal = encodeWideStringBytes(t.strVal, t.wideKind)
+				}
+			}
 		}
 	}
 	ret out
