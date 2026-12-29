@@ -1,6 +1,129 @@
 @mod ir
 @inc mem
 @inc os
+@inc runtime
+
+// ParallelJobs returns the number of worker coroutines to use for intra-TU
+// parallel phases, honouring EC_JOBS when set or defaulting to min(WorkerCount, 8).
+fn ParallelJobs() int64
+{
+	v, ok = os.Getenv("EC_JOBS")
+	if ok and len(v) > 0
+	{
+		n:int64 = 0
+		valid = true
+		for i = 0; i < len(v); i += 1
+		{
+			ch = int64(v[i])
+			if ch < '0' or ch > '9'
+			{
+				valid = false
+				break
+			}
+			n = n * 10 + (ch - '0')
+		}
+		if valid and n >= 1
+		{
+			if n > 64 { ret 64 }
+			ret n
+		}
+	}
+	w = runtime.WorkerCount()
+	if w < 1 { ret 1 }
+	if w > 8 { ret 8 }
+	ret w
+}
+
+fn sortFuncIndicesDesc(mod:Module) []int64
+{
+	n = int64(len(mod.functions))
+	order = make([]int64, n, n)
+	for i:int64 = 0; i < n; i += 1
+	{
+		order[i] = i
+	}
+	// Shellsort descending by instruction count so giant functions start first.
+	gap = n >> 1
+	for gap > 0
+	{
+		for i = gap; i < n; i += 1
+		{
+			fi = order[i]
+			fiLen = int64(len(mod.functions[fi].insts))
+			j = i
+			for j >= gap
+			{
+				prev = order[j - gap]
+				if int64(len(mod.functions[prev].insts)) >= fiLen
+				{
+					break
+				}
+				order[j] = prev
+				j -= gap
+			}
+			order[j] = fi
+		}
+		gap = gap >> 1
+	}
+	ret order
+}
+
+fn optimizeFuncsParallel(mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64, passKb:[]int64, outArena:mem.Arena, jobs:int64)
+{
+	order = sortFuncIndicesDesc(mod)
+	nWorkers = jobs
+	if nWorkers > int64(len(mod.functions))
+	{
+		nWorkers = int64(len(mod.functions))
+	}
+	nextPos = make([]int64, 1, 1)
+	mu = new mutex
+	wg = new waitgroup
+	wMs = make([][]int64, nWorkers, nWorkers)
+	wKb = make([][]int64, nWorkers, nWorkers)
+	wg.add(nWorkers)
+	for w:int64 = 0; w < nWorkers; w += 1
+	{
+		wMs[w] = makeSlice[int64](17, 0)
+		wKb[w] = makeSlice[int64](17, 0)
+		_ = co optWorker(mod, order, nextPos, mu, constGlobals, optLevel, optSize, traceOpt, wMs[w], wKb[w], outArena, wg)
+	}
+	wg.join()
+	if traceOpt
+	{
+		for w:int64 = 0; w < nWorkers; w += 1
+		{
+			for pi = 0; pi < 17; pi += 1
+			{
+				passMs[pi] += wMs[w][pi]
+				passKb[pi] += wKb[w][pi]
+			}
+		}
+	}
+}
+
+fn optWorker(mod:Module, order:[]int64, nextPos:[]int64, mu:mutex, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, workerPassMs:[]int64, workerPassKb:[]int64, outArena:mem.Arena, wg:waitgroup)
+{
+	defer wg.done()
+	scratch = mem.NewArena()
+	orig = mem.SwitchArena(scratch)
+	n = int64(len(order))
+	for
+	{
+		mu.lock()
+		pos = nextPos[0]
+		nextPos[0] = pos + 1
+		mu.unlock()
+		if pos >= n
+		{
+			break
+		}
+		fi = order[pos]
+		optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, workerPassMs, workerPassKb, true, outArena)
+	}
+	mem.SwitchArena(orig)
+	scratch.Destroy()
+}
 
 fn runRewindIfUnchanged(f:Function, passFn:fn(Function) bool) bool
 {
@@ -558,7 +681,12 @@ fn optimizeWithOptsImpl(mod:Module, optLevel:int64, optSize:bool, noInline:bool,
 		}
 	}
 	constGlobals = buildConstGlobalsMap(mod)
-	if useOutArena
+	jobs = ParallelJobs()
+	if useOutArena and jobs > 1 and len(mod.functions) >= 16
+	{
+		optimizeFuncsParallel(mod, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, outArena, jobs)
+	}
+	else if useOutArena
 	{
 		// Optimise large functions first while outArena is still small so their
 		// peak per-function scratch does not overlap with a full outArena.
