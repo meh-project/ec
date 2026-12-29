@@ -289,6 +289,8 @@ class emitter
 	termSec:arm64obj.OutputSection
 	prog:arm64obj.Program
 	declaredSyms:map[string]bool
+	hasBaseDeclaredSyms:bool
+	baseDeclaredSyms:map[string]bool
 	externSet:map[string]bool
 	useDefinedForExtern:bool
 	definedSet:map[string]bool
@@ -667,7 +669,7 @@ class emitter
 				{
 					if it.kind == mcKindLabel
 					{
-						if scanOff == 0 or self.declaredSyms[it.label]
+						if scanOff == 0 or self.isDeclaredSym(it.label)
 						{
 							keepLabel[it.label] = true
 						}
@@ -684,7 +686,7 @@ class emitter
 							if okT
 							{
 								preOk = false
-								if it.expr.addend == 0 and !self.declaredSyms[it.expr.symbol]
+								if it.expr.addend == 0 and !self.isDeclaredSym(it.expr.symbol)
 								{
 									_, preOk = encodeIntraFnBranch(it.ins, tOff - scanOff)
 								}
@@ -803,7 +805,7 @@ class emitter
 							encodedOk = true
 						}
 					}
-					else if it.expr.addend == 0 and len(it.expr.symbol) > 0 and !self.declaredSyms[it.expr.symbol]
+					else if it.expr.addend == 0 and len(it.expr.symbol) > 0 and !self.isDeclaredSym(it.expr.symbol)
 					{
 						tOff, okT = labelOffs[it.expr.symbol]
 						if okT
@@ -943,9 +945,18 @@ class emitter
 		self.fnItemsLen = 0
 	}
 
-	fn declareSectionSym(name:string, external:bool)
+	fn isDeclaredSym(name:string) bool
 	{
 		if self.declaredSyms[name]
+		{
+			ret true
+		}
+		ret self.hasBaseDeclaredSyms and self.baseDeclaredSyms[name]
+	}
+
+	fn declareSectionSym(name:string, external:bool)
+	{
+		if self.isDeclaredSym(name)
 		{
 			ret
 		}
@@ -963,7 +974,7 @@ class emitter
 
 	fn declareWeakSectionSym(name:string)
 	{
-		if self.declaredSyms[name]
+		if self.isDeclaredSym(name)
 		{
 			ret
 		}
@@ -982,7 +993,7 @@ class emitter
 
 	fn declareWeakHiddenSectionSym(name:string)
 	{
-		if self.declaredSyms[name]
+		if self.isDeclaredSym(name)
 		{
 			ret
 		}
@@ -1001,7 +1012,7 @@ class emitter
 
 	fn declareExternSym(name:string)
 	{
-		if self.declaredSyms[name]
+		if self.isDeclaredSym(name)
 		{
 			ret
 		}
@@ -3955,6 +3966,171 @@ fn alignExponent(align:int64) int64
 	ret exp
 }
 
+class cgFuncResult
+{
+	items:[]arm64obj.Item
+	symbols:[]macho.Symbol
+	textBytes:int64
+
+	fn init(items:[]arm64obj.Item, symbols:[]macho.Symbol, textBytes:int64)
+	{
+		self.items = items
+		self.symbols = symbols
+		self.textBytes = textBytes
+	}
+}
+
+fn sortCGFuncIndicesDesc(mod:ir.Module) []int64
+{
+	n = int64(len(mod.functions))
+	order = make([]int64, n, n)
+	for i:int64 = 0; i < n; i += 1
+	{
+		order[i] = i
+	}
+	gap = n >> 1
+	for gap > 0
+	{
+		for i = gap; i < n; i += 1
+		{
+			fi = order[i]
+			fiLen = int64(len(mod.functions[fi].insts))
+			j = i
+			for j >= gap
+			{
+				prev = order[j - gap]
+				if int64(len(mod.functions[prev].insts)) >= fiLen
+				{
+					break
+				}
+				order[j] = prev
+				j -= gap
+			}
+			order[j] = fi
+		}
+		gap = gap >> 1
+	}
+	ret order
+}
+
+fn cgWorker(master:emitter, mod:ir.Module, order:[]int64, nextPos:[]int64, mu:mutex, results:[]cgFuncResult, wg:waitgroup)
+{
+	defer wg.done()
+	scratch = mem.NewArena()
+	orig = mem.SwitchArena(scratch)
+	wem = new emitter(master.tgt)
+	wem.eopts = master.eopts
+	wem.mod = mod
+	wem.externSet = master.externSet
+	wem.aliasesByTarget = master.aliasesByTarget
+	wem.useDefinedForExtern = master.useDefinedForExtern
+	wem.definedSet = master.definedSet
+	wem.hasBaseDeclaredSyms = true
+	wem.baseDeclaredSyms = master.declaredSyms
+	n = int64(len(order))
+	for
+	{
+		mu.lock()
+		pos = nextPos[0]
+		nextPos[0] = pos + 1
+		mu.unlock()
+		if pos >= n
+		{
+			break
+		}
+		fi = order[pos]
+		f = mod.functions[fi]
+		loopMark = mem.Mark()
+		mem.EnterPersistent()
+		wem.text.items = new([]arm64obj.Item)
+		wem.prog.symbols = new([]macho.Symbol)
+		mem.ExitPersistent()
+		wem.declaredSyms = new(map[string]bool)
+		wem.textBytes = 0
+		wem.emitFunction(fi, f)
+		mem.EnterPersistent()
+		results[fi] = new cgFuncResult(wem.text.items, wem.prog.symbols, wem.textBytes)
+		mem.ExitPersistent()
+		mem.Rewind(loopMark)
+	}
+	mem.SwitchArena(orig)
+	scratch.Destroy()
+}
+
+fn emitAllFunctions(em:emitter, mod:ir.Module, tgt:target.Target)
+{
+	jobs = ir.ParallelJobs()
+	if !mod.enableEH and !mod.hasInlineAsm and jobs > 1 and len(mod.functions) >= 16
+	{
+		cgInitRegs()
+		_ = mcRegKindGPR()
+		_ = mcRegKindSP()
+		_ = mcRegKindZR()
+		_ = mcRegKindSIMD()
+		nFns = int64(len(mod.functions))
+		order = sortCGFuncIndicesDesc(mod)
+		nWorkers = jobs
+		if nWorkers > nFns
+		{
+			nWorkers = nFns
+		}
+		results = make([]cgFuncResult, nFns, nFns)
+		nextPos = make([]int64, 1, 1)
+		mu = new mutex
+		wg = new waitgroup
+		wg.add(nWorkers)
+		for w:int64 = 0; w < nWorkers; w += 1
+		{
+			_ = co cgWorker(em, mod, order, nextPos, mu, results, wg)
+		}
+		wg.join()
+		runningTextBytes:int64 = em.textBytes
+		for fi:int64 = 0; fi < nFns; fi += 1
+		{
+			f = mod.functions[fi]
+			r = results[fi]
+			dstSec = em.text
+			if tgt.objectFormat == target.FormatELF and len(f.sectionName) > 0 and f.sectionName != ".text"
+			{
+				dstSec = em.getCustomSection(f.sectionName, true, false)
+			}
+			else
+			{
+				f.codeStart = runningTextBytes
+				runningTextBytes += r.textBytes
+			}
+			for it = r.items
+			{
+				append(dstSec.items, it)
+			}
+			for sym = r.symbols
+			{
+				if !em.declaredSyms[sym.name]
+				{
+					em.declaredSyms[sym.name] = true
+					append(em.prog.symbols, sym)
+				}
+			}
+		}
+		em.textBytes = runningTextBytes
+		ret
+	}
+	for i, f = mod.functions
+	{
+		if tgt.objectFormat == target.FormatELF and len(f.sectionName) > 0 and f.sectionName != ".text"
+		{
+			savedText = em.text
+			em.text = em.getCustomSection(f.sectionName, true, false)
+			em.emitFunction(i, f)
+			em.text = savedText
+		}
+		else
+		{
+			em.emitFunction(i, f)
+		}
+	}
+}
+
 fn Emit(mod:ir.Module, tgt:target.Target) arm64obj.Program
 {
 	ret EmitWithOpts(mod, tgt, new EmitOptions)
@@ -3976,20 +4152,7 @@ fn EmitWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj.Pr
 		em.externSet[ext] = true
 		em.declareExternSym(tgt.mangle(ext))
 	}
-	for i, f = mod.functions
-	{
-		if tgt.objectFormat == target.FormatELF and len(f.sectionName) > 0 and f.sectionName != ".text"
-		{
-			savedText = em.text
-			em.text = em.getCustomSection(f.sectionName, true, false)
-			em.emitFunction(i, f)
-			em.text = savedText
-		}
-		else
-		{
-			em.emitFunction(i, f)
-		}
-	}
+	emitAllFunctions(em, mod, tgt)
 	append(em.prog.sections, em.text)
 	if len(em.cstr.items) > 0
 	{
@@ -4175,20 +4338,7 @@ fn EmitELFWithOpts(mod:ir.Module, tgt:target.Target, eopts:EmitOptions) arm64obj
 		em.externSet[ext] = true
 		em.declareExternSym(tgt.mangle(ext))
 	}
-	for i, f = mod.functions
-	{
-		if tgt.objectFormat == target.FormatELF and len(f.sectionName) > 0 and f.sectionName != ".text"
-		{
-			savedText = em.text
-			em.text = em.getCustomSection(f.sectionName, true, false)
-			em.emitFunction(i, f)
-			em.text = savedText
-		}
-		else
-		{
-			em.emitFunction(i, f)
-		}
-	}
+	emitAllFunctions(em, mod, tgt)
 
 	prog = new arm64obj.ELFProgram
 	if tgt.os == target.OSFreeBSD
