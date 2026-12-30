@@ -35,6 +35,8 @@ class scanner
 	kwMap:map[string]int64
 	identIntern:map[string]string
 	scratch:[]byte
+	hasLexArena:bool
+	lexArena:mem.Arena
 	hasAstArena:bool
 	astArena:mem.Arena
 	cacheLineSpans:bool
@@ -123,15 +125,16 @@ class scanner
 		ret out
 	}
 
-	fn copyBytesToAst(src:[]byte) []byte
+	fn copyBytesToAstStr(src:[]byte) string
 	{
-		if !self.hasAstArena { ret src }
+		if !self.hasAstArena { ret str(src) }
 		prev = mem.SwitchArena(self.astArena)
 		n = len(src)
 		out = make([]byte, n, n)
 		for i = 0; i < n; i += 1 { out[i] = src[i] }
+		s = str(out)
 		mem.SwitchArena(prev)
-		ret out
+		ret s
 	}
 
 	fn span() diag.Span
@@ -315,7 +318,16 @@ class scanner
 		first = strings.Trim(parts[0])
 		if first == "push"
 		{
-			append(self.packStack, self.curPack)
+			if self.hasLexArena
+			{
+				prevA = mem.SwitchArena(self.lexArena)
+				append(self.packStack, self.curPack)
+				mem.SwitchArena(prevA)
+			}
+			else
+			{
+				append(self.packStack, self.curPack)
+			}
 			if len(parts) >= 2
 			{
 				last = strings.Trim(parts[len(parts) - 1])
@@ -332,7 +344,16 @@ class scanner
 			if len(self.packStack) > 0
 			{
 				self.curPack = self.packStack[len(self.packStack) - 1]
-				self.packStack = self.packStack[:len(self.packStack) - 1]
+				if self.hasLexArena
+				{
+					prevA = mem.SwitchArena(self.lexArena)
+					self.packStack = self.packStack[:len(self.packStack) - 1]
+					mem.SwitchArena(prevA)
+				}
+				else
+				{
+					self.packStack = self.packStack[:len(self.packStack) - 1]
+				}
 			}
 			else
 			{
@@ -617,7 +638,7 @@ class scanner
 		{
 			self.diags.addError(sp, "unterminated string literal")
 		}
-		tok = new Token(TokString, str(self.copyBytesToAst(buf)), sp)
+		tok = new Token(TokString, self.copyBytesToAstStr(buf), sp)
 		ret tok
 	}
 
@@ -1105,7 +1126,16 @@ class scanner
 			else
 			{
 				text = self.copyStrToAst(text)
-				self.identIntern[text] = text
+				if self.hasLexArena
+				{
+					prevA = mem.SwitchArena(self.lexArena)
+					self.identIntern[text] = text
+					mem.SwitchArena(prevA)
+				}
+				else
+				{
+					self.identIntern[text] = text
+				}
 			}
 			ret new Token(TokIdent, text, sp)
 		}
@@ -1479,6 +1509,276 @@ fn Tokenise(file:string, src:string, diags:diag.List) []Token
 fn TokeniseWithOpts(file:string, src:string, diags:diag.List, shortWchar:bool) []Token
 {
 	ret tokeniseImpl(file, src, diags, shortWchar, false, nil)
+}
+
+// Stream lexes C source on demand in chunks with LL(2) lookahead, allocating
+// transient Token objects in tokArena so they can be rewound between top-level
+// declarations.
+class Stream
+{
+	s:scanner
+	tokArena:mem.Arena
+	tokMark:uint64
+	astArena:mem.Arena
+	hasAstArena:bool
+	buf:[]Token
+	bufPos:int64
+	bufLen:int64
+	pendingRaw:Token
+	eofTok:Token
+	eofReached:bool
+	tokensSinceRewind:int64
+	rk:[]int64
+	rtxt:[]string
+	riv:[]uint64
+	rfl:[]int64
+	rsp:[]diag.Span
+
+	fn init(s:scanner, tokArena:mem.Arena, tokMark:uint64, hasAstArena:bool, astArena:mem.Arena)
+	{
+		self.s = s
+		self.tokArena = tokArena
+		self.tokMark = tokMark
+		self.hasAstArena = hasAstArena
+		self.astArena = astArena
+		self.buf = make([]Token, 256, 256)
+		self.bufPos = 0
+		self.bufLen = 0
+		self.eofTok = new Token(TokEOF, "", s.span())
+		self.eofReached = false
+		self.tokensSinceRewind = 0
+		self.rk = make([]int64, 256, 256)
+		self.rtxt = make([]string, 256, 256)
+		self.riv = make([]uint64, 256, 256)
+		self.rfl = make([]int64, 256, 256)
+		self.rsp = make([]diag.Span, 256, 256)
+	}
+
+	fn readRaw() Token
+	{
+		if self.pendingRaw != nil
+		{
+			t = self.pendingRaw
+			self.pendingRaw = nil
+			ret t
+		}
+		tok = self.s.nextToken()
+		if self.s.curPack > 0 { tok.setPackAlign(self.s.curPack) }
+		ret tok
+	}
+
+	fn readMergedInTokArena() Token
+	{
+		tok = self.readRaw()
+		if tok.kind == TokString
+		{
+			for
+			{
+				nxt = self.readRaw()
+				if nxt.kind != TokString
+				{
+					self.pendingRaw = nxt
+					break
+				}
+				tw = nxt.wideKind()
+				if tok.wideKind() == 0 and tw > 0
+				{
+					tok.setWideKind(tw)
+				}
+				if self.hasAstArena
+				{
+					p2 = mem.SwitchArena(self.astArena)
+					tok.text = tok.text + nxt.text
+					mem.SwitchArena(p2)
+				}
+				else
+				{
+					tok.text = tok.text + nxt.text
+				}
+			}
+			tw = tok.wideKind()
+			if tw > 0
+			{
+				if self.hasAstArena
+				{
+					p2 = mem.SwitchArena(self.astArena)
+					tok.text = str(encodeWideStringBytes(strbytes(tok.text), tw))
+					mem.SwitchArena(p2)
+				}
+				else
+				{
+					tok.text = str(encodeWideStringBytes(strbytes(tok.text), tw))
+				}
+			}
+		}
+		ret tok
+	}
+
+	fn fillChunk(keepFirst:bool)
+	{
+		startIdx:int64 = 0
+		if keepFirst and self.bufPos < self.bufLen
+		{
+			self.buf[0] = self.buf[self.bufPos]
+			startIdx = 1
+		}
+		self.bufPos = 0
+		self.bufLen = startIdx
+		if self.eofReached
+		{
+			if self.bufLen == 0
+			{
+				self.buf[0] = self.eofTok
+				self.bufLen = 1
+			}
+			ret
+		}
+		prevA = mem.SwitchArena(self.tokArena)
+		for i = startIdx; i < 256; i += 1
+		{
+			tok = self.readMergedInTokArena()
+			self.buf[i] = tok
+			self.bufLen = i + 1
+			self.tokensSinceRewind += 1
+			if tok.kind == TokEOF
+			{
+				self.eofReached = true
+				break
+			}
+		}
+		mem.SwitchArena(prevA)
+	}
+
+	fn Peek() Token
+	{
+		if self.bufPos >= self.bufLen
+		{
+			self.fillChunk(false)
+		}
+		ret self.buf[self.bufPos]
+	}
+
+	fn PeekAt(offset:int64) Token
+	{
+		if offset == 0
+		{
+			ret self.Peek()
+		}
+		if offset == 1
+		{
+			if self.bufPos >= self.bufLen
+			{
+				self.fillChunk(false)
+			}
+			if self.buf[self.bufPos].kind == TokEOF
+			{
+				ret self.buf[self.bufPos]
+			}
+			if self.bufPos + 1 >= self.bufLen
+			{
+				self.fillChunk(true)
+			}
+			if self.bufPos + 1 < self.bufLen
+			{
+				ret self.buf[self.bufPos + 1]
+			}
+			ret self.eofTok
+		}
+		ret self.eofTok
+	}
+
+	fn Advance() Token
+	{
+		if self.bufPos >= self.bufLen
+		{
+			self.fillChunk(false)
+		}
+		tok = self.buf[self.bufPos]
+		if tok.kind != TokEOF
+		{
+			self.bufPos += 1
+		}
+		ret tok
+	}
+
+	fn RewindTokens()
+	{
+		if self.tokensSinceRewind < 4096
+		{
+			ret
+		}
+		rem = self.bufLen - self.bufPos
+		for i = 0; i < rem; i += 1
+		{
+			t = self.buf[self.bufPos + i]
+			self.rk[i] = t.kind
+			self.rtxt[i] = t.text
+			self.riv[i] = t.intVal
+			self.rfl[i] = t.flags
+			self.rsp[i] = t.span
+		}
+		hasPend = self.pendingRaw != nil
+		pk:int64 = 0
+		ptxt = ""
+		piv:uint64 = 0
+		pfl:int64 = 0
+		psp:diag.Span = nil
+		if hasPend
+		{
+			pk = self.pendingRaw.kind
+			ptxt = self.pendingRaw.text
+			piv = self.pendingRaw.intVal
+			pfl = self.pendingRaw.flags
+			psp = self.pendingRaw.span
+		}
+		prevA = mem.SwitchArena(self.tokArena)
+		mem.Rewind(self.tokMark)
+		for i = 0; i < rem; i += 1
+		{
+			t = new Token(self.rk[i], self.rtxt[i], self.rsp[i])
+			t.intVal = self.riv[i]
+			t.flags = self.rfl[i]
+			self.buf[i] = t
+		}
+		self.bufPos = 0
+		self.bufLen = rem
+		if hasPend
+		{
+			t = new Token(pk, ptxt, psp)
+			t.intVal = piv
+			t.flags = pfl
+			self.pendingRaw = t
+		}
+		else
+		{
+			self.pendingRaw = nil
+		}
+		self.tokensSinceRewind = rem
+		mem.SwitchArena(prevA)
+	}
+}
+
+// NewStreamToArena creates an on-demand token stream that keeps scanner state in
+// lexArena, transient Token objects in tokArena, and AST-retained strings/Spans
+// in astArena.
+fn NewStreamToArena(file:string, src:string, diags:diag.List, shortWchar:bool, lexArena:mem.Arena, tokArena:mem.Arena, astArena:mem.Arena) Stream
+{
+	prevA = mem.SwitchArena(lexArena)
+	s = new scanner(file, src, diags)
+	s.shortWchar = shortWchar
+	s.hasLexArena = true
+	s.lexArena = lexArena
+	s.hasAstArena = true
+	s.astArena = astArena
+	s.cacheLineSpans = len(src) > 100000
+	s.file = s.copyStrToAst(file)
+	mem.SwitchArena(tokArena)
+	_ = bytes(16)
+	tokMark = mem.Mark()
+	mem.SwitchArena(lexArena)
+	st = new Stream(s, tokArena, tokMark, true, astArena)
+	mem.SwitchArena(prevA)
+	ret st
 }
 
 // TokeniseToArena scans C source into tokens in the caller's active arena while
