@@ -617,8 +617,7 @@ class scanner
 		{
 			self.diags.addError(sp, "unterminated string literal")
 		}
-		tok = new Token(TokString, "", sp)
-		tok.strVal = self.copyBytesToAst(buf)
+		tok = new Token(TokString, str(self.copyBytesToAst(buf)), sp)
 		ret tok
 	}
 
@@ -686,7 +685,7 @@ class scanner
 				tok.intVal = val
 				if val > uint64(2147483647)
 				{
-					tok.isLong = true
+					tok.flags |= tokFlagLong
 				}
 				ret tok
 			}
@@ -801,7 +800,7 @@ class scanner
 				text = self.sliceSrc(start, self.pos)
 				tok = new Token(TokFloatLit, text, sp)
 				tok.intVal = bits
-				tok.isFloat32 = isF32
+				if isF32 { tok.flags |= tokFlagFloat32 }
 				ret tok
 			}
 			if isHexFloat
@@ -939,7 +938,7 @@ class scanner
 			}
 			tok = new Token(TokFloatLit, numText, sp)
 			tok.intVal = bits
-			tok.isFloat32 = isF32
+			if isF32 { tok.flags |= tokFlagFloat32 }
 			ret tok
 		}
 
@@ -1032,8 +1031,8 @@ class scanner
 		text = self.sliceSrc(start, self.pos)
 		tok = new Token(TokInt, text, sp)
 		tok.intVal = val
-		tok.isUnsigned = isUnsigned
-		tok.isLong = isLong
+		if isUnsigned { tok.flags |= tokFlagUnsigned }
+		if isLong { tok.flags |= tokFlagLong }
 		ret tok
 	}
 
@@ -1072,20 +1071,20 @@ class scanner
 					{
 						if self.shortWchar
 						{
-							st.wideKind = 2
+							st.setWideKind(2)
 						}
 						else
 						{
-							st.wideKind = 4
+							st.setWideKind(4)
 						}
 					}
 					else if text == "U"
 					{
-						st.wideKind = 4
+						st.setWideKind(4)
 					}
 					else if text == "u"
 					{
-						st.wideKind = 2
+						st.setWideKind(2)
 					}
 					ret st
 				}
@@ -1503,32 +1502,27 @@ fn tokeniseImpl(file:string, src:string, diags:diag.List, shortWchar:bool, hasAs
 	for
 	{
 		tok = s.nextToken()
-		tok.packAlign = s.curPack
+		if s.curPack > 0 { tok.setPackAlign(s.curPack) }
 		if tok.kind == TokString
 		{
-			if tok.wideKind > 0 { hasWideString = true }
+			tw = tok.wideKind()
+			if tw > 0 { hasWideString = true }
 			if len(out) > 0 and out[len(out) - 1].kind == TokString
 			{
 				prev = out[len(out) - 1]
-				if prev.wideKind == 0 and tok.wideKind > 0
+				if prev.wideKind() == 0 and tw > 0
 				{
-					prev.wideKind = tok.wideKind
+					prev.setWideKind(tw)
 				}
 				if hasAstArena
 				{
 					prevA = mem.SwitchArena(astArena)
-					for b = tok.strVal
-					{
-						append(prev.strVal, b)
-					}
+					prev.text = prev.text + tok.text
 					mem.SwitchArena(prevA)
 				}
 				else
 				{
-					for b = tok.strVal
-					{
-						append(prev.strVal, b)
-					}
+					prev.text = prev.text + tok.text
 				}
 				continue
 			}
@@ -1543,17 +1537,18 @@ fn tokeniseImpl(file:string, src:string, diags:diag.List, shortWchar:bool, hasAs
 	{
 		for t = out
 		{
-			if t.kind == TokString and t.wideKind > 0
+			tw = t.wideKind()
+			if t.kind == TokString and tw > 0
 			{
 				if hasAstArena
 				{
 					prevA = mem.SwitchArena(astArena)
-					t.strVal = encodeWideStringBytes(t.strVal, t.wideKind)
+					t.text = str(encodeWideStringBytes(strbytes(t.text), tw))
 					mem.SwitchArena(prevA)
 				}
 				else
 				{
-					t.strVal = encodeWideStringBytes(t.strVal, t.wideKind)
+					t.text = str(encodeWideStringBytes(strbytes(t.text), tw))
 				}
 			}
 		}
