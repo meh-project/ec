@@ -4013,11 +4013,8 @@ fn sortCGFuncIndicesDesc(mod:ir.Module) []int64
 	ret order
 }
 
-fn cgWorker(master:emitter, mod:ir.Module, order:[]int64, nextPos:[]int64, mu:mutex, results:[]cgFuncResult, wg:waitgroup)
+fn initCgWorkerEmitter(master:emitter, mod:ir.Module) emitter
 {
-	defer wg.done()
-	scratch = mem.NewArena()
-	orig = mem.SwitchArena(scratch)
 	wem = new emitter(master.tgt)
 	wem.eopts = master.eopts
 	wem.mod = mod
@@ -4027,6 +4024,15 @@ fn cgWorker(master:emitter, mod:ir.Module, order:[]int64, nextPos:[]int64, mu:mu
 	wem.definedSet = master.definedSet
 	wem.hasBaseDeclaredSyms = true
 	wem.baseDeclaredSyms = master.declaredSyms
+	ret wem
+}
+
+fn cgWorker(master:emitter, mod:ir.Module, order:[]int64, nextPos:[]int64, mu:mutex, results:[]cgFuncResult, wg:waitgroup)
+{
+	defer wg.done()
+	scratch = mem.NewArena()
+	orig = mem.SwitchArena(scratch)
+	wem = initCgWorkerEmitter(master, mod)
 	n = int64(len(order))
 	for
 	{
@@ -4051,7 +4057,18 @@ fn cgWorker(master:emitter, mod:ir.Module, order:[]int64, nextPos:[]int64, mu:mu
 		mem.EnterPersistent()
 		results[fi] = new cgFuncResult(wem.text.items, wem.prog.symbols, wem.textBytes)
 		mem.ExitPersistent()
-		mem.Rewind(loopMark)
+		if len(f.insts) >= 2048
+		{
+			mem.SwitchArena(orig)
+			scratch.Destroy()
+			scratch = mem.NewArena()
+			mem.SwitchArena(scratch)
+			wem = initCgWorkerEmitter(master, mod)
+		}
+		else
+		{
+			mem.Rewind(loopMark)
+		}
 	}
 	mem.SwitchArena(orig)
 	scratch.Destroy()
