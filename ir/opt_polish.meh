@@ -8892,3 +8892,725 @@ fn sinkCmpBeforeSelect(f:Function) bool
 	}
 	ret changed
 }
+
+// shadowPromoteEntryFieldLoadsWithScratch keeps hot read-write struct fields off an
+// entry-defined pointer (e.g. a bit-reader's value/range/bits) live in shadow vregs
+// across loops and branches while preserving all stores in memory.
+// Soundness:
+// - Requires strict aliasing and no EH pads / computed gotos / inline asm.
+// - Only promotes fields dominated by an initial load/store `initIdx` in `initBB`.
+// - Every other store in Dom(initBB) must be same-base disjoint-offset or TBAA-disjoint.
+// - Every returning memory barrier/call in Dom(initBB) that can reach a promoted load
+//   must be unconditionally followed by a dereference of `base` (preventing UAF after
+//   free(base)), and immediately reloads the shadow vreg from memory.
+fn shadowPromoteEntryFieldLoadsWithScratch(f:Function, sc:optScratch) bool
+{
+	if !sc.strictAliasing or len(f.ehPads) > 0
+	{
+		ret false
+	}
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 16 or vc <= 0
+	{
+		ret false
+	}
+
+	defCount = optComputeDefCountsInto(f, sc)
+	sc.isConst = optEnsureBool(sc.isConst, vc)
+	isConstV = sc.isConst
+	sc.constVal = optEnsureUint(sc.constVal, vc)
+	constValV = sc.constVal
+
+	pMark = mem.Mark()
+	defInEntry = makeSlice[bool](vc, false)
+	bbStart = new([]int64)
+	bbEnd = new([]int64)
+	bbHasTerm = new([]bool)
+	curStart:int64 = 0
+	inEntry = true
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpAddrLabel or op == OpIndirectBr or op == OpInlineAsm
+		{
+			mem.Rewind(pMark)
+			ret false
+		}
+		if i > curStart and op == OpLabel
+		{
+			append(bbStart, curStart)
+			append(bbEnd, i)
+			curStart = i
+			inEntry = false
+		}
+		if inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			if op == OpConst and !inst.isFloat
+			{
+				isConstV[inst.dst] = true
+				constValV[inst.dst] = inst.imm
+			}
+			if inEntry
+			{
+				defInEntry[inst.dst] = true
+			}
+		}
+		if optInstTerminatesBlock(inst)
+		{
+			endI = i + 1
+			for endI < n and f.insts[endI].op != OpLabel
+			{
+				endI += 1
+			}
+			append(bbStart, curStart)
+			append(bbEnd, endI)
+			curStart = endI
+			i = endI - 1
+			inEntry = false
+		}
+	}
+	if curStart < n
+	{
+		append(bbStart, curStart)
+		append(bbEnd, n)
+	}
+	numBB = len(bbStart)
+	if numBB < 3 or numBB > 512
+	{
+		mem.Rewind(pMark)
+		ret false
+	}
+
+	labelToBB = new(map[int64]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		if f.insts[bbStart[b]].op == OpLabel
+		{
+			labelToBB[f.insts[bbStart[b]].labelId] = b
+		}
+		ht = false
+		for i = bbStart[b]; i < bbEnd[b]; i += 1
+		{
+			if optInstTerminatesBlock(f.insts[i]) { ht = true; break }
+		}
+		append(bbHasTerm, ht)
+	}
+
+	preds = new([][]int64)
+	succs = new([][]int64)
+	for b = 0; b < numBB; b += 1
+	{
+		append(preds, new([]int64))
+		append(succs, new([]int64))
+	}
+	for b = 0; b < numBB; b += 1
+	{
+		if !bbHasTerm[b] and b + 1 < numBB
+		{
+			append(succs[b], b + 1)
+			append(preds[b + 1], b)
+		}
+		if bbEnd[b] > bbStart[b]
+		{
+			last = f.insts[bbEnd[b] - 1]
+			if last.op == OpBr or last.op == OpCondBr
+			{
+				t1, ok1 = labelToBB[last.labelId]
+				if ok1 { append(succs[b], t1); append(preds[t1], b) }
+				if last.op == OpCondBr
+				{
+					t2, ok2 = labelToBB[last.falseLabel]
+					if ok2 { append(succs[b], t2); append(preds[t2], b) }
+				}
+			}
+			else if last.op == OpSwitch
+			{
+				td, okd = labelToBB[last.labelId]
+				if okd { append(succs[b], td); append(preds[td], b) }
+				for sl = last.switchLabels
+				{
+					ts, oks = labelToBB[sl]
+					if oks { append(succs[b], ts); append(preds[ts], b) }
+				}
+			}
+		}
+	}
+
+	// Map single-def `addr = OpAdd(base, constOff)` where base is in defInEntry.
+	addrBase = makeSlice[int64](vc, -1)
+	addrOff = makeSlice[int64](vc, 0)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.op == OpAdd and !inst.isFloat and inst.size == 8 and inst.dst >= 0 and inst.dst < vc and defCount[inst.dst] == 1
+		{
+			if inst.src1 >= 0 and inst.src1 < vc and defInEntry[inst.src1] and inst.src2 >= 0 and inst.src2 < vc and isConstV[inst.src2]
+			{
+				off = int64(constValV[inst.src2])
+				if off >= 0 and off <= 4095
+				{
+					addrBase[inst.dst] = inst.src1
+					addrOff[inst.dst] = off
+				}
+			}
+			else if inst.src2 >= 0 and inst.src2 < vc and defInEntry[inst.src2] and inst.src1 >= 0 and inst.src1 < vc and isConstV[inst.src1]
+			{
+				off = int64(constValV[inst.src1])
+				if off >= 0 and off <= 4095
+				{
+					addrBase[inst.dst] = inst.src2
+					addrOff[inst.dst] = off
+				}
+			}
+		}
+	}
+
+	// Collect candidate fields (base, off, size) with >= 3 loads and >= 1 store.
+	candKeyToIdx = new(map[int64]int64)
+	candBase = new([]int64)
+	candOff = new([]int64)
+	candSize = new([]int64)
+	candTag = new([]int64)
+	candStruct = new([]int64)
+	candLoads = new([]int64)
+	candStores = new([]int64)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if (op != OpLoadMem and op != OpStoreMem) or inst.isFloat or inst.isVolatile or (inst.size != 4 and inst.size != 8) or inst.tbaaTag == 0
+		{
+			continue
+		}
+		base = inst.src1
+		off:int64 = 0
+		if base >= 0 and base < vc and addrBase[base] >= 0
+		{
+			off = addrOff[base]
+			base = addrBase[base]
+		}
+		if base < 0 or base >= vc or !defInEntry[base] { continue }
+		key = (base * 65536) + (off * 16) + inst.size
+		ci, ok = candKeyToIdx[key]
+		if !ok
+		{
+			ci = len(candBase)
+			candKeyToIdx[key] = ci
+			append(candBase, base)
+			append(candOff, off)
+			append(candSize, inst.size)
+			append(candTag, inst.tbaaTag)
+			append(candStruct, inst.tbaaStruct)
+			append(candLoads, 0)
+			append(candStores, 0)
+		}
+		if op == OpLoadMem { candLoads[ci] += 1 } else { candStores[ci] += 1 }
+	}
+
+	eligible = new([]int64)
+	for ci = 0; ci < len(candBase); ci += 1
+	{
+		if candLoads[ci] >= 3 and candStores[ci] >= 1
+		{
+			append(eligible, ci)
+		}
+	}
+	if len(eligible) == 0
+	{
+		mem.Rewind(pMark)
+		ret false
+	}
+
+	// Compute reachability from BB 0.
+	reachable = makeSlice[bool](numBB, false)
+	work = new([]int64)
+	reachable[0] = true
+	append(work, 0)
+	for wi = 0; wi < len(work); wi += 1
+	{
+		b = work[wi]
+		for si = 0; si < len(succs[b]); si += 1
+		{
+			s = succs[b][si]
+			if !reachable[s]
+			{
+				reachable[s] = true
+				append(work, s)
+			}
+		}
+	}
+
+	// Compute dominator bitsets: dom[b * words + w].
+	words = (numBB + 63) / 64
+	dom = makeSlice[uint64](numBB * words, uint64(0))
+	allMask = uint64(0) - uint64(1)
+	lastBits = numBB % 64
+	lastMask = allMask
+	if lastBits != 0 { lastMask = (uint64(1) << uint64(lastBits)) - uint64(1) }
+	dom[0] = uint64(1)
+	for b = 1; b < numBB; b += 1
+	{
+		if !reachable[b] { continue }
+		baseW = b * words
+		for w = 0; w < words; w += 1
+		{
+			if w == words - 1 { dom[baseW + w] = lastMask } else { dom[baseW + w] = allMask }
+		}
+	}
+	domChanged = true
+	for domChanged
+	{
+		domChanged = false
+		for b = 1; b < numBB; b += 1
+		{
+			if !reachable[b] { continue }
+			ps = preds[b]
+			firstP = true
+			baseW = b * words
+			for w = 0; w < words; w += 1
+			{
+				acc = allMask
+				if w == words - 1 { acc = lastMask }
+				anyP = false
+				for pi = 0; pi < len(ps); pi += 1
+				{
+					p = ps[pi]
+					if !reachable[p] { continue }
+					if !anyP
+					{
+						acc = dom[p * words + w]
+						anyP = true
+					}
+					else
+					{
+						acc = acc & dom[p * words + w]
+					}
+				}
+				if w == b / 64 { acc = acc | (uint64(1) << uint64(b % 64)) }
+				if dom[baseW + w] != acc
+				{
+					dom[baseW + w] = acc
+					domChanged = true
+				}
+			}
+			_ = firstP
+		}
+	}
+
+	// Precompute per-BB whether BB unconditionally dereferences base before any branch/call.
+	// Checked on-demand per candidate base.
+	// Select up to 4 verified candidates.
+	accBase = new([]int64)
+	accOff = new([]int64)
+	accSize = new([]int64)
+	accInitBB = new([]int64)
+	accInitIdx = new([]int64)
+	accVreg = new([]int64)
+	accReloadBarrier = new([]map[int64]bool)
+
+	for ei = 0; ei < len(eligible) and len(accBase) < 4; ei += 1
+	{
+		ci = eligible[ei]
+		base = candBase[ci]
+		off = candOff[ci]
+		sz = candSize[ci]
+		tag = candTag[ci]
+		st = candStruct[ci]
+
+		// Find all reachable blocks with loads/stores of (base, off, sz), and pick the
+		// earliest block `initBB` whose Dom(initBB) contains the most other loads (>= 2).
+		loadBBs = new([]int64)
+		firstAccessInBB = new(map[int64]int64)
+		for b = 0; b < numBB; b += 1
+		{
+			if !reachable[b] { continue }
+			for i = bbStart[b]; i < bbEnd[b]; i += 1
+			{
+				inst = f.insts[i]
+				op = inst.op
+				if (op == OpLoadMem or op == OpStoreMem) and !inst.isFloat and !inst.isVolatile and inst.size == sz
+				{
+					kb = inst.src1
+					ko:int64 = 0
+					if kb >= 0 and kb < vc and addrBase[kb] >= 0
+					{
+						ko = addrOff[kb]
+						kb = addrBase[kb]
+					}
+					if kb == base and ko == off
+					{
+						_, hasF = firstAccessInBB[b]
+						if !hasF { firstAccessInBB[b] = i }
+						if op == OpLoadMem { append(loadBBs, b) }
+					}
+				}
+			}
+		}
+
+		bestInitBB:int64 = -1
+		bestInitIdx:int64 = -1
+		bestDomLoads:int64 = 0
+		for b = 0; b < numBB; b += 1
+		{
+			fi, hasF = firstAccessInBB[b]
+			if !hasF { continue }
+			wIdx = b / 64
+			bit = uint64(1) << uint64(b % 64)
+			cnt:int64 = 0
+			for li = 0; li < len(loadBBs); li += 1
+			{
+				lb = loadBBs[li]
+				if (dom[lb * words + wIdx] & bit) != uint64(0)
+				{
+					cnt += 1
+				}
+			}
+			// Subtract 1 if initIdx itself is a load (it stays as the initial load).
+			if f.insts[fi].op == OpLoadMem { cnt -= 1 }
+			if cnt >= 2 and cnt > bestDomLoads
+			{
+				bestDomLoads = cnt
+				bestInitBB = b
+				bestInitIdx = fi
+			}
+		}
+		if bestInitBB < 0 { continue }
+
+		// Mark all blocks in Dom(bestInitBB).
+		inDom = makeSlice[bool](numBB, false)
+		wInit = bestInitBB / 64
+		bitInit = uint64(1) << uint64(bestInitBB % 64)
+		for b = 0; b < numBB; b += 1
+		{
+			if reachable[b] and (dom[b * words + wInit] & bitInit) != uint64(0)
+			{
+				inDom[b] = true
+			}
+		}
+
+		// Compute which blocks in Dom(bestInitBB) can reach a promoted load of (base, off, sz).
+		hasPromotedLoad = makeSlice[bool](numBB, false)
+		for b = 0; b < numBB; b += 1
+		{
+			if !inDom[b] { continue }
+			startI = bbStart[b]
+			if b == bestInitBB { startI = bestInitIdx + 1 }
+			for i = startI; i < bbEnd[b]; i += 1
+			{
+				inst = f.insts[i]
+				if inst.op == OpLoadMem and !inst.isFloat and !inst.isVolatile and inst.size == sz
+				{
+					kb = inst.src1
+					ko:int64 = 0
+					if kb >= 0 and kb < vc and addrBase[kb] >= 0
+					{
+						ko = addrOff[kb]
+						kb = addrBase[kb]
+					}
+					if kb == base and ko == off
+					{
+						hasPromotedLoad[b] = true
+						break
+					}
+				}
+			}
+		}
+		canReachLoad = makeSlice[bool](numBB, false)
+		rWork = new([]int64)
+		for b = 0; b < numBB; b += 1
+		{
+			if hasPromotedLoad[b]
+			{
+				canReachLoad[b] = true
+				append(rWork, b)
+			}
+		}
+		for ri = 0; ri < len(rWork); ri += 1
+		{
+			b = rWork[ri]
+			for pi = 0; pi < len(preds[b]); pi += 1
+			{
+				p = preds[b][pi]
+				if inDom[p] and !canReachLoad[p]
+				{
+					canReachLoad[p] = true
+					append(rWork, p)
+				}
+			}
+		}
+
+		// Verify soundness across all instructions in Dom(bestInitBB).
+		sound = true
+		reloadBarriers = new(map[int64]bool)
+		for b = 0; b < numBB and sound; b += 1
+		{
+			if !inDom[b] { continue }
+			startI = bbStart[b]
+			if b == bestInitBB { startI = bestInitIdx + 1 }
+			for i = startI; i < bbEnd[b]; i += 1
+			{
+				inst = f.insts[i]
+				op = inst.op
+				if op == OpStoreMem
+				{
+					if inst.isVolatile { sound = false; break }
+					kb = inst.src1
+					ko:int64 = 0
+					if kb >= 0 and kb < vc and addrBase[kb] >= 0
+					{
+						ko = addrOff[kb]
+						kb = addrBase[kb]
+					}
+					if kb == base and ko == off
+					{
+						if inst.size != sz or inst.isFloat { sound = false; break }
+						continue
+					}
+					sameBaseDisjoint = kb == base and (ko + inst.size <= off or off + sz <= ko)
+					sameBaseOverlap = kb == base and !(ko + inst.size <= off or off + sz <= ko)
+					tbaaDisjoint = !sameBaseOverlap and !optTbaaMayAlias(sc.strictAliasing, tag, st, sz, inst.tbaaTag, inst.tbaaStruct, inst.size)
+					if !sameBaseDisjoint and !tbaaDisjoint
+					{
+						sound = false
+						break
+					}
+				}
+				else if op == OpLoadMem
+				{
+					kb = inst.src1
+					ko:int64 = 0
+					if kb >= 0 and kb < vc and addrBase[kb] >= 0
+					{
+						ko = addrOff[kb]
+						kb = addrBase[kb]
+					}
+					if kb == base and !(ko + inst.size <= off or off + sz <= ko)
+					{
+						if inst.isVolatile or inst.isFloat or inst.size != sz or ko != off
+						{
+							sound = false
+							break
+						}
+					}
+				}
+				else if optIsMemBarrier(op)
+				{
+					if op == OpCall and optIsNoreturnCallee(inst.callee)
+					{
+						continue
+					}
+					// Check if any promoted load is reachable after this barrier.
+					needReload = false
+					for ji = i + 1; ji < bbEnd[b]; ji += 1
+					{
+						jInst = f.insts[ji]
+						if jInst.op == OpLoadMem and !jInst.isFloat and !jInst.isVolatile and jInst.size == sz
+						{
+							kb = jInst.src1
+							ko:int64 = 0
+							if kb >= 0 and kb < vc and addrBase[kb] >= 0 { ko = addrOff[kb]; kb = addrBase[kb] }
+							if kb == base and ko == off { needReload = true; break }
+						}
+					}
+					if !needReload
+					{
+						for si = 0; si < len(succs[b]); si += 1
+						{
+							if canReachLoad[succs[b][si]] { needReload = true; break }
+						}
+					}
+					if !needReload { continue }
+
+					// Trap-safety: verify `base` is unconditionally dereferenced after this barrier
+					// (either later in block `b` or at the start of its unique unconditional successor).
+					safeReload = false
+					for ji = i + 1; ji < bbEnd[b]; ji += 1
+					{
+						jInst = f.insts[ji]
+						if optIsMemBarrier(jInst.op) { break }
+						if jInst.op == OpLoadMem or jInst.op == OpStoreMem
+						{
+							kb = jInst.src1
+							if kb >= 0 and kb < vc and addrBase[kb] >= 0 { kb = addrBase[kb] }
+							if kb == base { safeReload = true; break }
+						}
+					}
+					if !safeReload and len(succs[b]) == 1
+					{
+						sb = succs[b][0]
+						for ji = bbStart[sb]; ji < bbEnd[sb]; ji += 1
+						{
+							jInst = f.insts[ji]
+							if optIsMemBarrier(jInst.op) or optInstTerminatesBlock(jInst) { break }
+							if jInst.op == OpLoadMem or jInst.op == OpStoreMem
+							{
+								kb = jInst.src1
+								if kb >= 0 and kb < vc and addrBase[kb] >= 0 { kb = addrBase[kb] }
+								if kb == base { safeReload = true; break }
+							}
+						}
+					}
+					if !safeReload
+					{
+						sound = false
+						break
+					}
+					reloadBarriers[i] = true
+				}
+			}
+		}
+		if !sound { continue }
+
+		append(accBase, base)
+		append(accOff, off)
+		append(accSize, sz)
+		append(accInitBB, bestInitBB)
+		append(accInitIdx, bestInitIdx)
+		append(accVreg, f.newVreg())
+		append(accReloadBarrier, reloadBarriers)
+	}
+
+	if len(accBase) == 0
+	{
+		mem.Rewind(pMark)
+		ret false
+	}
+
+	// Build instruction-level BB index for fast lookup during rewrite.
+	instBB = makeSlice[int64](n, 0)
+	for b = 0; b < numBB; b += 1
+	{
+		for i = bbStart[b]; i < bbEnd[b]; i += 1
+		{
+			instBB[i] = b
+		}
+	}
+
+	nAcc = len(accBase)
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		b = instBB[i]
+		op = inst.op
+
+		// Check if `i` is a promoted load to replace.
+		replaced = false
+		if op == OpLoadMem and !inst.isFloat and !inst.isVolatile
+		{
+			kb = inst.src1
+			ko:int64 = 0
+			if kb >= 0 and kb < vc and addrBase[kb] >= 0
+			{
+				ko = addrOff[kb]
+				kb = addrBase[kb]
+			}
+			for ai = 0; ai < nAcc; ai += 1
+			{
+				if kb == accBase[ai] and ko == accOff[ai] and inst.size == accSize[ai]
+				{
+					ib = accInitBB[ai]
+					if (b == ib and i > accInitIdx[ai]) or (b != ib and (dom[b * words + (ib / 64)] & (uint64(1) << uint64(ib % 64))) != uint64(0))
+					{
+						cp = new Inst(OpZeroExt)
+						cp.dst = inst.dst
+						cp.src1 = accVreg[ai]
+						if inst.size == 8
+						{
+							cp.op = OpZeroExt
+							cp.fromSize = 8
+							cp.size = 8
+						}
+						else if inst.isUnsigned
+						{
+							cp.op = OpZeroExt
+							cp.fromSize = 4
+							cp.size = 8
+						}
+						else
+						{
+							cp.op = OpSignExt
+							cp.fromSize = 4
+							cp.size = 8
+						}
+						append(out, cp)
+						replaced = true
+						break
+					}
+				}
+			}
+		}
+		if replaced { continue }
+
+		append(out, inst)
+
+		// Emit shadow initialisations, store shadow updates, and post-barrier reloads.
+		for ai = 0; ai < nAcc; ai += 1
+		{
+			if i == accInitIdx[ai]
+			{
+				cp = new Inst(OpZeroExt)
+				cp.dst = accVreg[ai]
+				if op == OpLoadMem { cp.src1 = inst.dst } else { cp.src1 = inst.src2 }
+				cp.fromSize = 8
+				cp.size = 8
+				append(out, cp)
+				continue
+			}
+			ib = accInitBB[ai]
+			inD = (b == ib and i > accInitIdx[ai]) or (b != ib and (dom[b * words + (ib / 64)] & (uint64(1) << uint64(ib % 64))) != uint64(0))
+			if !inD { continue }
+
+			if op == OpStoreMem and !inst.isFloat and !inst.isVolatile and inst.size == accSize[ai]
+			{
+				kb = inst.src1
+				ko:int64 = 0
+				if kb >= 0 and kb < vc and addrBase[kb] >= 0
+				{
+					ko = addrOff[kb]
+					kb = addrBase[kb]
+				}
+				if kb == accBase[ai] and ko == accOff[ai]
+				{
+					cp = new Inst(OpZeroExt)
+					cp.dst = accVreg[ai]
+					cp.src1 = inst.src2
+					cp.fromSize = 8
+					cp.size = 8
+					append(out, cp)
+				}
+			}
+			else if accReloadBarrier[ai][i]
+			{
+				ptrV = accBase[ai]
+				if accOff[ai] != 0
+				{
+					cOff = new Inst(OpConst)
+					cOff.dst = f.newVreg()
+					cOff.imm = uint64(accOff[ai])
+					cOff.size = 8
+					append(out, cOff)
+
+					addP = new Inst(OpAdd)
+					addP.dst = f.newVreg()
+					addP.src1 = accBase[ai]
+					addP.src2 = cOff.dst
+					addP.size = 8
+					append(out, addP)
+					ptrV = addP.dst
+				}
+				ld = new Inst(OpLoadMem)
+				ld.dst = accVreg[ai]
+				ld.src1 = ptrV
+				ld.size = accSize[ai]
+				ld.isUnsigned = true
+				append(out, ld)
+			}
+		}
+	}
+
+	f.insts = out
+	ret true
+}
