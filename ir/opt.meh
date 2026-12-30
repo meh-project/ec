@@ -81,31 +81,45 @@ fn optimizeFuncsParallel(mod:Module, constGlobals:map[string]GlobalVar, optLevel
 	wg = new waitgroup
 	wMs = make([][]int64, nWorkers, nWorkers)
 	wKb = make([][]int64, nWorkers, nWorkers)
+	workerOuts = make([]mem.Arena, nWorkers, nWorkers)
 	wg.add(nWorkers)
 	for w:int64 = 0; w < nWorkers; w += 1
 	{
 		wMs[w] = makeSlice[int64](17, 0)
 		wKb[w] = makeSlice[int64](17, 0)
-		_ = co optWorker(mod, order, nextPos, mu, constGlobals, optLevel, optSize, traceOpt, wMs[w], wKb[w], outArena, wg)
+		_ = co optWorker(mod, order, nextPos, mu, constGlobals, optLevel, optSize, traceOpt, wMs[w], wKb[w], workerOuts, w, wg)
 	}
 	wg.join()
+	prevA = mem.SwitchArena(outArena)
+	newExtra = new([]mem.Arena)
+	for w2:int64 = 0; w2 < nWorkers; w2 += 1
+	{
+		if workerOuts[w2] != nil
+		{
+			append(newExtra, workerOuts[w2])
+		}
+	}
+	mod.extraArenas = newExtra
+	mem.SwitchArena(prevA)
 	if traceOpt
 	{
-		for w:int64 = 0; w < nWorkers; w += 1
+		for w3:int64 = 0; w3 < nWorkers; w3 += 1
 		{
 			for pi = 0; pi < 17; pi += 1
 			{
-				passMs[pi] += wMs[w][pi]
-				passKb[pi] += wKb[w][pi]
+				passMs[pi] += wMs[w3][pi]
+				passKb[pi] += wKb[w3][pi]
 			}
 		}
 	}
 }
 
-fn optWorker(mod:Module, order:[]int64, nextPos:[]int64, mu:mutex, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, workerPassMs:[]int64, workerPassKb:[]int64, outArena:mem.Arena, wg:waitgroup)
+fn optWorker(mod:Module, order:[]int64, nextPos:[]int64, mu:mutex, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, workerPassMs:[]int64, workerPassKb:[]int64, workerOuts:[]mem.Arena, wIdx:int64, wg:waitgroup)
 {
 	defer wg.done()
 	scratch = mem.NewArena()
+	workerOut = mem.NewArena()
+	workerOuts[wIdx] = workerOut
 	orig = mem.SwitchArena(scratch)
 	n = int64(len(order))
 	for
@@ -119,7 +133,7 @@ fn optWorker(mod:Module, order:[]int64, nextPos:[]int64, mu:mutex, constGlobals:
 			break
 		}
 		fi = order[pos]
-		optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, workerPassMs, workerPassKb, true, outArena)
+		optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, workerPassMs, workerPassKb, true, workerOut)
 	}
 	mem.SwitchArena(orig)
 	scratch.Destroy()
@@ -909,6 +923,14 @@ fn persistModuleImpl(src:Module, useOutArena:bool, outArena:mem.Arena, reuseStri
 	dst.keepLinkOnce = src.keepLinkOnce
 	dst.noStrictAliasing = src.noStrictAliasing
 	dst.enableEH = src.enableEH
+	if src.extraArenas != nil
+	{
+		dst.extraArenas = make([]mem.Arena, len(src.extraArenas), len(src.extraArenas))
+		for ei = 0; ei < len(src.extraArenas); ei += 1
+		{
+			dst.extraArenas[ei] = src.extraArenas[ei]
+		}
+	}
 	if len(src.ehPersonality) > 0 { dst.ehPersonality = persistIRStr(src.ehPersonality) }
 
 	if reuseStrings and src.persistStrings

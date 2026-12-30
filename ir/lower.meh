@@ -60,6 +60,40 @@ class switchCtx
 	}
 }
 
+class tbaaTable
+{
+	mu:mutex
+	ids:map[string]int64
+	nextId:int64
+	useOutArena:bool
+	outArena:mem.Arena
+
+	fn init(useOutArena:bool, outArena:mem.Arena)
+	{
+		self.mu = new mutex
+		self.ids = new(map[string]int64)
+		self.nextId = 1
+		self.useOutArena = useOutArena
+		self.outArena = outArena
+	}
+
+	fn intern(key:string) int64
+	{
+		self.mu.lock()
+		defer self.mu.unlock()
+		id, ok = self.ids[key]
+		if !ok
+		{
+			id = self.nextId
+			self.nextId += 1
+			prevA = enterIRPersist(self.useOutArena, self.outArena)
+			self.ids[persistIRStr(key)] = id
+			exitIRPersist(self.useOutArena, prevA)
+		}
+		ret id
+	}
+}
+
 class lowerer
 {
 	mod:Module
@@ -73,6 +107,7 @@ class lowerer
 	regGlobals:map[string]string
 	tbaaStructIds:map[string]int64
 	nextTbaaStructId:int64
+	sharedTbaa:tbaaTable
 	persistMode:bool
 	useOutArena:bool
 	outArena:mem.Arena
@@ -116,6 +151,19 @@ class lowerer
 		else
 		{
 			ret 0
+		}
+		if self.sharedTbaa != nil
+		{
+			id, ok = self.tbaaStructIds[key]
+			if ok
+			{
+				ret id
+			}
+			id = self.sharedTbaa.intern(key)
+			prevA = enterIRPersist(self.useOutArena, self.outArena)
+			self.tbaaStructIds[persistIRStr(key)] = id
+			exitIRPersist(self.useOutArena, prevA)
+			ret id
 		}
 		id, ok = self.tbaaStructIds[key]
 		if !ok
@@ -1168,6 +1216,131 @@ fn LowerToArena(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:b
 	ret lowerExImpl(tu, optLevel, optSize, noInline, true, true, outArena)
 }
 
+fn sortLowerDeclsDesc(decls:[]ast.FunctionDecl) []int64
+{
+	n = int64(len(decls))
+	order = make([]int64, n, n)
+	weights = make([]int64, n, n)
+	for i:int64 = 0; i < n; i += 1
+	{
+		order[i] = i
+		d = decls[i]
+		if d != nil and d.body != nil
+		{
+			weights[i] = int64(len(d.body.stmts))
+		}
+	}
+	gap = n >> 1
+	for gap > 0
+	{
+		for i = gap; i < n; i += 1
+		{
+			oi = order[i]
+			wi = weights[oi]
+			j = i
+			for j >= gap
+			{
+				prev = order[j - gap]
+				if weights[prev] >= wi
+				{
+					break
+				}
+				order[j] = prev
+				j -= gap
+			}
+			order[j] = oi
+		}
+		gap = gap >> 1
+	}
+	ret order
+}
+
+fn lowerDeclWorker(master:lowerer, decls:[]ast.FunctionDecl, order:[]int64, nextPos:[]int64, mu:mutex, tbaa:tbaaTable, workerOuts:[]mem.Arena, wIdx:int64, outFuncs:[]Function, wg:waitgroup)
+{
+	defer wg.done()
+	scratch = mem.NewArena()
+	workerOut = mem.NewArena()
+	workerOuts[wIdx] = workerOut
+	orig = mem.SwitchArena(scratch)
+	wl = new lowerer(master.mod)
+	wl.tlsGlobals = master.tlsGlobals
+	wl.regGlobals = master.regGlobals
+	wl.sharedTbaa = tbaa
+	wl.useOutArena = true
+	wl.outArena = workerOut
+	wl.skipTbaa = master.skipTbaa
+	prevT = mem.SwitchArena(workerOut)
+	wl.tbaaStructIds = new(map[string]int64)
+	mem.SwitchArena(prevT)
+	n = int64(len(order))
+	for
+	{
+		mu.lock()
+		pos = nextPos[0]
+		nextPos[0] = pos + 1
+		mu.unlock()
+		if pos >= n
+		{
+			break
+		}
+		fi = order[pos]
+		m = mem.Mark()
+		f = wl.lowerFunctionDirect(decls[fi])
+		prevA = mem.SwitchArena(workerOut)
+		pf = persistFunctionFull(f)
+		mem.SwitchArena(prevA)
+		outFuncs[fi] = pf
+		mem.Rewind(m)
+	}
+	mem.SwitchArena(orig)
+	scratch.Destroy()
+}
+
+fn lowerDeclsParallel(l:lowerer, mod:Module, decls:[]ast.FunctionDecl, outArena:mem.Arena, jobs:int64)
+{
+	mod.enableStringLock()
+	tbaa = new tbaaTable(true, outArena)
+	tbaa.ids = l.tbaaStructIds
+	tbaa.nextId = l.nextTbaaStructId
+	n = int64(len(decls))
+	order = sortLowerDeclsDesc(decls)
+	nWorkers = jobs
+	if nWorkers > n
+	{
+		nWorkers = n
+	}
+	outFuncs = make([]Function, n, n)
+	workerOuts = make([]mem.Arena, nWorkers, nWorkers)
+	nextPos = make([]int64, 1, 1)
+	mu = new mutex
+	wg = new waitgroup
+	wg.add(nWorkers)
+	for w:int64 = 0; w < nWorkers; w += 1
+	{
+		_ = co lowerDeclWorker(l, decls, order, nextPos, mu, tbaa, workerOuts, w, outFuncs, wg)
+	}
+	wg.join()
+	l.tbaaStructIds = tbaa.ids
+	l.nextTbaaStructId = tbaa.nextId
+	prevA = enterIRPersist(true, outArena)
+	if mod.extraArenas == nil
+	{
+		mod.extraArenas = new([]mem.Arena)
+	}
+	for w2:int64 = 0; w2 < nWorkers; w2 += 1
+	{
+		if workerOuts[w2] != nil
+		{
+			append(mod.extraArenas, workerOuts[w2])
+		}
+	}
+	for fi:int64 = 0; fi < n; fi += 1
+	{
+		append(mod.functions, outFuncs[fi])
+	}
+	exitIRPersist(true, prevA)
+}
+
 fn lowerExImpl(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bool, persistFuncs:bool, useOutArena:bool, outArena:mem.Arena) Module
 {
 	mod = new Module(tu.file)
@@ -1394,6 +1567,8 @@ fn lowerExImpl(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bo
 		}
 	}
 	inlineDefs = new(map[string]ast.FunctionDecl)
+	directDecls = new([]ast.FunctionDecl)
+	hasAnyAsm = false
 	for fnDecl = tu.functions
 	{
 		if !fnDecl.isDefinition
@@ -1405,7 +1580,23 @@ fn lowerExImpl(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInline:bo
 			inlineDefs[fnDecl.name] = fnDecl
 			continue
 		}
-		l.lowerFunction(fnDecl)
+		if !hasAnyAsm and stmtHasAsm(fnDecl.body)
+		{
+			hasAnyAsm = true
+		}
+		append(directDecls, fnDecl)
+	}
+	jobs = ParallelJobs()
+	if useOutArena and !hasAnyAsm and jobs > 1 and len(directDecls) >= 16
+	{
+		lowerDeclsParallel(l, mod, directDecls, outArena, jobs)
+	}
+	else
+	{
+		for fnDecl = directDecls
+		{
+			l.lowerFunction(fnDecl)
+		}
 	}
 	// Emit any inline functions that were actually referenced.
 	emittedInline = new(map[string]bool)
