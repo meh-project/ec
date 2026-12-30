@@ -37,6 +37,7 @@ class Options
 	collectDeps:bool
 	depExcludeSys:bool
 	outDeps:[]string
+	outArena:mem.Arena
 	tgt:target.Target
 
 	fn init()
@@ -328,7 +329,7 @@ class engine
 		trEnv, trOk = os.Getenv("ECP_TRACE_PREPROC")
 		self.trace = trOk and trEnv != ""
 		self.macros = new(map[string]macro)
-		self.rawMacroHash = ppRawAllocZero(65536)
+		self.rawMacroHash = ppRawAllocZero(262144)
 		self.markMacroHash("__FILE__")
 		self.markMacroHash("__LINE__")
 		self.markMacroHash("__COUNTER__")
@@ -550,13 +551,14 @@ class engine
 		ret b
 	}
 
-	fn bufHasMacroCandidate(buf:[]byte, s:int64, e:int64) bool
+	fn bufFirstMacroCandidate(buf:[]byte, s:int64, e:int64) int64
 	{
 		i = s
+		isCpp = self.opts.isCpp
 		for i < e
 		{
 			ch = int64(buf[i])
-			if ch == 82 and i + 1 < e and buf[i + 1] == 34 and (i == s or !isIdentChar(int64(buf[i - 1])))
+			if isCpp and ch == 82 and i + 1 < e and buf[i + 1] == 34 and (i == s or !isIdentChar(int64(buf[i - 1])))
 			{
 				rawEnd = scanRawStringEndBuf(buf, i, e)
 				if rawEnd > i
@@ -587,6 +589,7 @@ class engine
 			}
 			if (ch >= 65 and ch <= 90) or (ch >= 97 and ch <= 122) or ch == 95
 			{
+				start = i
 				h:int64 = (2166136261 ^ ch) * 16777619
 				i += 1
 				for i < e
@@ -600,16 +603,16 @@ class engine
 					}
 					break
 				}
-				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535)
+				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 262143)
 				if mh != 0
 				{
-					ret true
+					ret start
 				}
 				continue
 			}
 			i += 1
 		}
-		ret false
+		ret -1
 	}
 
 	fn strHasMacroCandidate(s:string) bool
@@ -654,7 +657,7 @@ class engine
 					}
 					break
 				}
-				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535)
+				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 262143)
 				if mh != 0
 				{
 					ret true
@@ -717,6 +720,11 @@ class engine
 			self.outCap = 0
 			ret ""
 		}
+		prevOutArena:mem.Arena = nil
+		if self.opts.outArena != nil
+		{
+			prevOutArena = mem.SwitchArena(self.opts.outArena)
+		}
 		resBuf = bytes(self.outLen)
 		rawOut = self.rawOutBuf
 		outLen = self.outLen
@@ -728,7 +736,12 @@ class engine
 		self.rawOutBuf = 0
 		self.outLen = 0
 		self.outCap = 0
-		ret str(resBuf)
+		resStr = str(resBuf)
+		if self.opts.outArena != nil
+		{
+			mem.SwitchArena(prevOutArena)
+		}
+		ret resStr
 	}
 
 	fn markMacroHash(name:string)
@@ -740,7 +753,7 @@ class engine
 		{
 			h = (h ^ int64(name[i])) * 16777619
 		}
-		ppRawStore8(self.rawMacroHash, (h ^ (h >> 16)) & 65535, 1)
+		ppRawStore8(self.rawMacroHash, (h ^ (h >> 16)) & 262143, 1)
 	}
 
 	fn defineObject(name:string, val:string)
@@ -1174,7 +1187,7 @@ class engine
 		ts0:int64 = 0
 		if self.trace { ts0 = clock(); self.nFiles += 1 }
 		reuseBuf = self.getDepthBuf(self.depth, len(raw))
-		sl = stripBytesInto(raw, len(raw), reuseBuf)
+		sl = stripBytesInto(raw, len(raw), reuseBuf, self.opts.isCpp)
 		if self.trace { self.tStrip += clock() - ts0; self.nLines += sl.count }
 		self.processStripped(file, sl, isSystem)
 		sl.free()
@@ -1480,9 +1493,9 @@ class engine
 			// copy bytes straight from stripped buffer to outBuf with zero string allocations.
 			tsc0:int64 = 0
 			if self.trace { tsc0 = clock() }
-			hasCand = self.bufHasMacroCandidate(buf, first, le)
+			firstHit = self.bufFirstMacroCandidate(buf, first, le)
 			if self.trace { self.tScan += clock() - tsc0 }
-			if !hasCand
+			if firstHit < 0
 			{
 				if self.trace { self.nPass += 1 }
 				if pendingBlanks > 4 and !self.opts.noLineMarkers and !hasLineDir
@@ -1500,12 +1513,22 @@ class engine
 			}
 			tex0:int64 = 0
 			if self.trace { tex0 = clock(); self.nExpand += 1 }
+			startOff = firstHit - ls
 			line = str(buf, ls, le - ls)
 			extraLines:int64 = 0
 			openDepth:int64 = 0
-			if strings.Contains(line, "(")
+			hasOpenParen = false
+			for pi = firstHit; pi < le; pi += 1
 			{
-				openDepth = self.unclosedFuncMacroDepth(line)
+				if buf[pi] == 40
+				{
+					hasOpenParen = true
+					break
+				}
+			}
+			if hasOpenParen
+			{
+				openDepth = self.unclosedFuncMacroDepthFrom(line, startOff)
 			}
 			parts:[]string = nil
 			lastLine = line
@@ -1589,7 +1612,7 @@ class engine
 			self.lastExpandedMacro = ""
 			self.usedBluePaint = false
 			scBase = self.scratchLen
-			wroteExp = expandLineIntoScratch(self, joined, self.emptyHide)
+			wroteExp = expandLineIntoScratchFrom(self, joined, startOff, self.emptyHide)
 			if wroteExp
 			{
 				if len(self.lastExpandedMacro) > 0
@@ -1679,7 +1702,12 @@ class engine
 
 	fn unclosedFuncMacroDepth(text:string) int64
 	{
-		i:int64 = 0
+		ret self.unclosedFuncMacroDepthFrom(text, 0)
+	}
+
+	fn unclosedFuncMacroDepthFrom(text:string, startIdx:int64) int64
+	{
+		i:int64 = startIdx
 		n = len(text)
 		for i < n
 		{
@@ -1714,7 +1742,7 @@ class engine
 					h = (h ^ int64(text[i])) * 16777619
 					i += 1
 				}
-				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535)
+				mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 262143)
 				if mh == 0
 				{
 					continue
@@ -1817,7 +1845,7 @@ class engine
 		{
 			h = (h ^ int64(text[hi])) * 16777619
 		}
-		mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 65535)
+		mh = ppRawLoad8(self.rawMacroHash, (h ^ (h >> 16)) & 262143)
 		if mh == 0
 		{
 			ret false
@@ -2377,13 +2405,13 @@ class engine
 		sl:strippedLines = nil
 		if willCache
 		{
-			sl = stripBytesInto(self.readBuf, readLen, nil)
+			sl = stripBytesInto(self.readBuf, readLen, nil, self.opts.isCpp)
 			self.strippedCache[canon] = sl
 		}
 		else
 		{
 			reuseBuf = self.getDepthBuf(self.depth, readLen)
-			sl = stripBytesInto(self.readBuf, readLen, reuseBuf)
+			sl = stripBytesInto(self.readBuf, readLen, reuseBuf, self.opts.isCpp)
 			self.seenFiles[canon] = true
 		}
 		if self.trace { self.tStrip += clock() - ts0; self.nLines += sl.count }
@@ -2773,13 +2801,23 @@ fn runEngine(file:string, src:string, srcBytes:[]byte, useBytes:bool, opts:Optio
 			ppRawFree(rawOut)
 			ret ""
 		}
+		prevOutArena:mem.Arena = nil
+		if opts.outArena != nil
+		{
+			prevOutArena = mem.SwitchArena(opts.outArena)
+		}
 		resBuf = bytes(outLen)
 		unsafe
 		{
 			rawCopyToBytes(rawOut, resBuf, outLen)
 			rawFree(rawOut)
 		}
-		ret str(resBuf)
+		resStr = str(resBuf)
+		if opts.outArena != nil
+		{
+			mem.SwitchArena(prevOutArena)
+		}
+		ret resStr
 	}
 	out = ""
 	if opts.dumpMacros

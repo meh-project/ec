@@ -364,9 +364,14 @@ fn expandLine(pp:engine, text:string, hide:map[string]bool) string
 
 fn expandLineIntoScratch(pp:engine, text:string, hide:map[string]bool) bool
 {
+	ret expandLineIntoScratchFrom(pp, text, 0, hide)
+}
+
+fn expandLineIntoScratchFrom(pp:engine, text:string, startIdx:int64, hide:map[string]bool) bool
+{
 	wrote = false
 	verbatimStart:int64 = 0
-	i:int64 = 0
+	i:int64 = startIdx
 	n = len(text)
 	for i < n
 	{
@@ -428,7 +433,7 @@ fn expandLineIntoScratch(pp:engine, text:string, hide:map[string]bool) bool
 				}
 				break
 			}
-			mh = ppRawLoad8(pp.rawMacroHash, (h ^ (h >> 16)) & 65535)
+			mh = ppRawLoad8(pp.rawMacroHash, (h ^ (h >> 16)) & 262143)
 			if mh == 0
 			{
 				continue
@@ -1059,15 +1064,15 @@ fn growRawU64(ptr:uint64, oldCap:int64, newCap:int64) uint64
 // and records physical-line-aligned [start, end) byte ranges in a single flat []byte buffer.
 fn stripToBuf(src:string) strippedLines
 {
-	ret stripBytesInto(strbytes(src), len(src), nil)
+	ret stripBytesInto(strbytes(src), len(src), nil, true)
 }
 
 fn stripToBufInto(src:string, reuseBuf:[]byte) strippedLines
 {
-	ret stripBytesInto(strbytes(src), len(src), reuseBuf)
+	ret stripBytesInto(strbytes(src), len(src), reuseBuf, true)
 }
 
-fn stripBytesInto(src:[]byte, n:int64, reuseBuf:[]byte) strippedLines
+fn stripBytesInto(src:[]byte, n:int64, reuseBuf:[]byte, isCpp:bool) strippedLines
 {
 	buf:[]byte = reuseBuf
 	if buf == nil or len(buf) < n
@@ -1091,10 +1096,69 @@ fn stripBytesInto(src:[]byte, n:int64, reuseBuf:[]byte) strippedLines
 	{
 		if !inLineComment and !inBlockComment and inQuote == 0
 		{
+			if !isCpp
+			{
+				for i < n
+				{
+					c0 = src[i]
+					if c0 == 10 or c0 == 92 or c0 == 47 or c0 == 34 or c0 == 39
+					{
+						break
+					}
+					buf[bufLen] = c0
+					bufLen += 1
+					i += 1
+				}
+			}
+			else
+			{
+				for i < n
+				{
+					c0 = src[i]
+					if c0 == 10 or c0 == 92 or c0 == 47 or c0 == 34 or c0 == 39 or c0 == 82
+					{
+						break
+					}
+					buf[bufLen] = c0
+					bufLen += 1
+					i += 1
+				}
+			}
+			if i >= n { break }
+		}
+		else if inBlockComment
+		{
 			for i < n
 			{
 				c0 = src[i]
-				if c0 == 10 or c0 == 92 or c0 == 47 or c0 == 34 or c0 == 39 or c0 == 82
+				if c0 == 42 or c0 == 10 or c0 == 92
+				{
+					break
+				}
+				i += 1
+			}
+			if i >= n { break }
+		}
+		else if inLineComment
+		{
+			for i < n
+			{
+				c0 = src[i]
+				if c0 == 10 or c0 == 92
+				{
+					break
+				}
+				i += 1
+			}
+			if i >= n { break }
+		}
+		else
+		{
+			qByte = byte(inQuote)
+			for i < n
+			{
+				c0 = src[i]
+				if c0 == qByte or c0 == 92 or c0 == 10
 				{
 					break
 				}

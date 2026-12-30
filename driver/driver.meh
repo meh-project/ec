@@ -251,7 +251,13 @@ fn buildPreprocOptions(opts:Options, tgt:target.Target) preproc.Options
 
 fn preprocessFile(path:string, opts:Options, tgt:target.Target, diags:diag.List) string, error
 {
+	ret preprocessFileToArena(path, opts, tgt, diags, nil)
+}
+
+fn preprocessFileToArena(path:string, opts:Options, tgt:target.Target, diags:diag.List, outArena:mem.Arena) string, error
+{
 	po = buildPreprocOptions(opts, tgt)
+	po.outArena = outArena
 	if opts.depGen or len(opts.depFile) > 0
 	{
 		po.collectDeps = true
@@ -325,15 +331,17 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, me
 	tpEnv, tpOk = os.Getenv("EC_TRACE_PHASES")
 	tracePhases = tpOk and tpEnv != ""
 	ppArena = mem.NewArena()
+	lexArena = mem.NewArena()
 	origArena = mem.SwitchArena(ppArena)
 	ppDiags = new diag.List
 	t0 = clock()
-	preprocessed, e = preprocessFile(path, opts, tgt, ppDiags)
+	preprocessed, e = preprocessFileToArena(path, opts, tgt, ppDiags, lexArena)
 	if tracePhases { println("EC_PHASE preproc " + (clock() - t0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if e != nil
 	{
 		mem.SwitchArena(origArena)
 		ppArena.Destroy()
+		lexArena.Destroy()
 		ret nil, nil, e
 	}
 	if len(opts.lastDeps) > 0
@@ -350,15 +358,7 @@ fn compileSourceToIR(path:string, opts:Options, tgt:target.Target) ir.Module, me
 		opts.lastDeps = nd
 		mem.ExitPersistent()
 	}
-	lexArena = mem.NewArena()
 	feArena = mem.NewArena()
-	mem.SwitchArena(lexArena)
-	// Copy preprocessed source (~9 MB for sqlite3.c) into lexArena and destroy ppArena
-	// before lexing so preproc's ~118 MB slabs are returned to the OS first.
-	ppCopyBytes = bytes(len(preprocessed))
-	for pi = 0; pi < len(preprocessed); pi += 1 { ppCopyBytes[pi] = preprocessed[pi] }
-	preprocessed = str(ppCopyBytes)
-	ppCopyBytes = nil
 	ppDiags = nil
 	ppArena.Destroy()
 	mem.SwitchArena(feArena)
@@ -780,15 +780,17 @@ fn compileToObjectBytesStreamingO0(path:string, tgt:target.Target, opts:Options)
 	tpEnv, tpOk = os.Getenv("EC_TRACE_PHASES")
 	tracePhases = tpOk and tpEnv != "" and tpEnv != "0"
 	ppArena = mem.NewArena()
+	lexArena = mem.NewArena()
 	origArena = mem.SwitchArena(ppArena)
 	ppDiags = new diag.List
 	t0 = clock()
-	preprocessed, e = preprocessFile(path, opts, tgt, ppDiags)
+	preprocessed, e = preprocessFileToArena(path, opts, tgt, ppDiags, lexArena)
 	if tracePhases { println("EC_PHASE preproc " + (clock() - t0).str() + "ms rss=" + (os.PeakRSS() / 1048576).str() + "MB") }
 	if e != nil
 	{
 		mem.SwitchArena(origArena)
 		ppArena.Destroy()
+		lexArena.Destroy()
 		ret nil, e
 	}
 	if len(opts.lastDeps) > 0
@@ -805,13 +807,7 @@ fn compileToObjectBytesStreamingO0(path:string, tgt:target.Target, opts:Options)
 		opts.lastDeps = nd
 		mem.ExitPersistent()
 	}
-	lexArena = mem.NewArena()
 	feArena = mem.NewArena()
-	mem.SwitchArena(lexArena)
-	ppCopyBytes = bytes(len(preprocessed))
-	for pi = 0; pi < len(preprocessed); pi += 1 { ppCopyBytes[pi] = preprocessed[pi] }
-	preprocessed = str(ppCopyBytes)
-	ppCopyBytes = nil
 	ppDiags = nil
 	ppArena.Destroy()
 	mem.SwitchArena(feArena)
