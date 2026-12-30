@@ -2333,8 +2333,8 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 						i += 2
 						continue
 					}
-					// Reverse pair on SP-relative stack slots only (never reorder arbitrary pointer stores).
-					if off1 == off2 + sz and mcIsSP(base) and mcPairOffsetOK(off2, sz)
+					// Reverse pair: [base, off2 + sz] then [base, off2] (both non-volatile via mcIsPlainInst).
+					if off1 == off2 + sz and mcPairOffsetOK(off2, sz)
 					{
 						stp = new arm64.Instruction
 						stp.opcode = arm64.STP
@@ -2349,6 +2349,72 @@ fn peepholeArm64Once(items:[]mcItem, outBuf:[]mcItem) []mcItem, bool
 						continue
 					}
 				}
+			}
+
+			// Rule 5b: Sink non-volatile STR across 1-2 pure non-flag GPR ALU/MOV instructions
+			// to pair with an adjacent STR on the same base into STP.
+			if mcIsPlainMem(a, arm64.STR) and mcIsGPRorZR(a.rd)
+			{
+				sz = a.rd.width / 8
+				base = a.memory.base
+				off1 = a.memory.offset
+				pairedMid = false
+				for span:int64 = 1; span <= 2 and i + span + 1 < n; span += 1
+				{
+					midIt = items[i + span]
+					if !mcIsPlainInst(midIt) or !mcIsPureNonFlagGPRALU(midIt.ins)
+					{
+						break
+					}
+					if mcSameRegAnyWidth(midIt.ins.rd, base) or (mcIsGPR(a.rd) and mcSameRegAnyWidth(midIt.ins.rd, a.rd))
+					{
+						break
+					}
+					candIt = items[i + span + 1]
+					if mcIsPlainInst(candIt) and mcIsPlainMem(candIt.ins, arm64.STR) and mcIsGPRorZR(candIt.ins.rd) and mcSameReg(candIt.ins.memory.base, base) and candIt.ins.rd.width == a.rd.width
+					{
+						off2 = candIt.ins.memory.offset
+						if off2 == off1 + sz and mcPairOffsetOK(off1, sz)
+						{
+							for mi = 1; mi <= span; mi += 1
+							{
+								outN = peepPushItem(outBuf, outN, items[i + mi])
+							}
+							stp = new arm64.Instruction
+							stp.opcode = arm64.STP
+							stp.rd = a.rd
+							stp.rt2 = candIt.ins.rd
+							stp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off1)
+							paired = new mcItem(mcKindInst, it.origOff)
+							paired.ins = stp
+							outN = peepPushItem(outBuf, outN, paired)
+							changed = true
+							i += span + 2
+							pairedMid = true
+							break
+						}
+						if off1 == off2 + sz and mcPairOffsetOK(off2, sz)
+						{
+							for mi = 1; mi <= span; mi += 1
+							{
+								outN = peepPushItem(outBuf, outN, items[i + mi])
+							}
+							stp = new arm64.Instruction
+							stp.opcode = arm64.STP
+							stp.rd = candIt.ins.rd
+							stp.rt2 = a.rd
+							stp.memory = new arm64.MemoryOperand(base, arm64.SignedOffset, off2)
+							paired = new mcItem(mcKindInst, it.origOff)
+							paired.ins = stp
+							outN = peepPushItem(outBuf, outN, paired)
+							changed = true
+							i += span + 2
+							pairedMid = true
+							break
+						}
+					}
+				}
+				if pairedMid { continue }
 			}
 
 			// Rule 10: Post-index addressing: LDR*/STR* r, [xBase, #0] ; ADD/SUB xBase, xBase, #delta -> LDR*/STR* r, [xBase], #delta
