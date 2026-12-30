@@ -68,7 +68,7 @@ fn sortFuncIndicesDesc(mod:Module) []int64
 	ret order
 }
 
-fn optimizeFuncsParallel(mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64, passKb:[]int64, outArena:mem.Arena, jobs:int64)
+fn optimizeFuncsParallel(mod:Module, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64, passKb:[]int64, outArena:mem.Arena, jobs:int64, inlCtx:inlineO2Context)
 {
 	order = sortFuncIndicesDesc(mod)
 	nWorkers = jobs
@@ -87,7 +87,7 @@ fn optimizeFuncsParallel(mod:Module, constGlobals:map[string]GlobalVar, optLevel
 	{
 		wMs[w] = makeSlice[int64](17, 0)
 		wKb[w] = makeSlice[int64](17, 0)
-		_ = co optWorker(mod, order, nextPos, mu, constGlobals, optLevel, optSize, traceOpt, wMs[w], wKb[w], workerOuts, w, wg)
+		_ = co optWorker(mod, order, nextPos, mu, constGlobals, optLevel, optSize, traceOpt, wMs[w], wKb[w], workerOuts, w, wg, inlCtx)
 	}
 	wg.join()
 	prevA = mem.SwitchArena(outArena)
@@ -114,7 +114,7 @@ fn optimizeFuncsParallel(mod:Module, constGlobals:map[string]GlobalVar, optLevel
 	}
 }
 
-fn optWorker(mod:Module, order:[]int64, nextPos:[]int64, mu:mutex, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, workerPassMs:[]int64, workerPassKb:[]int64, workerOuts:[]mem.Arena, wIdx:int64, wg:waitgroup)
+fn optWorker(mod:Module, order:[]int64, nextPos:[]int64, mu:mutex, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, workerPassMs:[]int64, workerPassKb:[]int64, workerOuts:[]mem.Arena, wIdx:int64, wg:waitgroup, inlCtx:inlineO2Context)
 {
 	defer wg.done()
 	scratch = mem.NewArena()
@@ -134,8 +134,9 @@ fn optWorker(mod:Module, order:[]int64, nextPos:[]int64, mu:mutex, constGlobals:
 		}
 		fi = order[pos]
 		nPre = len(mod.functions[fi].insts)
-		optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, workerPassMs, workerPassKb, true, workerOut)
-		if nPre >= 400 and nPre < 1000
+		optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, workerPassMs, workerPassKb, true, workerOut, inlCtx)
+		nPost = len(mod.functions[fi].insts)
+		if (nPre >= 400 or nPost >= 400) and nPre < 1000
 		{
 			mem.SwitchArena(orig)
 			scratch.Destroy()
@@ -680,21 +681,23 @@ fn optimizeWithOptsImpl(mod:Module, optLevel:int64, optSize:bool, noInline:bool,
 	kbInline:int64 = 0
 	passMs = makeSlice[int64](17, 0)
 	passKb = makeSlice[int64](17, 0)
-	inlKeep:mem.Arena = nil
+	inlCtx:inlineO2Context = nil
 	if optLevel >= 2 and !noInline
 	{
 		t0 = clock()
 		r0 = os.PeakRSS()
 		if useOutArena
 		{
-			inlKeep = mem.NewArena()
-			inlineSmallStaticsAtO2ToArena(mod, optSize, inlKeep)
+			// Build read-only inlining metadata once; each function inlines on
+			// demand inside its own scratch arena so no module-wide inlKeep
+			// arena coexists with irArena + optArena.
+			inlCtx = buildInlineO2Context(mod, optSize)
 		}
 		else
 		{
 			inlineSmallStaticsAtO2(mod, optSize)
+			pruneDeadStaticInlines(mod)
 		}
-		pruneDeadStaticInlines(mod)
 		if traceOpt
 		{
 			tInline = clock() - t0
@@ -706,7 +709,7 @@ fn optimizeWithOptsImpl(mod:Module, optLevel:int64, optSize:bool, noInline:bool,
 	jobs = ParallelJobs()
 	if useOutArena and jobs > 1 and len(mod.functions) >= 16
 	{
-		optimizeFuncsParallel(mod, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, outArena, jobs)
+		optimizeFuncsParallel(mod, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, outArena, jobs, inlCtx)
 	}
 	else if useOutArena
 	{
@@ -719,14 +722,14 @@ fn optimizeWithOptsImpl(mod:Module, optLevel:int64, optSize:bool, noInline:bool,
 			if len(mod.functions[fi].insts) >= 1000
 			{
 				isBig[fi] = true
-				optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, useOutArena, outArena)
+				optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, useOutArena, outArena, inlCtx)
 			}
 		}
 		for fi = 0; fi < nFns; fi += 1
 		{
 			if !isBig[fi]
 			{
-				optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, useOutArena, outArena)
+				optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, useOutArena, outArena, inlCtx)
 			}
 		}
 	}
@@ -734,14 +737,10 @@ fn optimizeWithOptsImpl(mod:Module, optLevel:int64, optSize:bool, noInline:bool,
 	{
 		for fi = 0; fi < len(mod.functions); fi += 1
 		{
-			optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, useOutArena, outArena)
+			optimizeOneFunc(mod, fi, constGlobals, optLevel, optSize, traceOpt, passMs, passKb, useOutArena, outArena, nil)
 		}
 	}
-	if inlKeep != nil
-	{
-		inlKeep.Destroy()
-		inlKeep = nil
-	}
+	inlCtx = nil
 	if optLevel >= 2 and !noInline
 	{
 		sc = new optScratch
@@ -1207,15 +1206,25 @@ fn optHasBackEdge(f:Function, sc:optScratch) bool
 	ret false
 }
 
-fn optimizeOneFunc(mod:Module, fi:int64, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64, passKb:[]int64, useOutArena:bool, outArena:mem.Arena)
+fn optimizeOneFunc(mod:Module, fi:int64, constGlobals:map[string]GlobalVar, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64, passKb:[]int64, useOutArena:bool, outArena:mem.Arena, inlCtx:inlineO2Context)
 {
 	f = mod.functions[fi]
+	needClone = inlCtx != nil and inlCtx.mayBeInlined[f.name]
 	if len(f.ehPads) == 0
 	{
 		if useOutArena and len(f.insts) >= 1000
 		{
 			bigScratch = mem.NewArena()
 			bigPrev = mem.SwitchArena(bigScratch)
+			if needClone
+			{
+				f = persistFunctionFull(f)
+				f.persisted = false
+			}
+			if inlCtx != nil
+			{
+				inlineIntoCallerAtO2(f, fi, inlCtx)
+			}
 			sc = new optScratch
 			sc.strictAliasing = !mod.noStrictAliasing
 			corePasses = buildCorePasses(mod, constGlobals, sc)
@@ -1228,6 +1237,37 @@ fn optimizeOneFunc(mod:Module, fi:int64, constGlobals:map[string]GlobalVar, optL
 			ret
 		}
 		optMark = mem.Mark()
+		if needClone
+		{
+			f = persistFunctionFull(f)
+			f.persisted = false
+		}
+		if inlCtx != nil
+		{
+			inlineIntoCallerAtO2(f, fi, inlCtx)
+		}
+		if useOutArena and len(f.insts) >= 1000
+		{
+			// Inlining promoted this function past the big-function threshold:
+			// move it into a dedicated bigScratch and immediately rewind scratch.
+			bigScratch = mem.NewArena()
+			bigPrev = mem.SwitchArena(bigScratch)
+			f = persistFunctionFull(f)
+			f.persisted = false
+			mem.SwitchArena(bigPrev)
+			mem.Rewind(optMark)
+			mem.SwitchArena(bigScratch)
+			sc = new optScratch
+			sc.strictAliasing = !mod.noStrictAliasing
+			corePasses = buildCorePasses(mod, constGlobals, sc)
+			f, bigScratch = optimizeFunctionTimedArena(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb, bigScratch)
+			mem.SwitchArena(outArena)
+			pf = persistFunctionFull(f)
+			mem.SwitchArena(bigPrev)
+			mod.functions[fi] = pf
+			bigScratch.Destroy()
+			ret
+		}
 		sc = new optScratch
 		sc.strictAliasing = !mod.noStrictAliasing
 		corePasses = buildCorePasses(mod, constGlobals, sc)
@@ -1245,6 +1285,15 @@ fn optimizeOneFunc(mod:Module, fi:int64, constGlobals:map[string]GlobalVar, optL
 		}
 		mem.Rewind(optMark)
 		ret
+	}
+	if needClone
+	{
+		f = persistFunctionFull(f)
+		f.persisted = false
+	}
+	if inlCtx != nil
+	{
+		inlineIntoCallerAtO2(f, fi, inlCtx)
 	}
 	sc = new optScratch
 	sc.strictAliasing = !mod.noStrictAliasing

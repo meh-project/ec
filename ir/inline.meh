@@ -574,6 +574,292 @@ fn buildInlineSummaryMap(mod:Module) map[string]inlineSummary
 	ret fnSummary
 }
 
+fn inlineIntoCallerOneRound(caller:Function, fnByName:map[string]Function, aliasToFn:map[string]string, fnSummary:map[string]inlineSummary, callCount:map[string]int64, fnAddrTaken:map[string]bool, inlSeq:[]int64, allowSmallStatic:bool, allowSingleCall:bool, optSize:bool, noInline:bool, useKeepArena:bool, keepArena:mem.Arena) bool
+{
+	// Quick check: skip callers with zero calls to known defined functions
+	hasKnownCall = false
+	for ciChk0 = caller.insts
+	{
+		if ciChk0.op == OpCall and len(ciChk0.callee) > 0
+		{
+			cn0 = ciChk0.callee
+			at0, isA0 = aliasToFn[cn0]
+			if isA0 { cn0 = at0 }
+			_, ok0 = fnSummary[cn0]
+			if ok0 { hasKnownCall = true; break }
+		}
+	}
+	if !hasKnownCall { ret false }
+	cMark = mem.Mark()
+	callerChanged = false
+	inLoopInst = computeInLoopInsts(caller)
+	vcCaller = caller.vregCount
+	if vcCaller < 0 { vcCaller = 0 }
+	addrLocalVregs = bytes(vcCaller)
+	hasAnyAddrLocal = false
+	if allowSmallStatic
+	{
+		for ai = 0; ai < len(caller.insts); ai += 1
+		{
+			ainst = caller.insts[ai]
+			if ainst.op == OpAddrLocal and ainst.dst >= 0 and ainst.dst < vcCaller
+			{
+				addrLocalVregs[ainst.dst] = byte(1)
+				hasAnyAddrLocal = true
+			}
+			else if (ainst.op == OpZeroExt or ainst.op == OpSignExt) and ainst.size == 8 and ainst.dst >= 0 and ainst.dst < vcCaller and ainst.src1 >= 0 and ainst.src1 < vcCaller and addrLocalVregs[ainst.src1] != byte(0)
+			{
+				addrLocalVregs[ainst.dst] = byte(1)
+			}
+		}
+	}
+	newInsts = make([]Inst, 0, len(caller.insts) + 64)
+	for ciIdx = 0; ciIdx < len(caller.insts); ciIdx += 1
+	{
+		inst = caller.insts[ciIdx]
+		if inst.op == OpCall and len(inst.callee) > 0
+		{
+			calleeName = inst.callee
+			atName, isAliasCall = aliasToFn[calleeName]
+			if isAliasCall { calleeName = atName }
+			if calleeName == caller.name
+			{
+				append(newInsts, inst)
+				continue
+			}
+			callee, ok = fnByName[calleeName]
+			sum, hasSum = fnSummary[calleeName]
+			if !hasSum { ok = false }
+			if ok and isAliasCall
+			{
+				// Reject if callee calls itself via this alias
+				selfRec = false
+				for ciChk = callee.insts
+				{
+					if ciChk.op == OpCall and ciChk.callee == inst.callee
+					{
+						selfRec = true
+						break
+					}
+				}
+				if selfRec { ok = false }
+			}
+			singleCall = allowSmallStatic and allowSingleCall and callCount[calleeName] == 1 and !fnAddrTaken[calleeName]
+			inLoop = len(inLoopInst) > 0 and inLoopInst[ciIdx] != byte(0)
+			hasAddrLocalArg = false
+			if allowSmallStatic and hasAnyAddrLocal
+			{
+				for argV = inst.args
+				{
+					if argV >= 0 and argV < vcCaller and addrLocalVregs[argV] != byte(0)
+					{
+						hasAddrLocalArg = true
+						break
+					}
+				}
+			}
+			maxNew:int64 = 4500
+			if ok and callee.isLinkOnce and !callee.isStatic
+			{
+				maxNew = 8000
+			}
+			else if ok and (len(callee.insts) <= 20 or (inLoop and len(callee.insts) <= 85))
+			{
+				maxNew = 32000
+			}
+			else if ok and callee.isInline and callee.isStatic and len(callee.insts) <= inlineLoopInlineInstsMax
+			{
+				maxNew = 12000
+			}
+			else if singleCall
+			{
+				maxNew = 20000
+			}
+			mustInline = ok and (callee.isAlwaysInline or (callee.isInline and sum.hasImmAsm))
+			sretOk = ok and ((!callee.retIsSret and inst.sretVreg < 0) or (callee.retIsSret and callee.sretLocal >= 0 and callee.sretLocal < len(callee.locals) and inst.sretVreg >= 0 and inst.dst < 0 and inst.dst2 < 0))
+			if sretOk and len(callee.ehPads) == 0 and (mustInline or len(newInsts) <= maxNew) and canInlineFuncFast(caller, callee, sum, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
+			{
+				// Pre-reserve capacity in newInsts while inlTmp is active so
+				// appending inlined instructions while keepArena is active never
+				// reallocates newInsts's backing array inside keepArena.
+				needCap = len(newInsts) + len(callee.insts) + callee.paramCount + 16
+				if cap(newInsts) < needCap
+				{
+					growCap = cap(newInsts) * 2
+					if growCap < needCap { growCap = needCap }
+					grown = make([]Inst, len(newInsts), growCap)
+					for gi = 0; gi < len(newInsts); gi += 1 { grown[gi] = newInsts[gi] }
+					newInsts = grown
+				}
+				prevS:mem.Arena = nil
+				if useKeepArena { prevS = mem.SwitchArena(keepArena) }
+				vregBase = caller.vregCount
+				slotBase = len(caller.locals)
+				lblBase = caller.labelCount
+				caller.vregCount += callee.vregCount
+				caller.labelCount += callee.labelCount + 1
+				retLbl = caller.labelCount - 1
+				inlSeq[0] = inlSeq[0] + 1
+				inlId = inlSeq[0]
+
+				for li = 0; li < len(callee.locals); li += 1
+				{
+					loc = callee.locals[li]
+					nloc = new LocalSlot(slotBase + li, loc.name, loc.size, loc.isUnsigned, loc.isFloat)
+					if callee.retIsSret and li == callee.sretLocal
+					{
+						nloc.isVolatile = false
+					}
+					else
+					{
+						nloc.isVolatile = loc.isVolatile
+					}
+					append(caller.locals, nloc)
+				}
+				retSlot:int64 = -1
+				if !callee.retIsSret and inst.dst >= 0 and callee.retSize > 0
+				{
+					retSlot = len(caller.locals)
+					append(caller.locals, new LocalSlot(retSlot, "__inl_ret", callee.retSize, callee.retIsUnsigned, callee.retIsFloat))
+				}
+				for pi = 0; pi < callee.paramCount; pi += 1
+				{
+					if pi < len(callee.locals)
+					{
+						st = new Inst(OpStoreLocal)
+						st.localIndex = slotBase + pi
+						st.src1 = inst.args[pi]
+						st.size = callee.locals[pi].size
+						st.isFloat = callee.locals[pi].isFloat
+						append(newInsts, st)
+					}
+				}
+				if callee.retIsSret and inst.sretVreg >= 0
+				{
+					stSret = new Inst(OpStoreLocal)
+					stSret.localIndex = slotBase + callee.sretLocal
+					stSret.src1 = inst.sretVreg
+					stSret.size = 8
+					stSret.isFloat = false
+					append(newInsts, stSret)
+				}
+				for ci = callee.insts
+				{
+					if ci.op == OpRet
+					{
+						if callee.retIsSret and ci.src1 >= 0 and callee.retSize > 0
+						{
+							srcBase = ci.src1 + vregBase
+							dstBase = inst.sretVreg
+							off:int64 = 0
+							for off < callee.retSize
+							{
+								rem = callee.retSize - off
+								chunk:int64 = 1
+								if rem >= 8 { chunk = 8 }
+								else if rem >= 4 { chunk = 4 }
+								else if rem >= 2 { chunk = 2 }
+								srcPtr = srcBase
+								dstPtr = dstBase
+								if off > 0
+								{
+									cOff = new Inst(OpConst)
+									cOff.dst = caller.newVreg()
+									cOff.imm = uint64(off)
+									cOff.size = 8
+									append(newInsts, cOff)
+
+									sp = new Inst(OpAdd)
+									sp.dst = caller.newVreg()
+									sp.src1 = srcBase
+									sp.src2 = cOff.dst
+									sp.size = 8
+									append(newInsts, sp)
+									srcPtr = sp.dst
+
+									dp = new Inst(OpAdd)
+									dp.dst = caller.newVreg()
+									dp.src1 = dstBase
+									dp.src2 = cOff.dst
+									dp.size = 8
+									append(newInsts, dp)
+									dstPtr = dp.dst
+								}
+								ldM = new Inst(OpLoadMem)
+								ldM.dst = caller.newVreg()
+								ldM.src1 = srcPtr
+								ldM.size = chunk
+								ldM.isUnsigned = true
+								append(newInsts, ldM)
+
+								stM = new Inst(OpStoreMem)
+								stM.src1 = dstPtr
+								stM.src2 = ldM.dst
+								stM.size = chunk
+								append(newInsts, stM)
+								off += chunk
+							}
+						}
+						else if retSlot >= 0 and ci.src1 >= 0
+						{
+							stRet = new Inst(OpStoreLocal)
+							stRet.localIndex = retSlot
+							stRet.src1 = ci.src1 + vregBase
+							stRet.size = callee.retSize
+							stRet.isFloat = callee.retIsFloat
+							append(newInsts, stRet)
+						}
+						br = new Inst(OpBr)
+						br.labelId = retLbl
+						append(newInsts, br)
+						continue
+					}
+					append(newInsts, cloneInstForInline(ci, vregBase, slotBase, lblBase, inlId, inst.landingPad))
+				}
+				rl = new Inst(OpLabel)
+				rl.labelId = retLbl
+				append(newInsts, rl)
+				if retSlot >= 0
+				{
+					ldRet = new Inst(OpLoadLocal)
+					ldRet.dst = inst.dst
+					ldRet.localIndex = retSlot
+					ldRet.size = callee.retSize
+					ldRet.isUnsigned = callee.retIsUnsigned
+					ldRet.isFloat = callee.retIsFloat
+					append(newInsts, ldRet)
+				}
+				if useKeepArena { mem.SwitchArena(prevS) }
+				callerChanged = true
+				continue
+			}
+		}
+		append(newInsts, inst)
+	}
+	if callerChanged
+	{
+		if useKeepArena
+		{
+			prevK = mem.SwitchArena(keepArena)
+			nNew = len(newInsts)
+			keptInsts = make([]Inst, nNew, nNew)
+			for ki = 0; ki < nNew; ki += 1 { keptInsts[ki] = newInsts[ki] }
+			caller.insts = keptInsts
+			mem.SwitchArena(prevK)
+			caller.persisted = false
+			mem.Rewind(cMark)
+		}
+		else
+		{
+			caller.insts = newInsts
+			caller.persisted = false
+		}
+		ret true
+	}
+	mem.Rewind(cMark)
+	ret false
+}
+
 fn inlineOneRound(mod:Module, fnByName:map[string]Function, aliasToFn:map[string]string, fnSummary:map[string]inlineSummary, globalAddrTaken:map[string]bool, inlSeq:[]int64, allowSmallStatic:bool, optSize:bool, noInline:bool, useKeepArena:bool, keepArena:mem.Arena) bool
 {
 	callCount = new(map[string]int64)
@@ -608,294 +894,14 @@ fn inlineOneRound(mod:Module, fnByName:map[string]Function, aliasToFn:map[string
 	anyChanged = false
 	for caller = mod.functions
 	{
-		// Quick check: skip callers with zero calls to known defined functions
-		hasKnownCall = false
-		for ciChk0 = caller.insts
+		if inlineIntoCallerOneRound(caller, fnByName, aliasToFn, fnSummary, callCount, fnAddrTaken, inlSeq, allowSmallStatic, true, optSize, noInline, useKeepArena, keepArena)
 		{
-			if ciChk0.op == OpCall and len(ciChk0.callee) > 0
-			{
-				cn0 = ciChk0.callee
-				at0, isA0 = aliasToFn[cn0]
-				if isA0 { cn0 = at0 }
-				_, ok0 = fnSummary[cn0]
-				if ok0 { hasKnownCall = true; break }
-			}
-		}
-		if !hasKnownCall { continue }
-		cMark = mem.Mark()
-		callerChanged = false
-		inLoopInst = computeInLoopInsts(caller)
-		vcCaller = caller.vregCount
-		if vcCaller < 0 { vcCaller = 0 }
-		addrLocalVregs = bytes(vcCaller)
-		hasAnyAddrLocal = false
-		if allowSmallStatic
-		{
-			for ai = 0; ai < len(caller.insts); ai += 1
-			{
-				ainst = caller.insts[ai]
-				if ainst.op == OpAddrLocal and ainst.dst >= 0 and ainst.dst < vcCaller
-				{
-					addrLocalVregs[ainst.dst] = byte(1)
-					hasAnyAddrLocal = true
-				}
-				else if (ainst.op == OpZeroExt or ainst.op == OpSignExt) and ainst.size == 8 and ainst.dst >= 0 and ainst.dst < vcCaller and ainst.src1 >= 0 and ainst.src1 < vcCaller and addrLocalVregs[ainst.src1] != byte(0)
-				{
-					addrLocalVregs[ainst.dst] = byte(1)
-				}
-			}
-		}
-		newInsts = make([]Inst, 0, len(caller.insts) + 64)
-		for ciIdx = 0; ciIdx < len(caller.insts); ciIdx += 1
-		{
-			inst = caller.insts[ciIdx]
-			if inst.op == OpCall and len(inst.callee) > 0
-			{
-				calleeName = inst.callee
-				atName, isAliasCall = aliasToFn[calleeName]
-				if isAliasCall { calleeName = atName }
-				if calleeName == caller.name
-				{
-					append(newInsts, inst)
-					continue
-				}
-				callee, ok = fnByName[calleeName]
-				sum, hasSum = fnSummary[calleeName]
-				if !hasSum { ok = false }
-				if ok and isAliasCall
-				{
-					// Reject if callee calls itself via this alias
-					selfRec = false
-					for ciChk = callee.insts
-					{
-						if ciChk.op == OpCall and ciChk.callee == inst.callee
-						{
-							selfRec = true
-							break
-						}
-					}
-					if selfRec { ok = false }
-				}
-				singleCall = allowSmallStatic and callCount[calleeName] == 1 and !fnAddrTaken[calleeName]
-				inLoop = len(inLoopInst) > 0 and inLoopInst[ciIdx] != byte(0)
-				hasAddrLocalArg = false
-				if allowSmallStatic and hasAnyAddrLocal
-				{
-					for argV = inst.args
-					{
-						if argV >= 0 and argV < vcCaller and addrLocalVregs[argV] != byte(0)
-						{
-							hasAddrLocalArg = true
-							break
-						}
-					}
-				}
-				maxNew:int64 = 4500
-				if ok and callee.isLinkOnce and !callee.isStatic
-				{
-					maxNew = 8000
-				}
-				else if ok and (len(callee.insts) <= 20 or (inLoop and len(callee.insts) <= 85))
-				{
-					maxNew = 32000
-				}
-				else if ok and callee.isInline and callee.isStatic and len(callee.insts) <= inlineLoopInlineInstsMax
-				{
-					maxNew = 12000
-				}
-				else if singleCall
-				{
-					maxNew = 20000
-				}
-				mustInline = ok and (callee.isAlwaysInline or (callee.isInline and sum.hasImmAsm))
-				sretOk = ok and ((!callee.retIsSret and inst.sretVreg < 0) or (callee.retIsSret and callee.sretLocal >= 0 and callee.sretLocal < len(callee.locals) and inst.sretVreg >= 0 and inst.dst < 0 and inst.dst2 < 0))
-				if sretOk and len(callee.ehPads) == 0 and (mustInline or len(newInsts) <= maxNew) and canInlineFuncFast(caller, callee, sum, allowSmallStatic, singleCall, inLoop, hasAddrLocalArg, optSize, noInline) and len(inst.args) >= callee.paramCount
-				{
-					// Pre-reserve capacity in newInsts while inlTmp is active so
-					// appending inlined instructions while keepArena is active never
-					// reallocates newInsts's backing array inside keepArena.
-					needCap = len(newInsts) + len(callee.insts) + callee.paramCount + 16
-					if cap(newInsts) < needCap
-					{
-						growCap = cap(newInsts) * 2
-						if growCap < needCap { growCap = needCap }
-						grown = make([]Inst, len(newInsts), growCap)
-						for gi = 0; gi < len(newInsts); gi += 1 { grown[gi] = newInsts[gi] }
-						newInsts = grown
-					}
-					prevS:mem.Arena = nil
-					if useKeepArena { prevS = mem.SwitchArena(keepArena) }
-					vregBase = caller.vregCount
-					slotBase = len(caller.locals)
-					lblBase = caller.labelCount
-					caller.vregCount += callee.vregCount
-					caller.labelCount += callee.labelCount + 1
-					retLbl = caller.labelCount - 1
-					inlSeq[0] = inlSeq[0] + 1
-					inlId = inlSeq[0]
-
-					for li = 0; li < len(callee.locals); li += 1
-					{
-						loc = callee.locals[li]
-						nloc = new LocalSlot(slotBase + li, loc.name, loc.size, loc.isUnsigned, loc.isFloat)
-						if callee.retIsSret and li == callee.sretLocal
-						{
-							nloc.isVolatile = false
-						}
-						else
-						{
-							nloc.isVolatile = loc.isVolatile
-						}
-						append(caller.locals, nloc)
-					}
-					retSlot:int64 = -1
-					if !callee.retIsSret and inst.dst >= 0 and callee.retSize > 0
-					{
-						retSlot = len(caller.locals)
-						append(caller.locals, new LocalSlot(retSlot, "__inl_ret", callee.retSize, callee.retIsUnsigned, callee.retIsFloat))
-					}
-					for pi = 0; pi < callee.paramCount; pi += 1
-					{
-						if pi < len(callee.locals)
-						{
-							st = new Inst(OpStoreLocal)
-							st.localIndex = slotBase + pi
-							st.src1 = inst.args[pi]
-							st.size = callee.locals[pi].size
-							st.isFloat = callee.locals[pi].isFloat
-							append(newInsts, st)
-						}
-					}
-					if callee.retIsSret and inst.sretVreg >= 0
-					{
-						stSret = new Inst(OpStoreLocal)
-						stSret.localIndex = slotBase + callee.sretLocal
-						stSret.src1 = inst.sretVreg
-						stSret.size = 8
-						stSret.isFloat = false
-						append(newInsts, stSret)
-					}
-					for ci = callee.insts
-					{
-						if ci.op == OpRet
-						{
-							if callee.retIsSret and ci.src1 >= 0 and callee.retSize > 0
-							{
-								srcBase = ci.src1 + vregBase
-								dstBase = inst.sretVreg
-								off:int64 = 0
-								for off < callee.retSize
-								{
-									rem = callee.retSize - off
-									chunk:int64 = 1
-									if rem >= 8 { chunk = 8 }
-									else if rem >= 4 { chunk = 4 }
-									else if rem >= 2 { chunk = 2 }
-									srcPtr = srcBase
-									dstPtr = dstBase
-									if off > 0
-									{
-										cOff = new Inst(OpConst)
-										cOff.dst = caller.newVreg()
-										cOff.imm = uint64(off)
-										cOff.size = 8
-										append(newInsts, cOff)
-
-										sp = new Inst(OpAdd)
-										sp.dst = caller.newVreg()
-										sp.src1 = srcBase
-										sp.src2 = cOff.dst
-										sp.size = 8
-										append(newInsts, sp)
-										srcPtr = sp.dst
-
-										dp = new Inst(OpAdd)
-										dp.dst = caller.newVreg()
-										dp.src1 = dstBase
-										dp.src2 = cOff.dst
-										dp.size = 8
-										append(newInsts, dp)
-										dstPtr = dp.dst
-									}
-									ldM = new Inst(OpLoadMem)
-									ldM.dst = caller.newVreg()
-									ldM.src1 = srcPtr
-									ldM.size = chunk
-									ldM.isUnsigned = true
-									append(newInsts, ldM)
-
-									stM = new Inst(OpStoreMem)
-									stM.src1 = dstPtr
-									stM.src2 = ldM.dst
-									stM.size = chunk
-									append(newInsts, stM)
-									off += chunk
-								}
-							}
-							else if retSlot >= 0 and ci.src1 >= 0
-							{
-								stRet = new Inst(OpStoreLocal)
-								stRet.localIndex = retSlot
-								stRet.src1 = ci.src1 + vregBase
-								stRet.size = callee.retSize
-								stRet.isFloat = callee.retIsFloat
-								append(newInsts, stRet)
-							}
-							br = new Inst(OpBr)
-							br.labelId = retLbl
-							append(newInsts, br)
-							continue
-						}
-						append(newInsts, cloneInstForInline(ci, vregBase, slotBase, lblBase, inlId, inst.landingPad))
-					}
-					rl = new Inst(OpLabel)
-					rl.labelId = retLbl
-					append(newInsts, rl)
-					if retSlot >= 0
-					{
-						ldRet = new Inst(OpLoadLocal)
-						ldRet.dst = inst.dst
-						ldRet.localIndex = retSlot
-						ldRet.size = callee.retSize
-						ldRet.isUnsigned = callee.retIsUnsigned
-						ldRet.isFloat = callee.retIsFloat
-						append(newInsts, ldRet)
-					}
-					if useKeepArena { mem.SwitchArena(prevS) }
-					callerChanged = true
-					anyChanged = true
-					continue
-				}
-			}
-			append(newInsts, inst)
-		}
-		if callerChanged
-		{
-			if useKeepArena
-			{
-				prevK = mem.SwitchArena(keepArena)
-				nNew = len(newInsts)
-				keptInsts = make([]Inst, nNew, nNew)
-				for ki = 0; ki < nNew; ki += 1 { keptInsts[ki] = newInsts[ki] }
-				caller.insts = keptInsts
-				mem.SwitchArena(prevK)
-				caller.persisted = false
-				mem.Rewind(cMark)
-			}
-			else
-			{
-				caller.insts = newInsts
-				caller.persisted = false
-			}
+			anyChanged = true
 			_, hasSum = fnSummary[caller.name]
 			if hasSum
 			{
 				fnSummary[caller.name] = buildInlineSummary(caller)
 			}
-		}
-		else
-		{
-			mem.Rewind(cMark)
 		}
 	}
 	ret anyChanged
@@ -1473,6 +1479,97 @@ fn inlineAndPruneEx(mod:Module, optSize:bool, noInline:bool)
 			propagateAsmImmediates(f)
 		}
 	}
+}
+
+class inlineO2Context
+{
+	fnByName:map[string]Function
+	aliasToFn:map[string]string
+	fnSummary:map[string]inlineSummary
+	callCount:map[string]int64
+	fnAddrTaken:map[string]bool
+	mayBeInlined:map[string]bool
+	optSize:bool
+}
+
+fn buildInlineO2Context(mod:Module, optSize:bool) inlineO2Context
+{
+	if mod == nil or len(mod.functions) == 0
+	{
+		ret nil
+	}
+	ctx = new inlineO2Context
+	ctx.optSize = optSize
+	ctx.fnByName = new(map[string]Function)
+	for f = mod.functions
+	{
+		ctx.fnByName[f.name] = f
+	}
+	ctx.aliasToFn = buildInlineAliasMap(mod, ctx.fnByName)
+	ctx.fnSummary = buildInlineSummaryMap(mod)
+	globalAddrTaken = buildInlineGlobalAddrTaken(mod, ctx.aliasToFn)
+	ctx.callCount = new(map[string]int64)
+	ctx.fnAddrTaken = new(map[string]bool)
+	for gn, _ = globalAddrTaken
+	{
+		ctx.fnAddrTaken[gn] = true
+	}
+	for f = mod.functions
+	{
+		for inst = f.insts
+		{
+			if inst.op == OpCall and len(inst.callee) > 0
+			{
+				cn = inst.callee
+				at, isA = ctx.aliasToFn[cn]
+				if isA { cn = at }
+				ctx.callCount[cn] = ctx.callCount[cn] + 1
+			}
+			else if inst.op == OpAddrGlobal and len(inst.globalName) > 0
+			{
+				gn = inst.globalName
+				at, isA = ctx.aliasToFn[gn]
+				if isA { gn = at }
+				ctx.fnAddrTaken[gn] = true
+			}
+		}
+	}
+	ctx.mayBeInlined = new(map[string]bool)
+	filteredSummary = new(map[string]inlineSummary)
+	filteredByName = new(map[string]Function)
+	for f = mod.functions
+	{
+		sum, hasSum = ctx.fnSummary[f.name]
+		if hasSum and ctx.callCount[f.name] > 0 and len(f.ehPads) == 0 and !f.isNoInline and !sum.hasSelfRec and !sum.hasBadOp and !sum.hasBadSretRet and !sum.hasBigParam
+		{
+			ctx.mayBeInlined[f.name] = true
+			filteredSummary[f.name] = sum
+			filteredByName[f.name] = f
+		}
+	}
+	ctx.fnSummary = filteredSummary
+	ctx.fnByName = filteredByName
+	ret ctx
+}
+
+fn inlineIntoCallerAtO2(caller:Function, fi:int64, ctx:inlineO2Context) bool
+{
+	if ctx == nil or caller == nil
+	{
+		ret false
+	}
+	inlSeq = make([]int64, 1, 1)
+	inlSeq[0] = (fi + 1) * 100000
+	anyChanged = false
+	for round = 0; round < 4; round += 1
+	{
+		if !inlineIntoCallerOneRound(caller, ctx.fnByName, ctx.aliasToFn, ctx.fnSummary, ctx.callCount, ctx.fnAddrTaken, inlSeq, round < 2, round == 0, ctx.optSize, false, false, nil)
+		{
+			break
+		}
+		anyChanged = true
+	}
+	ret anyChanged
 }
 
 fn inlineSmallStaticsAtO2(mod:Module, optSize:bool)
