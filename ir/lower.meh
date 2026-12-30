@@ -1795,16 +1795,62 @@ fn CanStreamLower(tu:ast.TranslationUnit) bool
 		{
 			continue
 		}
-		if fnDecl.isAlwaysInline
-		{
-			ret false
-		}
 		if fnDecl.isInline and stmtHasAsm(fnDecl.body)
 		{
 			ret false
 		}
 	}
 	ret true
+}
+
+// streamInlineMustInlines lowers and inlines any always_inline callees directly
+// called by f into the active per-function arena so streaming -O0 does not need
+// to hold the full module IR in memory.
+fn streamInlineMustInlines(f:Function, l:lowerer, mustInlineDecls:map[string]ast.FunctionDecl)
+{
+	if len(mustInlineDecls) == 0
+	{
+		ret
+	}
+	needed = new([]string)
+	seen = new(map[string]bool)
+	for inst = f.insts
+	{
+		if inst.op == OpCall and inst.callee != f.name and !seen[inst.callee]
+		{
+			_, ok = mustInlineDecls[inst.callee]
+			if ok
+			{
+				seen[inst.callee] = true
+				append(needed, inst.callee)
+			}
+		}
+	}
+	if len(needed) == 0
+	{
+		ret
+	}
+	tmpMod = new Module("")
+	append(tmpMod.functions, f)
+	for wi = 0; wi < len(needed); wi += 1
+	{
+		decl = mustInlineDecls[needed[wi]]
+		cf = l.lowerFunctionDirect(decl)
+		append(tmpMod.functions, cf)
+		for inst = cf.insts
+		{
+			if inst.op == OpCall and inst.callee != f.name and !seen[inst.callee]
+			{
+				_, ok = mustInlineDecls[inst.callee]
+				if ok
+				{
+					seen[inst.callee] = true
+					append(needed, inst.callee)
+				}
+			}
+		}
+	}
+	inlineAndPruneEx(tmpMod, false, true)
 }
 
 // StreamLowerer lowers a TranslationUnit one function at a time at -O0 so callers
@@ -1820,6 +1866,7 @@ class StreamLowerer
 	seenExtern:map[string]bool
 	globalAddrTakenLbls:map[string]bool
 	inlineDefs:map[string]ast.FunctionDecl
+	mustInlineDecls:map[string]ast.FunctionDecl
 	emittedInline:map[string]bool
 	tlsFuncs:[]Function
 	tlsIdx:int64
@@ -1838,6 +1885,7 @@ class StreamLowerer
 		self.seenExtern = new(map[string]bool)
 		self.globalAddrTakenLbls = new(map[string]bool)
 		self.inlineDefs = new(map[string]ast.FunctionDecl)
+		self.mustInlineDecls = new(map[string]ast.FunctionDecl)
 		self.emittedInline = new(map[string]bool)
 		self.tlsFuncs = new([]Function)
 		self.directDecls = new([]ast.FunctionDecl)
@@ -1870,6 +1918,8 @@ class StreamLowerer
 		{
 			ret nil, -1, false
 		}
+
+		streamInlineMustInlines(f, self.l, self.mustInlineDecls)
 
 		// Strip globalName from OpLabels whose address is never taken.
 		localAddrTaken = new(map[string]bool)
@@ -2093,6 +2143,7 @@ class StreamLowerWorker
 			fnDecl = self.sl.directDecls[idx]
 		}
 		f = self.l.lowerFunctionDirect(fnDecl)
+		streamInlineMustInlines(f, self.l, self.sl.mustInlineDecls)
 		localAddrTaken = new(map[string]bool)
 		hasAddrTaken = false
 		for inst = f.insts
@@ -2383,6 +2434,10 @@ fn BeginStreamLower(tu:ast.TranslationUnit, optLevel:int64, optSize:bool, noInli
 		if !fnDecl.isDefinition
 		{
 			continue
+		}
+		if fnDecl.isAlwaysInline
+		{
+			sl.mustInlineDecls[fnDecl.name] = fnDecl
 		}
 		if fnDecl.isInline and (fnDecl.isStatic or (fnDecl.isGnuInline and fnDecl.isExtern) or (!fnDecl.isGnuInline and !hasExternDecl[fnDecl.name]))
 		{
