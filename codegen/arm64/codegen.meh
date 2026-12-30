@@ -4250,7 +4250,7 @@ fn sortStreamBatchDesc(sl:ir.StreamLowerer, isInline:bool, startIdx:int64, count
 	ret order
 }
 
-fn streamO0Worker(master:emitter, sl:ir.StreamLowerer, isInline:bool, startIdx:int64, baseFnIdx:int64, order:[]int64, nextPos:[]int64, mu:mutex, results:[]streamFuncResult, wg:waitgroup)
+fn streamO0Worker(master:emitter, sl:ir.StreamLowerer, isInline:bool, startIdx:int64, baseFnIdx:int64, order:[]int64, nextPos:[]int64, mu:mutex, results:[]streamFuncResult, wg:waitgroup, bigStart:int64, bigEnd:int64)
 {
 	defer wg.done()
 	scratch = mem.NewArena()
@@ -4265,12 +4265,22 @@ fn streamO0Worker(master:emitter, sl:ir.StreamLowerer, isInline:bool, startIdx:i
 	wem.hasBaseDeclaredSyms = true
 	wem.baseDeclaredSyms = master.declaredSyms
 	n = int64(len(order))
+	bigCur = bigStart
 	for
 	{
-		mu.lock()
-		pos = nextPos[0]
-		nextPos[0] = pos + 1
-		mu.unlock()
+		pos:int64 = -1
+		if bigCur < bigEnd
+		{
+			pos = bigCur
+			bigCur += 1
+		}
+		else
+		{
+			mu.lock()
+			pos = nextPos[0]
+			nextPos[0] = pos + 1
+			mu.unlock()
+		}
 		if pos >= n
 		{
 			break
@@ -4278,6 +4288,7 @@ fn streamO0Worker(master:emitter, sl:ir.StreamLowerer, isInline:bool, startIdx:i
 		relIdx = order[pos]
 		loopMark = mem.Mark()
 		f, addrLabels, refNames = lw.lowerBatchItem(isInline, startIdx + relIdx)
+		isBig = len(f.insts) > 4096
 		mem.EnterPersistent()
 		wem.text.items = new([]arm64obj.Item)
 		wem.prog.symbols = new([]macho.Symbol)
@@ -4289,6 +4300,22 @@ fn streamO0Worker(master:emitter, sl:ir.StreamLowerer, isInline:bool, startIdx:i
 		results[relIdx] = new streamFuncResult(wem.text.items, wem.prog.symbols, addrLabels, refNames)
 		mem.ExitPersistent()
 		mem.Rewind(loopMark)
+		if isBig
+		{
+			mem.SwitchArena(orig)
+			scratch.Destroy()
+			scratch = mem.NewArena()
+			mem.SwitchArena(scratch)
+			lw = sl.newWorker()
+			wem = new emitter(master.tgt)
+			wem.eopts = master.eopts
+			wem.mod = master.mod
+			wem.aliasesByTarget = master.aliasesByTarget
+			wem.useDefinedForExtern = master.useDefinedForExtern
+			wem.definedSet = master.definedSet
+			wem.hasBaseDeclaredSyms = true
+			wem.baseDeclaredSyms = master.declaredSyms
+		}
 	}
 	mem.SwitchArena(orig)
 	scratch.Destroy()
@@ -4346,13 +4373,22 @@ class StreamEmitter
 			nWorkers = count
 		}
 		results = make([]streamFuncResult, count, count)
+		bigEnd:int64 = 0
+		if nWorkers > 1 and count > nWorkers * 4
+		{
+			bigEnd = nWorkers
+		}
 		nextPos = make([]int64, 1, 1)
+		nextPos[0] = bigEnd
 		mu = new mutex
 		wg = new waitgroup
 		wg.add(nWorkers)
 		for w:int64 = 0; w < nWorkers; w += 1
 		{
-			_ = co streamO0Worker(self.em, sl, isInline, startIdx, baseFnIdx, order, nextPos, mu, results, wg)
+			bs:int64 = 0
+			be:int64 = 0
+			if w == 0 { be = bigEnd }
+			_ = co streamO0Worker(self.em, sl, isInline, startIdx, baseFnIdx, order, nextPos, mu, results, wg, bs, be)
 		}
 		wg.join()
 		for i:int64 = 0; i < count; i += 1
