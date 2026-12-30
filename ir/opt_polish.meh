@@ -1066,6 +1066,62 @@ fn cseCrossBlockDominator(f:Function, sc:optScratch) bool
 		}
 	}
 	numPure = pureN
+	// Hoist hot OpAddrGlobal symbols used >= 4 times outside the entry block (e.g.
+	// computed-goto dispatch tables in VM interpreters) into BB 0 so they stay in a register.
+	if entryEnd > 0 and entryEnd < n
+	{
+		gCounts = new(map[string]int64)
+		gOrder = new([]string)
+		for i = entryEnd; i < n; i += 1
+		{
+			inst = f.insts[i]
+			if inst.op == OpAddrGlobal and len(inst.globalName) > 0 and inst.dst >= 0 and inst.dst < nV and defCount[inst.dst] == 1
+			{
+				inEntry = false
+				for gi = 0; gi < len(globNames); gi += 1
+				{
+					if globNames[gi] == inst.globalName { inEntry = true; break }
+				}
+				if !inEntry
+				{
+					prevC, hasC = gCounts[inst.globalName]
+					if !hasC { append(gOrder, inst.globalName) }
+					gCounts[inst.globalName] = prevC + 1
+				}
+			}
+		}
+		hoistInsts = new([]Inst)
+		for gi = 0; gi < len(gOrder) and len(hoistInsts) < 4; gi += 1
+		{
+			gn = gOrder[gi]
+			if gCounts[gn] >= 4
+			{
+				hi = new Inst(OpAddrGlobal)
+				hi.dst = f.newVreg()
+				hi.globalName = gn
+				hi.size = 8
+				append(hoistInsts, hi)
+				append(globNames, gn)
+				append(globDsts, hi.dst)
+			}
+		}
+		if len(hoistInsts) > 0
+		{
+			// Insert hoisted OpAddrGlobal instructions right after any leading OpLabel in BB 0.
+			insPos:int64 = 0
+			for insPos < entryEnd and f.insts[insPos].op == OpLabel
+			{
+				insPos += 1
+			}
+			newInsts = make([]Inst, 0, n + len(hoistInsts))
+			for i = 0; i < insPos; i += 1 { append(newInsts, f.insts[i]) }
+			for i = 0; i < len(hoistInsts); i += 1 { append(newInsts, hoistInsts[i]) }
+			for i = insPos; i < n; i += 1 { append(newInsts, f.insts[i]) }
+			f.insts = newInsts
+			entryEnd += len(hoistInsts)
+			n = len(f.insts)
+		}
+	}
 	numGlob = len(globNames)
 	if (numPure == 0 and numGlob == 0) or entryEnd <= 0 or entryEnd >= n
 	{
@@ -4624,12 +4680,19 @@ fn sinkColdCallBlocks(f:Function) bool
 		ret false
 	}
 	hasCall = false
+	hasIndirect = false
+	addrLabelIds = new(map[int64]bool)
 	for i = 0; i < n; i += 1
 	{
 		op = f.insts[i].op
-		if op == OpIndirectBr or op == OpAddrLabel
+		if op == OpIndirectBr
 		{
-			ret false
+			hasIndirect = true
+		}
+		else if op == OpAddrLabel
+		{
+			hasIndirect = true
+			if f.insts[i].labelId >= 0 { addrLabelIds[f.insts[i].labelId] = true }
 		}
 		if op == OpCall or op == OpCallIndirect
 		{
@@ -4680,6 +4743,7 @@ fn sinkColdCallBlocks(f:Function) bool
 	}
 
 	labelToBB = new(map[int64]int64)
+	bbPinned = makeSlice[bool](numBB, false)
 	for b = 0; b < numBB; b += 1
 	{
 		lbl:int64 = -1
@@ -4687,6 +4751,10 @@ fn sinkColdCallBlocks(f:Function) bool
 		{
 			lbl = f.insts[bbStart[b]].labelId
 			labelToBB[lbl] = b
+			if len(f.insts[bbStart[b]].globalName) > 0 or addrLabelIds[lbl]
+			{
+				bbPinned[b] = true
+			}
 		}
 		append(bbLabel, lbl)
 		hc = false
@@ -4694,6 +4762,10 @@ fn sinkColdCallBlocks(f:Function) bool
 		for i = bbStart[b]; i < bbEnd[b]; i += 1
 		{
 			op = f.insts[i].op
+			if op == OpIndirectBr or op == OpAddrLabel
+			{
+				bbPinned[b] = true
+			}
 			if op == OpCall
 			{
 				hc = true
@@ -4710,6 +4782,14 @@ fn sinkColdCallBlocks(f:Function) bool
 	// Mark loop-header blocks and blocks inside any natural back-edge span.
 	isBackTarget = makeSlice[bool](numBB, false)
 	inLoopBB = makeSlice[bool](numBB, false)
+	if hasIndirect
+	{
+		for b = 1; b < numBB; b += 1
+		{
+			inLoopBB[b] = true
+			if bbPinned[b] { isBackTarget[b] = true }
+		}
+	}
 	for b = 0; b < numBB; b += 1
 	{
 		last = f.insts[bbEnd[b] - 1]
@@ -4819,7 +4899,7 @@ fn sinkColdCallBlocks(f:Function) bool
 			continue
 		}
 		sink = false
-		if b > 0 and bbLabel[b] >= 0 and bbHasCall[b] and bbHasTerm[b - 1] and !isBackTarget[b] and b + 1 < numBB and bbLabel[b + 1] >= 0
+		if b > 0 and !bbPinned[b] and bbLabel[b] >= 0 and bbHasCall[b] and bbHasTerm[b - 1] and !isBackTarget[b] and b + 1 < numBB and bbLabel[b + 1] >= 0
 		{
 			nextLbl = bbLabel[b + 1]
 			bLast = f.insts[bbEnd[b] - 1]
@@ -4859,7 +4939,7 @@ fn sinkColdCallBlocks(f:Function) bool
 		}
 		// Case 3: in-loop sign-bit `< 0` guarded cold refill span (1..6 blocks, e.g. VP8LoadNewBytes)
 		// that contains or branches to a call/noreturn block and merges back to endB+1.
-		if !sink and b > 0 and inLoopBB[b] and bbLabel[b] >= 0 and bbHasTerm[b - 1] and !isBackTarget[b]
+		if !sink and b > 0 and !bbPinned[b] and inLoopBB[b] and bbLabel[b] >= 0 and bbHasTerm[b - 1] and !isBackTarget[b]
 		{
 			p1Last = f.insts[bbEnd[b - 1] - 1]
 			if p1Last.op == OpCondBr and (p1Last.labelId == bbLabel[b] or p1Last.falseLabel == bbLabel[b])
