@@ -9,10 +9,15 @@ class parser
 	pos:int64
 	diags:diag.List
 	typedefs:map[string]ast.Type
+	scopeDepth:int64
 	tagScopes:[]map[string]ast.Type
+	tagScopeDepths:[]int64
 	shadowScopes:[]map[string]bool
+	shadowScopeDepths:[]int64
 	labelScopes:[]map[string]string
+	labelScopeDepths:[]int64
 	enumScopes:[]map[string]int64
+	enumScopeDepths:[]int64
 	enumConsts:map[string]int64
 	anonCount:int64
 	lastIsAuto:bool
@@ -55,56 +60,81 @@ class parser
 		self.typedefs["_Float32"] = self.types.floatT
 		self.typedefs["_Float64"] = self.types.doubleT
 		self.typedefs["_Float128"] = self.types.doubleT
+		self.scopeDepth = 0
 		self.tagScopes = new([]map[string]ast.Type)
+		self.tagScopeDepths = new([]int64)
 		append(self.tagScopes, new(map[string]ast.Type))
+		append(self.tagScopeDepths, 0)
 		self.shadowScopes = new([]map[string]bool)
-		append(self.shadowScopes, new(map[string]bool))
+		self.shadowScopeDepths = new([]int64)
 		self.labelScopes = new([]map[string]string)
-		append(self.labelScopes, new(map[string]string))
+		self.labelScopeDepths = new([]int64)
 		self.enumScopes = new([]map[string]int64)
-		append(self.enumScopes, new(map[string]int64))
+		self.enumScopeDepths = new([]int64)
 		self.enumConsts = new(map[string]int64)
 		self.anonCount = 0
 	}
 
 	fn pushTagScope()
 	{
-		append(self.tagScopes, new(map[string]ast.Type))
-		append(self.shadowScopes, new(map[string]bool))
-		append(self.labelScopes, new(map[string]string))
-		append(self.enumScopes, new(map[string]int64))
+		self.scopeDepth += 1
 	}
 
 	fn popTagScope()
 	{
-		if len(self.tagScopes) > 1
+		if self.scopeDepth > 0
 		{
-			self.tagScopes = self.tagScopes[0:len(self.tagScopes) - 1]
+			if len(self.tagScopeDepths) > 0 and self.tagScopeDepths[len(self.tagScopeDepths) - 1] == self.scopeDepth
+			{
+				self.tagScopeDepths = self.tagScopeDepths[0:len(self.tagScopeDepths) - 1]
+				self.tagScopes = self.tagScopes[0:len(self.tagScopes) - 1]
+			}
+			if len(self.shadowScopeDepths) > 0 and self.shadowScopeDepths[len(self.shadowScopeDepths) - 1] == self.scopeDepth
+			{
+				self.shadowScopeDepths = self.shadowScopeDepths[0:len(self.shadowScopeDepths) - 1]
+				self.shadowScopes = self.shadowScopes[0:len(self.shadowScopes) - 1]
+			}
+			if len(self.labelScopeDepths) > 0 and self.labelScopeDepths[len(self.labelScopeDepths) - 1] == self.scopeDepth
+			{
+				self.labelScopeDepths = self.labelScopeDepths[0:len(self.labelScopeDepths) - 1]
+				self.labelScopes = self.labelScopes[0:len(self.labelScopes) - 1]
+			}
+			if len(self.enumScopeDepths) > 0 and self.enumScopeDepths[len(self.enumScopeDepths) - 1] == self.scopeDepth
+			{
+				self.enumScopeDepths = self.enumScopeDepths[0:len(self.enumScopeDepths) - 1]
+				self.enumScopes = self.enumScopes[0:len(self.enumScopes) - 1]
+			}
+			self.scopeDepth -= 1
 		}
-		if len(self.shadowScopes) > 1
+	}
+
+	fn highestShadowDepth(name:string) int64
+	{
+		for i = len(self.shadowScopes) - 1; i >= 0; i -= 1
 		{
-			self.shadowScopes = self.shadowScopes[0:len(self.shadowScopes) - 1]
+			if self.shadowScopes[i][name]
+			{
+				ret self.shadowScopeDepths[i]
+			}
 		}
-		if len(self.labelScopes) > 1
-		{
-			self.labelScopes = self.labelScopes[0:len(self.labelScopes) - 1]
-		}
-		if len(self.enumScopes) > 1
-		{
-			self.enumScopes = self.enumScopes[0:len(self.enumScopes) - 1]
-		}
+		ret -1
 	}
 
 	fn lookupEnum(name:string) int64, bool
 	{
+		sd = self.highestShadowDepth(name)
 		for i = len(self.enumScopes) - 1; i >= 0; i -= 1
 		{
-			if i < len(self.shadowScopes) and self.shadowScopes[i][name]
+			if sd >= self.enumScopeDepths[i]
 			{
 				ret 0, false
 			}
 			v, ok = self.enumScopes[i][name]
 			if ok { ret v, true }
+		}
+		if sd >= 0
+		{
+			ret 0, false
 		}
 		v, ok = self.enumConsts[name]
 		if ok { ret v, true }
@@ -113,9 +143,16 @@ class parser
 
 	fn lookupBlockEnum(name:string) int64, bool
 	{
-		for i = len(self.enumScopes) - 1; i >= 1; i -= 1
+		if len(self.enumScopes) == 0
 		{
-			if i < len(self.shadowScopes) and self.shadowScopes[i][name]
+			ret 0, false
+		}
+		sd = self.highestShadowDepth(name)
+		for i = len(self.enumScopes) - 1; i >= 0; i -= 1
+		{
+			d = self.enumScopeDepths[i]
+			if d < 1 { break }
+			if sd >= d
 			{
 				ret 0, false
 			}
@@ -125,15 +162,37 @@ class parser
 		ret 0, false
 	}
 
+	fn defineEnumConst(name:string, val:int64)
+	{
+		if self.scopeDepth > 0
+		{
+			n = len(self.enumScopeDepths)
+			if n == 0 or self.enumScopeDepths[n - 1] != self.scopeDepth
+			{
+				append(self.enumScopes, new(map[string]int64))
+				append(self.enumScopeDepths, self.scopeDepth)
+				n += 1
+			}
+			self.enumScopes[n - 1][name] = val
+		}
+		else
+		{
+			self.enumConsts[name] = val
+		}
+	}
+
 	fn declareLocalLabel(name:string)
 	{
-		if len(self.labelScopes) == 0
-		{
-			ret
-		}
 		self.anonCount += 1
 		mangled = "__ec_ll_" + self.anonCount.str() + "_" + name
-		self.labelScopes[len(self.labelScopes) - 1][name] = mangled
+		n = len(self.labelScopeDepths)
+		if n == 0 or self.labelScopeDepths[n - 1] != self.scopeDepth
+		{
+			append(self.labelScopes, new(map[string]string))
+			append(self.labelScopeDepths, self.scopeDepth)
+			n += 1
+		}
+		self.labelScopes[n - 1][name] = mangled
 	}
 
 	fn resolveLocalLabel(name:string) string
@@ -156,9 +215,16 @@ class parser
 			ret
 		}
 		_, isTd = self.typedefs[name]
-		if isTd and len(self.shadowScopes) > 0
+		if isTd
 		{
-			self.shadowScopes[len(self.shadowScopes) - 1][name] = true
+			n = len(self.shadowScopeDepths)
+			if n == 0 or self.shadowScopeDepths[n - 1] != self.scopeDepth
+			{
+				append(self.shadowScopes, new(map[string]bool))
+				append(self.shadowScopeDepths, self.scopeDepth)
+				n += 1
+			}
+			self.shadowScopes[n - 1][name] = true
 		}
 	}
 
@@ -195,13 +261,25 @@ class parser
 
 	fn lookupTagCurrent(key:string) ast.Type, bool
 	{
-		t, ok = self.tagScopes[len(self.tagScopes) - 1][key]
+		n = len(self.tagScopeDepths)
+		if n == 0 or self.tagScopeDepths[n - 1] != self.scopeDepth
+		{
+			ret nil, false
+		}
+		t, ok = self.tagScopes[n - 1][key]
 		ret t, ok
 	}
 
 	fn defineTag(key:string, t:ast.Type)
 	{
-		self.tagScopes[len(self.tagScopes) - 1][key] = t
+		n = len(self.tagScopeDepths)
+		if n == 0 or self.tagScopeDepths[n - 1] != self.scopeDepth
+		{
+			append(self.tagScopes, new(map[string]ast.Type))
+			append(self.tagScopeDepths, self.scopeDepth)
+			n += 1
+		}
+		self.tagScopes[n - 1][key] = t
 	}
 
 	fn peek() borrow(self) lexer.Token
