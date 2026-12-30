@@ -437,3 +437,45 @@ fn testTbaaDisjointStructAndCharUnionSafety(t:test.Tester)
 	t.equal(cntLoads(modNoSA.functions[0]), 2, "-fno-strict-aliasing disables TBAA load elimination")
 	t.equal(cntLoads(modNoSA.functions[1]), 2, "-fno-strict-aliasing disables disjoint struct field TBAA")
 }
+
+fn testHoistDiamondConstsMultiPredSafety(t:test.Tester)
+{
+	src = "struct G { char pad[80]; int nilval; };\n" +
+		"struct L { void *a, *b; struct G *g; };\n" +
+		"struct TV { long long v; unsigned char tt; };\n" +
+		"extern const struct TV *idx2v(struct L *l, int idx);\n" +
+		"int my_type(struct L *l, int idx) {\n" +
+		"  const struct TV *o = idx2v(l, idx);\n" +
+		"  int valid = ((o->tt & 0xf) != 0) || (o != (const struct TV *)&l->g->nilval);\n" +
+		"  return valid ? (o->tt & 0xf) : -1;\n" +
+		"}\n"
+
+	mod = compileIR(src)
+	Optimize(mod, 2)
+	f = mod.functions[0]
+	// Verify every vreg used by OpAnd in my_type is defined in the same basic block
+	// or in the entry block (dominating all paths), never in a non-dominating side block.
+	defBlock = make([]int64, f.vregCount, f.vregCount)
+	for i = 0; i < f.vregCount; i += 1 { defBlock[i] = -1 }
+	curBlk:int64 = 0
+	for inst = f.insts
+	{
+		if inst.op == OpLabel { curBlk += 1 }
+		if inst.dst >= 0 and inst.dst < f.vregCount
+		{
+			defBlock[inst.dst] = curBlk
+		}
+	}
+	curBlk = 0
+	andSafe = true
+	for inst = f.insts
+	{
+		if inst.op == OpLabel { curBlk += 1 }
+		if inst.op == OpAnd
+		{
+			if inst.src1 >= 0 and defBlock[inst.src1] != 0 and defBlock[inst.src1] != curBlk { andSafe = false }
+			if inst.src2 >= 0 and defBlock[inst.src2] != 0 and defBlock[inst.src2] != curBlk { andSafe = false }
+		}
+	}
+	t.expect(andSafe, "hoistDiamondConsts must not hoist OpConst out of a multi-predecessor arm")
+}

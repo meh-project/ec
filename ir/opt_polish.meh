@@ -1955,20 +1955,80 @@ fn hoistDiamondConsts(f:Function, sc:optScratch) bool
 		ret false
 	}
 	defCount = optComputeDefCountsInto(f, sc)
+	lc = optMaxLabel(f)
+	sc.ensureLabelCap(lc)
+	for li = 0; li < lc; li += 1
+	{
+		sc.labelPreds[li] = 0
+	}
+	sc.lblGen += 1
+	pinGen = sc.lblGen
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		op = inst.op
+		if op == OpLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc and len(inst.globalName) > 0
+			{
+				sc.lblMark[inst.labelId] = pinGen
+			}
+		}
+		else if op == OpBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+		}
+		else if op == OpCondBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.labelPreds[inst.labelId] += 1 }
+			if inst.falseLabel >= 0 and inst.falseLabel < lc { sc.labelPreds[inst.falseLabel] += 1 }
+		}
+		else if op == OpAddrLabel
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+		}
+		else if op == OpSwitch
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { sc.lblMark[inst.labelId] = pinGen }
+			for sl = inst.switchLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+		else if op == OpIndirectBr
+		{
+			for sl = inst.switchLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+		else if op == OpInlineAsm and len(inst.asmLabels) > 0
+		{
+			for sl = inst.asmLabels
+			{
+				if sl >= 0 and sl < lc { sc.lblMark[sl] = pinGen }
+			}
+		}
+	}
 	moveTo = new(map[int64][]Inst)
 	dropPos = new(map[int64]bool)
 	changed = false
 	for i = 0; i + 6 < n; i += 1
 	{
 		br = f.insts[i]
-		if br.op != OpCondBr
+		if br.op != OpCondBr or br.labelId == br.falseLabel
 		{
 			continue
 		}
 		// Match fallthrough true label right after OpCondBr.
 		tStart = i + 1
+		trueArmSafe = true
 		if f.insts[tStart].op == OpLabel and f.insts[tStart].labelId == br.labelId
 		{
+			if br.labelId < 0 or br.labelId >= lc or sc.labelPreds[br.labelId] != 1 or sc.lblMark[br.labelId] == pinGen
+			{
+				trueArmSafe = false
+			}
 			tStart += 1
 		}
 		// True arm: 1 or 2 insts followed by OpBr Ljoin.
@@ -1991,6 +2051,7 @@ fn hoistDiamondConsts(f:Function, sc:optScratch) bool
 		{
 			continue
 		}
+		falseArmSafe = br.falseLabel >= 0 and br.falseLabel < lc and sc.labelPreds[br.falseLabel] == 1 and sc.lblMark[br.falseLabel] != pinGen
 		fStart = brJoinIdx + 2
 		// False arm: 1 or 2 insts followed by OpLabel joinLbl.
 		joinIdx:int64 = -1
@@ -2021,7 +2082,7 @@ fn hoistDiamondConsts(f:Function, sc:optScratch) bool
 			}
 		}
 		// Check true arm for [OpConst c (defCount==1), pure ALU using c].
-		if brJoinIdx - tStart == 2 and !dropPos[tStart]
+		if trueArmSafe and brJoinIdx - tStart == 2 and !dropPos[tStart]
 		{
 			c0 = f.insts[tStart]
 			a0 = f.insts[tStart + 1]
@@ -2036,7 +2097,7 @@ fn hoistDiamondConsts(f:Function, sc:optScratch) bool
 			}
 		}
 		// Check false arm for [OpConst c (defCount==1), pure ALU using c].
-		if joinIdx - fStart == 2 and !dropPos[fStart]
+		if falseArmSafe and joinIdx - fStart == 2 and !dropPos[fStart]
 		{
 			c1 = f.insts[fStart]
 			a1 = f.insts[fStart + 1]
