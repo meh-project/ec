@@ -1228,7 +1228,7 @@ fn optimizeOneFunc(mod:Module, fi:int64, constGlobals:map[string]GlobalVar, optL
 			sc = new optScratch
 			sc.strictAliasing = !mod.noStrictAliasing
 			corePasses = buildCorePasses(mod, constGlobals, sc)
-			f, bigScratch = optimizeFunctionTimedArena(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb, bigScratch)
+			f, bigScratch = optimizeFunctionTimedArena(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb, bigScratch, bigPrev)
 			mem.SwitchArena(outArena)
 			pf = persistFunctionFull(f)
 			mem.SwitchArena(bigPrev)
@@ -1249,23 +1249,21 @@ fn optimizeOneFunc(mod:Module, fi:int64, constGlobals:map[string]GlobalVar, optL
 		if useOutArena and len(f.insts) >= 1000
 		{
 			// Inlining promoted this function past the big-function threshold:
-			// move it into a dedicated bigScratch and immediately rewind scratch.
+			// run the heavy O2 passes in a dedicated bigScratch arena.
 			bigScratch = mem.NewArena()
 			bigPrev = mem.SwitchArena(bigScratch)
 			f = persistFunctionFull(f)
 			f.persisted = false
-			mem.SwitchArena(bigPrev)
-			mem.Rewind(optMark)
-			mem.SwitchArena(bigScratch)
 			sc = new optScratch
 			sc.strictAliasing = !mod.noStrictAliasing
 			corePasses = buildCorePasses(mod, constGlobals, sc)
-			f, bigScratch = optimizeFunctionTimedArena(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb, bigScratch)
+			f, bigScratch = optimizeFunctionTimedArena(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb, bigScratch, bigPrev)
 			mem.SwitchArena(outArena)
 			pf = persistFunctionFull(f)
 			mem.SwitchArena(bigPrev)
 			mod.functions[fi] = pf
 			bigScratch.Destroy()
+			mem.Rewind(optMark)
 			ret
 		}
 		sc = new optScratch
@@ -1308,8 +1306,9 @@ fn optimizeOneFunc(mod:Module, fi:int64, constGlobals:map[string]GlobalVar, optL
 	}
 }
 
-fn compactBigOptArena(f:Function, mod:Module, curArena:mem.Arena) Function, mem.Arena, optScratch
+fn compactBigOptArena(f:Function, mod:Module, curArena:mem.Arena, parentArena:mem.Arena) Function, mem.Arena, optScratch
 {
+	mem.SwitchArena(parentArena)
 	nextArena = mem.NewArena()
 	mem.SwitchArena(nextArena)
 	nf = persistFunctionFull(f)
@@ -1321,10 +1320,10 @@ fn compactBigOptArena(f:Function, mod:Module, curArena:mem.Arena) Function, mem.
 
 fn optimizeFunctionTimed(f:Function, mod:Module, constGlobals:map[string]GlobalVar, corePasses:[]FuncPass, sc:optScratch, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64, passKb:[]int64)
 {
-	_, _ = optimizeFunctionTimedArena(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb, nil)
+	_, _ = optimizeFunctionTimedArena(f, mod, constGlobals, corePasses, sc, optLevel, optSize, traceOpt, passMs, passKb, nil, nil)
 }
 
-fn optimizeFunctionTimedArena(f:Function, mod:Module, constGlobals:map[string]GlobalVar, corePasses:[]FuncPass, sc:optScratch, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64, passKb:[]int64, bigArena:mem.Arena) Function, mem.Arena
+fn optimizeFunctionTimedArena(f:Function, mod:Module, constGlobals:map[string]GlobalVar, corePasses:[]FuncPass, sc:optScratch, optLevel:int64, optSize:bool, traceOpt:bool, passMs:[]int64, passKb:[]int64, bigArena:mem.Arena, parentArena:mem.Arena) Function, mem.Arena
 {
 	if optLevel >= 2
 	{
@@ -1355,7 +1354,7 @@ fn optimizeFunctionTimedArena(f:Function, mod:Module, constGlobals:map[string]Gl
 		}
 		if bigArena != nil
 		{
-			f, bigArena, sc = compactBigOptArena(f, mod, bigArena)
+			f, bigArena, sc = compactBigOptArena(f, mod, bigArena, parentArena)
 			corePasses = buildCorePasses(mod, constGlobals, sc)
 		}
 	}
@@ -1474,7 +1473,7 @@ fn optimizeFunctionTimedArena(f:Function, mod:Module, constGlobals:map[string]Gl
 			eliminateDeadCodeWithScratch(f, sc)
 		}
 		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[12] += t1 - t0; if r1 > r0 { passKb[12] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
-		if bigArena != nil { f, bigArena, sc = compactBigOptArena(f, mod, bigArena) }
+		if bigArena != nil { f, bigArena, sc = compactBigOptArena(f, mod, bigArena, parentArena) }
 		if len(f.ehPads) == 0 and runRewindIfUnchanged(f, threadConditionalJumps)
 		{
 			threadBranches(f)
@@ -1499,7 +1498,7 @@ fn optimizeFunctionTimedArena(f:Function, mod:Module, constGlobals:map[string]Gl
 			hoistDiamondConsts(f, sc)
 		}
 		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[13] += t1 - t0; if r1 > r0 { passKb[13] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
-		if bigArena != nil { f, bigArena, sc = compactBigOptArena(f, mod, bigArena) }
+		if bigArena != nil { f, bigArena, sc = compactBigOptArena(f, mod, bigArena, parentArena) }
 		if len(f.ehPads) == 0 and !optSize
 		{
 			if hasLoop
@@ -1555,7 +1554,7 @@ fn optimizeFunctionTimedArena(f:Function, mod:Module, constGlobals:map[string]Gl
 			if hasLoop { runRewindIfUnchanged(f, rotateLoopLatches) }
 		}
 		if traceOpt { t1 = clock(); r1 = os.PeakRSS(); passMs[14] += t1 - t0; if r1 > r0 { passKb[14] += (r1 - r0) >> 10 }; t0 = t1; r0 = r1 }
-		if bigArena != nil { f, bigArena, sc = compactBigOptArena(f, mod, bigArena) }
+		if bigArena != nil { f, bigArena, sc = compactBigOptArena(f, mod, bigArena, parentArena) }
 		if len(f.ehPads) == 0 and !optSize
 		{
 			splitCallFreeLoopInvariants(f, sc)
