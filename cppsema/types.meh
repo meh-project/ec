@@ -2638,6 +2638,35 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 				ret 2
 			}
 		}
+		else if f.kind == cppparse.TypeStruct
+		{
+			// C++17 [dcl.init.ref]/4: non-const T& can bind directly to a user-defined
+			// conversion operator returning a reference-compatible lvalue reference `U&`
+			// (e.g. `hb_reference_wrapper<T>::operator T& ()`).
+			refConvStack = new([]cppparse.Type)
+			append(refConvStack, f)
+			for len(refConvStack) > 0
+			{
+				curRC = refConvStack[len(refConvStack) - 1]
+				refConvStack = refConvStack[:len(refConvStack) - 1]
+				for m = curRC.methods
+				{
+					if m.opKind != cppparse.OpConv or m.isExplicit or m.retType == nil { continue }
+					if f.isConst and !m.isConstMethod { continue }
+					if m.retType.kind == cppparse.TypeRef and m.retType.elem != nil and !m.retType.elem.isConst
+					{
+						if cppparse.TypesEqualIgnoringTopConst(m.retType.elem, target) or (m.retType.elem.kind == cppparse.TypeStruct and target.kind == cppparse.TypeStruct and isDerivedFrom(m.retType.elem, target))
+						{
+							ret 5
+						}
+					}
+				}
+				for bs = curRC.bases
+				{
+					if bs.baseType != nil { append(refConvStack, bs.baseType) }
+				}
+			}
+		}
 		ret -1
 	}
 
@@ -3131,7 +3160,13 @@ fn moreDerivedCandidate(c:checker, a:cppparse.FuncSig, b:cppparse.FuncSig, nChec
 		{
 			ea = pa.elem
 			eb = pb.elem
-			if ea != nil and eb != nil and ea.kind == cppparse.TypeStruct and eb.kind == cppparse.TypeStruct
+			if ea != nil and eb != nil and cppparse.TypesEqualIgnoringTopConst(ea, eb)
+			{
+				// [over.ics.rank]/3.2.5: less cv-qualified pointer/ref beats more cv-qualified (e.g. void* vs const void*)
+				if !ea.isConst and eb.isConst { aBetter = true }
+				else if ea.isConst and !eb.isConst { bBetter = true }
+			}
+			else if ea != nil and eb != nil and ea.kind == cppparse.TypeStruct and eb.kind == cppparse.TypeStruct
 			{
 				if !cppparse.TypesEqualIgnoringTopConst(ea, eb)
 				{

@@ -523,6 +523,7 @@ fn wrapCtorArgs(c:checker, args:[]cppparse.Expr, ctor:cppparse.FuncSig)
 	{
 		args[ai] = wrapImplicitArg(c, args[ai], ctor.paramTypes[ai])
 	}
+	ensureDefaultArgsChecked(c, ctor, len(args))
 	for pi = 0; pi < len(ctor.paramTypes); pi += 1
 	{
 		pt = ctor.paramTypes[pi]
@@ -537,6 +538,30 @@ fn wrapCtorArgs(c:checker, args:[]cppparse.Expr, ctor:cppparse.FuncSig)
 	}
 }
 
+fn ensureDefaultArgsChecked(c:checker, sig:cppparse.FuncSig, nSupplied:int64)
+{
+	if sig == nil or len(sig.defaultArgExprs) == 0 { ret }
+	for di = nSupplied; di < len(sig.paramTypes) and di < len(sig.defaultArgExprs); di += 1
+	{
+		de = sig.defaultArgExprs[di]
+		if de != nil and de.type == nil
+		{
+			prevClsD = c.curClass
+			prevNsD = c.nsPath
+			prevScD = c.scope
+			if sig.ownerClassType != nil { c.curClass = sig.ownerClassType }
+			if len(sig.nsPath) > 0 { c.nsPath = sig.nsPath }
+			c.scope = nil
+			_ = checkExpr(c, de)
+			wrapped = wrapImplicitArg(c, de, sig.paramTypes[di])
+			sig.defaultArgExprs[di] = wrapped
+			c.curClass = prevClsD
+			c.nsPath = prevNsD
+			c.scope = prevScD
+		}
+	}
+}
+
 fn applyCallRetType(c:checker, e:cppparse.Expr, sig:cppparse.FuncSig) cppparse.Type
 {
 	ensureMethodInstantiated(c, sig)
@@ -545,6 +570,7 @@ fn applyCallRetType(c:checker, e:cppparse.Expr, sig:cppparse.FuncSig) cppparse.T
 	{
 		e.args[ai] = wrapImplicitArg(c, e.args[ai], sig.paramTypes[ai])
 	}
+	ensureDefaultArgsChecked(c, sig, len(e.args))
 	if len(e.args) == 0 and e.resolvedOp != nil and e.right != nil
 	{
 		if sig.ownerClass != "" and len(sig.paramTypes) >= 1
@@ -766,6 +792,7 @@ fn tryApplyConvOp(c:checker, e:cppparse.Expr, dstT:cppparse.Type, allowExplicit:
 	ce.targetType = dstT
 	ce.type = dstT.stripRef()
 	ce.resolvedOp = conv
+	if conv.retType != nil and conv.retType.kind == cppparse.TypeRef { ce.isLValue = true }
 	ret ce, true
 }
 
@@ -3594,6 +3621,26 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 				e.isLValue = false
 				ret e.type
+			}
+			// Static member function accessed via object/pointer (e.g. `this->format4_accel.get_glyph_func`)
+			smCands = collectMethodsInHierarchy(base, e.name, false)
+			for sm = smCands
+			{
+				if sm.isStatic
+				{
+					ensureSigMangled(c, sm)
+					ensureMethodInstantiated(c, sm)
+					e.resolvedFunc = sm
+					e.resolvedIsGlobal = true
+					e.resolvedGlobalMangled = sm.mangledName
+					ftSM = new cppparse.Type(cppparse.TypeFunc)
+					ftSM.elem = sm.retType
+					ftSM.paramTypes = sm.paramTypes
+					ftSM.isVariadic = sm.isVariadic
+					e.type = cppparse.MakePtrType(ftSM)
+					e.isLValue = false
+					ret e.type
+				}
 			}
 			c.diags.addError(e.span, "struct '" + base.name + "' has no member '" + e.name + "'")
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
