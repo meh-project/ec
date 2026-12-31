@@ -2588,6 +2588,92 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 				else if e.left.name == "__builtin_bswap32" { bsSz = 4 }
 				ret lowerCppBswap(l, e.args[0], bsSz)
 			}
+			if e.left.name == "__builtin_fpclassify" and len(e.args) == 6
+			{
+				nanV = lowerExpr(l, e.args[0])
+				infV = lowerExpr(l, e.args[1])
+				normV = lowerExpr(l, e.args[2])
+				subV = lowerExpr(l, e.args[3])
+				zeroV = lowerExpr(l, e.args[4])
+				av = lowerExpr(l, e.args[5])
+				at = e.args[5].type
+				fSz:int64 = 8
+				if at != nil and at.stripRef().kind == cppparse.TypeFloat and at.stripRef().size == 4 { fSz = 4 }
+				tmpS = l.defineLocal("", cppparse.MakeIntType(cppparse.IntULongLong, 8, true), false)
+				l.emitStoreLocal(tmpS, av, fSz, true)
+				bits = l.emitLoadLocal(tmpS, fSz, true, false)
+				expShift:int64 = 52
+				expMask:int64 = 0x7FF
+				mantMask:int64 = 0x000FFFFFFFFFFFFF
+				if fSz == 4
+				{
+					expShift = 23
+					expMask = 0xFF
+					mantMask = 0x007FFFFF
+				}
+				sh = l.fnCur.newVreg()
+				shi = new ir.Inst(ir.OpLShr)
+				shi.dst = sh; shi.src1 = bits; shi.src2 = l.emitConst(expShift, fSz); shi.size = fSz; shi.isUnsigned = true
+				l.fnCur.emit(shi)
+				expV = l.fnCur.newVreg()
+				ei = new ir.Inst(ir.OpAnd)
+				ei.dst = expV; ei.src1 = sh; ei.src2 = l.emitConst(expMask, fSz); ei.size = fSz; ei.isUnsigned = true
+				l.fnCur.emit(ei)
+				mantV = l.fnCur.newVreg()
+				mi = new ir.Inst(ir.OpAnd)
+				mi.dst = mantV; mi.src1 = bits; mi.src2 = l.emitConst(mantMask, fSz); mi.size = fSz; mi.isUnsigned = true
+				l.fnCur.emit(mi)
+				resSlot = l.defineLocal("", cppparse.MakeIntType(cppparse.IntInt, 4, false), false)
+				lblMaxExp = l.fnCur.newLabel()
+				lblNotMax = l.fnCur.newLabel()
+				lblZeroExp = l.fnCur.newLabel()
+				lblNorm = l.fnCur.newLabel()
+				lblNan = l.fnCur.newLabel()
+				lblInf = l.fnCur.newLabel()
+				lblZero = l.fnCur.newLabel()
+				lblSub = l.fnCur.newLabel()
+				lblDone = l.fnCur.newLabel()
+				cMax = l.fnCur.newVreg()
+				cmi = new ir.Inst(ir.OpCmpEq)
+				cmi.dst = cMax; cmi.src1 = expV; cmi.src2 = l.emitConst(expMask, fSz); cmi.size = fSz; cmi.isUnsigned = true
+				l.fnCur.emit(cmi)
+				l.emitCondBr(cMax, lblMaxExp, lblNotMax)
+				l.emitLabel(lblMaxExp)
+				cM0 = l.fnCur.newVreg()
+				cm0 = new ir.Inst(ir.OpCmpEq)
+				cm0.dst = cM0; cm0.src1 = mantV; cm0.src2 = l.emitConst(0, fSz); cm0.size = fSz; cm0.isUnsigned = true
+				l.fnCur.emit(cm0)
+				l.emitCondBr(cM0, lblInf, lblNan)
+				l.emitLabel(lblInf)
+				l.emitStoreLocal(resSlot, infV, 4, false)
+				l.emitBr(lblDone)
+				l.emitLabel(lblNan)
+				l.emitStoreLocal(resSlot, nanV, 4, false)
+				l.emitBr(lblDone)
+				l.emitLabel(lblNotMax)
+				cZ0 = l.fnCur.newVreg()
+				cz0 = new ir.Inst(ir.OpCmpEq)
+				cz0.dst = cZ0; cz0.src1 = expV; cz0.src2 = l.emitConst(0, fSz); cz0.size = fSz; cz0.isUnsigned = true
+				l.fnCur.emit(cz0)
+				l.emitCondBr(cZ0, lblZeroExp, lblNorm)
+				l.emitLabel(lblZeroExp)
+				cM1 = l.fnCur.newVreg()
+				cm1 = new ir.Inst(ir.OpCmpEq)
+				cm1.dst = cM1; cm1.src1 = mantV; cm1.src2 = l.emitConst(0, fSz); cm1.size = fSz; cm1.isUnsigned = true
+				l.fnCur.emit(cm1)
+				l.emitCondBr(cM1, lblZero, lblSub)
+				l.emitLabel(lblZero)
+				l.emitStoreLocal(resSlot, zeroV, 4, false)
+				l.emitBr(lblDone)
+				l.emitLabel(lblSub)
+				l.emitStoreLocal(resSlot, subV, 4, false)
+				l.emitBr(lblDone)
+				l.emitLabel(lblNorm)
+				l.emitStoreLocal(resSlot, normV, 4, false)
+				l.emitBr(lblDone)
+				l.emitLabel(lblDone)
+				ret l.emitLoadLocal(resSlot, 4, false, false)
+			}
 			if (e.left.name == "__builtin_isfinite" or e.left.name == "__builtin_isnan" or e.left.name == "__builtin_isinf" or e.left.name == "__builtin_signbit") and len(e.args) == 1
 			{
 				av = lowerExpr(l, e.args[0])
