@@ -715,6 +715,11 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 	}
 	if e.kind == cppparse.ExprUnary
 	{
+		if e.op == cppparse.UnaryDeref
+		{
+			mmv, okMM = evalConstMinMaxElement(c, e, fr)
+			if okMM { ret mmv, true }
+		}
 		if e.op == cppparse.UnaryDeref and e.left != nil and e.left.kind == cppparse.ExprIdent
 		{
 			pa, okP = fr.ptrArr[e.left.name]
@@ -1462,27 +1467,90 @@ fn evalConstPtrArg(c:checker, e:cppparse.Expr, fr:cexprFrame) []int64, int64, bo
 		}
 		ret nil, 0, false
 	}
-	if e.kind == cppparse.ExprIdent and len(e.qualifiers) == 0
+	if e.kind == cppparse.ExprStringLit
 	{
-		if fr != nil
+		sArr = new([]int64)
+		for si = 0; si < len(e.strVal); si += 1 { append(sArr, int64(e.strVal[si])) }
+		append(sArr, 0)
+		ret sArr, 0, true
+	}
+	if e.kind == cppparse.ExprIdent
+	{
+		if len(e.qualifiers) == 0
 		{
-			pa, okP = fr.ptrArr[e.name]
-			if okP { ret pa, fr.ptrIdx[e.name], true }
-			aa, okA = fr.arrays[e.name]
-			if okA { ret aa, 0, true }
+			if fr != nil
+			{
+				pa, okP = fr.ptrArr[e.name]
+				if okP { ret pa, fr.ptrIdx[e.name], true }
+				aa, okA = fr.arrays[e.name]
+				if okA { ret aa, 0, true }
+			}
+			if c.scope != nil
+			{
+				lv, okL = c.scope.lookup(e.name)
+				if okL and lv.hasConstArray { ret lv.constArrayVals, 0, true }
+			}
+			if c.curClass != nil
+			{
+				clsKey = classKey(c.curClass)
+				gv, okG = c.globals[clsKey + "::" + e.name]
+				if okG and gv.hasConstArray { ret gv.constArrayVals, 0, true }
+			}
+			gv2, okG2 = c.globals[qualKey(c.nsPath, e.name)]
+			if okG2 and gv2.hasConstArray { ret gv2.constArrayVals, 0, true }
+			gv3, okG3 = c.globals[e.name]
+			if okG3 and gv3.hasConstArray { ret gv3.constArrayVals, 0, true }
 		}
-		if c.curClass != nil
+		else
 		{
-			clsKey = classKey(c.curClass)
-			gv, okG = c.globals[clsKey + "::" + e.name]
-			if okG and gv.hasConstArray { ret gv.constArrayVals, 0, true }
+			gvQ, okGQ = c.globals[qualKey(e.qualifiers, e.name)]
+			if okGQ and gvQ.hasConstArray { ret gvQ.constArrayVals, 0, true }
+			if len(c.nsPath) > 0
+			{
+				fullQ = new([]string)
+				for s = c.nsPath { append(fullQ, s) }
+				for q = e.qualifiers { append(fullQ, q) }
+				gvQ2, okGQ2 = c.globals[qualKey(fullQ, e.name)]
+				if okGQ2 and gvQ2.hasConstArray { ret gvQ2.constArrayVals, 0, true }
+			}
 		}
-		gv2, okG2 = c.globals[qualKey(c.nsPath, e.name)]
-		if okG2 and gv2.hasConstArray { ret gv2.constArrayVals, 0, true }
-		gv3, okG3 = c.globals[e.name]
-		if okG3 and gv3.hasConstArray { ret gv3.constArrayVals, 0, true }
 	}
 	ret nil, 0, false
+}
+
+fn evalConstMinMaxElement(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
+{
+	if e == nil or e.kind != cppparse.ExprUnary or e.op != cppparse.UnaryDeref { ret 0, false }
+	call = e.left
+	if call == nil or call.kind != cppparse.ExprCall or call.left == nil or call.left.kind != cppparse.ExprIdent { ret 0, false }
+	isMin = call.left.name == "min_element"
+	isMax = call.left.name == "max_element"
+	if (!isMin and !isMax) or len(call.args) != 2 { ret 0, false }
+	a0 = call.args[0]
+	a1 = call.args[1]
+	if a0 == nil or a1 == nil { ret 0, false }
+	if a0.kind == cppparse.ExprCall and a0.left != nil and a0.left.kind == cppparse.ExprMember and a0.left.name == "begin" and len(a0.args) == 0 and
+		a1.kind == cppparse.ExprCall and a1.left != nil and a1.left.kind == cppparse.ExprMember and a1.left.name == "end" and len(a1.args) == 0
+	{
+		arr, idx, okA = evalConstPtrArg(c, a0.left.left, fr)
+		if okA and arr != nil and idx < len(arr)
+		{
+			best = arr[idx]
+			for i = idx + 1; i < len(arr); i += 1
+			{
+				if isMin
+				{
+					if arr[i] < best { best = arr[i] }
+				}
+				else
+				{
+					if arr[i] > best { best = arr[i] }
+				}
+			}
+			ret best, true
+		}
+	}
+	ret 0, false
 }
 
 fn lookupMemberAliasInBases(c:checker, st:cppparse.Type, name:string) cppparse.Type, bool
