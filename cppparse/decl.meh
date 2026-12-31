@@ -1581,6 +1581,7 @@ fn parseClassDeclEx(p:parser, isClass:bool, isUnion:bool, isExported:bool, isTyp
 		// Data member (instance or static)
 		baseMt = stripDeclaratorPtrs(mt)
 		mt = p.parseArraySuffixes(mt)
+		_ = p.parseAttributes()
 		fd = new Decl(DeclVar, mname, msp)
 		fd.access = curAccess
 		fd.type = mt
@@ -2160,11 +2161,46 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 	if p.eat(cpplex.TokTypedef)
 	{
 		_ = p.parseAttributes()
-		if (p.peekKind() == cpplex.TokStruct or p.peekKind() == cpplex.TokClass or p.peekKind() == cpplex.TokUnion) and
-			(p.peekAtKind(1) == cpplex.TokLBrace or (p.peekAtKind(1) == cpplex.TokIdent and p.peekAtKind(2) == cpplex.TokLBrace))
+		if p.peekKind() == cpplex.TokStruct or p.peekKind() == cpplex.TokClass or p.peekKind() == cpplex.TokUnion
 		{
-			kw = p.advance().kind
-			ret parseClassDeclEx(p, kw == cpplex.TokClass, kw == cpplex.TokUnion, isExported, true, sp)
+			tdIdx:int64 = 1
+			for
+			{
+				if p.peekAtKind(tdIdx) == cpplex.TokLBracket and p.peekAtKind(tdIdx + 1) == cpplex.TokLBracket
+				{
+					tdIdx += 2
+					bDepth:int64 = 2
+					for bDepth > 0 and p.peekAtKind(tdIdx) != cpplex.TokEOF
+					{
+						if p.peekAtKind(tdIdx) == cpplex.TokLBracket { bDepth += 1 }
+						else if p.peekAtKind(tdIdx) == cpplex.TokRBracket { bDepth -= 1 }
+						tdIdx += 1
+					}
+					continue
+				}
+				if p.peekAtKind(tdIdx) == cpplex.TokIdent and (p.peekAtText(tdIdx) == "__attribute__" or p.peekAtText(tdIdx) == "__attribute")
+				{
+					tdIdx += 1
+					if p.peekAtKind(tdIdx) == cpplex.TokLParen
+					{
+						tdIdx += 1
+						pDepth:int64 = 1
+						for pDepth > 0 and p.peekAtKind(tdIdx) != cpplex.TokEOF
+						{
+							if p.peekAtKind(tdIdx) == cpplex.TokLParen { pDepth += 1 }
+							else if p.peekAtKind(tdIdx) == cpplex.TokRParen { pDepth -= 1 }
+							tdIdx += 1
+						}
+					}
+					continue
+				}
+				break
+			}
+			if p.peekAtKind(tdIdx) == cpplex.TokLBrace or (p.peekAtKind(tdIdx) == cpplex.TokIdent and p.peekAtKind(tdIdx + 1) == cpplex.TokLBrace)
+			{
+				kw = p.advance().kind
+				ret parseClassDeclEx(p, kw == cpplex.TokClass, kw == cpplex.TokUnion, isExported, true, sp)
+			}
 		}
 		if p.peekKind() == cpplex.TokEnum and
 			(p.peekAtKind(1) == cpplex.TokClass or p.peekAtKind(1) == cpplex.TokStruct or p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon or
@@ -2178,7 +2214,60 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		targetT = p.parseType()
 		baseTargetT = targetT
 		aliasName = ""
-		if p.peekKind() == cpplex.TokLParen and (p.peekAtKind(1) == cpplex.TokStar or p.peekAtKind(1) == cpplex.TokCaret or p.peekAtKind(1) == cpplex.TokAmp)
+		isTopMemPtrTd = false
+		if p.peekKind() == cpplex.TokLParen
+		{
+			mpIdx:int64 = 1
+			if p.peekAtKind(mpIdx) == cpplex.TokColonColon { mpIdx += 1 }
+			for p.peekAtKind(mpIdx) == cpplex.TokIdent and p.peekAtKind(mpIdx + 1) == cpplex.TokColonColon
+			{
+				mpIdx += 2
+				if p.peekAtKind(mpIdx) == cpplex.TokStar { isTopMemPtrTd = true; break }
+			}
+		}
+		if isTopMemPtrTd
+		{
+			p.advance() // (
+			if p.peekKind() == cpplex.TokColonColon { p.advance() }
+			for p.peekKind() == cpplex.TokIdent and p.peekAtKind(1) == cpplex.TokColonColon
+			{
+				p.advance()
+				p.advance()
+				if p.peekKind() == cpplex.TokStar { break }
+			}
+			p.advance() // *
+			for p.eat(cpplex.TokConst) {}
+			_ = p.parseAttributes()
+			if p.peekKind() == cpplex.TokIdent { aliasName = p.advanceText() }
+			p.expectKind(cpplex.TokRParen, "')'")
+			if p.peekKind() == cpplex.TokLParen
+			{
+				fpParams, _ = parseParamListVariadic(p)
+				fptypes = new([]Type)
+				for fp = fpParams { append(fptypes, fp.type) }
+				for
+				{
+					if p.eat(cpplex.TokConst) or p.eat(cpplex.TokAmp) or p.eat(cpplex.TokAndAnd) { continue }
+					if p.peekKind() == cpplex.TokIdent and p.peekText() == "volatile" { p.skip(); continue }
+					if p.eat(cpplex.TokNoexcept)
+					{
+						if p.eat(cpplex.TokLParen)
+						{
+							_ = parseExpr(p)
+							p.expectKind(cpplex.TokRParen, "')'")
+						}
+						continue
+					}
+					break
+				}
+				targetT = MakePtrType(MakeFuncType(targetT, fptypes))
+			}
+			else
+			{
+				targetT = MakePtrType(targetT)
+			}
+		}
+		else if p.peekKind() == cpplex.TokLParen and (p.peekAtKind(1) == cpplex.TokStar or p.peekAtKind(1) == cpplex.TokCaret or p.peekAtKind(1) == cpplex.TokAmp)
 		{
 			p.advance() // (
 			isRef = p.advance().kind == cpplex.TokAmp
