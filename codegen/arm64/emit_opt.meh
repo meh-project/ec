@@ -275,8 +275,27 @@ fn isDeadAfter(insts:[]ir.Inst, ra:regAllocResult, consumerIdx:int64, v:int64, v
 	if ra.hasLiveness
 	{
 		b = ra.instToBB[consumerIdx]
+		// O(1) fast path: if v's sole use in the function is at consumerIdx and
+		// it is not live-out of this BB, it cannot be read again after consumerIdx.
+		if v < len(vregUses) and vregUses[v] == 1 and instUsesVreg(insts[consumerIdx], v)
+		{
+			if !(v < len(ra.excluded) and ra.excluded[v]) and v < len(ra.vregReg)
+			{
+				w = v / 64
+				bit = uint64(1) << uint64(v % 64)
+				if (ra.bbLiveOut[b * ra.liveWords + w] & bit) == uint64(0)
+				{
+					ret true
+				}
+			}
+		}
 		end = ra.bbEnd[b]
-		for j = consumerIdx + 1; j < end; j += 1
+		scanEnd = end
+		if scanEnd - consumerIdx > 256
+		{
+			scanEnd = consumerIdx + 256
+		}
+		for j = consumerIdx + 1; j < scanEnd; j += 1
 		{
 			if instUsesVreg(insts[j], v)
 			{
@@ -286,6 +305,10 @@ fn isDeadAfter(insts:[]ir.Inst, ra:regAllocResult, consumerIdx:int64, v:int64, v
 			{
 				ret true
 			}
+		}
+		if scanEnd < end
+		{
+			ret false
 		}
 		if v < len(ra.excluded) and ra.excluded[v]
 		{
@@ -306,7 +329,12 @@ fn isDeadAfter(insts:[]ir.Inst, ra:regAllocResult, consumerIdx:int64, v:int64, v
 	}
 	// Also scan forward within the current straight-line sequence for a redefinition.
 	n = len(insts)
-	for j = consumerIdx + 1; j < n; j += 1
+	scanEnd = n
+	if scanEnd - consumerIdx > 256
+	{
+		scanEnd = consumerIdx + 256
+	}
+	for j = consumerIdx + 1; j < scanEnd; j += 1
 	{
 		ins = insts[j]
 		op = ins.op
@@ -322,6 +350,10 @@ fn isDeadAfter(insts:[]ir.Inst, ra:regAllocResult, consumerIdx:int64, v:int64, v
 		{
 			ret true
 		}
+	}
+	if scanEnd < n
+	{
+		ret false
 	}
 	ret true
 }
