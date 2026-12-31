@@ -2765,6 +2765,10 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				{
 					cl, okCL = tryApplyConvOp(c, e.left, cppparse.MakePtrType(cppparse.MakeVoidType().withConst(true)), false)
 				}
+				if !okCL and rt.kind == cppparse.TypePtr
+				{
+					cl, okCL = tryApplyScalarConvOp(c, e.left)
+				}
 				if okCL { e.left = cl; lt = cl.type; convFallback = true }
 			}
 			else if rt.kind == cppparse.TypeStruct and lt.kind != cppparse.TypeStruct
@@ -2777,6 +2781,10 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				if !okCR and (lt.kind == cppparse.TypeNullptr or (e.left.kind == cppparse.ExprIntLit and e.left.intVal == 0))
 				{
 					cr, okCR = tryApplyConvOp(c, e.right, cppparse.MakePtrType(cppparse.MakeVoidType().withConst(true)), false)
+				}
+				if !okCR and lt.kind == cppparse.TypePtr
+				{
+					cr, okCR = tryApplyScalarConvOp(c, e.right)
 				}
 				if okCR { e.right = cr; rt = cr.type; convFallback = true }
 			}
@@ -3404,6 +3412,16 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if !ok
 		{
+			evC, okEv = lookupClassConstMember(c, base, e.name)
+			if okEv
+			{
+				e.kind = cppparse.ExprIntLit
+				e.intVal = uint64(evC)
+				e.left = nil
+				e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+				e.isLValue = false
+				ret e.type
+			}
 			c.diags.addError(e.span, "struct '" + base.name + "' has no member '" + e.name + "'")
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 			ret e.type
@@ -5509,17 +5527,28 @@ fn evalOffsetof(c:checker, e:cppparse.Expr) int64, bool
 	if rt == nil or rt.kind != cppparse.TypeStruct { ret 0, false }
 	totalOff:int64 = 0
 	curT = rt
-	for seg = e.qualifiers
+	argIdx:int64 = 0
+	segs = new([]string)
+	for seg = e.qualifiers { append(segs, seg) }
+	append(segs, e.name)
+	for seg = segs
 	{
+		if seg == "[]"
+		{
+			if curT == nil or curT.kind != cppparse.TypeArray or curT.elem == nil or argIdx >= len(e.args) { ret 0, false }
+			iv, okI = evalConstInt(c, e.args[argIdx])
+			if !okI { ret 0, false }
+			argIdx += 1
+			totalOff += iv * curT.elem.size
+			curT = curT.elem.stripRef()
+			continue
+		}
+		if curT == nil or curT.kind != cppparse.TypeStruct { ret 0, false }
 		fld, _, baseOff, found = lookupFieldInHierarchy(curT, seg)
 		if !found or fld == nil { ret 0, false }
 		totalOff += baseOff + fld.offset
 		curT = fld.type.stripRef()
-		if curT == nil or curT.kind != cppparse.TypeStruct { ret 0, false }
 	}
-	fld, _, baseOff, found = lookupFieldInHierarchy(curT, e.name)
-	if !found or fld == nil { ret 0, false }
-	totalOff += baseOff + fld.offset
 	ret totalOff, true
 }
 
