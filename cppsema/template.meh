@@ -1760,6 +1760,35 @@ fn completeClassTemplateInst(c:checker, st:cppparse.Type, entries:[]TemplateEntr
 	}
 	instDecl.methods = concreteMethods
 
+	// Pre-register simple non-template member `using` aliases BEFORE static constexpr fields
+	// so static constexpr initialisers like `using type = _Tp; static constexpr bool is_signed = type(-1) < type(0);`
+	// resolve `type` to the substituted type rather than falling back to int.
+	for sdU = instDecl.decls
+	{
+		if sdU.kind == cppparse.DeclUsing and len(sdU.templateParams) == 0 and sdU.type != nil
+		{
+			if isDecltypeOfClassField(sdU.type, instDecl.fields) or typeContainsDecltype(sdU.type)
+			{
+				continue
+			}
+			if len(st.templateArgs) > 0 and sdU.type.kind == cppparse.TypeNamed and sdU.type.name == st.name and len(sdU.type.templateArgs) > 0
+			{
+				continue
+			}
+			prevDU = c.diags
+			c.diags = new diag.List()
+			c.inPtrOrRefDepth += 1
+			rtU = resolveType(c, sdU.type, sdU.span)
+			c.inPtrOrRefDepth -= 1
+			hadEU = c.diags.hasErrors()
+			c.diags = prevDU
+			if !hadEU and rtU != nil
+			{
+				c.aliases[cacheKey + "::" + sdU.name] = rtU
+			}
+		}
+	}
+
 	// Pre-register static const/constexpr member values so member `using` aliases can reference them
 	for fd = instDecl.fields
 	{
@@ -3037,6 +3066,8 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 	c.inUnevaluated = true
 	if len(entry.nsPath) > 0 and len(fnDecl.nsPath) == 0 { fnDecl.nsPath = entry.nsPath }
 	if ownerCls != nil { fnDecl.ownerClass = ownerCls }
+	c.nsPath = entry.nsPath
+	if ownerCls != nil { c.curClass = ownerCls }
 	env, concreteArgs, ok = deduceFuncArgs(c, fnDecl, explicitRaw, argTypes, argCats, sp)
 	if ok and !probe.hasErrors()
 	{
