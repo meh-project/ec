@@ -4561,8 +4561,25 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if len(id.qualifiers) == 0 and id.name == "__builtin_constant_p"
 		{
+			isCP:uint64 = uint64(0)
+			if len(e.args) == 1 and e.args[0] != nil
+			{
+				a0CP = e.args[0]
+				if a0CP.kind == cppparse.ExprStringLit or a0CP.kind == cppparse.ExprIntLit or a0CP.kind == cppparse.ExprFloatLit or a0CP.kind == cppparse.ExprBoolLit or a0CP.kind == cppparse.ExprNullptr
+				{
+					isCP = uint64(1)
+				}
+				else
+				{
+					prevDCP = c.diags
+					c.diags = new diag.List()
+					_, okCP = evalConstInt(c, a0CP)
+					c.diags = prevDCP
+					if okCP { isCP = uint64(1) }
+				}
+			}
 			e.kind = cppparse.ExprIntLit
-			e.intVal = uint64(0)
+			e.intVal = isCP
 			e.left = nil
 			e.args = new([]cppparse.Expr)
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
@@ -6867,6 +6884,17 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		{
 			ret 1, true
 		}
+		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.qualifiers) == 0 and e.left.name == "__builtin_constant_p" and len(e.args) == 1
+		{
+			a0CP = e.args[0]
+			if a0CP != nil and (a0CP.kind == cppparse.ExprStringLit or a0CP.kind == cppparse.ExprIntLit or a0CP.kind == cppparse.ExprFloatLit or a0CP.kind == cppparse.ExprBoolLit or a0CP.kind == cppparse.ExprNullptr)
+			{
+				ret 1, true
+			}
+			_, okCP = evalConstInt(c, a0CP)
+			if okCP { ret 1, true }
+			ret 0, true
+		}
 		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.args) == 1 and e.args[0] != nil and e.args[0].kind == cppparse.ExprStringLit
 		{
 			if e.left.name == "__builtin_strlen" or (e.left.name == "length" and e.left.targetType != nil and e.left.targetType.name == "char_traits")
@@ -7031,7 +7059,9 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 	hasSpecialArg = false
 	for a = args
 	{
-		if a.kind == cppparse.ExprInitList or (a.kind == cppparse.ExprIntLit and a.intVal == 0) or (a.kind == cppparse.ExprUnary and a.op == cppparse.UnaryAddr and a.left != nil and a.left.kind == cppparse.ExprIdent and (len(a.left.qualifiers) > 0 or a.left.targetType != nil))
+		if a.kind == cppparse.ExprInitList or (a.kind == cppparse.ExprIntLit and a.intVal == 0) or
+			(a.kind == cppparse.ExprUnary and a.op == cppparse.UnaryAddr and a.left != nil and a.left.kind == cppparse.ExprIdent and (len(a.left.qualifiers) > 0 or a.left.targetType != nil)) or
+			(a.kind == cppparse.ExprIdent and (len(a.qualifiers) > 0 or a.targetType != nil))
 		{
 			hasSpecialArg = true
 			break
@@ -7058,26 +7088,35 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 				argTypes[ai] = cppparse.MakeNullptrType()
 				continue
 			}
-			if args[ai].kind == cppparse.ExprUnary and args[ai].op == cppparse.UnaryAddr and args[ai].left != nil and args[ai].left.kind == cppparse.ExprIdent and (len(args[ai].left.qualifiers) > 0 or args[ai].left.targetType != nil) and ai < len(cand.paramTypes)
+			fnIdArg:cppparse.Expr = nil
+			if args[ai].kind == cppparse.ExprUnary and args[ai].op == cppparse.UnaryAddr and args[ai].left != nil and args[ai].left.kind == cppparse.ExprIdent and (len(args[ai].left.qualifiers) > 0 or args[ai].left.targetType != nil)
+			{
+				fnIdArg = args[ai].left
+			}
+			else if args[ai].kind == cppparse.ExprIdent and (len(args[ai].qualifiers) > 0 or args[ai].targetType != nil)
+			{
+				fnIdArg = args[ai]
+			}
+			if fnIdArg != nil and ai < len(cand.paramTypes)
 			{
 				ptF = cand.paramTypes[ai].stripRef()
 				if ptF.kind == cppparse.TypePtr and ptF.elem != nil and ptF.elem.kind == cppparse.TypeFunc
 				{
 					qClsF:cppparse.Type = nil
 					okQCF = false
-					if args[ai].left.targetType != nil
+					if fnIdArg.targetType != nil
 					{
-						qClsF = resolveType(c, args[ai].left.targetType, args[ai].span)
+						qClsF = resolveType(c, fnIdArg.targetType, args[ai].span)
 						okQCF = qClsF != nil and qClsF.kind == cppparse.TypeStruct
 					}
-					else if len(args[ai].left.qualifiers) > 0
+					else if len(fnIdArg.qualifiers) > 0
 					{
-						qClsF, okQCF = lookupType(c, args[ai].left.qualifiers[:len(args[ai].left.qualifiers) - 1], args[ai].left.qualifiers[len(args[ai].left.qualifiers) - 1])
+						qClsF, okQCF = lookupType(c, fnIdArg.qualifiers[:len(fnIdArg.qualifiers) - 1], fnIdArg.qualifiers[len(fnIdArg.qualifiers) - 1])
 					}
 					if okQCF and qClsF != nil and qClsF.kind == cppparse.TypeStruct
 					{
 						wantStatic = ptF.elem.enclosingClass == nil
-						for mcF = collectMethodsInHierarchy(qClsF, args[ai].left.name, false)
+						for mcF = collectMethodsInHierarchy(qClsF, fnIdArg.name, false)
 						{
 							if mcF.isStatic != wantStatic { continue }
 							if len(mcF.paramTypes) != len(ptF.elem.paramTypes) { continue }
@@ -7097,7 +7136,7 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 								if !mcF.isStatic { ftM.enclosingClass = qClsF }
 								newA = new cppparse.Expr(cppparse.ExprUnary, args[ai].span)
 								newA.op = cppparse.UnaryAddr
-								newA.left = args[ai].left
+								newA.left = fnIdArg
 								newA.type = cppparse.MakePtrType(ftM)
 								newA.resolvedFunc = mcF
 								ensureMethodInstantiated(c, mcF)

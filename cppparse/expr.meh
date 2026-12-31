@@ -1356,6 +1356,11 @@ fn parsePrimaryExpr(p:parser) Expr
 		e.lambdaBody = parseBlock(p)
 		ret e
 	}
+	if k == cpplex.TokIdent and tok.text == "__extension__"
+	{
+		p.skip()
+		ret parsePrimaryExpr(p)
+	}
 	if k == cpplex.TokLParen
 	{
 		p.skip()
@@ -1363,6 +1368,30 @@ fn parsePrimaryExpr(p:parser) Expr
 		prevInReq = p.inRequiresClause
 		p.inTemplateArgs = false
 		p.inRequiresClause = false
+		if p.peekKind() == cpplex.TokLBrace
+		{
+			// GNU statement expression `({ stmt...; expr; })` -> immediately-invoked `[&]() { ... }()`
+			blk = parseBlock(p)
+			if blk != nil and len(blk.stmts) > 0
+			{
+				lastS = blk.stmts[len(blk.stmts) - 1]
+				if lastS != nil and lastS.kind == StmtExpr and lastS.expr != nil
+				{
+					retS = new Stmt(StmtReturn, lastS.span)
+					retS.expr = lastS.expr
+					blk.stmts[len(blk.stmts) - 1] = retS
+				}
+			}
+			p.inTemplateArgs = prevInTA
+			p.inRequiresClause = prevInReq
+			p.expectKind(cpplex.TokRParen, "')'")
+			lam = new Expr(ExprLambda, sp)
+			lam.defaultCapture = 2 // [&]
+			lam.lambdaBody = blk
+			callE = new Expr(ExprCall, sp)
+			callE.left = lam
+			ret callE
+		}
 		sub = parseExpr(p)
 		p.inTemplateArgs = prevInTA
 		p.inRequiresClause = prevInReq

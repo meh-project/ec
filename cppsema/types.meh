@@ -1517,7 +1517,8 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		if len(fd.templateParams) > 0 { continue }
 		if !fd.isStatic { continue }
 		if !fd.isConstexpr and (fd.initExpr == nil or fd.type == nil or !fd.type.isConst) { continue }
-		ftPre = resolveType(c, fd.type, fd.span)
+		ftPre = tryCTADForStaticField(c, fd)
+		if ftPre == nil { ftPre = resolveType(c, fd.type, fd.span) }
 		if ftPre.kind == cppparse.TypeArray and ftPre.arrayLen < 0 and ftPre.elem != nil
 		{
 			if fd.initExpr != nil and fd.initExpr.kind == cppparse.ExprStringLit
@@ -1807,7 +1808,9 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			c.varTemplateNames[fd.name] = true
 			continue
 		}
-		ft = resolveType(c, fd.type, fd.span)
+		ft:cppparse.Type = nil
+		if fd.isStatic { ft = tryCTADForStaticField(c, fd) }
+		if ft == nil { ft = resolveType(c, fd.type, fd.span) }
 		fd.resolvedType = ft
 		if fd.isStatic
 		{
@@ -2889,15 +2892,13 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 		{
 			if cppparse.TypesEqualIgnoringTopConst(f.elem, to.elem)
 			{
-				if !f.elem.isConst and to.elem.isConst
-				{
-					ret 1
-				}
-				if f.elem.isConst == to.elem.isConst
+				if f.elem.isConst and !to.elem.isConst { ret -1 }
+				if f.elem.isVolatile and !to.elem.isVolatile { ret -1 }
+				if f.elem.isConst == to.elem.isConst and f.elem.isVolatile == to.elem.isVolatile
 				{
 					ret 0
 				}
-				ret -1
+				ret 1
 			}
 			// Multi-level qualification conversion [conv.qual]: e.g. T** -> const T* const*
 			if f.elem.kind == cppparse.TypePtr and to.elem.kind == cppparse.TypePtr
@@ -2935,7 +2936,7 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 			// T* -> void* / const void* (ranks worse than Derived* -> Base*)
 			if to.elem.kind == cppparse.TypeVoid
 			{
-				if !f.elem.isConst or to.elem.isConst
+				if (!f.elem.isConst or to.elem.isConst) and (!f.elem.isVolatile or to.elem.isVolatile)
 				{
 					ret 3
 				}
@@ -3466,4 +3467,61 @@ fn checkMethodAccess(c:checker, recvCls:cppparse.Type, sig:cppparse.FuncSig, sp:
 		ret
 	}
 	checkAccess(c, owner, sig.access, sig.name, sp)
+}
+
+fn tryCTADForStaticField(c:checker, fd:cppparse.Decl) cppparse.Type
+{
+	if fd == nil or fd.type == nil or fd.type.kind != cppparse.TypeNamed or len(fd.type.templateArgs) != 0
+	{
+		ret nil
+	}
+	ctEntries, okCTE = lookupClassTemplates(c, fd.type.qualifiers, fd.type.name)
+	if !okCTE or len(ctEntries) == 0 { ret nil }
+	_, isNonTpl = lookupType(c, fd.type.qualifiers, fd.type.name)
+	if isNonTpl { ret nil }
+	ctArgs:[]cppparse.Expr = nil
+	if fd.initExpr != nil and fd.initExpr.kind == cppparse.ExprInitList and len(fd.initExpr.args) > 0
+	{
+		ctArgs = fd.initExpr.args
+	}
+	else if fd.hasDirectInit and len(fd.initArgs) > 0
+	{
+		ctArgs = fd.initArgs
+	}
+	else if fd.initExpr != nil
+	{
+		prevD = c.diags
+		c.diags = new diag.List()
+		it = checkExpr(c, fd.initExpr)
+		c.diags = prevD
+		ib = it.stripRef()
+		if ib != nil and ib.kind == cppparse.TypeStruct and ib.name == fd.type.name
+		{
+			if fd.type.isConst or fd.isConstexpr { ret ib.withConst(true) }
+			ret ib
+		}
+		ret nil
+	}
+	else
+	{
+		ret nil
+	}
+	prevD = c.diags
+	c.diags = new diag.List()
+	ctArgTs = new([]cppparse.Type)
+	ctArgCs = new([]int64)
+	for a = ctArgs
+	{
+		at = checkExpr(c, a)
+		append(ctArgTs, at)
+		append(ctArgCs, exprValCat(a))
+	}
+	ctInst, okCTAD = tryCTAD(c, fd.type.qualifiers, fd.type.name, ctArgTs, ctArgCs, fd.span)
+	c.diags = prevD
+	if okCTAD and ctInst != nil
+	{
+		if fd.type.isConst or fd.isConstexpr { ret ctInst.withConst(true) }
+		ret ctInst
+	}
+	ret nil
 }
