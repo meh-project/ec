@@ -800,7 +800,7 @@ fn tryInstantiateConvOpTemplate(c:checker, st:cppparse.Type, dstT:cppparse.Type,
 		}
 	}
 	if len(entries) == 0 { ret nil }
-	dstClean = dstT.stripRef()
+	dstClean = dstT.stripRef().withConst(false)
 	for ei = 0; ei < len(entries); ei += 1
 	{
 		entry = entries[ei]
@@ -1357,7 +1357,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				if arrowStepD == 0 { e.resolvedOp = arrowBestD }
 				base = resolveType(c, arrowBestD.retType, e.span).stripRef()
 			}
-			if base.kind != cppparse.TypePtr or base.elem == nil
+			if (base.kind != cppparse.TypePtr and base.kind != cppparse.TypeArray) or base.elem == nil
 			{
 				c.diags.addError(e.span, "explicit destructor call with '->' requires pointer type")
 				e.type = cppparse.MakeVoidType()
@@ -2319,6 +2319,29 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			{
 				// Implicit memberwise copy/move construction when no user copy/move ctor is declared
 				ensureCopyOrMoveCtorsInstantiated(c, rt, argValCats[0] != cppparse.ValLValue)
+			}
+			else if !ambNew and len(argTypes) == 1 and argTypes[0].stripRef().kind == cppparse.TypeStruct
+			{
+				convNewArg, okConvNew = tryApplyConvOp(c, e.args[0], rt, false)
+				if okConvNew
+				{
+					e.args[0] = convNewArg
+					ensureCopyOrMoveCtorsInstantiated(c, rt, true)
+				}
+				else
+				{
+					mCtorN, okMCN = tryInstantiateMemberFuncTemplate(c, rt, rt.name, new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+					if okMCN and mCtorN != nil
+					{
+						checkAccess(c, rt, mCtorN.access, mCtorN.name, e.span)
+						e.resolvedFunc = mCtorN
+						wrapCtorArgs(c, e.args, mCtorN)
+					}
+					else
+					{
+						_ = resolveOverloadCat(c, rt.ctors, argTypes, argValCats, e.span, rt.name)
+					}
+				}
 			}
 			else
 			{
@@ -3876,7 +3899,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				if arrowStep2 == 0 { mem.resolvedOp = arrowBest2 }
 				lt = resolveType(c, arrowBest2.retType, e.span).stripRef()
 			}
-			if lt.kind != cppparse.TypePtr or lt.elem == nil
+			if (lt.kind != cppparse.TypePtr and lt.kind != cppparse.TypeArray) or lt.elem == nil
 			{
 				c.diags.addError(e.span, "method call with '->' requires pointer type")
 				e.type = cppparse.MakeVoidType()
@@ -6535,6 +6558,11 @@ fn initListAllConvertible(c:checker, elems:[]cppparse.Expr, elemT:cppparse.Type)
 		if sat.kind == cppparse.TypeArray and sat.elem != nil { sat = cppparse.MakePtrType(sat.elem) }
 		if conversionRankCat(sat, elemT, exprValCat(subA)) < 0
 		{
+			satClean = sat.stripRef()
+			if satClean != nil and satClean.kind == cppparse.TypeStruct and (findConvOp(satClean, elemT, false) != nil or tryInstantiateConvOpTemplate(c, satClean, elemT, false, subA.span) != nil)
+			{
+				continue
+			}
 			if elemT.kind == cppparse.TypeStruct
 			{
 				eArgTs = new([]cppparse.Type); append(eArgTs, sat)

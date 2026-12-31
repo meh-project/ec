@@ -503,6 +503,10 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 		}
 		if vt.isAnyRef()
 		{
+			if s.varInit == nil and s.hasDirectInit and len(s.varInitArgs) == 1
+			{
+				s.varInit = s.varInitArgs[0]
+			}
 			if s.varInit == nil
 			{
 				c.diags.addError(s.span, "reference variable '" + s.varName + "' requires an initialiser")
@@ -756,6 +760,12 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 										}
 										if !(elemT.isArithmetic() and at.isArithmetic()) and !(elemT.kind == cppparse.TypePtr and at.kind == cppparse.TypeNullptr) and conversionRankCat(at, elemT, argValCats[ai]) < 0
 										{
+											convIL, okConvIL = tryApplyConvOp(c, s.varInitArgs[ai], elemT, false)
+											if okConvIL
+											{
+												s.varInitArgs[ai] = convIL
+												continue
+											}
 											allMatch = false
 											break
 										}
@@ -841,6 +851,20 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 					ensureCopyOrMoveCtorsInstantiated(c, vt, !s.varInitArgs[0].isLValue)
 					s.varInit = s.varInitArgs[0]
 					s.hasDirectInit = false
+				}
+				else if len(argTypes) == 1 and argTypes[0].stripRef().kind == cppparse.TypeStruct
+				{
+					convDirArg, okConvDir = tryApplyConvOp(c, s.varInitArgs[0], vt, false)
+					if okConvDir
+					{
+						ensureCopyOrMoveCtorsInstantiated(c, vt, true)
+						s.varInit = convDirArg
+						s.hasDirectInit = false
+					}
+					else if len(vt.ctors) > 0
+					{
+						_ = resolveOverloadCat(c, vt.ctors, argTypes, argValCats, s.span, vt.name)
+					}
 				}
 				else if len(vt.ctors) > 0
 				{
@@ -2152,7 +2176,7 @@ fn isRecursiveCopyCtorMatch(cls:cppparse.Type, ctor:cppparse.FuncSig, argTypes:[
 	if !cppparse.TypesEqualIgnoringTopConst(p0, cls) { ret false }
 	a0 = argTypes[0].stripRef()
 	if cppparse.TypesEqualIgnoringTopConst(a0, cls) { ret false }
-	if a0.kind == cppparse.TypeStruct and isDerivedFrom(a0, cls) { ret false }
+	if a0.kind == cppparse.TypeStruct and (isDerivedFrom(a0, cls) or findConvOp(a0, cls, false) != nil) { ret false }
 	ret true
 }
 
