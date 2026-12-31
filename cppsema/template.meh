@@ -2428,6 +2428,11 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 		ret deduceParamType(c, pat.elem, aBase.elem, cppparse.ValPRValue, tparams, env, explicitNames, sp)
 	}
 
+	if pat.kind == cppparse.TypeFunc
+	{
+		ret unifyTypePattern(c, pat, aBase, tparams, env, sp)
+	}
+
 	// Template class argument `std::span<T>`, `std::array<T, N>`, or alias template `mp_size_t<I>`
 	if (pat.kind == cppparse.TypeNamed or pat.kind == cppparse.TypeStruct) and len(pat.templateArgs) > 0
 	{
@@ -2979,7 +2984,7 @@ fn funcInstArgsKey(entry:TemplateEntry, ownerCls:cppparse.Type, concreteArgs:[]c
 fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type, env:substEnv, concreteArgs:[]cppparse.TemplateArg) cppparse.FuncSig
 {
 	fnDecl = entry.getDecl()
-	if ownerCls != nil and ownerCls.isConst and fnDecl != nil and !fnDecl.isConstMethod
+	if ownerCls != nil and ownerCls.isConst
 	{
 		ownerCls = ownerCls.withConst(false)
 	}
@@ -3531,7 +3536,25 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 			append(bestArgs, concreteArgs)
 		}
 	}
-	if len(bestEntries) == 0 { ret nil, false }
+	if len(bestEntries) == 0
+	{
+		// If direct class member templates didn't match (e.g. `using Base::operator();` in QOverload),
+		// try base classes in order.
+		if okDirect and name != "operator=" and len(ownerCls.bases) > 0
+		{
+			for bs = ownerCls.bases
+			{
+				if bs.baseType == nil { continue }
+				bt = bs.baseType
+				if ownerCls.isConst and !isCtorLookup { bt = bt.withConst(true) }
+				bName = name
+				if isCtorLookup { bName = bs.baseType.name }
+				bSig, okB = tryInstantiateMemberFuncTemplateWithRecv(c, bt, recvValCat, bName, explicitRaw, argTypes, argCats, sp)
+				if okB and bSig != nil { ret bSig, true }
+			}
+		}
+		ret nil, false
+	}
 	if len(bestEntries) == 1
 	{
 		sig = instantiateFuncFromEntry(c, bestEntries[0], targetCls, bestEnvs[0], bestArgs[0])

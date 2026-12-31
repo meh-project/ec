@@ -4426,6 +4426,74 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if !found
 		{
+			// Callable variable template: e.g. `qOverload<Args...>(&Class::method)`
+			if len(id.templateArgs) > 0
+			{
+				vtEntry, isVT = lookupVarTemplate(c, id.qualifiers, id.name)
+				if isVT
+				{
+					vsym, okVT = instantiateVarTemplate(c, vtEntry, id.templateArgs, e.span)
+					if okVT and vsym != nil and vsym.type != nil
+					{
+						ftV = resolveType(c, vsym.type, e.span).stripRef()
+						if ftV.kind == cppparse.TypeStruct
+						{
+							if !ftV.isComplete { ensureClassComplete(c, ftV) }
+							id.type = vsym.type
+							id.resolvedGlobalMangled = vsym.mangledName
+							id.resolvedIsGlobal = true
+							id.isLValue = true
+							mSigV, okMV = tryInstantiateMemberFuncTemplateWithRecv(c, ftV, cppparse.ValLValue, "operator()", new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+							if (!okMV or mSigV == nil) and len(e.args) == 1 and e.args[0].kind == cppparse.ExprUnary and e.args[0].op == cppparse.UnaryAddr and
+								e.args[0].left != nil and e.args[0].left.kind == cppparse.ExprIdent and (len(e.args[0].left.qualifiers) > 0 or e.args[0].left.targetType != nil)
+							{
+								qClsV:cppparse.Type = nil
+								okQCV = false
+								if e.args[0].left.targetType != nil
+								{
+									qClsV = resolveType(c, e.args[0].left.targetType, e.span)
+									okQCV = qClsV != nil
+								}
+								else
+								{
+									qClsV, okQCV = lookupType(c, e.args[0].left.qualifiers[:len(e.args[0].left.qualifiers) - 1], e.args[0].left.qualifiers[len(e.args[0].left.qualifiers) - 1])
+								}
+								if okQCV and qClsV != nil and qClsV.kind == cppparse.TypeStruct
+								{
+									mcandsV = collectMethodsInHierarchy(qClsV, e.args[0].left.name, false)
+									for mv = mcandsV
+									{
+										mft = cppparse.MakeFuncType(mv.retType, mv.paramTypes)
+										mft.isConst = mv.isConstMethod
+										mft.isVariadic = mv.isVariadic
+										mft.enclosingClass = qClsV
+										mPtrT = cppparse.MakePtrType(mft)
+										tryAT = new([]cppparse.Type)
+										append(tryAT, mPtrT)
+										tryAC = new([]int64)
+										append(tryAC, cppparse.ValPRValue)
+										mSigTry, okMTry = tryInstantiateMemberFuncTemplateWithRecv(c, ftV, cppparse.ValLValue, "operator()", new([]cppparse.TemplateArg), tryAT, tryAC, e.span)
+										if okMTry and mSigTry != nil
+										{
+											e.args[0].resolvedFunc = mv
+											e.args[0].type = mPtrT
+											ensureMethodInstantiated(c, mv)
+											mSigV = mSigTry
+											okMV = true
+											break
+										}
+									}
+								}
+							}
+							if okMV and mSigV != nil
+							{
+								e.resolvedOp = mSigV
+								ret applyCallRetType(c, e, mSigV)
+							}
+						}
+					}
+				}
+			}
 			// C++17 Class Template Argument Deduction (CTAD): e.g. `ArrayRef(begin, end)`, `QSpan(a, b)`
 			if len(id.templateArgs) == 0 and len(argTypes) > 0
 			{
