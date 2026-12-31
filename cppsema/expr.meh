@@ -264,6 +264,10 @@ fn opKindToName(ok:int64) string
 		case cppparse.OpBitAnd: ret "operator&"
 		case cppparse.OpBitOr: ret "operator|"
 		case cppparse.OpBitXor: ret "operator^"
+		case cppparse.OpBitNot: ret "operator~"
+		case cppparse.OpLogNot: ret "operator!"
+		case cppparse.OpPos: ret "operator+"
+		case cppparse.OpNeg: ret "operator-"
 		default: ret ""
 	}
 }
@@ -748,6 +752,7 @@ fn findConvOp(srcT:cppparse.Type, dstT:cppparse.Type, allowExplicit:bool) cpppar
 	if srcT == nil or dstT == nil or srcT.kind != cppparse.TypeStruct { ret nil }
 	wantT = dstT.stripRef()
 	best:cppparse.FuncSig = nil
+	bestRank:int64 = 999
 	for m = srcT.methods
 	{
 		if m.opKind != cppparse.OpConv or len(m.paramTypes) != 0 { continue }
@@ -759,9 +764,12 @@ fn findConvOp(srcT:cppparse.Type, dstT:cppparse.Type, allowExplicit:bool) cpppar
 			ret m
 		}
 		rConv = conversionRank(m.retType.stripRef(), wantT, false)
-		if best == nil and rConv >= 0 and rConv <= 3
+		maxConv:int64 = 3
+		if wantT.kind == cppparse.TypeBool { maxConv = 4 }
+		if rConv >= 0 and rConv <= maxConv and rConv < bestRank
 		{
 			best = m
+			bestRank = rConv
 		}
 	}
 	for bs = srcT.bases
@@ -2611,8 +2619,8 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			ensureClassComplete(c, lt.elem)
 		}
-		// Overloaded unary operators on struct types: `*x`, `&x`, `++x`, `x++`, `--x`, `x--`
-		if lt.kind == cppparse.TypeStruct and (e.op == cppparse.UnaryDeref or e.op == cppparse.UnaryAddr or e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostDec)
+		// Overloaded unary operators on struct/enum types: `*x`, `&x`, `++x`, `x++`, `--x`, `x--`, `~x`, `!x`, `+x`, `-x`
+		if (lt.kind == cppparse.TypeStruct or lt.kind == cppparse.TypeEnum) and (e.op == cppparse.UnaryDeref or e.op == cppparse.UnaryAddr or e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostDec or e.op == cppparse.UnaryBitNot or e.op == cppparse.UnaryNot or e.op == cppparse.UnaryPlus or e.op == cppparse.UnaryNeg)
 		{
 			wantOp = cppparse.OpDeref
 			isPost = false
@@ -2621,50 +2629,91 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			if e.op == cppparse.UnaryPostInc { wantOp = cppparse.OpInc; isPost = true }
 			if e.op == cppparse.UnaryPreDec { wantOp = cppparse.OpDec }
 			if e.op == cppparse.UnaryPostDec { wantOp = cppparse.OpDec; isPost = true }
-			cands = new([]cppparse.FuncSig)
-			for m = collectMethodsInHierarchy(lt, opKindToName(wantOp), lt.isConst)
+			if e.op == cppparse.UnaryBitNot { wantOp = cppparse.OpBitNot }
+			if e.op == cppparse.UnaryNot { wantOp = cppparse.OpLogNot }
+			if e.op == cppparse.UnaryPlus { wantOp = cppparse.OpPos }
+			if e.op == cppparse.UnaryNeg { wantOp = cppparse.OpNeg }
+			if lt.kind == cppparse.TypeStruct
 			{
-				if m.opKind == wantOp
+				cands = new([]cppparse.FuncSig)
+				for m = collectMethodsInHierarchy(lt, opKindToName(wantOp), lt.isConst)
 				{
-					if e.op == cppparse.UnaryAddr and m.minArgs != 0 { continue }
-					append(cands, m)
+					if m.opKind == wantOp
+					{
+						if (e.op == cppparse.UnaryAddr or e.op == cppparse.UnaryPlus or e.op == cppparse.UnaryNeg or e.op == cppparse.UnaryBitNot or e.op == cppparse.UnaryNot) and m.minArgs != 0 { continue }
+						append(cands, m)
+					}
+				}
+				cands = filterMethodsByRefQual(cands, exprValCat(e.left) != cppparse.ValLValue)
+				nonConstCands = new([]cppparse.FuncSig)
+				for m = cands
+				{
+					if !m.isConstMethod { append(nonConstCands, m) }
+				}
+				if !lt.isConst and len(nonConstCands) > 0 and len(nonConstCands) < len(cands)
+				{
+					cands = nonConstCands
+				}
+				aTypes = new([]cppparse.Type)
+				aCats = new([]int64)
+				if isPost
+				{
+					append(aTypes, cppparse.MakeIntType(cppparse.IntInt, 4, false))
+					append(aCats, cppparse.ValPRValue)
+				}
+				if len(cands) > 0
+				{
+					sig = resolveOverloadCat(c, cands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(wantOp))
+					if sig != nil
+					{
+						checkMethodAccess(c, lt, sig, e.span)
+						e.resolvedOp = sig
+						ret applyCallRetType(c, e, sig)
+					}
+				}
+				else
+				{
+					tmSig, okTM = tryInstantiateMemberFuncTemplateWithRecv(c, lt, exprValCat(e.left), opKindToName(wantOp), new([]cppparse.TemplateArg), aTypes, aCats, e.span)
+					if okTM and tmSig != nil
+					{
+						checkMethodAccess(c, lt, tmSig, e.span)
+						e.resolvedOp = tmSig
+						ret applyCallRetType(c, e, tmSig)
+					}
 				}
 			}
-			cands = filterMethodsByRefQual(cands, exprValCat(e.left) != cppparse.ValLValue)
-			nonConstCands = new([]cppparse.FuncSig)
-			for m = cands
-			{
-				if !m.isConstMethod { append(nonConstCands, m) }
-			}
-			if !lt.isConst and len(nonConstCands) > 0 and len(nonConstCands) < len(cands)
-			{
-				cands = nonConstCands
-			}
-			aTypes = new([]cppparse.Type)
-			aCats = new([]int64)
+			// Try non-member / ADL unary operator (e.g. `operator~(Flags::enum_type)`)
+			opNameU = opKindToName(wantOp)
+			baseCandsU, _ = lookupFuncSet(c, new([]string), opNameU)
+			aTypesU = new([]cppparse.Type)
+			aCatsU = new([]int64)
+			append(aTypesU, lt)
+			append(aCatsU, exprValCat(e.left))
 			if isPost
 			{
-				append(aTypes, cppparse.MakeIntType(cppparse.IntInt, 4, false))
-				append(aCats, cppparse.ValPRValue)
+				append(aTypesU, cppparse.MakeIntType(cppparse.IntInt, 4, false))
+				append(aCatsU, cppparse.ValPRValue)
 			}
-			if len(cands) > 0
+			allCandsU = collectADLCands(c, opNameU, aTypesU, baseCandsU)
+			freeCandsU = new([]cppparse.FuncSig)
+			for fcU = allCandsU
 			{
-				sig = resolveOverloadCat(c, cands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(wantOp))
-				if sig != nil
+				if fcU.minArgs <= len(aTypesU) and len(aTypesU) <= len(fcU.paramTypes)
 				{
-					checkMethodAccess(c, lt, sig, e.span)
-					e.resolvedOp = sig
-					ret applyCallRetType(c, e, sig)
+					if lt.kind == cppparse.TypeEnum and (fcU.paramTypes[0] == nil or !cppparse.TypesEqualIgnoringTopConst(fcU.paramTypes[0].stripRef(), lt)) { continue }
+					if conversionRankCat(aTypesU[0], fcU.paramTypes[0], aCatsU[0]) >= 0
+					{
+						append(freeCandsU, fcU)
+					}
 				}
 			}
-			else
+			if len(freeCandsU) > 0
 			{
-				tmSig, okTM = tryInstantiateMemberFuncTemplateWithRecv(c, lt, exprValCat(e.left), opKindToName(wantOp), new([]cppparse.TemplateArg), aTypes, aCats, e.span)
-				if okTM and tmSig != nil
+				fsigU = resolveOverloadCat(c, freeCandsU, aTypesU, aCatsU, e.span, opNameU)
+				if fsigU != nil
 				{
-					checkMethodAccess(c, lt, tmSig, e.span)
-					e.resolvedOp = tmSig
-					ret applyCallRetType(c, e, tmSig)
+					e.resolvedOp = fsigU
+					ret applyCallRetType(c, e, fsigU)
 				}
 			}
 		}

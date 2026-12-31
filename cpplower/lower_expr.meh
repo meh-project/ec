@@ -732,6 +732,13 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 {
 	if e == nil { ret l.emitConst(0, 8) }
 
+	if e.kind == cppparse.ExprBinary and e.op == cppparse.BinComma and e.resolvedOp == nil
+	{
+		_ = lowerExpr(l, e.left)
+		if l.sretTargetExpr == e { l.sretTargetExpr = e.right }
+		ret lowerAddr(l, e.right)
+	}
+
 	if e.kind == cppparse.ExprStringLit
 	{
 		ret lowerExpr(l, e)
@@ -1073,6 +1080,10 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 	// Fallback: materialise into a temp slot and return its address
 	t = e.type
 	if t == nil { t = cppparse.MakeIntType(cppparse.IntLong, 8, false) }
+	if t.stripRef().kind == cppparse.TypeStruct
+	{
+		ret lowerExpr(l, e)
+	}
 	tmp = l.defineLocal("", t, false)
 	v = lowerExpr(l, e)
 	l.emitStoreLocal(tmp, v, t.size, t.isFloat())
@@ -1400,7 +1411,16 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 	{
 		if e.resolvedOp != nil
 		{
-			ret emitOpCall(l, e.resolvedOp, e.left, nil, false, false)
+			v = emitOpCall(l, e.resolvedOp, e.left, nil, false, false)
+			if e.targetType != nil and !e.targetType.isAnyRef() and e.targetType.kind != cppparse.TypeStruct and e.resolvedOp.retType != nil
+			{
+				retT = e.resolvedOp.retType.stripRef()
+				if !cppparse.TypesEqualIgnoringTopConst(retT, e.targetType)
+				{
+					v = emitConvert(l, v, retT, e.targetType)
+				}
+			}
+			ret v
 		}
 		if e.targetType != nil and e.targetType.isAnyRef()
 		{
@@ -3104,7 +3124,8 @@ fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
 {
 	if e.op == cppparse.BinComma
 	{
-		lowerExpr(l, e.left)
+		_ = lowerExpr(l, e.left)
+		if l.sretTargetExpr == e { l.sretTargetExpr = e.right }
 		ret lowerExpr(l, e.right)
 	}
 
