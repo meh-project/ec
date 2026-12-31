@@ -2206,6 +2206,23 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 					e.valueCat = cppparse.ValPRValue
 					ret e.type
 				}
+				if len(e.left.templateArgs) > 0
+				{
+					tmSig, okTM = tryInstantiateFuncPtrTemplate(c, qCls, new([]string), e.left.name, e.left.templateArgs, e.span)
+					if okTM and tmSig != nil
+					{
+						ftT = cppparse.MakeFuncType(tmSig.retType, tmSig.paramTypes)
+						ftT.isConst = tmSig.isConstMethod
+						ftT.isVariadic = tmSig.isVariadic
+						if !tmSig.isStatic { ftT.enclosingClass = qCls }
+						e.type = cppparse.MakePtrType(ftT)
+						e.resolvedFunc = tmSig
+						ensureMethodInstantiated(c, tmSig)
+						e.isLValue = false
+						e.valueCat = cppparse.ValPRValue
+						ret e.type
+					}
+				}
 				mcands = collectMethodsInHierarchy(qCls, e.left.name, false)
 				if len(mcands) > 0
 				{
@@ -4361,9 +4378,27 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 
 		// 2a. Check if identifier names a struct/class type (or class/alias template) -> functional construction `Type(args...)`
+		// Inside a member function, unqualified member names shadow outer struct/type names (e.g. `QString::section` vs global `struct section`).
+		isShadowedByCurClassMethod = false
+		if len(id.qualifiers) == 0 and !id.isGlobalQual and c.curClass != nil and id.name != c.curClass.name
+		{
+			if len(collectMethodsInHierarchy(c.curClass, id.name, false)) > 0
+			{
+				isShadowedByCurClassMethod = true
+			}
+			else
+			{
+				_, hasMFT = c.memberFuncTemplates[classKey(c.curClass) + "::" + id.name]
+				if hasMFT { isShadowedByCurClassMethod = true }
+			}
+		}
 		typ:cppparse.Type = nil
 		isTyp = false
-		if len(id.templateArgs) > 0
+		if isShadowedByCurClassMethod
+		{
+			// Skip 2a; let 2b resolve implicit `this->method(...)`.
+		}
+		else if len(id.templateArgs) > 0
 		{
 			ct, okCT = instantiateClassTemplate(c, id.qualifiers, id.name, id.templateArgs, e.span)
 			if okCT and ct != nil
