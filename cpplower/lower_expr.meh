@@ -2370,6 +2370,136 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 				l.emitLabel(lblDone)
 				ret eq.dst
 			}
+			if (e.left.name == "__builtin_add_overflow" or e.left.name == "__builtin_sub_overflow" or e.left.name == "__builtin_mul_overflow") and len(e.args) == 3
+			{
+				av = lowerExpr(l, e.args[0])
+				bv = lowerExpr(l, e.args[1])
+				resPtr = lowerExpr(l, e.args[2])
+				aT = e.args[0].type
+				if aT != nil { aT = aT.stripRef() }
+				bT = e.args[1].type
+				if bT != nil { bT = bT.stripRef() }
+				resT = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+				if e.args[2].type != nil and e.args[2].type.stripRef().elem != nil
+				{
+					resT = e.args[2].type.stripRef().elem
+				}
+				sz = resT.size
+				if sz <= 0 { sz = 4 }
+				isUns = resT.isUnsigned
+				i64T = cppparse.MakeIntType(cppparse.IntLongLong, 8, isUns)
+				a64 = av
+				if aT != nil and aT.size > 0 and aT.size < 8
+				{
+					exOp = ir.OpSignExt
+					if aT.isUnsigned { exOp = ir.OpZeroExt }
+					ex = new ir.Inst(exOp)
+					ex.dst = l.fnCur.newVreg(); ex.src1 = av; ex.fromSize = aT.size; ex.size = 8
+					l.fnCur.emit(ex)
+					a64 = ex.dst
+				}
+				b64 = bv
+				if bT != nil and bT.size > 0 and bT.size < 8
+				{
+					exOp = ir.OpSignExt
+					if bT.isUnsigned { exOp = ir.OpZeroExt }
+					ex = new ir.Inst(exOp)
+					ex.dst = l.fnCur.newVreg(); ex.src1 = bv; ex.fromSize = bT.size; ex.size = 8
+					l.fnCur.emit(ex)
+					b64 = ex.dst
+				}
+				opCode = ir.OpAdd
+				if e.left.name == "__builtin_sub_overflow" { opCode = ir.OpSub }
+				else if e.left.name == "__builtin_mul_overflow" { opCode = ir.OpMul }
+				r64 = l.fnCur.newVreg()
+				bi = new ir.Inst(opCode)
+				bi.dst = r64
+				bi.src1 = a64
+				bi.src2 = b64
+				bi.size = 8
+				l.fnCur.emit(bi)
+				l.emitStoreMem(resPtr, r64, sz, false)
+				if sz < 8
+				{
+					exOp = ir.OpSignExt
+					if isUns { exOp = ir.OpZeroExt }
+					ex = new ir.Inst(exOp)
+					ex.dst = l.fnCur.newVreg(); ex.src1 = r64; ex.fromSize = sz; ex.size = 8
+					l.fnCur.emit(ex)
+					rBack = ex.dst
+					ov = l.fnCur.newVreg()
+					ci = new ir.Inst(ir.OpCmpNe)
+					ci.dst = ov
+					ci.src1 = rBack
+					ci.src2 = r64
+					ci.size = 8
+					l.fnCur.emit(ci)
+					ret ov
+				}
+				if e.left.name == "__builtin_add_overflow"
+				{
+					if isUns
+					{
+						ov = l.fnCur.newVreg()
+						ci = new ir.Inst(ir.OpCmpULt)
+						ci.dst = ov; ci.src1 = r64; ci.src2 = a64; ci.size = 8; ci.isUnsigned = true
+						l.fnCur.emit(ci)
+						ret ov
+					}
+					x1 = l.fnCur.newVreg(); i1 = new ir.Inst(ir.OpXor); i1.dst = x1; i1.src1 = a64; i1.src2 = r64; i1.size = 8; l.fnCur.emit(i1)
+					x2 = l.fnCur.newVreg(); i2 = new ir.Inst(ir.OpXor); i2.dst = x2; i2.src1 = b64; i2.src2 = r64; i2.size = 8; l.fnCur.emit(i2)
+					xa = l.fnCur.newVreg(); i3 = new ir.Inst(ir.OpAnd); i3.dst = xa; i3.src1 = x1; i3.src2 = x2; i3.size = 8; l.fnCur.emit(i3)
+					ov = l.fnCur.newVreg()
+					ci = new ir.Inst(ir.OpCmpSLt)
+					ci.dst = ov; ci.src1 = xa; ci.src2 = l.emitConst(0, 8); ci.size = 8
+					l.fnCur.emit(ci)
+					ret ov
+				}
+				if e.left.name == "__builtin_sub_overflow"
+				{
+					if isUns
+					{
+						ov = l.fnCur.newVreg()
+						ci = new ir.Inst(ir.OpCmpULt)
+						ci.dst = ov; ci.src1 = a64; ci.src2 = b64; ci.size = 8; ci.isUnsigned = true
+						l.fnCur.emit(ci)
+						ret ov
+					}
+					x1 = l.fnCur.newVreg(); i1 = new ir.Inst(ir.OpXor); i1.dst = x1; i1.src1 = a64; i1.src2 = b64; i1.size = 8; l.fnCur.emit(i1)
+					x2 = l.fnCur.newVreg(); i2 = new ir.Inst(ir.OpXor); i2.dst = x2; i2.src1 = a64; i2.src2 = r64; i2.size = 8; l.fnCur.emit(i2)
+					xa = l.fnCur.newVreg(); i3 = new ir.Inst(ir.OpAnd); i3.dst = xa; i3.src1 = x1; i3.src2 = x2; i3.size = 8; l.fnCur.emit(i3)
+					ov = l.fnCur.newVreg()
+					ci = new ir.Inst(ir.OpCmpSLt)
+					ci.dst = ov; ci.src1 = xa; ci.src2 = l.emitConst(0, 8); ci.size = 8
+					l.fnCur.emit(ci)
+					ret ov
+				}
+				if isUns
+				{
+					hi = l.fnCur.newVreg()
+					hm = new ir.Inst(ir.OpUMulHi)
+					hm.dst = hi; hm.src1 = a64; hm.src2 = b64; hm.size = 8
+					l.fnCur.emit(hm)
+					ov = l.fnCur.newVreg()
+					ci = new ir.Inst(ir.OpCmpNe)
+					ci.dst = ov; ci.src1 = hi; ci.src2 = l.emitConst(0, 8); ci.size = 8
+					l.fnCur.emit(ci)
+					ret ov
+				}
+				hi = l.fnCur.newVreg()
+				hm = new ir.Inst(ir.OpSMulHi)
+				hm.dst = hi; hm.src1 = a64; hm.src2 = b64; hm.size = 8
+				l.fnCur.emit(hm)
+				expHi = l.fnCur.newVreg()
+				sh = new ir.Inst(ir.OpAShr)
+				sh.dst = expHi; sh.src1 = r64; sh.src2 = l.emitConst(63, 8); sh.size = 8
+				l.fnCur.emit(sh)
+				ov = l.fnCur.newVreg()
+				ci = new ir.Inst(ir.OpCmpNe)
+				ci.dst = ov; ci.src1 = hi; ci.src2 = expHi; ci.size = 8
+				l.fnCur.emit(ci)
+				ret ov
+			}
 			if (e.left.name == "__builtin_clzg" or e.left.name == "__builtin_ctzg" or
 				e.left.name == "__builtin_clz" or e.left.name == "__builtin_clzl" or e.left.name == "__builtin_clzll" or
 				e.left.name == "__builtin_ctz" or e.left.name == "__builtin_ctzl" or e.left.name == "__builtin_ctzll") and len(e.args) >= 1
