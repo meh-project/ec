@@ -420,9 +420,68 @@ fn parseParamListVariadic(p:parser) []Param, bool
 		isPack = pt.isPack
 		if p.eat(cpplex.TokEllipsis) { isPack = true }
 		pname = ""
-		// Function pointer or ref/ptr-to-array parameter:
-		// `R (*name)(Args...)`, `T (&name)[N]`, `T (&&name)[N]`, `T (*name)[N]`
-		if p.peekKind() == cpplex.TokLParen and (p.peekAtKind(1) == cpplex.TokStar or p.peekAtKind(1) == cpplex.TokAmp or p.peekAtKind(1) == cpplex.TokAndAnd)
+		// Function pointer, pointer-to-member, or ref/ptr-to-array parameter:
+		// `R (*name)(Args...)`, `R (T::*name)(Args...) const noexcept`, `T (&name)[N]`, `T (&&name)[N]`, `T (*name)[N]`
+		isMemPtrParam = false
+		if p.peekKind() == cpplex.TokLParen
+		{
+			mpIdx:int64 = 1
+			if p.peekAtKind(mpIdx) == cpplex.TokColonColon { mpIdx += 1 }
+			for p.peekAtKind(mpIdx) == cpplex.TokIdent and p.peekAtKind(mpIdx + 1) == cpplex.TokColonColon
+			{
+				mpIdx += 2
+				if p.peekAtKind(mpIdx) == cpplex.TokStar { isMemPtrParam = true; break }
+			}
+		}
+		if isMemPtrParam
+		{
+			p.advance() // (
+			if p.peekKind() == cpplex.TokColonColon { p.advance() }
+			for p.peekKind() == cpplex.TokIdent and p.peekAtKind(1) == cpplex.TokColonColon
+			{
+				p.advance()
+				p.advance()
+				if p.peekKind() == cpplex.TokStar { break }
+			}
+			p.advance() // *
+			for p.eat(cpplex.TokConst) or (p.peekKind() == cpplex.TokIdent and p.peekText() == "volatile")
+			{
+				if p.peekKind() == cpplex.TokIdent and p.peekText() == "volatile" { p.skip() }
+			}
+			_ = p.parseAttributes()
+			if p.peekKind() == cpplex.TokIdent
+			{
+				pname = p.advanceText()
+			}
+			p.expectKind(cpplex.TokRParen, "')'")
+			if p.peekKind() == cpplex.TokLParen
+			{
+				fpParams, _ = parseParamListVariadic(p)
+				fptypes = new([]Type)
+				for fp = fpParams { append(fptypes, fp.type) }
+				for
+				{
+					if p.eat(cpplex.TokConst) or p.eat(cpplex.TokAmp) or p.eat(cpplex.TokAndAnd) { continue }
+					if p.peekKind() == cpplex.TokIdent and p.peekText() == "volatile" { p.skip(); continue }
+					if p.eat(cpplex.TokNoexcept)
+					{
+						if p.eat(cpplex.TokLParen)
+						{
+							_ = parseExpr(p)
+							p.expectKind(cpplex.TokRParen, "')'")
+						}
+						continue
+					}
+					break
+				}
+				pt = MakePtrType(MakeFuncType(pt, fptypes))
+			}
+			else
+			{
+				pt = MakePtrType(pt)
+			}
+		}
+		else if p.peekKind() == cpplex.TokLParen and (p.peekAtKind(1) == cpplex.TokStar or p.peekAtKind(1) == cpplex.TokAmp or p.peekAtKind(1) == cpplex.TokAndAnd)
 		{
 			p.advance() // (
 			rk = p.advance().kind
@@ -444,6 +503,14 @@ fn parseParamListVariadic(p:parser) []Param, bool
 				fpParams, _ = parseParamListVariadic(p)
 				fptypes = new([]Type)
 				for fp = fpParams { append(fptypes, fp.type) }
+				if p.eat(cpplex.TokNoexcept)
+				{
+					if p.eat(cpplex.TokLParen)
+					{
+						_ = parseExpr(p)
+						p.expectKind(cpplex.TokRParen, "')'")
+					}
+				}
 				pt = MakeFuncType(pt, fptypes)
 				for sc:int64 = 0; sc < starCount; sc += 1 { pt = MakePtrType(pt) }
 			}
@@ -1973,6 +2040,12 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		ret cd
 	}
 
+	// Skip leading `__extension__` before `typedef`, `struct`, etc.
+	for p.peekKind() == cpplex.TokIdent and p.peekText() == "__extension__"
+	{
+		p.skip()
+	}
+
 	// `typedef Type Alias;` or `typedef struct/union/enum [Tag] { ... } Alias;`
 	if p.eat(cpplex.TokTypedef)
 	{
@@ -1986,8 +2059,7 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		if p.peekKind() == cpplex.TokEnum and
 			(p.peekAtKind(1) == cpplex.TokClass or p.peekAtKind(1) == cpplex.TokStruct or p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon or
 			(p.peekAtKind(1) == cpplex.TokLBracket and p.peekAtKind(2) == cpplex.TokLBracket) or
-			(p.peekAtKind(1) == cpplex.TokIdent and (p.peekAtKind(2) == cpplex.TokLBrace or p.peekAtKind(2) == cpplex.TokColon or p.peekAtKind(2) == cpplex.TokSemi or p.peekAtText(1) == "__attribute__" or p.peekAtText(1) == "__attribute"))) and
-			(p.peekAtKind(1) == cpplex.TokLBrace or (p.peekAtKind(1) == cpplex.TokIdent and p.peekAtKind(2) == cpplex.TokLBrace))
+			(p.peekAtKind(1) == cpplex.TokIdent and (p.peekAtKind(2) == cpplex.TokLBrace or p.peekAtKind(2) == cpplex.TokColon or p.peekAtKind(2) == cpplex.TokSemi or p.peekAtText(1) == "__attribute__" or p.peekAtText(1) == "__attribute")))
 		{
 			p.skip()
 			ed = parseEnumClassDeclEx(p, isExported, true, sp)
@@ -2193,6 +2265,29 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 			continue
 		}
 		break
+	}
+
+	// Inline class/struct/union definition with leading specifiers, e.g. `inline constexpr struct Tag_t { ... } Tag{};`
+	if (p.peekKind() == cpplex.TokStruct or p.peekKind() == cpplex.TokClass or p.peekKind() == cpplex.TokUnion) and
+		(p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon or
+		(p.peekAtKind(1) == cpplex.TokIdent and (p.peekAtKind(2) == cpplex.TokLBrace or p.peekAtKind(2) == cpplex.TokColon or p.peekAtText(2) == "final")))
+	{
+		kw = p.advance().kind
+		cd = parseClassDeclEx(p, kw == cpplex.TokClass, kw == cpplex.TokUnion, isExported, false, sp)
+		if cd != nil and cd.kind == DeclExportBlock
+		{
+			for sub = cd.decls
+			{
+				if sub.kind == DeclVar
+				{
+					sub.isInline = sub.isInline or isInline
+					sub.isStatic = sub.isStatic or isStatic
+					sub.isConstexpr = sub.isConstexpr or isConstexpr
+					sub.isExtern = sub.isExtern or isExtern
+				}
+			}
+		}
+		ret cd
 	}
 
 	// Non-templated C++17 CTAD deduction guide: `[explicit] Name(params...) -> TargetType;`
