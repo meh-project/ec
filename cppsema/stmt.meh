@@ -165,6 +165,44 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 	if s.kind == cppparse.StmtLocalClass
 	{
 		cd = s.localDecl
+		if cd != nil and cd.kind == cppparse.DeclEnum
+		{
+			en = new cppparse.Type(cppparse.TypeEnum)
+			en.name = cd.name
+			en.isClass = cd.isClass
+			underE = cppparse.MakeIntType(cppparse.IntInt, 4, false)
+			if cd.type != nil { underE = resolveType(c, cd.type, cd.span) }
+			en.underlying = underE
+			en.size = underE.size
+			en.align = underE.align
+			en.isUnsigned = underE.isUnsigned
+			en.isComplete = true
+			en.enumerators = new([]cppparse.Enumerator)
+			nextValE:int64 = 0
+			for item = cd.enumItems
+			{
+				if item.valueExpr != nil
+				{
+					vE, okE = evalConstInt(c, item.valueExpr)
+					if okE { nextValE = vE }
+				}
+				ei = new cppparse.Enumerator(item.name, nextValE)
+				append(en.enumerators, ei)
+				if !cd.isClass and c.scope != nil
+				{
+					esym = new VarSym(item.name, en)
+					esym.isConst = true
+					esym.isConstExpr = true
+					esym.hasConstVal = true
+					esym.constIntVal = nextValE
+					c.scope.define(esym)
+				}
+				nextValE += 1
+			}
+			cd.resolvedType = en
+			if cd.name != "" { c.types[cd.name] = en }
+			ret
+		}
 		if cd != nil
 		{
 			st = new cppparse.Type(cppparse.TypeStruct)
@@ -246,7 +284,14 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 
 		if containsAuto(vt)
 		{
-			if s.varInit == nil
+			if s.varInit == nil and s.hasDirectInit and len(s.varInitArgs) > 0
+			{
+				elemT0 = checkExpr(c, s.varInitArgs[0]).stripRef().withConst(false)
+				arrAutoT = cppparse.MakeArrayType(elemT0, len(s.varInitArgs))
+				if vt.isConst or s.isConstexpr { arrAutoT = arrAutoT.withConst(true) }
+				vt = arrAutoT
+			}
+			else if s.varInit == nil
 			{
 				c.diags.addError(s.span, "variable '" + s.varName + "' with 'auto' type requires an initialiser")
 				vt = cppparse.MakeIntType(cppparse.IntInt, 4, false)
