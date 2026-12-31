@@ -1556,6 +1556,82 @@ fn emitAggregateStructInit(l:lowerer, st:cppparse.Type, dstAddr:int64, args:[]cp
 					}
 				}
 			}
+			else if fld.type.kind == cppparse.TypeArray and fld.type.elem != nil
+			{
+				elemT = fld.type.elem
+				elemSz = elemT.size
+				if elemSz <= 0 { elemSz = 1 }
+				arrLen = fld.type.arrayLen
+				if arrLen <= 0 { arrLen = fld.type.size / elemSz }
+				if argE.kind == cppparse.ExprStringLit and elemSz == 1
+				{
+					sv = argE.strVal
+					for bi = 0; bi < len(sv) and bi < fld.type.size; bi += 1
+					{
+						bAddr = l.emitPtrAddConst(fAddr, bi)
+						bv = l.emitConst(int64(sv[bi]), 1)
+						l.emitStoreMem(bAddr, bv, 1, false)
+					}
+				}
+				else
+				{
+					arrElems = new([]cppparse.Expr)
+					if argE.kind == cppparse.ExprInitList
+					{
+						arrElems = argE.args
+					}
+					else
+					{
+						append(arrElems, argE)
+						for len(arrElems) < arrLen and fi < len(args)
+						{
+							append(arrElems, args[fi])
+							fi += 1
+						}
+					}
+					for ei = 0; ei < len(arrElems) and ei < arrLen; ei += 1
+					{
+						ae = arrElems[ei]
+						eAddr = l.emitPtrAddConst(fAddr, ei * elemSz)
+						if elemT.kind == cppparse.TypeStruct
+						{
+							if ae.kind == cppparse.ExprConstruct and ae.resolvedFunc != nil
+							{
+								emitCtorCallOnAddr(l, ae.resolvedFunc, eAddr, ae.args)
+							}
+							else if ae.kind == cppparse.ExprConstruct and ae.resolvedFunc == nil
+							{
+								emitAggregateStructInit(l, elemT, eAddr, ae.args)
+							}
+							else if ae.kind == cppparse.ExprInitList
+							{
+								emitAggregateStructInit(l, elemT, eAddr, ae.args)
+							}
+							else
+							{
+								srcA = lowerAddr(l, ae)
+								if !isEmptyStructType(elemT)
+								{
+									emitCopyOrMoveConstruct(l, elemT, eAddr, srcA, !ae.isLValue)
+								}
+							}
+						}
+						else
+						{
+							ev = lowerExpr(l, ae)
+							ev = emitConvert(l, ev, ae.type, elemT)
+							l.emitStoreMem(eAddr, ev, elemSz, elemT.isFloat())
+						}
+					}
+					if elemT.kind == cppparse.TypeStruct
+					{
+						for ei = len(arrElems); ei < arrLen; ei += 1
+						{
+							emitDefaultConstruct(l, elemT, l.emitPtrAddConst(fAddr, ei * elemSz))
+						}
+					}
+				}
+			}
 			else
 			{
 				fv = lowerExpr(l, argE)
