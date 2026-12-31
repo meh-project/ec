@@ -2442,7 +2442,47 @@ fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse
 	diagBeforeV = len(c.diags.items)
 	vt = resolveType(c, substType(chosenDecl.type, chosenEnv), sp)
 	initE = substExpr(chosenDecl.initExpr, chosenEnv)
-	cv, okC = evalConstInt(c, initE)
+	cv:int64 = 0
+	okC:bool = false
+	vtMangled = ""
+	if vt != nil and (vt.kind == cppparse.TypeArray or vt.kind == cppparse.TypeStruct)
+	{
+		if vt.kind == cppparse.TypeArray and vt.arrayLen < 0 and vt.elem != nil and initE != nil and initE.kind == cppparse.ExprInitList
+		{
+			vt = vt.clone()
+			vt.arrayLen = len(initE.args)
+			vt.size = vt.arrayLen * vt.elem.size
+		}
+		if initE != nil and !c.inUnevaluated
+		{
+			if initE.kind == cppparse.ExprInitList
+			{
+				for ai = 0; ai < len(initE.args); ai += 1
+				{
+					_ = checkExpr(c, initE.args[ai])
+				}
+			}
+			else
+			{
+				_ = checkExpr(c, initE)
+			}
+		}
+		if !c.inUnevaluated
+		{
+			vtMangled = "__vt_" + len(c.instantiatedDecls).str() + "_" + chosenEntry.name
+			vd = new cppparse.Decl(cppparse.DeclVar, chosenEntry.name, sp)
+			vd.resolvedType = vt
+			vd.initExpr = initE
+			vd.isStatic = true
+			vd.isConstexpr = chosenDecl.isConstexpr
+			vd.mangledName = vtMangled
+			append(c.instantiatedDecls, vd)
+		}
+	}
+	else
+	{
+		cv, okC = evalConstInt(c, initE)
+	}
 	c.nsPath = prevNs
 	c.curClass = prevClsV
 	sym = new VarSym(chosenEntry.name, vt)
@@ -2451,7 +2491,8 @@ fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse
 	sym.isConstExpr = chosenDecl.isConstexpr
 	sym.hasConstVal = okC
 	sym.constIntVal = cv
-	if len(c.diags.items) == diagBeforeV
+	sym.mangledName = vtMangled
+	if len(c.diags.items) == diagBeforeV and !(c.inUnevaluated and vt != nil and (vt.kind == cppparse.TypeArray or vt.kind == cppparse.TypeStruct))
 	{
 		c.instantiatedVars[cacheKey] = sym
 	}

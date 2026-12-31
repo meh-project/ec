@@ -974,7 +974,7 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 					append(gv.relocs, new ir.GlobalReloc(0, true, strIdx, ""))
 				}
 			}
-			else if d.initExpr != nil and d.initExpr.kind == cppparse.ExprInitList and (rt.kind == cppparse.TypeArray or rt.kind == cppparse.TypeStruct)
+			else if d.initExpr != nil and (d.initExpr.kind == cppparse.ExprInitList or d.initExpr.kind == cppparse.ExprConstruct) and (rt.kind == cppparse.TypeArray or rt.kind == cppparse.TypeStruct)
 			{
 				buf = bytes(sz)
 				tmpRelocs = new([]ir.GlobalReloc)
@@ -2368,6 +2368,92 @@ fn emitContractCheck(l:lowerer, pred:cppparse.Expr, sp:diag.Span, kindStr:string
 	l.emitLabel(okLbl)
 }
 
+fn tryResolveStaticLValueAddr(e:cppparse.Expr) string, int64, bool
+{
+	if e == nil { ret "", 0, false }
+	if e.kind == cppparse.ExprIdent
+	{
+		if e.resolvedIsGlobal
+		{
+			sym = e.resolvedGlobalMangled
+			if sym == "" { sym = e.name }
+			if sym != "" { ret sym, 0, true }
+		}
+		if e.resolvedFunc != nil
+		{
+			sym = e.resolvedFunc.mangledName
+			if sym == "" { sym = e.resolvedFunc.name }
+			if sym != "" { ret sym, 0, true }
+		}
+		ret "", 0, false
+	}
+	if e.kind == cppparse.ExprMember and !e.isArrow
+	{
+		if e.resolvedIsGlobal
+		{
+			sym = e.resolvedGlobalMangled
+			if sym == "" { sym = e.name }
+			if sym != "" { ret sym, 0, true }
+		}
+		if e.resolvedField != nil and !e.resolvedField.isStatic
+		{
+			baseSym, baseOff, okB = tryResolveStaticLValueAddr(e.left)
+			if okB { ret baseSym, baseOff + e.resolvedField.offset, true }
+		}
+		ret "", 0, false
+	}
+	if e.kind == cppparse.ExprIndex and e.left != nil and e.right != nil
+	{
+		idx, okI = evalStaticConstInt(e.right)
+		if okI and e.type != nil and e.type.size > 0
+		{
+			baseSym, baseOff, okB = tryResolveStaticLValueAddr(e.left)
+			if okB { ret baseSym, baseOff + idx * e.type.size, true }
+		}
+		ret "", 0, false
+	}
+	ret "", 0, false
+}
+
+fn tryResolveStaticPtrExpr(e:cppparse.Expr) string, int64, bool
+{
+	cur = e
+	for cur != nil and cur.kind == cppparse.ExprCast
+	{
+		cur = cur.left
+	}
+	if cur == nil { ret "", 0, false }
+	if cur.kind == cppparse.ExprUnary and cur.op == cppparse.UnaryAddr
+	{
+		ret tryResolveStaticLValueAddr(cur.left)
+	}
+	if cur.kind == cppparse.ExprIdent
+	{
+		if cur.resolvedFunc != nil
+		{
+			sym = cur.resolvedFunc.mangledName
+			if sym == "" { sym = cur.resolvedFunc.name }
+			if sym != "" { ret sym, 0, true }
+		}
+		if cur.resolvedIsGlobal and cur.type != nil and cur.type.kind == cppparse.TypeArray
+		{
+			sym = cur.resolvedGlobalMangled
+			if sym == "" { sym = cur.name }
+			if sym != "" { ret sym, 0, true }
+		}
+		ret "", 0, false
+	}
+	if cur.kind == cppparse.ExprMember and !cur.isArrow
+	{
+		if cur.type != nil and cur.type.kind == cppparse.TypeArray
+		{
+			ret tryResolveStaticLValueAddr(cur)
+		}
+		ret "", 0, false
+	}
+	ret "", 0, false
+}
+
 fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]byte, baseOff:int64, relocs:[]ir.GlobalReloc) bool
 {
 	if rt == nil or e == nil { ret false }
@@ -2382,7 +2468,7 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 			}
 			ret true
 		}
-		if e.kind != cppparse.ExprInitList { ret false }
+		if e.kind != cppparse.ExprInitList and !(e.kind == cppparse.ExprConstruct and e.resolvedFunc == nil) { ret false }
 		esz = rt.elem.size
 		if esz <= 0 { ret false }
 		for ei = 0; ei < len(e.args); ei += 1
@@ -2395,7 +2481,34 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 	}
 	if rt.kind == cppparse.TypeStruct
 	{
-		if e.kind != cppparse.ExprInitList { ret false }
+		if e.kind != cppparse.ExprInitList and !(e.kind == cppparse.ExprConstruct and e.resolvedFunc == nil)
+		{
+			if len(rt.bases) == 0 and !rt.hasVtable and !rt.isUnion
+			{
+				// Single-pointer-field constexpr wrapper struct (e.g. QMetaObject::SuperData).
+				singleFld:cppparse.Field = nil
+				nNonStatic:int64 = 0
+				for fld = rt.fields
+				{
+					if fld.isStatic or fld.inUnion { continue }
+					nNonStatic += 1
+					singleFld = fld
+				}
+				if nNonStatic == 1 and singleFld != nil and singleFld.type != nil and singleFld.type.kind == cppparse.TypePtr
+				{
+					if e.kind == cppparse.ExprNullptr { ret true }
+					if e.kind == cppparse.ExprConstruct and len(e.args) == 1 and e.resolvedFunc != nil and e.resolvedFunc.isConstexpr
+					{
+						ret tryEmitStaticGlobalInit(l, singleFld.type, e.args[0], buf, baseOff + singleFld.offset, relocs)
+					}
+					if e.kind == cppparse.ExprConstruct and len(e.args) == 0 and e.resolvedFunc != nil and e.resolvedFunc.isConstexpr
+					{
+						ret true
+					}
+				}
+			}
+			ret false
+		}
 		if rt.name == "initializer_list" and len(rt.templateArgs) == 1 and rt.templateArgs[0].isType and baseOff + 16 <= len(buf)
 		{
 			elemT = rt.templateArgs[0].typeArg
@@ -2445,14 +2558,24 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 	}
 	if rt.kind == cppparse.TypePtr
 	{
-		if e.kind == cppparse.ExprNullptr or (e.kind == cppparse.ExprIntLit and e.intVal == 0) { ret true }
-		if e.kind == cppparse.ExprStringLit
+		curP = e
+		for curP != nil and curP.kind == cppparse.ExprCast { curP = curP.left }
+		if curP != nil and (curP.kind == cppparse.ExprNullptr or (curP.kind == cppparse.ExprIntLit and curP.intVal == 0)) { ret true }
+		if curP != nil and curP.kind == cppparse.ExprStringLit
 		{
-			sv = e.strVal
+			sv = curP.strVal
 			rawS = bytes(len(sv))
 			for bi = 0; bi < len(sv); bi += 1 { rawS[bi] = sv[bi] }
-			strIdx = l.mod.addStringWide(rawS, cppparse.StrEncWideKind(e.strEnc))
+			strIdx = l.mod.addStringWide(rawS, cppparse.StrEncWideKind(curP.strEnc))
 			append(relocs, new ir.GlobalReloc(baseOff, true, strIdx, ""))
+			ret true
+		}
+		symP, addP, okP = tryResolveStaticPtrExpr(e)
+		if okP
+		{
+			gr = new ir.GlobalReloc(baseOff, false, -1, symP)
+			gr.addend = addP
+			append(relocs, gr)
 			ret true
 		}
 		ret false
