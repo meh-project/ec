@@ -2459,8 +2459,10 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 		{
 			if pt != nil and !pt.isAnyRef() and pt.kind == cppparse.TypeStruct
 			{
+				ensureClassComplete(c, pt)
 				ensureCopyOrMoveCtorsInstantiated(c, pt, true)
 				ensureCopyCtorsInstantiated(c, pt)
+				ensureDtorInstantiated(c, pt)
 			}
 		}
 		if len(sig.defaultArgExprs) > 0
@@ -2552,6 +2554,7 @@ fn ensureCopyOrMoveCtorsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool,
 	if t == nil or depth > 12 { ret }
 	bt = t.stripRef()
 	if bt.kind != cppparse.TypeStruct { ret }
+	if !bt.isComplete { ensureClassComplete(c, bt) }
 	copyCtor:cppparse.FuncSig = nil
 	moveCtor:cppparse.FuncSig = nil
 	for ctor = bt.ctors
@@ -2587,7 +2590,7 @@ fn ensureCopyOrMoveCtorsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool,
 			if chosen.isDefaulted { needMemberwise = true }
 		}
 	}
-	else if !bt.hasTrivialDtor
+	else
 	{
 		needMemberwise = true
 	}
@@ -2599,9 +2602,14 @@ fn ensureCopyOrMoveCtorsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool,
 		}
 		for fld = bt.fields
 		{
-			if !fld.isStatic and fld.type != nil and fld.type.kind == cppparse.TypeStruct
+			if !fld.isStatic and fld.type != nil
 			{
-				ensureCopyOrMoveCtorsInstantiatedRec(c, fld.type, isMove, depth + 1)
+				ft = fld.type
+				for ft.kind == cppparse.TypeArray and ft.elem != nil { ft = ft.elem }
+				if ft.kind == cppparse.TypeStruct
+				{
+					ensureCopyOrMoveCtorsInstantiatedRec(c, ft, isMove, depth + 1)
+				}
 			}
 		}
 	}
@@ -2622,6 +2630,7 @@ fn ensureAssignOpsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool, depth
 	if t == nil or depth > 12 { ret }
 	bt = t.stripRef()
 	if bt.kind != cppparse.TypeStruct { ret }
+	if !bt.isComplete { ensureClassComplete(c, bt) }
 	copyOp:cppparse.FuncSig = nil
 	moveOp:cppparse.FuncSig = nil
 	for m = bt.methods
@@ -2657,7 +2666,7 @@ fn ensureAssignOpsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool, depth
 			if chosen.isDefaulted { needMemberwise = true }
 		}
 	}
-	else if !bt.hasTrivialDtor
+	else
 	{
 		needMemberwise = true
 	}
@@ -2669,9 +2678,14 @@ fn ensureAssignOpsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool, depth
 		}
 		for fld = bt.fields
 		{
-			if !fld.isStatic and !fld.inUnion and fld.type != nil and fld.type.kind == cppparse.TypeStruct
+			if !fld.isStatic and !fld.inUnion and fld.type != nil
 			{
-				ensureAssignOpsInstantiatedRec(c, fld.type, isMove, depth + 1)
+				ft = fld.type
+				for ft.kind == cppparse.TypeArray and ft.elem != nil { ft = ft.elem }
+				if ft.kind == cppparse.TypeStruct
+				{
+					ensureAssignOpsInstantiatedRec(c, ft, isMove, depth + 1)
+				}
 			}
 		}
 	}
@@ -2951,6 +2965,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 					{
 						// Implicit copy/move delegating constructor (`: ClassName(other)`)
 						mi.resolvedCtor = nil
+						ensureCopyOrMoveCtorsInstantiated(c, c.curClass, argValCats[0] != cppparse.ValLValue)
 					}
 					else
 					{
@@ -3048,7 +3063,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 					ensureMethodInstantiated(c, mi.resolvedCtor)
 					wrapCtorArgs(c, mi.args, mi.resolvedCtor)
 				}
-				else if len(argTypes) == 1 { ensureCopyCtorsInstantiated(c, mi.baseType) }
+				else if len(argTypes) == 1 { ensureCopyOrMoveCtorsInstantiated(c, mi.baseType, argValCats[0] != cppparse.ValLValue) }
 				else if len(argTypes) == 0 { ensureTypeDefaultCtor(c, mi.baseType) }
 				continue
 			}
@@ -3118,7 +3133,7 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 				ensureMethodInstantiated(c, mi.resolvedCtor)
 				wrapCtorArgs(c, mi.args, mi.resolvedCtor)
 			}
-			else if fld.type.kind == cppparse.TypeStruct and len(argTypes) == 1 { ensureCopyCtorsInstantiated(c, fld.type) }
+			else if fld.type.kind == cppparse.TypeStruct and len(argTypes) == 1 { ensureCopyOrMoveCtorsInstantiated(c, fld.type, argValCats[0] != cppparse.ValLValue) }
 			else if fld.type.kind == cppparse.TypeStruct and len(argTypes) == 0 { ensureTypeDefaultCtor(c, fld.type) }
 		}
 	}

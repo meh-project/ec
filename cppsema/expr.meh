@@ -356,6 +356,7 @@ fn filterMethodsByRefQual(cands:[]cppparse.FuncSig, recvIsRVal:bool) []cppparse.
 fn wrapAggregateFieldArgs(c:checker, typ:cppparse.Type, args:[]cppparse.Expr)
 {
 	if typ == nil or typ.kind != cppparse.TypeStruct { ret }
+	if !typ.isComplete { ensureClassComplete(c, typ) }
 	fi:int64 = 0
 	for fld = typ.fields
 	{
@@ -364,7 +365,8 @@ fn wrapAggregateFieldArgs(c:checker, typ:cppparse.Type, args:[]cppparse.Expr)
 		if fld.type != nil and fld.type.kind == cppparse.TypeStruct
 		{
 			args[fi] = wrapImplicitArg(c, args[fi], fld.type)
-			ensureCopyCtorsInstantiated(c, fld.type)
+			ensureCopyOrMoveCtorsInstantiated(c, fld.type, args[fi] != nil and !args[fi].isLValue)
+			ensureDtorInstantiated(c, fld.type)
 		}
 		fi += 1
 	}
@@ -384,6 +386,18 @@ fn wrapCtorArgs(c:checker, args:[]cppparse.Expr, ctor:cppparse.FuncSig)
 	for ai = 0; ai < len(args) and ai < len(ctor.paramTypes); ai += 1
 	{
 		args[ai] = wrapImplicitArg(c, args[ai], ctor.paramTypes[ai])
+	}
+	for pi = 0; pi < len(ctor.paramTypes); pi += 1
+	{
+		pt = ctor.paramTypes[pi]
+		if pt != nil and !pt.isAnyRef() and pt.kind == cppparse.TypeStruct
+		{
+			ensureClassComplete(c, pt)
+			isMoveArg = pi >= len(args) or (args[pi] != nil and !args[pi].isLValue)
+			ensureCopyOrMoveCtorsInstantiated(c, pt, isMoveArg)
+			if pi >= len(args) { ensureCopyCtorsInstantiated(c, pt) }
+			ensureDtorInstantiated(c, pt)
+		}
 	}
 }
 
@@ -413,8 +427,15 @@ fn applyCallRetType(c:checker, e:cppparse.Expr, sig:cppparse.FuncSig) cppparse.T
 		if pt != nil and !pt.isAnyRef() and pt.kind == cppparse.TypeStruct
 		{
 			ensureClassComplete(c, pt)
-			isMoveArg = pi >= len(e.args) or (e.args[pi] != nil and !e.args[pi].isLValue)
-			ensureCopyOrMoveCtorsInstantiated(c, pt, isMoveArg)
+			if pi < len(e.args)
+			{
+				ensureCopyOrMoveCtorsInstantiated(c, pt, e.args[pi] != nil and !e.args[pi].isLValue)
+			}
+			else
+			{
+				ensureCopyOrMoveCtorsInstantiated(c, pt, true)
+				ensureCopyCtorsInstantiated(c, pt)
+			}
 			ensureDtorInstantiated(c, pt)
 		}
 	}
@@ -1688,7 +1709,17 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if e.left != nil
 		{
-			checkExpr(c, e.left)
+			thT = checkExpr(c, e.left)
+			if thT != nil
+			{
+				thBase = thT.stripRef()
+				if thBase.kind == cppparse.TypeStruct
+				{
+					ensureClassComplete(c, thBase)
+					ensureCopyOrMoveCtorsInstantiated(c, thBase, !e.left.isLValue)
+					ensureDtorInstantiated(c, thBase)
+				}
+			}
 		}
 		e.type = cppparse.MakeVoidType()
 		e.isLValue = false
@@ -2614,6 +2645,10 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				{
 					msig = resolveOverloadCat(c, mcands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(opK))
 				}
+				else
+				{
+					ensureAssignOpsInstantiated(c, lt, e.right != nil and !e.right.isLValue)
+				}
 			}
 			if msig != nil
 			{
@@ -2742,7 +2777,10 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if e.type != nil and e.type.kind == cppparse.TypeStruct and !e.isLValue
 		{
+			ensureClassComplete(c, e.type)
 			ensureCopyCtorsInstantiated(c, e.type)
+			ensureCopyOrMoveCtorsInstantiated(c, e.type, true)
+			ensureDtorInstantiated(c, e.type)
 		}
 		ret e.type
 	}

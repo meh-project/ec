@@ -146,6 +146,16 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 			if cc.paramType != nil
 			{
 				cc.paramType = resolveType(c, cc.paramType, cc.span)
+				ccBase = cc.paramType.stripRef()
+				if ccBase != nil and ccBase.kind == cppparse.TypeStruct
+				{
+					ensureClassComplete(c, ccBase)
+					if !cc.paramType.isAnyRef()
+					{
+						ensureCopyCtorsInstantiated(c, ccBase)
+						ensureDtorInstantiated(c, ccBase)
+					}
+				}
 				if cc.paramName != ""
 				{
 					sym = new VarSym(cc.paramName, cc.paramType)
@@ -742,6 +752,7 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				else if len(argTypes) == 1 and cppparse.TypesEqualIgnoringTopConst(argTypes[0].stripRef(), vt)
 				{
 					// Implicit trivial copy/move construction `T tmp(other);`
+					ensureCopyOrMoveCtorsInstantiated(c, vt, !s.varInitArgs[0].isLValue)
 					s.varInit = s.varInitArgs[0]
 					s.hasDirectInit = false
 				}
@@ -768,11 +779,13 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 			{
 				if vt.elem.kind == cppparse.TypeStruct
 				{
+					ensureClassComplete(c, vt.elem)
 					for idx = 0; idx < len(s.varInitArgs); idx += 1
 					{
 						s.varInitArgs[idx] = wrapImplicitArg(c, s.varInitArgs[idx], vt.elem)
+						ensureCopyOrMoveCtorsInstantiated(c, vt.elem, !s.varInitArgs[idx].isLValue)
 					}
-					ensureCopyCtorsInstantiated(c, vt.elem)
+					ensureDtorInstantiated(c, vt.elem)
 					if len(s.varInitArgs) < vt.arrayLen
 					{
 						ensureTypeDefaultCtor(c, vt.elem)
@@ -875,12 +888,12 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				}
 				else
 				{
-					ensureCopyCtorsInstantiated(c, vt)
+					ensureCopyOrMoveCtorsInstantiated(c, vt, !s.varInit.isLValue)
 				}
 			}
 			else if vt.kind == cppparse.TypeStruct and !vt.isAnyRef()
 			{
-				ensureCopyCtorsInstantiated(c, vt)
+				ensureCopyOrMoveCtorsInstantiated(c, vt, !s.varInit.isLValue)
 			}
 			if s.isConstinit and !s.isStatic
 			{
@@ -1107,6 +1120,13 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				if containsAuto(c.curFunc.retType)
 				{
 					c.curFunc.retType = deduceAutoType(c.curFunc.retType, rt, exprValCat(s.expr), s.span, c)
+					if c.curFunc.retType != nil and !c.curFunc.retType.isAnyRef() and c.curFunc.retType.kind == cppparse.TypeStruct
+					{
+						ensureClassComplete(c, c.curFunc.retType)
+						ensureCopyCtorsInstantiated(c, c.curFunc.retType)
+						ensureCopyOrMoveCtorsInstantiated(c, c.curFunc.retType, true)
+						ensureDtorInstantiated(c, c.curFunc.retType)
+					}
 				}
 				else if c.curFunc.retType.kind != cppparse.TypeVoid
 				{
@@ -1115,6 +1135,7 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 						ensureClassComplete(c, c.curFunc.retType)
 						ensureCopyCtorsInstantiated(c, c.curFunc.retType)
 						ensureCopyOrMoveCtorsInstantiated(c, c.curFunc.retType, true)
+						ensureDtorInstantiated(c, c.curFunc.retType)
 					}
 					ensureCompleteForConv(c, rt, c.curFunc.retType)
 					r = conversionRankCat(rt, c.curFunc.retType, exprValCat(s.expr))
