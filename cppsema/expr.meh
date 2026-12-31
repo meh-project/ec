@@ -3017,22 +3017,32 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			append(aCats2, exprValCat(e.left))
 			append(aCats2, exprValCat(e.right))
 			allCands = collectADLCands(c, opName, aTypes2, baseCands)
+			fallbackFsig:cppparse.FuncSig = nil
+			fallbackFRank:int64 = 99
 			if len(allCands) > 0
 			{
 				fsig, ambF = tryResolveOverloadCat(c, allCands, aTypes2, aCats2, e.span)
 				if fsig != nil and !ambF
 				{
 					useFreeOp = true
-					if isEnumOnly and len(fsig.paramTypes) >= 2
+					fRank:int64 = 0
+					if len(fsig.paramTypes) >= 2
 					{
 						r0 = conversionRankCat(aTypes2[0], resolveType(c, fsig.paramTypes[0], e.span), aCats2[0])
 						r1 = conversionRankCat(aTypes2[1], resolveType(c, fsig.paramTypes[1], e.span), aCats2[1])
-						if r0 < 0 or r0 > 2 or r1 < 0 or r1 > 2 { useFreeOp = false }
+						if r0 > fRank { fRank = r0 }
+						if r1 > fRank { fRank = r1 }
+						if isEnumOnly and (r0 < 0 or r0 > 2 or r1 < 0 or r1 > 2) { useFreeOp = false }
 					}
 					if useFreeOp
 					{
-						e.resolvedOp = fsig
-						ret applyCallRetType(c, e, fsig)
+						if fRank <= 1
+						{
+							e.resolvedOp = fsig
+							ret applyCallRetType(c, e, fsig)
+						}
+						fallbackFsig = fsig
+						fallbackFRank = fRank
 					}
 				}
 			}
@@ -3052,22 +3062,27 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			if okOpT and tOpSig != nil
 			{
 				useTOp = true
-				if isEnumOnly and len(tOpSig.paramTypes) >= 2
+				tMaxRank:int64 = 0
+				if len(tOpSig.paramTypes) >= 2
 				{
 					tr0 = conversionRankCat(aTypes2[0], resolveType(c, tOpSig.paramTypes[0], e.span), aCats2[0])
 					tr1 = conversionRankCat(aTypes2[1], resolveType(c, tOpSig.paramTypes[1], e.span), aCats2[1])
-					if tr0 < 0 or tr0 > 2 or tr1 < 0 or tr1 > 2 { useTOp = false }
-				}
-				if useTOp and fallbackMsig != nil and len(tOpSig.paramTypes) >= 2
-				{
-					tr1 = conversionRankCat(aTypes2[1], resolveType(c, tOpSig.paramTypes[1], e.span), aCats2[1])
-					if tr1 < 0 or tr1 >= fallbackMRank { useTOp = false }
+					if tr0 > tMaxRank { tMaxRank = tr0 }
+					if tr1 > tMaxRank { tMaxRank = tr1 }
+					if isEnumOnly and (tr0 < 0 or tr0 > 2 or tr1 < 0 or tr1 > 2) { useTOp = false }
+					if useTOp and fallbackMsig != nil and (tr1 < 0 or tr1 >= fallbackMRank) { useTOp = false }
+					if useTOp and fallbackFsig != nil and (tr0 < 0 or tr1 < 0 or tMaxRank >= fallbackFRank) { useTOp = false }
 				}
 				if useTOp
 				{
 					e.resolvedOp = tOpSig
 					ret applyCallRetType(c, e, tOpSig)
 				}
+			}
+			if fallbackFsig != nil and (fallbackMsig == nil or fallbackFRank <= fallbackMRank)
+			{
+				e.resolvedOp = fallbackFsig
+				ret applyCallRetType(c, e, fallbackFsig)
 			}
 			if fallbackMsig != nil
 			{
@@ -4806,6 +4821,47 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					}
 				}
 				mSigS, okMS = tryInstantiateMemberFuncTemplate(c, clsT, id.name, id.templateArgs, argTypes, argValCats, e.span)
+				if (!okMS or mSigS == nil) and len(e.args) == 1 and e.args[0].kind == cppparse.ExprUnary and e.args[0].op == cppparse.UnaryAddr and
+					e.args[0].left != nil and e.args[0].left.kind == cppparse.ExprIdent and (len(e.args[0].left.qualifiers) > 0 or e.args[0].left.targetType != nil)
+				{
+					qClsS:cppparse.Type = nil
+					okQCS = false
+					if e.args[0].left.targetType != nil
+					{
+						qClsS = resolveType(c, e.args[0].left.targetType, e.span)
+						okQCS = qClsS != nil
+					}
+					else
+					{
+						qClsS, okQCS = lookupType(c, e.args[0].left.qualifiers[:len(e.args[0].left.qualifiers) - 1], e.args[0].left.qualifiers[len(e.args[0].left.qualifiers) - 1])
+					}
+					if okQCS and qClsS != nil and qClsS.kind == cppparse.TypeStruct
+					{
+						mcandsS = collectMethodsInHierarchy(qClsS, e.args[0].left.name, false)
+						for ms = mcandsS
+						{
+							mftS = cppparse.MakeFuncType(ms.retType, ms.paramTypes)
+							mftS.isConst = ms.isConstMethod
+							mftS.isVariadic = ms.isVariadic
+							mftS.enclosingClass = qClsS
+							mPtrS = cppparse.MakePtrType(mftS)
+							tryATS = new([]cppparse.Type)
+							append(tryATS, mPtrS)
+							tryACS = new([]int64)
+							append(tryACS, cppparse.ValPRValue)
+							mSigTryS, okMTryS = tryInstantiateMemberFuncTemplate(c, clsT, id.name, id.templateArgs, tryATS, tryACS, e.span)
+							if okMTryS and mSigTryS != nil
+							{
+								e.args[0].resolvedFunc = ms
+								e.args[0].type = mPtrS
+								ensureMethodInstantiated(c, ms)
+								mSigS = mSigTryS
+								okMS = true
+								break
+							}
+						}
+					}
+				}
 				if okMS and mSigS != nil
 				{
 					e.resolvedFunc = mSigS
@@ -5755,70 +5811,67 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if !found
 		{
-			// Callable variable template: e.g. `qOverload<Args...>(&Class::method)`
-			if len(id.templateArgs) > 0
+			// Callable variable template: e.g. `qOverload<Args...>(&Class::method)` or `qOverload<>(&Class::method)`
+			vtEntry, isVT = lookupVarTemplate(c, id.qualifiers, id.name)
+			if isVT
 			{
-				vtEntry, isVT = lookupVarTemplate(c, id.qualifiers, id.name)
-				if isVT
+				vsym, okVT = instantiateVarTemplate(c, vtEntry, id.templateArgs, e.span)
+				if okVT and vsym != nil and vsym.type != nil
 				{
-					vsym, okVT = instantiateVarTemplate(c, vtEntry, id.templateArgs, e.span)
-					if okVT and vsym != nil and vsym.type != nil
+					ftV = resolveType(c, vsym.type, e.span).stripRef()
+					if ftV.kind == cppparse.TypeStruct
 					{
-						ftV = resolveType(c, vsym.type, e.span).stripRef()
-						if ftV.kind == cppparse.TypeStruct
+						if !ftV.isComplete { ensureClassComplete(c, ftV) }
+						id.type = vsym.type
+						id.resolvedGlobalMangled = vsym.mangledName
+						id.resolvedIsGlobal = true
+						id.isLValue = true
+						mSigV, okMV = tryInstantiateMemberFuncTemplateWithRecv(c, ftV, cppparse.ValLValue, "operator()", new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+						if (!okMV or mSigV == nil) and len(e.args) == 1 and e.args[0].kind == cppparse.ExprUnary and e.args[0].op == cppparse.UnaryAddr and
+							e.args[0].left != nil and e.args[0].left.kind == cppparse.ExprIdent and (len(e.args[0].left.qualifiers) > 0 or e.args[0].left.targetType != nil)
 						{
-							if !ftV.isComplete { ensureClassComplete(c, ftV) }
-							id.type = vsym.type
-							id.resolvedGlobalMangled = vsym.mangledName
-							id.resolvedIsGlobal = true
-							id.isLValue = true
-							mSigV, okMV = tryInstantiateMemberFuncTemplateWithRecv(c, ftV, cppparse.ValLValue, "operator()", new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
-							if (!okMV or mSigV == nil) and len(e.args) == 1 and e.args[0].kind == cppparse.ExprUnary and e.args[0].op == cppparse.UnaryAddr and
-								e.args[0].left != nil and e.args[0].left.kind == cppparse.ExprIdent and (len(e.args[0].left.qualifiers) > 0 or e.args[0].left.targetType != nil)
+							qClsV:cppparse.Type = nil
+							okQCV = false
+							if e.args[0].left.targetType != nil
 							{
-								qClsV:cppparse.Type = nil
-								okQCV = false
-								if e.args[0].left.targetType != nil
+								qClsV = resolveType(c, e.args[0].left.targetType, e.span)
+								okQCV = qClsV != nil
+							}
+							else
+							{
+								qClsV, okQCV = lookupType(c, e.args[0].left.qualifiers[:len(e.args[0].left.qualifiers) - 1], e.args[0].left.qualifiers[len(e.args[0].left.qualifiers) - 1])
+							}
+							if okQCV and qClsV != nil and qClsV.kind == cppparse.TypeStruct
+							{
+								mcandsV = collectMethodsInHierarchy(qClsV, e.args[0].left.name, false)
+								for mv = mcandsV
 								{
-									qClsV = resolveType(c, e.args[0].left.targetType, e.span)
-									okQCV = qClsV != nil
-								}
-								else
-								{
-									qClsV, okQCV = lookupType(c, e.args[0].left.qualifiers[:len(e.args[0].left.qualifiers) - 1], e.args[0].left.qualifiers[len(e.args[0].left.qualifiers) - 1])
-								}
-								if okQCV and qClsV != nil and qClsV.kind == cppparse.TypeStruct
-								{
-									mcandsV = collectMethodsInHierarchy(qClsV, e.args[0].left.name, false)
-									for mv = mcandsV
+									mft = cppparse.MakeFuncType(mv.retType, mv.paramTypes)
+									mft.isConst = mv.isConstMethod
+									mft.isVariadic = mv.isVariadic
+									mft.enclosingClass = qClsV
+									mPtrT = cppparse.MakePtrType(mft)
+									tryAT = new([]cppparse.Type)
+									append(tryAT, mPtrT)
+									tryAC = new([]int64)
+									append(tryAC, cppparse.ValPRValue)
+									mSigTry, okMTry = tryInstantiateMemberFuncTemplateWithRecv(c, ftV, cppparse.ValLValue, "operator()", new([]cppparse.TemplateArg), tryAT, tryAC, e.span)
+									if okMTry and mSigTry != nil
 									{
-										mft = cppparse.MakeFuncType(mv.retType, mv.paramTypes)
-										mft.isConst = mv.isConstMethod
-										mft.isVariadic = mv.isVariadic
-										mft.enclosingClass = qClsV
-										mPtrT = cppparse.MakePtrType(mft)
-										tryAT = new([]cppparse.Type)
-										append(tryAT, mPtrT)
-										tryAC = new([]int64)
-										append(tryAC, cppparse.ValPRValue)
-										mSigTry, okMTry = tryInstantiateMemberFuncTemplateWithRecv(c, ftV, cppparse.ValLValue, "operator()", new([]cppparse.TemplateArg), tryAT, tryAC, e.span)
-										if okMTry and mSigTry != nil
-										{
-											e.args[0].resolvedFunc = mv
-											e.args[0].type = mPtrT
-											ensureMethodInstantiated(c, mv)
-											mSigV = mSigTry
-											okMV = true
-											break
-										}
+										e.args[0].resolvedFunc = mv
+										e.args[0].type = mPtrT
+										ensureMethodInstantiated(c, mv)
+										mSigV = mSigTry
+										okMV = true
+										break
 									}
 								}
 							}
-							if okMV and mSigV != nil
-							{
-								e.resolvedOp = mSigV
-								ret applyCallRetType(c, e, mSigV)
-							}
+						}
+						if okMV and mSigV != nil
+						{
+							e.resolvedOp = mSigV
+							ret applyCallRetType(c, e, mSigV)
 						}
 					}
 				}

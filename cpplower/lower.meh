@@ -2387,6 +2387,36 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 	if rt.kind == cppparse.TypeStruct
 	{
 		if e.kind != cppparse.ExprInitList { ret false }
+		if rt.name == "initializer_list" and len(rt.templateArgs) == 1 and rt.templateArgs[0].isType and baseOff + 16 <= len(buf)
+		{
+			elemT = rt.templateArgs[0].typeArg
+			esz = elemT.size
+			if esz <= 0 { esz = 1 }
+			nElems = len(e.args)
+			if nElems == 0 { ret true }
+			arrBuf = bytes(nElems * esz)
+			arrRelocs = new([]ir.GlobalReloc)
+			for ei = 0; ei < nElems; ei += 1
+			{
+				if !tryEmitStaticGlobalInit(l, elemT, e.args[ei], arrBuf, ei * esz, arrRelocs) { ret false }
+			}
+			arrName = ".__il_global_" + len(l.mod.globals).str()
+			arrAlign = elemT.align
+			if arrAlign <= 0 { arrAlign = 1 }
+			arrG = new ir.GlobalVar(arrName, nElems * esz, arrAlign, true)
+			arrG.isConst = true
+			arrG.hasInit = true
+			arrG.initData = arrBuf
+			for ar = arrRelocs { append(arrG.relocs, ar) }
+			append(l.mod.globals, arrG)
+			append(relocs, new ir.GlobalReloc(baseOff, false, -1, arrName))
+			uN = uint64(nElems)
+			for bi = 0; bi < 8; bi += 1
+			{
+				buf[baseOff + 8 + bi] = byte((uN >> uint64(bi * 8)) & uint64(0xFF))
+			}
+			ret true
+		}
 		if len(rt.bases) > 0 or rt.hasVtable or rt.isUnion { ret false }
 		fi:int64 = 0
 		for fld = rt.fields
