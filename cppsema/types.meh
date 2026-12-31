@@ -1303,6 +1303,76 @@ fn classKey(t:cppparse.Type) string
 	ret k
 }
 
+// computeIsNonPodForLayout determines whether a class is non-POD for the purpose of layout
+// under the Itanium C++ ABI (Apple ARM64 / Clang): non-POD classes allow derived classes to
+// allocate their own fields/bases in the base class's tail padding (nvSize = dsize).
+fn computeIsNonPodForLayout(st:cppparse.Type, decl:cppparse.Decl) bool
+{
+	if st == nil or st.isUnion { ret false }
+	if st.hasVtable { ret true }
+
+	nonEmptyBases:int64 = 0
+	for bs = st.bases
+	{
+		if bs.isVirtual { ret true }
+		if bs.baseType != nil
+		{
+			if bs.baseType.isNonPodForLayout { ret true }
+			if !isEmptyClass(bs.baseType) { nonEmptyBases += 1 }
+		}
+	}
+	if nonEmptyBases > 1 { ret true }
+
+	hasOwnField = false
+	firstAcc:int64 = -1
+	for f = st.fields
+	{
+		if f.isStatic { continue }
+		hasOwnField = true
+		if firstAcc < 0 { firstAcc = f.access }
+		else if f.access != firstAcc { ret true }
+		ft = f.type
+		for ft != nil and ft.kind == cppparse.TypeArray { ft = ft.elem }
+		if ft != nil
+		{
+			if ft.kind == cppparse.TypeRef or ft.kind == cppparse.TypeRValueRef { ret true }
+			if ft.kind == cppparse.TypeStruct and ft.isNonPodForLayout { ret true }
+		}
+	}
+	if hasOwnField and nonEmptyBases > 0 { ret true }
+
+	for fd = decl.fields
+	{
+		if fd.isStatic { continue }
+		if fd.initExpr != nil or fd.hasDirectInit { ret true }
+	}
+
+	for md = decl.methods
+	{
+		if len(md.templateParams) > 0 { continue }
+		if md.isCtor
+		{
+			if md.isDeleted
+			{
+				if len(md.params) > 0 { ret true }
+			}
+			else if !md.isDefaulted
+			{
+				ret true
+			}
+		}
+		else if md.isDtor
+		{
+			if !md.isDefaulted and !md.isDeleted { ret true }
+		}
+		else if md.name == "operator="
+		{
+			if !md.isDefaulted { ret true }
+		}
+	}
+	ret false
+}
+
 fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 {
 	stLayoutKey = classKey(st)
@@ -1327,7 +1397,12 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	}
 	if !hasNonStaticField
 	{
-		if off > 0 { st.nvSize = alignUp(off, maxAlign) }
+		st.isNonPodForLayout = computeIsNonPodForLayout(st, decl)
+		if off > 0
+		{
+			if st.isNonPodForLayout { st.nvSize = off }
+			else { st.nvSize = alignUp(off, maxAlign) }
+		}
 		for bs = st.bases
 		{
 			if !bs.isVirtual or bs.offset >= 0 or bs.baseType == nil { continue }
@@ -2166,8 +2241,15 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		c.curClass = prevClsDU
 	}
 
+	// Flush any trailing bitfield unit before computing dsize/nvSize (Itanium C++ ABI §2.4).
+	if curBitUnitSize > 0 { off = curBitUnitOff + (curBitUsed + 7) / 8 }
+	st.isNonPodForLayout = computeIsNonPodForLayout(st, decl)
 	// Place any direct/indirect virtual bases after own data members (Itanium C++ ABI §2.4)
-	if st.nvSize == 0 and off > 0 { st.nvSize = alignUp(off, maxAlign) }
+	if st.nvSize == 0 and off > 0
+	{
+		if st.isNonPodForLayout { st.nvSize = off }
+		else { st.nvSize = alignUp(off, maxAlign) }
+	}
 	for bs = st.bases
 	{
 		if !bs.isVirtual or bs.offset >= 0 or bs.baseType == nil { continue }
