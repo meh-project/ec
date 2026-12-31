@@ -3983,7 +3983,13 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 
 		// 2b. Implicit `this->method(...)` (or static method) inside member function
-		if len(id.qualifiers) == 0 and c.curClass != nil
+		// Local variables in enclosing block scopes shadow class members.
+		shadowedByLocal = false
+		if len(id.qualifiers) == 0 and c.scope != nil
+		{
+			_, shadowedByLocal = c.scope.lookup(id.name)
+		}
+		if len(id.qualifiers) == 0 and c.curClass != nil and !shadowedByLocal
 		{
 			thisIsConst = c.curFunc != nil and c.curFunc.isConstMethod
 			cands = collectMethodsInHierarchy(c.curClass, id.name, thisIsConst)
@@ -4420,52 +4426,21 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if !found
 		{
-			// C++17 Class Template Argument Deduction (CTAD): e.g. `ArrayRef(begin, end)`
+			// C++17 Class Template Argument Deduction (CTAD): e.g. `ArrayRef(begin, end)`, `QSpan(a, b)`
 			if len(id.templateArgs) == 0 and len(argTypes) > 0
 			{
-				ctEntries, hasCT = lookupClassTemplates(c, id.qualifiers, id.name)
-				if hasCT and len(ctEntries) > 0
+				ctInst, okCTAD = tryCTAD(c, id.qualifiers, id.name, argTypes, argValCats, e.span)
+				if okCTAD and ctInst != nil and ctInst.kind == cppparse.TypeStruct
 				{
-					primE:TemplateEntry = nil
-					for ce = ctEntries
+					ctor = resolveStructCtor(c, ctInst, argTypes, argValCats, e.span)
+					if ctor != nil and !ctor.isDeleted
 					{
-						if ce.isSpec { continue }
-						cd = ce.getDecl()
-						if cd != nil and len(cd.methods) > 0 { primE = ce; break }
-						if primE == nil { primE = ce }
-					}
-					if primE != nil and primE.getDecl() != nil
-					{
-						primD = primE.getDecl()
-						for md = primD.methods
-						{
-							if !md.isCtor or len(md.templateParams) > 0 { continue }
-							if len(md.params) < len(argTypes) { continue }
-							dummyD = new cppparse.Decl(cppparse.DeclFunc, md.name, md.span)
-							dummyD.templateParams = primD.templateParams
-							dummyD.params = md.params
-							prevD = c.diags
-							c.diags = new diag.List()
-							_, cArgs, okDed = deduceFuncArgs(c, dummyD, new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
-							c.diags = prevD
-							if okDed and len(cArgs) > 0
-							{
-								ctInst, okInst = instantiateClassTemplate(c, id.qualifiers, id.name, cArgs, e.span)
-								if okInst and ctInst != nil and ctInst.kind == cppparse.TypeStruct
-								{
-									ctor, ambig = tryResolveOverloadCat(c, ctInst.ctors, argTypes, argValCats, e.span)
-									if ctor != nil and !ambig and !ctor.isDeleted
-									{
-										e.kind = cppparse.ExprConstruct
-										e.targetType = ctInst
-										e.resolvedFunc = ctor
-										ensureMethodInstantiated(c, ctor)
-										e.type = ctInst
-										ret ctInst
-									}
-								}
-							}
-						}
+						e.kind = cppparse.ExprConstruct
+						e.targetType = ctInst
+						e.resolvedFunc = ctor
+						ensureMethodInstantiated(c, ctor)
+						e.type = ctInst
+						ret ctInst
 					}
 				}
 			}

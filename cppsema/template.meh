@@ -3085,6 +3085,138 @@ fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cpppar
 	ret sig
 }
 
+// tryCTAD performs C++17 Class Template Argument Deduction using explicit deduction guides
+// first, then falling back to primary class template constructors.
+fn tryCTAD(c:checker, quals:[]string, name:string, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.Type, bool
+{
+	if len(argTypes) == 0 { ret nil, false }
+	// 1. Try explicit deduction guides in scope
+	dgKeys = new([]string)
+	if len(quals) > 0
+	{
+		append(dgKeys, qualKey(quals, name))
+		for depth = len(c.nsPath); depth >= 1; depth -= 1
+		{
+			fullNs = new([]string)
+			for idx = 0; idx < depth; idx += 1 { append(fullNs, c.nsPath[idx]) }
+			for q = quals { append(fullNs, q) }
+			append(dgKeys, qualKey(fullNs, name))
+		}
+	}
+	else
+	{
+		for depth = len(c.nsPath); depth >= 0; depth -= 1
+		{
+			append(dgKeys, qualKey(c.nsPath[:depth], name))
+		}
+		for uns = c.usingNamespaces
+		{
+			append(dgKeys, qualKey(uns, name))
+		}
+	}
+	for dk = dgKeys
+	{
+		dgs, okDG = c.deductionGuides[dk]
+		if !okDG { continue }
+		for dg = dgs
+		{
+			if dg.type == nil { continue }
+			if len(dg.templateParams) == 0
+			{
+				if len(dg.params) == len(argTypes)
+				{
+					prevNs = c.nsPath
+					if len(dg.nsPath) > 0 { c.nsPath = dg.nsPath }
+					prevD = c.diags
+					c.diags = new diag.List()
+					okMatch = true
+					for pi = 0; pi < len(dg.params); pi += 1
+					{
+						pt = resolveType(c, dg.params[pi].type, sp)
+						if conversionRankCat(argTypes[pi], pt, argCats[pi]) < 0 { okMatch = false; break }
+					}
+					if okMatch
+					{
+						resT = resolveType(c, dg.type, sp)
+						hadErr = c.diags.hasErrors()
+						c.diags = prevD
+						c.nsPath = prevNs
+						if !hadErr and resT != nil and resT.kind == cppparse.TypeStruct
+						{
+							ret resT, true
+						}
+					}
+					else
+					{
+						c.diags = prevD
+						c.nsPath = prevNs
+					}
+				}
+				continue
+			}
+			ent = new TemplateEntry(dg.name, dg.nsPath, dg.ownerModule, cppparse.DeclFunc)
+			ent.decl = dg
+			prevD = c.diags
+			c.diags = new diag.List()
+			env, _, okP = probeFuncTemplateSubst(c, ent, nil, dg, new([]cppparse.TemplateArg), argTypes, argCats, sp)
+			if okP and env != nil
+			{
+				prevNs = c.nsPath
+				if len(dg.nsPath) > 0 { c.nsPath = dg.nsPath }
+				subT = substType(dg.type, env)
+				resT = resolveType(c, subT, sp)
+				hadErr = c.diags.hasErrors()
+				c.diags = prevD
+				c.nsPath = prevNs
+				if !hadErr and resT != nil and resT.kind == cppparse.TypeStruct
+				{
+					ret resT, true
+				}
+			}
+			else
+			{
+				c.diags = prevD
+			}
+		}
+	}
+
+	// 2. Fallback: deduce from primary class template constructors
+	ctEntries, hasCT = lookupClassTemplates(c, quals, name)
+	if !hasCT or len(ctEntries) == 0 { ret nil, false }
+	primE:TemplateEntry = nil
+	for ce = ctEntries
+	{
+		if ce.isSpec { continue }
+		cd = ce.getDecl()
+		if cd != nil and len(cd.methods) > 0 { primE = ce; break }
+		if primE == nil { primE = ce }
+	}
+	if primE == nil or primE.getDecl() == nil { ret nil, false }
+	primD = primE.getDecl()
+	for md = primD.methods
+	{
+		if !md.isCtor or len(md.templateParams) > 0 { continue }
+		if len(md.params) < len(argTypes) { continue }
+		dummyD = new cppparse.Decl(cppparse.DeclFunc, md.name, md.span)
+		dummyD.templateParams = primD.templateParams
+		dummyD.params = md.params
+		dummyD.nsPath = primD.nsPath
+		prevD = c.diags
+		c.diags = new diag.List()
+		_, cArgs, okDed = deduceFuncArgs(c, dummyD, new([]cppparse.TemplateArg), argTypes, argCats, sp)
+		c.diags = prevD
+		if okDed and len(cArgs) > 0
+		{
+			ctInst, okInst = instantiateClassTemplate(c, quals, name, cArgs, sp)
+			if okInst and ctInst != nil and ctInst.kind == cppparse.TypeStruct
+			{
+				ret ctInst, true
+			}
+		}
+	}
+	ret nil, false
+}
+
 fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.TemplateArg, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) substEnv, []cppparse.TemplateArg, bool
 {
 	if c.probeDepth >= 8 { ret nil, nil, false }
