@@ -958,7 +958,16 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 	}
 	if op == ir.OpRet
 	{
-		if em.sretOffset >= 0 and inst.src1 >= 0
+		if inst.retHfaCount > 0 and inst.src1 >= 0
+		{
+			em.emitLoadVreg(9, inst.src1)
+			hfaBits = inst.retHfaElemSize * 8
+			for hi = 0; hi < inst.retHfaCount; hi += 1
+			{
+				em.emitLoadFloatMemOff(hi, 9, hi * inst.retHfaElemSize, hfaBits)
+			}
+		}
+		else if em.sretOffset >= 0 and inst.src1 >= 0
 		{
 			em.emitLoadVreg(9, inst.src1)
 			em.emitLoadSlot64(10, em.sretOffset)
@@ -1141,12 +1150,17 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 	{
 		if inst.argIsFloat[i]
 		{
+			rawSz = inst.argSizes[i]
+			hfaN = rawSz / 16
+			elemSz = rawSz % 16
+			if elemSz == 0 { elemSz = 8 }
+			if hfaN > 1 and fpCount + hfaN > 8 { fpCount = 8 }
 			if fpCount >= 8
 			{
-				slotSz = em.stackArgSlotSize(inst.argSizes[i], true)
+				slotSz = em.stackArgSlotSize(elemSz, true)
 				stackByteOff = ((stackByteOff + slotSz - 1) / slotSz) * slotSz
-				rv = em.loadFloatVregReg(inst.args[i], 0, inst.argSizes[i] * 8)
-				em.emitStoreFloatSlot(rv, stackByteOff, inst.argSizes[i] * 8)
+				rv = em.loadFloatVregReg(inst.args[i], 0, elemSz * 8)
+				em.emitStoreFloatSlot(rv, stackByteOff, elemSz * 8)
 				stackByteOff += slotSz
 			}
 			fpCount += 1
@@ -1202,9 +1216,14 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 	{
 		if inst.argIsFloat[i]
 		{
+			rawSz = inst.argSizes[i]
+			hfaN = rawSz / 16
+			elemSz = rawSz % 16
+			if elemSz == 0 { elemSz = 8 }
+			if hfaN > 1 and fpReg + hfaN > 8 { fpReg = 8 }
 			if fpReg < 8
 			{
-				em.emitLoadFloatVreg(fpReg, inst.args[i], inst.argSizes[i] * 8)
+				em.emitLoadFloatVreg(fpReg, inst.args[i], elemSz * 8)
 				fpReg += 1
 			}
 		}
@@ -1223,7 +1242,7 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 		}
 	}
 
-	if inst.sretVreg >= 0
+	if inst.sretVreg >= 0 and inst.retHfaCount == 0
 	{
 		append(intDsts, 8)
 		append(intSrcs, inst.sretVreg)
@@ -1272,6 +1291,15 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 	if inst.landingPad >= 0 and em.fnItemsLen > 0
 	{
 		em.fnItems[em.fnItemsLen - 1].ehPadLabel = inst.landingPad
+	}
+	if inst.retHfaCount > 0 and inst.sretVreg >= 0
+	{
+		em.emitLoadVreg(9, inst.sretVreg)
+		hfaBits = inst.retHfaElemSize * 8
+		for hi = 0; hi < inst.retHfaCount; hi += 1
+		{
+			em.emitStoreFloatMemOff(hi, 9, hi * inst.retHfaElemSize, hfaBits)
+		}
 	}
 	if inst.dst >= 0 and (!dstDead or inst.dst2 >= 0)
 	{

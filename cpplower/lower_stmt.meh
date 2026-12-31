@@ -263,7 +263,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 						if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
 						directSret = false
 						srcAddr:int64 = -1
-						if !s.varInit.isLValue and s.varInit.valueCat != cppparse.ValXValue and needsSretReturn(vt)
+						if !s.varInit.isLValue and s.varInit.valueCat != cppparse.ValXValue and needsSretReturnFor(l, vt)
 						{
 							prevSretE = l.sretTargetExpr
 							prevSretA = l.sretTargetAddr
@@ -444,7 +444,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					raiiBefore:int64 = 0
 					if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
 					directSret = false
-					if !s.varInit.isLValue and s.varInit.valueCat != cppparse.ValXValue and needsSretReturn(vt)
+					if !s.varInit.isLValue and s.varInit.valueCat != cppparse.ValXValue and needsSretReturnFor(l, vt)
 					{
 						prevSretE = l.sretTargetExpr
 						prevSretA = l.sretTargetAddr
@@ -597,7 +597,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				{
 					// Evaluate struct return value before running local dtors
 					srcAddr:int64 = -1
-					useDirectSret = needsSretReturn(rt) and l.curSretSlot >= 0
+					useDirectSret = needsSretReturnFor(l, rt) and l.curSretSlot >= 0
 					sretDirect = false
 					if s.expr.kind == cppparse.ExprConstruct and s.expr.resolvedFunc != nil
 					{
@@ -692,7 +692,12 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 						}
 					}
 
-					if needsSretReturn(rt)
+					if l.fnCur.retHfaCount > 0
+					{
+						retStructAddr = srcAddr
+						retV = srcAddr
+					}
+					else if needsSretReturnFor(l, rt)
 					{
 						if sretDirect
 						{
@@ -784,6 +789,11 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			ri.src2 = retV2
 			ri.size = retSz
 			ri.isFloat = retIsF
+			if l.fnCur.retHfaCount > 0
+			{
+				ri.retHfaCount = l.fnCur.retHfaCount
+				ri.retHfaElemSize = l.fnCur.retHfaElemSize
+			}
 		}
 		else if l.curSig != nil and (l.curSig.isCtor or l.curSig.isDtor) and l.thisSlot >= 0
 		{
@@ -1834,6 +1844,24 @@ fn appendStructCallArg(l:lowerer, call:ir.Inst, pt:cppparse.Type, srcAddr:int64,
 		append(call.argIsFloat, false)
 		append(call.argSizes, 8)
 		ret
+	}
+	if l.isArm64
+	{
+		hfaN, hfaSz = classifyHFA(pt)
+		if hfaN > 0
+		{
+			for hi = 0; hi < hfaN; hi += 1
+			{
+				eAddr = srcAddr
+				if hi > 0 { eAddr = l.emitPtrAddConst(srcAddr, hi * hfaSz) }
+				ev = l.emitLoadMem(eAddr, hfaSz, false, true)
+				append(call.args, ev)
+				append(call.argIsFloat, true)
+				if hi == 0 and hfaN > 1 { append(call.argSizes, hfaSz + hfaN * 16) }
+				else { append(call.argSizes, hfaSz) }
+			}
+			ret
+		}
 	}
 	if pt.size <= 8
 	{

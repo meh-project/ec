@@ -81,6 +81,7 @@ class lowerer
 	emittedFuncs:map[string]bool
 	enableRTTI:bool
 	enableExceptions:bool
+	isArm64:bool
 	contractsMode:string
 	curContracts:[]cppparse.ContractAssertion
 	tryStack:[]tryFrame
@@ -1308,7 +1309,24 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	fnIR.isLinkOnce = isWeak
 	fnIR.isInline = isWeak
 	fnIR.retIsUnsigned = retIsU
-	fnIR.retIsSret = needsSretReturn(retT)
+	if l.isArm64 and retT != nil
+	{
+		rHfaN, rHfaSz = classifyHFA(retT)
+		if rHfaN > 0
+		{
+			fnIR.retHfaCount = rHfaN
+			fnIR.retHfaElemSize = rHfaSz
+			fnIR.retIsSret = false
+		}
+		else
+		{
+			fnIR.retIsSret = needsSretReturn(retT)
+		}
+	}
+	else
+	{
+		fnIR.retIsSret = needsSretReturn(retT)
+	}
 	fnIR.declLine = d.span.line
 	fnIR.ehEnabled = l.enableExceptions
 
@@ -1368,10 +1386,25 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		}
 		else
 		{
-			append(fnIR.paramIsFloat, p.type.isFloat())
-			psz = p.type.size
-			if psz <= 0 { psz = 8 }
-			append(fnIR.paramSizes, psz)
+			pHfaN:int64 = 0
+			pHfaSz:int64 = 0
+			if l.isArm64 and p.type.kind == cppparse.TypeStruct
+			{
+				pHfaN, pHfaSz = classifyHFA(p.type)
+			}
+			if pHfaN > 0
+			{
+				append(fnIR.paramIsFloat, true)
+				if pHfaN > 1 { append(fnIR.paramSizes, pHfaSz + pHfaN * 16) }
+				else { append(fnIR.paramSizes, pHfaSz) }
+			}
+			else
+			{
+				append(fnIR.paramIsFloat, p.type.isFloat())
+				psz = p.type.size
+				if psz <= 0 { psz = 8 }
+				append(fnIR.paramSizes, psz)
+			}
 		}
 	}
 
@@ -3005,6 +3038,7 @@ fn Lower(unit:cppparse.Unit) ir.Module
 	l.mod.keepLinkOnce = unit.isModuleInterface
 	l.enableRTTI = unit.enableRTTI
 	l.enableExceptions = unit.enableExceptions
+	l.isArm64 = unit.isArm64
 	if unit.contractsMode != "" { l.contractsMode = unit.contractsMode }
 	else { l.contractsMode = "enforce" }
 	l.mod.enableEH = unit.enableExceptions
@@ -3174,11 +3208,75 @@ fn isNonTrivialForCalls(t:cppparse.Type, depth:int64) bool
 	ret false
 }
 
+fn classifyHFARec(t:cppparse.Type, elemSz:int64, count:int64, depth:int64) int64, int64, bool
+{
+	if t == nil or depth > 16 { ret elemSz, count, false }
+	if t.kind == cppparse.TypeFloat
+	{
+		if t.size != 4 and t.size != 8 { ret elemSz, count, false }
+		if elemSz == 0 { elemSz = t.size }
+		else if elemSz != t.size { ret elemSz, count, false }
+		count += 1
+		if count > 4 { ret elemSz, count, false }
+		ret elemSz, count, true
+	}
+	if t.kind == cppparse.TypeArray
+	{
+		if t.arrayLen <= 0 or t.elem == nil { ret elemSz, count, false }
+		for ai = 0; ai < t.arrayLen; ai += 1
+		{
+			elemSz, count, ok = classifyHFARec(t.elem, elemSz, count, depth + 1)
+			if !ok { ret elemSz, count, false }
+		}
+		ret elemSz, count, true
+	}
+	if t.kind == cppparse.TypeStruct
+	{
+		if t.isUnion or t.hasVtable { ret elemSz, count, false }
+		if isNonTrivialForCalls(t, 0) { ret elemSz, count, false }
+		for b = t.bases
+		{
+			if b.isVirtual { ret elemSz, count, false }
+			elemSz, count, ok = classifyHFARec(b.baseType, elemSz, count, depth + 1)
+			if !ok { ret elemSz, count, false }
+		}
+		for f = t.fields
+		{
+			if f.isStatic { continue }
+			if f.isBitfield or f.inUnion { ret elemSz, count, false }
+			elemSz, count, ok = classifyHFARec(f.type, elemSz, count, depth + 1)
+			if !ok { ret elemSz, count, false }
+		}
+		ret elemSz, count, true
+	}
+	ret elemSz, count, false
+}
+
+fn classifyHFA(t:cppparse.Type) int64, int64
+{
+	if t == nil or t.kind != cppparse.TypeStruct { ret 0, 0 }
+	if t.size <= 0 or t.size > 32 { ret 0, 0 }
+	elemSz, count, ok = classifyHFARec(t, 0, 0, 0)
+	if !ok or count < 1 or count > 4 or elemSz <= 0 { ret 0, 0 }
+	if t.size != count * elemSz { ret 0, 0 }
+	ret count, elemSz
+}
+
 fn needsSretReturn(t:cppparse.Type) bool
 {
 	if t == nil or t.kind != cppparse.TypeStruct { ret false }
 	if t.size > 16 { ret true }
 	ret isNonTrivialForCalls(t, 0)
+}
+
+fn needsSretReturnFor(l:lowerer, t:cppparse.Type) bool
+{
+	if l != nil and l.isArm64 and t != nil and t.kind == cppparse.TypeStruct
+	{
+		hfaN, _ = classifyHFA(t)
+		if hfaN > 0 { ret false }
+	}
+	ret needsSretReturn(t)
 }
 
 // emitAdjustPtr adjusts a non-null pointer by offset (preserving nullptr).
@@ -3377,7 +3475,24 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 	fnIR.isWeak = true
 	fnIR.isLinkOnce = true
 	fnIR.retIsUnsigned = retIsU
-	fnIR.retIsSret = needsSretReturn(retT)
+	if l.isArm64 and retT != nil
+	{
+		thHfaN, thHfaSz = classifyHFA(retT)
+		if thHfaN > 0
+		{
+			fnIR.retHfaCount = thHfaN
+			fnIR.retHfaElemSize = thHfaSz
+			fnIR.retIsSret = false
+		}
+		else
+		{
+			fnIR.retIsSret = needsSretReturn(retT)
+		}
+	}
+	else
+	{
+		fnIR.retIsSret = needsSretReturn(retT)
+	}
 
 	prevFn = l.fnCur
 	l.fnCur = fnIR
@@ -3400,8 +3515,23 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 		append(fnIR.locals, new ir.LocalSlot(ps, "", psz, pt.isUnsigned or isR, pt.isFloat() and !isR))
 		append(pSlots, ps)
 		fnIR.paramCount += 1
-		append(fnIR.paramIsFloat, pt.isFloat() and !isR)
-		append(fnIR.paramSizes, psz)
+		tpHfaN:int64 = 0
+		tpHfaSz:int64 = 0
+		if !isR and l.isArm64 and pt.kind == cppparse.TypeStruct
+		{
+			tpHfaN, tpHfaSz = classifyHFA(pt)
+		}
+		if tpHfaN > 0
+		{
+			append(fnIR.paramIsFloat, true)
+			if tpHfaN > 1 { append(fnIR.paramSizes, tpHfaSz + tpHfaN * 16) }
+			else { append(fnIR.paramSizes, tpHfaSz) }
+		}
+		else
+		{
+			append(fnIR.paramIsFloat, pt.isFloat() and !isR)
+			append(fnIR.paramSizes, psz)
+		}
 	}
 
 	// Adjust this -= offset and forward to targetSig
@@ -3420,7 +3550,7 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 		isR = pt.isAnyRef() or (pt.kind == cppparse.TypeStruct and isNonTrivialForCalls(pt, 0))
 		psz = pt.size
 		if isR or psz <= 0 { psz = 8 }
-		if !isR and pt.kind == cppparse.TypeStruct and psz > 8
+		if !isR and pt.kind == cppparse.TypeStruct
 		{
 			appendStructCallArg(l, call, pt, l.emitAddrLocal(pSlots[i]), false, false)
 		}
@@ -3439,7 +3569,22 @@ fn emitThisAdjThunk(l:lowerer, thunkName:string, targetSig:cppparse.FuncSig, off
 		call.size = 0
 		fnIR.emit(call)
 	}
-	else if needsSretReturn(retT)
+	else if fnIR.retHfaCount > 0
+	{
+		tmpSlot = len(fnIR.locals)
+		append(fnIR.locals, new ir.LocalSlot(tmpSlot, "", retSz, false, false))
+		tmpAddr = l.emitAddrLocal(tmpSlot)
+		call.sretVreg = tmpAddr
+		call.retHfaCount = fnIR.retHfaCount
+		call.retHfaElemSize = fnIR.retHfaElemSize
+		call.size = retSz
+		fnIR.emit(call)
+		ri.src1 = tmpAddr
+		ri.size = retSz
+		ri.retHfaCount = fnIR.retHfaCount
+		ri.retHfaElemSize = fnIR.retHfaElemSize
+	}
+	else if needsSretReturnFor(l, retT)
 	{
 		// Hidden sret return (> 16 B or non-trivial for calls): forward caller's sret pointer directly
 		sretSlot = len(fnIR.locals)

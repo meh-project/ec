@@ -1715,6 +1715,26 @@ class emitter
 		self.emitInst(ins)
 	}
 
+	fn emitLoadFloatMemOff(dstReg:int64, baseReg:int64, off:int64, bits:int64)
+	{
+		if bits != 32 { bits = 64 }
+		ins = new arm64.Instruction
+		ins.opcode = arm64.LDR
+		ins.rd = arm64.SIMD(dstReg, bits)
+		ins.memory = new arm64.MemoryOperand(cgGPR(baseReg, 64), arm64.UnsignedOffset, off)
+		self.emitInst(ins)
+	}
+
+	fn emitStoreFloatMemOff(srcReg:int64, baseReg:int64, off:int64, bits:int64)
+	{
+		if bits != 32 { bits = 64 }
+		ins = new arm64.Instruction
+		ins.opcode = arm64.STR
+		ins.rd = arm64.SIMD(srcReg, bits)
+		ins.memory = new arm64.MemoryOperand(cgGPR(baseReg, 64), arm64.UnsignedOffset, off)
+		self.emitInst(ins)
+	}
+
 	fn clearFoldedAddrs()
 	{
 		if len(self.bbAddrKeys) > 0
@@ -2973,7 +2993,7 @@ class emitter
 		// can omit their stack frame and x29/x30 save entirely.
 		self.isTailCall = make([]bool, len(f.insts), len(f.insts))
 		preserveFP = self.eopts.noOmitFramePointer or self.eopts.optLevel == 0 or self.eopts.optDebug
-		canTCO = !preserveFP and !fnHasAlloca and !fnHasFrameAddr and !fnHasVaStart and !fnHasAddrLocal and !fnHasInlineAsm and !f.retIsSret and f.retSize <= 8
+		canTCO = !preserveFP and !fnHasAlloca and !fnHasFrameAddr and !fnHasVaStart and !fnHasAddrLocal and !fnHasInlineAsm and !f.retIsSret and f.retHfaCount == 0 and f.retSize <= 8
 		if canTCO
 		{
 			lblPos = new(map[int64]int64)
@@ -3124,6 +3144,11 @@ class emitter
 				{
 					if ai < len(inst.argIsFloat) and inst.argIsFloat[ai]
 					{
+						if ai < len(inst.argSizes)
+						{
+							hfaN = inst.argSizes[ai] / 16
+							if hfaN > 1 and fpC + hfaN > 8 { fpC = 8 }
+						}
 						if fpC >= 8 { stackNeeded += 1 }
 						fpC += 1
 					}
@@ -3362,7 +3387,7 @@ class emitter
 		{
 			self.sretOffset = self.localOffsets[f.sretLocal]
 		}
-		else if f.retSize > 16 or f.retIsSret
+		else if f.retHfaCount == 0 and (f.retSize > 16 or f.retIsSret)
 		{
 			self.sretOffset = cursor
 			cursor += 8
@@ -3502,7 +3527,29 @@ class emitter
 			pSize = f.paramSizes[i]
 			if isF
 			{
-				if fpIdx < 8
+				hfaN = pSize / 16
+				elemSz = pSize % 16
+				if hfaN > 1
+				{
+					if fpIdx + hfaN <= 8
+					{
+						append(paramInReg, fpIdx)
+						append(paramStackOff, -1)
+						append(paramSlotSz, 0)
+						fpIdx += hfaN
+					}
+					else
+					{
+						fpIdx = 8
+						slotSz = self.stackArgSlotSize(elemSz, true)
+						stackByteOff = ((stackByteOff + slotSz - 1) / slotSz) * slotSz
+						append(paramInReg, -1)
+						append(paramStackOff, stackByteOff)
+						append(paramSlotSz, slotSz * hfaN)
+						stackByteOff += slotSz * hfaN
+					}
+				}
+				else if fpIdx < 8
 				{
 					append(paramInReg, fpIdx)
 					append(paramStackOff, -1)
@@ -3591,7 +3638,19 @@ class emitter
 				continue
 			}
 			pSize = f.paramSizes[i]
-			if directParamInst[i] >= 0
+			hfaN = pSize / 16
+			elemSz = pSize % 16
+			if hfaN > 1
+			{
+				if self.localOffsets[i] >= 0
+				{
+					for hk = 0; hk < hfaN; hk += 1
+					{
+						self.emitStoreFloatSlot(paramInReg[i] + hk, self.localOffsets[i] + hk * elemSz, elemSz * 8)
+					}
+				}
+			}
+			else if directParamInst[i] >= 0
 			{
 				if directParamDead[i]
 				{
@@ -3799,7 +3858,21 @@ class emitter
 			sOff = self.frameSize + paramStackOff[i]
 			if isF
 			{
-				if directParamInst[i] >= 0
+				hfaN = pSize / 16
+				elemSz = pSize % 16
+				if hfaN > 1
+				{
+					if self.localOffsets[i] >= 0
+					{
+						slotSz = self.stackArgSlotSize(elemSz, true)
+						for hk = 0; hk < hfaN; hk += 1
+						{
+							self.emitLoadFloatSlot(16, sOff + hk * slotSz, elemSz * 8)
+							self.emitStoreFloatSlot(16, self.localOffsets[i] + hk * elemSz, elemSz * 8)
+						}
+					}
+				}
+				else if directParamInst[i] >= 0
 				{
 					if directParamDead[i]
 					{
