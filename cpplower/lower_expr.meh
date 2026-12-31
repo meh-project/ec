@@ -1779,6 +1779,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			}
 			if e.resolvedFunc != nil and e.resolvedFunc.mangledName != ""
 			{
+				if e.resolvedFunc.isVirtual and e.resolvedFunc.vtableSlot >= 0
+				{
+					ret l.emitConst(e.resolvedFunc.vtableSlot * 8 + 1, 8)
+				}
 				l.noteCallee(e.resolvedFunc.mangledName)
 				fv = l.fnCur.newVreg()
 				fInst = new ir.Inst(ir.OpAddrGlobal)
@@ -1805,6 +1809,10 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 		{
 			if e.resolvedFunc != nil and e.resolvedFunc.mangledName != ""
 			{
+				if e.resolvedFunc.isVirtual and e.resolvedFunc.vtableSlot >= 0
+				{
+					ret l.emitConst(e.resolvedFunc.vtableSlot * 8 + 1, 8)
+				}
 				l.noteCallee(e.resolvedFunc.mangledName)
 				fpReg = l.fnCur.newVreg()
 				fpInst = new ir.Inst(ir.OpAddrGlobal)
@@ -2927,6 +2935,25 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 					fnExpr = fnExpr.left
 				}
 				fnPtr = lowerExpr(l, fnExpr)
+				if pmfObj >= 0
+				{
+					pmfSlot = len(l.fnCur.locals)
+					append(l.fnCur.locals, new ir.LocalSlot(pmfSlot, "__pmf_fn", 8, false, false))
+					l.emitStoreLocal(pmfSlot, fnPtr, 8, false)
+					isVirtBit = emitBinInst(l, ir.OpAnd, fnPtr, l.emitConst(1, 8), 8, true)
+					virtLbl = l.fnCur.newLabel()
+					callLbl = l.fnCur.newLabel()
+					l.emitCondBr(isVirtBit, virtLbl, callLbl)
+					l.emitLabel(virtLbl)
+					vptrP = l.emitLoadMem(pmfObj, 8, true, false)
+					vOffP = emitBinInst(l, ir.OpSub, fnPtr, l.emitConst(1, 8), 8, true)
+					vSlotP = emitBinInst(l, ir.OpAdd, vptrP, vOffP, 8, true)
+					vFnP = l.emitLoadMem(vSlotP, 8, true, false)
+					l.emitStoreLocal(pmfSlot, vFnP, 8, false)
+					l.emitBr(callLbl)
+					l.emitLabel(callLbl)
+					fnPtr = l.emitLoadLocal(pmfSlot, 8, true, false)
+				}
 				call = new ir.Inst(ir.OpCallIndirect)
 				call.src1 = fnPtr
 				if pmfObj >= 0

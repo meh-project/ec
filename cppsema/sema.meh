@@ -34,6 +34,7 @@ class VarSym
 	isConst:bool
 	isConstExpr:bool
 	isExternC:bool
+	hasExternalLinkage:bool
 	hasConstVal:bool
 	constIntVal:int64
 	constStrVal:string
@@ -1695,6 +1696,12 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			sym.isConst = rt.isConst
 			sym.isConstExpr = d.isConstexpr
 			sym.isExternC = extC
+			prevGExt, hasPrevGExt = c.globals[qualKey(d.nsPath, d.name)]
+			if d.isExtern or (hasPrevGExt and prevGExt != nil and prevGExt.hasExternalLinkage)
+			{
+				d.hasExternalLinkage = true
+				sym.hasExternalLinkage = true
+			}
 			sym.nsPath = d.nsPath
 			sym.ownerModule = c.moduleName
 			if d.isConstexpr and d.initExpr != nil
@@ -2230,6 +2237,66 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 			continue
 		}
 		if isTemplateOrConceptDecl(d) { continue }
+		if d.kind == cppparse.DeclExplicitInst
+		{
+			if len(d.decls) == 1 and d.decls[0].kind == cppparse.DeclFunc
+			{
+				fnEI = d.decls[0]
+				clsEI:cppparse.Type = nil
+				okClsEI = false
+				if len(fnEI.qualifiers) > 0
+				{
+					if len(fnEI.ownerTemplateArgs) > 0
+					{
+						clsEI, okClsEI = instantiateClassTemplate(c, fnEI.qualifiers[:len(fnEI.qualifiers) - 1], fnEI.qualifiers[len(fnEI.qualifiers) - 1], fnEI.ownerTemplateArgs, fnEI.span)
+					}
+					else
+					{
+						clsEI, okClsEI = lookupType(c, fnEI.qualifiers[:len(fnEI.qualifiers) - 1], fnEI.qualifiers[len(fnEI.qualifiers) - 1])
+					}
+					if okClsEI and clsEI != nil and clsEI.kind == cppparse.TypeStruct and !clsEI.isComplete
+					{
+						ensureClassComplete(c, clsEI)
+					}
+				}
+				prevClsEI = c.curClass
+				if okClsEI and clsEI != nil and clsEI.kind == cppparse.TypeStruct { c.curClass = clsEI }
+				pTypesEI = new([]cppparse.Type)
+				pCatsEI = new([]int64)
+				for pr = fnEI.params
+				{
+					ptEI = resolveType(c, pr.type, fnEI.span)
+					append(pTypesEI, ptEI.stripRef())
+					if ptEI.kind == cppparse.TypeRef { append(pCatsEI, cppparse.ValLValue) }
+					else { append(pCatsEI, cppparse.ValPRValue) }
+				}
+				c.curClass = prevClsEI
+				if len(fnEI.qualifiers) > 0
+				{
+					if okClsEI and clsEI != nil and clsEI.kind == cppparse.TypeStruct
+					{
+						clsRecvEI = clsEI
+						if fnEI.isConstMethod { clsRecvEI = clsEI.withConst(true) }
+						sigEI, okSigEI = tryInstantiateMemberFuncTemplate(c, clsRecvEI, fnEI.name, fnEI.specArgs, pTypesEI, pCatsEI, fnEI.span)
+						if okSigEI and sigEI != nil
+						{
+							ensureMethodInstantiated(c, sigEI)
+							d.resolvedSig = sigEI
+						}
+					}
+				}
+				else
+				{
+					sigEI, okSigEI = tryInstantiateFuncTemplate(c, c.nsPath, fnEI.name, fnEI.specArgs, pTypesEI, pCatsEI, fnEI.span)
+					if okSigEI and sigEI != nil
+					{
+						ensureMethodInstantiated(c, sigEI)
+						d.resolvedSig = sigEI
+					}
+				}
+			}
+			continue
+		}
 		if d.kind == cppparse.DeclUsing
 		{
 			if d.type != nil and typeContainsDecltype(d.type) and (d.resolvedType == nil or d.resolvedType.kind == cppparse.TypeDecltype or d.resolvedType.kind == cppparse.TypeAuto)
@@ -3852,7 +3919,7 @@ fn filterLowerableDecls(decls:[]cppparse.Decl) []cppparse.Decl
 		if len(d.specArgs) > 0 and !(k == cppparse.DeclFunc and d.isExplicitSpec and len(d.qualifiers) == 0) { continue }
 		if k == cppparse.DeclExplicitInst
 		{
-			if d.resolvedType != nil
+			if d.resolvedType != nil or d.resolvedSig != nil
 			{
 				if out == nil { out = new([]cppparse.Decl) }
 				append(out, d)
