@@ -965,7 +965,8 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 						s.varType = vt
 						sym.type = vt
 					}
-					if (s.isConstexpr or vt.isConst or (vt.elem != nil and vt.elem.isConst)) and (vt.kind == cppparse.TypeArray or vt.kind == cppparse.TypePtr) and vt.elem != nil and vt.elem.size == 1
+					vtCA = vt.stripRef()
+					if (s.isConstexpr or vtCA.isConst or (vtCA.elem != nil and vtCA.elem.isConst)) and (vtCA.kind == cppparse.TypeArray or vtCA.kind == cppparse.TypePtr) and vtCA.elem != nil and vtCA.elem.size == 1
 					{
 						cArr = new([]int64)
 						for ci = 0; ci < len(s.varInit.strVal); ci += 1
@@ -997,19 +998,37 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 				else
 				{
 					if s.isConstexpr and vt.kind == cppparse.TypeStruct and strings.Contains(vt.name, "basic_string_view") and
-						(s.varInit.kind == cppparse.ExprConstruct or s.varInit.kind == cppparse.ExprCall) and len(s.varInit.args) == 1
+						(s.varInit.kind == cppparse.ExprConstruct or s.varInit.kind == cppparse.ExprCall) and (len(s.varInit.args) == 1 or len(s.varInit.args) == 2)
 					{
 						svArr, svIdx, okSV = evalConstPtrArg(c, s.varInit.args[0], nil)
 						if okSV and svArr != nil
 						{
 							trimmed = new([]int64)
-							for si = svIdx; si < len(svArr); si += 1
+							if len(s.varInit.args) == 2
 							{
-								if svArr[si] == 0 { break }
-								append(trimmed, svArr[si])
+								svLen, okSVLen = evalConstInt(c, s.varInit.args[1])
+								if okSVLen and svLen >= 0
+								{
+									endIdx = svIdx + svLen
+									if endIdx > len(svArr) { endIdx = len(svArr) }
+									for si = svIdx; si < endIdx; si += 1
+									{
+										append(trimmed, svArr[si])
+									}
+									sym.hasConstArray = true
+									sym.constArrayVals = trimmed
+								}
 							}
-							sym.hasConstArray = true
-							sym.constArrayVals = trimmed
+							else
+							{
+								for si = svIdx; si < len(svArr); si += 1
+								{
+									if svArr[si] == 0 { break }
+									append(trimmed, svArr[si])
+								}
+								sym.hasConstArray = true
+								sym.constArrayVals = trimmed
+							}
 						}
 					}
 					if s.isConstexpr and vt.kind == cppparse.TypeStruct
