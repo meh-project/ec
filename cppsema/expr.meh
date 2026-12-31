@@ -2222,6 +2222,21 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 						fallbackMRank = mRank
 					}
 				}
+				if fallbackMsig == nil
+				{
+					aTypesMT = new([]cppparse.Type)
+					aCatsMT = new([]int64)
+					append(aTypesMT, rt)
+					append(aCatsMT, exprValCat(e.right))
+					mSigOpT, okMOpT = tryInstantiateMemberFuncTemplateWithRecv(c, lt, exprValCat(e.left), opName, new([]cppparse.TemplateArg), aTypesMT, aCatsMT, e.span)
+					if okMOpT and mSigOpT != nil
+					{
+						if mSigOpT.isDeleted { c.diags.addError(e.span, deletedFuncMsg("use of deleted operator '" + opName + "'", mSigOpT)) }
+						checkAccess(c, lt, mSigOpT.access, mSigOpT.name, e.span)
+						e.resolvedOp = mSigOpT
+						ret applyCallRetType(c, e, mSigOpT)
+					}
+				}
 			}
 			// 2. Try free operator (lexical scope + ADL)
 			baseCands, _ = lookupFuncSet(c, new([]string), opName)
@@ -4657,7 +4672,7 @@ fn clampCppConstToType(v:int64, t:cppparse.Type) int64
 	ret v
 }
 
-fn isCppConstExprUnsigned(e:cppparse.Expr) bool
+fn isCppConstExprUnsigned(c:checker, e:cppparse.Expr) bool
 {
 	if e == nil { ret false }
 	if e.type != nil and e.type.stripRef().isIntegral()
@@ -4669,9 +4684,60 @@ fn isCppConstExprUnsigned(e:cppparse.Expr) bool
 	{
 		ret true
 	}
-	if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.stripRef().isIntegral()
+	if (e.kind == cppparse.ExprCast or e.kind == cppparse.ExprConstruct) and e.targetType != nil
 	{
-		ret e.targetType.stripRef().isUnsigned
+		tt = e.targetType.stripRef()
+		if !tt.isIntegral() and c != nil
+		{
+			prevD = c.diags
+			c.diags = new diag.List()
+			tt = resolveType(c, e.targetType, e.span).stripRef()
+			c.diags = prevD
+		}
+		if tt != nil and tt.isIntegral() { ret tt.isUnsigned }
+	}
+	if e.kind == cppparse.ExprCall and e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.args) <= 1 and c != nil
+	{
+		ct:cppparse.Type = nil
+		okCT = false
+		if len(e.left.qualifiers) == 0 and c.curClass != nil
+		{
+			curC = c.curClass
+			for curC != nil
+			{
+				alT, okAl = c.aliases[classKey(curC) + "::" + e.left.name]
+				if okAl and alT != nil { ct = alT; okCT = true; break }
+				curC = curC.enclosingClass
+			}
+		}
+		if !okCT
+		{
+			ct, okCT = lookupType(c, e.left.qualifiers, e.left.name)
+		}
+		if okCT and ct != nil
+		{
+			tt = ct.stripRef()
+			if !tt.isIntegral()
+			{
+				prevD2 = c.diags
+				c.diags = new diag.List()
+				tt = resolveType(c, ct, e.span).stripRef()
+				c.diags = prevD2
+			}
+			if tt != nil and tt.isIntegral() { ret tt.isUnsigned }
+		}
+	}
+	if e.kind == cppparse.ExprUnary and e.left != nil
+	{
+		ret isCppConstExprUnsigned(c, e.left)
+	}
+	if e.kind == cppparse.ExprIdent and c != nil
+	{
+		if len(e.qualifiers) == 0 and c.scope != nil
+		{
+			vs, okVS = c.scope.lookup(e.name)
+			if okVS and vs != nil and vs.type != nil and vs.type.stripRef().isIntegral() { ret vs.type.stripRef().isUnsigned }
+		}
 	}
 	ret false
 }
@@ -4966,8 +5032,8 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 			}
 			ret 0, false
 		}
-		isUnsL = isCppConstExprUnsigned(e.left)
-		isUnsR = isCppConstExprUnsigned(e.right)
+		isUnsL = isCppConstExprUnsigned(c, e.left)
+		isUnsR = isCppConstExprUnsigned(c, e.right)
 		isUnsCmp = isUnsL or isUnsR
 		bt = e.type
 		isUnsArith = isUnsCmp
@@ -5137,13 +5203,26 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 		// Functional cast `type(expr)` or `type()` in constant expressions (e.g. `type(~0)` in <limits>)
 		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.templateArgs) == 0 and len(e.args) <= 1
 		{
-			castT, isCT = lookupType(c, e.left.qualifiers, e.left.name)
+			castT:cppparse.Type = nil
+			isCT = false
+			if len(e.left.qualifiers) == 0 and c.curClass != nil
+			{
+				curC = c.curClass
+				for curC != nil
+				{
+					alT, okAl = c.aliases[classKey(curC) + "::" + e.left.name]
+					if okAl and alT != nil { castT = alT; isCT = true; break }
+					curC = curC.enclosingClass
+				}
+			}
+			if !isCT { castT, isCT = lookupType(c, e.left.qualifiers, e.left.name) }
 			if isCT and castT != nil
 			{
+				ct = castT.stripRef()
+				if e.type == nil { e.type = ct }
 				if len(e.args) == 0 { ret 0, true }
 				v, okV = evalConstInt(c, e.args[0])
 				if !okV { ret 0, false }
-				ct = castT.stripRef()
 				if ct.kind == cppparse.TypeBool
 				{
 					if v != 0 { ret 1, true }
