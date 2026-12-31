@@ -960,6 +960,25 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		base = lt.stripRef()
 		if e.isArrow
 		{
+			for arrowStepD = 0; arrowStepD < 8 and base.kind == cppparse.TypeStruct; arrowStepD += 1
+			{
+				if !base.isComplete { ensureClassComplete(c, base) }
+				arrowBestD:cppparse.FuncSig = nil
+				for m = collectMethodsInHierarchy(base, "operator->", base.isConst)
+				{
+					if m.opKind == cppparse.OpArrow and len(m.paramTypes) == 0
+					{
+						if arrowBestD == nil or (!base.isConst and arrowBestD.isConstMethod and !m.isConstMethod)
+						{
+							arrowBestD = m
+						}
+					}
+				}
+				if arrowBestD == nil { break }
+				ensureMethodInstantiated(c, arrowBestD)
+				if arrowStepD == 0 { e.resolvedOp = arrowBestD }
+				base = resolveType(c, arrowBestD.retType, e.span).stripRef()
+			}
 			if base.kind != cppparse.TypePtr or base.elem == nil
 			{
 				c.diags.addError(e.span, "explicit destructor call with '->' requires pointer type")
@@ -3517,6 +3536,40 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				{
 					e.resolvedFunc = mSigS
 					ret applyCallRetType(c, e, mSigS)
+				}
+				// Functional cast / construction via member type alias or nested type: `Tpl<T>::Unsigned(v)`
+				memTKey = classKey(clsT) + "::" + id.name
+				memT, okMT = c.aliases[memTKey]
+				if !okMT { memT, okMT = c.types[memTKey] }
+				if okMT and memT != nil
+				{
+					memT = resolveType(c, memT, e.span)
+					if memT.kind != cppparse.TypeStruct and len(e.args) == 1
+					{
+						e.kind = cppparse.ExprCast
+						e.targetType = memT
+						e.left = e.args[0]
+						e.args = nil
+						e.type = memT.stripRef()
+						e.isLValue = false
+						ret e.type
+					}
+					if memT.kind != cppparse.TypeStruct and len(e.args) == 0
+					{
+						e.kind = cppparse.ExprConstruct
+						e.targetType = memT
+						e.left = nil
+						e.type = memT.stripRef()
+						e.isLValue = false
+						ret e.type
+					}
+					if memT.kind == cppparse.TypeStruct
+					{
+						e.kind = cppparse.ExprConstruct
+						e.targetType = memT
+						e.left = nil
+						ret checkExprInner(c, e)
+					}
 				}
 			}
 		}
