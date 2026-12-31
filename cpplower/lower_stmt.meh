@@ -1167,7 +1167,87 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			if dRet != nil and (dRet.isAnyRef() or dRet.kind == cppparse.TypeStruct)
 			{
 				dAddr = emitCallAndReturn(l, cd, dRet, true)
-				if elemIsRef
+				if s.rangeElemConv != nil
+				{
+					if s.rangeElemConv.isCtor
+					{
+						tSlot = elemSlot
+						if elemIsRef { tSlot = l.defineLocal("", elemBaseT, false) }
+						tAddr = l.emitAddrLocal(tSlot)
+						l.noteCallee(s.rangeElemConv.mangledName)
+						cc = new ir.Inst(ir.OpCall)
+						cc.callee = s.rangeElemConv.mangledName
+						cc.size = 0
+						append(cc.args, tAddr)
+						append(cc.argIsFloat, false)
+						append(cc.argSizes, 8)
+						if len(s.rangeElemConv.paramTypes) >= 1 and !s.rangeElemConv.paramTypes[0].isAnyRef() and s.rangeElemConv.paramTypes[0].kind == cppparse.TypeStruct
+						{
+							appendStructCallArg(l, cc, s.rangeElemConv.paramTypes[0], dAddr, dRet.kind == cppparse.TypeRef, false)
+						}
+						else if len(s.rangeElemConv.paramTypes) >= 1 and !s.rangeElemConv.paramTypes[0].isAnyRef()
+						{
+							p0 = s.rangeElemConv.paramTypes[0]
+							lv = l.emitLoadMem(dAddr, p0.size, p0.isUnsigned, p0.isFloat())
+							append(cc.args, lv)
+							append(cc.argIsFloat, p0.isFloat())
+							append(cc.argSizes, p0.size)
+						}
+						else
+						{
+							append(cc.args, dAddr)
+							append(cc.argIsFloat, false)
+							append(cc.argSizes, 8)
+						}
+						for di = 1; di < len(s.rangeElemConv.paramTypes); di += 1
+						{
+							appendDefaultCallArg(l, cc, s.rangeElemConv, di)
+						}
+						l.emitCall(cc)
+						l.registerRAII(tSlot, elemBaseT)
+						if elemIsRef { l.emitStoreLocal(elemSlot, tAddr, 8, false) }
+					}
+					else
+					{
+						l.noteCallee(s.rangeElemConv.mangledName)
+						cc = new ir.Inst(ir.OpCall)
+						cc.callee = s.rangeElemConv.mangledName
+						append(cc.args, dAddr)
+						append(cc.argIsFloat, false)
+						append(cc.argSizes, 8)
+						cRet = s.rangeElemConv.retType
+						if elemBaseT.kind == cppparse.TypeStruct
+						{
+							cAddr = emitCallAndReturn(l, cc, cRet, true)
+							if elemIsRef
+							{
+								l.emitStoreLocal(elemSlot, cAddr, 8, false)
+							}
+							else
+							{
+								dstAddr = l.emitAddrLocal(elemSlot)
+								emitCopyOrMoveConstruct(l, elemBaseT, dstAddr, cAddr, true)
+								l.registerRAII(elemSlot, elemBaseT)
+							}
+						}
+						else
+						{
+							cv = emitCallAndReturn(l, cc, cRet, false)
+							cv = emitConvert(l, cv, cRet, elemBaseT)
+							if elemIsRef
+							{
+								tmpSlot = l.defineLocal("", elemBaseT, false)
+								l.emitStoreLocal(tmpSlot, cv, elemBaseT.size, elemBaseT.isFloat())
+								l.emitStoreLocal(elemSlot, l.emitAddrLocal(tmpSlot), 8, false)
+							}
+							else
+							{
+								l.emitStoreLocal(elemSlot, cv, elemBaseT.size, elemBaseT.isFloat())
+							}
+						}
+					}
+				}
+				else if elemIsRef
 				{
 					l.emitStoreLocal(elemSlot, dAddr, 8, false)
 				}
