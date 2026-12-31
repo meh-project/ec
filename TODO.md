@@ -1,5 +1,9 @@
 # EC / ECP Roadmap
 
+## Immediate
+
+- **x86-64 parallel codegen (`codegen/amd64`)**: Mirror `arm64`'s `emitAllFunctions` + `cgWorker` worker fan-out (and optionally streaming `-O0` parallel emission) in `codegen/amd64/codegen.meh` so ELF and COFF x86-64 builds run per-function codegen across `ir.ParallelJobs()` workers instead of sequentially.
+
 - **`ecp` C++20/26 compiler (M8)**: Large real-world C++ codebase gauntlet — expand `libecxx` and C++17–26 compatibility to compile large external C++ codebases (including Qt and other real-world libraries/applications).
   - **Qt 6 bring-up order of operations**:
     1. **Claim Clang to CMake**: Let `ecp` match Clang's `--version` / `__clang__` identification (or pass `-DCMAKE_CXX_COMPILER_ID=Clang`) so Qt 6's CMake accepts the compiler and macOS Apple/Clang flag vocabulary (`-fvisibility=hidden`, `libc++`).
