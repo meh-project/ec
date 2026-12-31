@@ -1273,6 +1273,10 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 	}
 	if s.kind == cppparse.StmtIf
 	{
+		if s.initStmt != nil
+		{
+			if !evalConstStmtInFrame(c, s.initStmt, fr) { ret false }
+		}
 		if s.isConstevalIf
 		{
 			if !s.isNegatedConstevalIf
@@ -1296,6 +1300,64 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 			ret evalConstStmtInFrame(c, s.elseBranch, fr)
 		}
 		ret true
+	}
+	if s.kind == cppparse.StmtSwitch
+	{
+		if s.initStmt != nil
+		{
+			if !evalConstStmtInFrame(c, s.initStmt, fr) { ret false }
+		}
+		swVal, okSW = evalConstExprInFrame(c, s.cond, fr)
+		if !okSW { ret false }
+		bodyStmts = s.stmts
+		if s.thenBranch != nil and s.thenBranch.kind == cppparse.StmtBlock
+		{
+			bodyStmts = s.thenBranch.stmts
+		}
+		matchIdx:int64 = -1
+		defaultIdx:int64 = -1
+		for si = 0; si < len(bodyStmts); si += 1
+		{
+			bs = bodyStmts[si]
+			if bs == nil { continue }
+			if bs.kind == cppparse.StmtCase
+			{
+				cv, okCV = evalConstExprInFrame(c, bs.caseExpr, fr)
+				if !okCV { ret false }
+				if cv == swVal and matchIdx < 0 { matchIdx = si }
+			}
+			else if bs.kind == cppparse.StmtDefault
+			{
+				if defaultIdx < 0 { defaultIdx = si }
+			}
+		}
+		startIdx = matchIdx
+		if startIdx < 0 { startIdx = defaultIdx }
+		if startIdx < 0 { ret true }
+		for si = startIdx; si < len(bodyStmts); si += 1
+		{
+			bs = bodyStmts[si]
+			if bs == nil or bs.kind == cppparse.StmtCase or bs.kind == cppparse.StmtDefault { continue }
+			if !evalConstStmtInFrame(c, bs, fr) { ret false }
+			if fr.hasRet { ret true }
+			if fr.broke { fr.broke = false; break }
+			if fr.continued { ret true }
+		}
+		ret true
+	}
+	if s.kind == cppparse.StmtDoWhile
+	{
+		for fr.steps <= 10000
+		{
+			if !evalConstStmtInFrame(c, s.thenBranch, fr) { ret false }
+			if fr.hasRet { ret true }
+			if fr.broke { fr.broke = false; break }
+			if fr.continued { fr.continued = false }
+			cv, ok = evalConstExprInFrame(c, s.cond, fr)
+			if !ok { ret false }
+			if cv == 0 { break }
+		}
+		ret fr.steps <= 10000
 	}
 	if s.kind == cppparse.StmtRangeFor and s.expr != nil and s.expr.kind == cppparse.ExprIdent
 	{
