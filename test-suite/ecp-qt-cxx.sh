@@ -14,7 +14,7 @@ for a in "$@"; do
 			exit 0
 			;;
 		*.mm|*.m|objective-c|objective-c++)
-			exec /usr/bin/clang++ "$@"
+			exec /usr/bin/clang++ -Wno-implicit-function-declaration "$@"
 			;;
 		-L/opt/homebrew/opt/llvm/lib/c++|-Wl,-rpath,/opt/homebrew/opt/llvm/lib/c++)
 			;;
