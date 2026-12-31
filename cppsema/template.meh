@@ -3187,6 +3187,22 @@ fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cpppar
 	ret sig
 }
 
+fn ctadTypeUsesTParam(t:cppparse.Type, tpNames:map[string]bool) bool
+{
+	if t == nil { ret false }
+	if t.kind == cppparse.TypeNamed and len(t.qualifiers) == 0
+	{
+		_, ok = tpNames[t.name]
+		if ok { ret true }
+	}
+	if ctadTypeUsesTParam(t.elem, tpNames) { ret true }
+	for ta = t.templateArgs
+	{
+		if ta.isType and ctadTypeUsesTParam(ta.typeArg, tpNames) { ret true }
+	}
+	ret false
+}
+
 // tryCTAD performs C++17 Class Template Argument Deduction using explicit deduction guides
 // first, then falling back to primary class template constructors.
 fn tryCTAD(c:checker, quals:[]string, name:string, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.Type, bool
@@ -3295,9 +3311,17 @@ fn tryCTAD(c:checker, quals:[]string, name:string, argTypes:[]cppparse.Type, arg
 	}
 	if primE == nil or primE.getDecl() == nil { ret nil, false }
 	primD = primE.getDecl()
+	tpNames = new(map[string]bool)
+	for tp = primD.templateParams
+	{
+		if tp.name != "" { tpNames[tp.name] = true }
+	}
+	bestArgs:[]cppparse.TemplateArg = nil
+	bestWorstRank:int64 = 1000000
+	bestDepCount:int64 = 1000000
 	for md = primD.methods
 	{
-		if !md.isCtor or len(md.templateParams) > 0 { continue }
+		if !md.isCtor or md.isDeleted or len(md.templateParams) > 0 { continue }
 		if len(md.params) < len(argTypes) { continue }
 		dummyD = new cppparse.Decl(cppparse.DeclFunc, md.name, md.span)
 		dummyD.templateParams = primD.templateParams
@@ -3305,15 +3329,47 @@ fn tryCTAD(c:checker, quals:[]string, name:string, argTypes:[]cppparse.Type, arg
 		dummyD.nsPath = primD.nsPath
 		prevD = c.diags
 		c.diags = new diag.List()
-		_, cArgs, okDed = deduceFuncArgs(c, dummyD, new([]cppparse.TemplateArg), argTypes, argCats, sp)
+		env, cArgs, okDed = deduceFuncArgs(c, dummyD, new([]cppparse.TemplateArg), argTypes, argCats, sp)
 		c.diags = prevD
-		if okDed and len(cArgs) > 0
+		if !okDed or len(cArgs) == 0 { continue }
+		// Verify concrete/substituted parameter compatibility and rank by
+		// (worst conversion rank, number of template-dependent parameters) so concrete
+		// constructors beat generic template-parameter constructors (C++17 partial ordering).
+		prevNsC = c.nsPath
+		if len(primD.nsPath) > 0 { c.nsPath = primD.nsPath }
+		prevDC = c.diags
+		c.diags = new diag.List()
+		worstRank:int64 = 0
+		okConv = true
+		for pi = 0; pi < len(argTypes); pi += 1
 		{
-			ctInst, okInst = instantiateClassTemplate(c, quals, name, cArgs, sp)
-			if okInst and ctInst != nil and ctInst.kind == cppparse.TypeStruct
-			{
-				ret ctInst, true
-			}
+			subPT = substType(md.params[pi].type, env)
+			resPT = resolveType(c, subPT, sp)
+			rk = conversionRankCat(argTypes[pi], resPT, argCats[pi])
+			if rk < 0 { okConv = false; break }
+			if rk > worstRank { worstRank = rk }
+		}
+		c.diags = prevDC
+		c.nsPath = prevNsC
+		if !okConv { continue }
+		depCount:int64 = 0
+		for pi = 0; pi < len(argTypes); pi += 1
+		{
+			if ctadTypeUsesTParam(md.params[pi].type, tpNames) { depCount += 1 }
+		}
+		if bestArgs == nil or worstRank < bestWorstRank or (worstRank == bestWorstRank and depCount < bestDepCount)
+		{
+			bestArgs = cArgs
+			bestWorstRank = worstRank
+			bestDepCount = depCount
+		}
+	}
+	if bestArgs != nil
+	{
+		ctInst, okInst = instantiateClassTemplate(c, quals, name, bestArgs, sp)
+		if okInst and ctInst != nil and ctInst.kind == cppparse.TypeStruct
+		{
+			ret ctInst, true
 		}
 	}
 	ret nil, false
