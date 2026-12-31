@@ -3048,6 +3048,8 @@ fn instantiateFuncFromEntryInner(c:checker, entry:TemplateEntry, ownerCls:cpppar
 	materializeDeferredBody(c, fnDecl)
 	instDecl = substDeclEx(c, fnDecl, env, false)
 	instDecl.templateParams = new([]cppparse.TemplateParam)
+	instDecl.specArgs = nil
+	instDecl.isExplicitSpec = false
 	instDecl.nsPath = entry.nsPath
 	instDecl.ownerModule = entry.ownerModule
 	instDecl.ownerClass = ownerCls
@@ -3378,6 +3380,61 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 	ret env, concreteArgs, true
 }
 
+fn findMatchingFuncExplicitSpec(c:checker, entries:[]TemplateEntry, concreteArgs:[]cppparse.TemplateArg, sp:diag.Span) TemplateEntry
+{
+	if len(concreteArgs) == 0 { ret nil }
+	for se = entries
+	{
+		if !se.isSpec { continue }
+		sd = se.getDecl()
+		if sd == nil or (sd.body == nil and !sd.hasDeferredBody) { continue }
+		if len(sd.specArgs) != len(concreteArgs) { continue }
+		prevNs = c.nsPath
+		prevDiags = c.diags
+		c.nsPath = se.nsPath
+		c.diags = new diag.List()
+		matched = true
+		for i = 0; i < len(concreteArgs); i += 1
+		{
+			sa = sd.specArgs[i]
+			ca = concreteArgs[i]
+			if ca.isType
+			{
+				if !sa.isType { matched = false; break }
+				rt = resolveType(c, sa.typeArg, sp)
+				if rt == nil or ca.typeArg == nil or !cppparse.TypesEqual(rt, ca.typeArg)
+				{
+					matched = false
+					break
+				}
+			}
+			else
+			{
+				cv:int64 = 0
+				okC = false
+				if sa.hasConstVal { cv = sa.constVal; okC = true }
+				else if !sa.isType and sa.exprArg != nil { cv, okC = evalConstInt(c, sa.exprArg) }
+				else if sa.isType and sa.typeArg != nil and sa.typeArg.kind == cppparse.TypeNamed
+				{
+					idE = new cppparse.Expr(cppparse.ExprIdent, sp)
+					idE.name = sa.typeArg.name
+					idE.qualifiers = sa.typeArg.qualifiers
+					cv, okC = evalConstInt(c, idE)
+				}
+				if !okC or !ca.hasConstVal or cv != ca.constVal
+				{
+					matched = false
+					break
+				}
+			}
+		}
+		c.nsPath = prevNs
+		c.diags = prevDiags
+		if matched { ret se }
+	}
+	ret nil
+}
+
 fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRaw:[]cppparse.TemplateArg, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
 {
 	entries = lookupFuncTemplates(c, quals, name, argTypes)
@@ -3389,6 +3446,7 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 	bestScore:int64 = -1
 	for entry = entries
 	{
+		if entry.isSpec { continue }
 		fnDecl = entry.getDecl()
 		if fnDecl == nil { continue }
 		hasPack = false
@@ -3434,6 +3492,12 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 	if len(bestEntries) == 0 { ret nil, false }
 	if len(bestEntries) == 1
 	{
+		specE = findMatchingFuncExplicitSpec(c, entries, bestArgs[0], sp)
+		if specE != nil
+		{
+			sig = instantiateFuncFromEntry(c, specE, nil, new substEnv(), bestArgs[0])
+			if sig != nil { ret sig, true }
+		}
 		sig = instantiateFuncFromEntry(c, bestEntries[0], nil, bestEnvs[0], bestArgs[0])
 		if sig != nil { ret sig, true }
 		ret nil, false
@@ -3488,6 +3552,12 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 				}
 			}
 		}
+	}
+	specWin = findMatchingFuncExplicitSpec(c, entries, bestArgs[winBi], sp)
+	if specWin != nil
+	{
+		winSig = instantiateFuncFromEntry(c, specWin, nil, new substEnv(), bestArgs[winBi])
+		if winSig != nil { ret winSig, true }
 	}
 	winSig = instantiateFuncFromEntry(c, bestEntries[winBi], nil, bestEnvs[winBi], bestArgs[winBi])
 	if winSig != nil { ret winSig, true }

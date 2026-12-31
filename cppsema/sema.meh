@@ -257,8 +257,8 @@ class checker
 		self.types = new(map[string]cppparse.Type)
 		self.aliases = new(map[string]cppparse.Type)
 		self.aliases["wchar_t"] = cppparse.MakeIntType(cppparse.IntInt, 4, false)
-		self.aliases["char16_t"] = cppparse.MakeIntType(cppparse.IntUShort, 2, true)
-		self.aliases["char32_t"] = cppparse.MakeIntType(cppparse.IntUInt, 4, true)
+		self.aliases["char16_t"] = cppparse.MakeIntType(cppparse.IntChar16, 2, true)
+		self.aliases["char32_t"] = cppparse.MakeIntType(cppparse.IntChar32, 4, true)
 		self.aliases["char8_t"] = cppparse.MakeIntType(cppparse.IntUChar, 1, true)
 		self.funcs = new(map[string][]cppparse.FuncSig)
 		self.globals = new(map[string]VarSym)
@@ -2785,7 +2785,7 @@ fn materializeDeferredBody(c:checker, d:cppparse.Decl)
 			}
 			if d.body != nil
 			{
-				d.body = substStmt(d.body, dEnv)
+				d.body = substStmtEx(c, d.body, dEnv)
 			}
 		}
 		delete(c.deferredEnvs, d.deferredEnvId)
@@ -3272,6 +3272,38 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 				}
 				if attachedMF { break }
 			}
+		}
+		else if ool.isExplicitSpec and len(ool.templateParams) == 0 and (ool.body != nil or ool.hasDeferredBody)
+		{
+			prevNsO = c.nsPath
+			prevClsO = c.curClass
+			prevDiagsO = c.diags
+			c.nsPath = ool.nsPath
+			c.diags = new diag.List()
+			ownerRef = new cppparse.Type(cppparse.TypeNamed)
+			ownerRef.name = clsNameO
+			if len(ool.qualifiers) > 1 { ownerRef.qualifiers = ool.qualifiers[:len(ool.qualifiers) - 1] }
+			ownerCls = resolveType(c, ownerRef, ool.span)
+			if !c.diags.hasErrors() and ownerCls != nil and ownerCls.kind == cppparse.TypeStruct
+			{
+				ensureClassComplete(c, ownerCls)
+				c.curClass = ownerCls
+				ool.ownerClass = ownerCls
+				ool.isExplicitSpec = false
+				ool.specArgs = nil
+				sigO = buildFuncSig(c, ool, ownerCls)
+				if !c.diags.hasErrors() and sigO != nil and sigO.mangledName != ""
+				{
+					ool.resolvedSig = sigO
+					ool.mangledName = sigO.mangledName
+					entO = new lazyMethodEntry(ool, ool.body, ool.nsPath, ownerCls)
+					c.lazyMethods[sigO.mangledName] = entO
+					append(c.instantiatedDecls, ool)
+				}
+			}
+			c.diags = prevDiagsO
+			c.nsPath = prevNsO
+			c.curClass = prevClsO
 		}
 	}
 	// Recompute layout of any template classes instantiated while a recursive enclosing struct was incomplete
