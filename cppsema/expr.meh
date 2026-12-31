@@ -2490,6 +2490,28 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 	if e.kind == cppparse.ExprDelete
 	{
 		lt = checkExpr(c, e.left)
+		if lt.kind == cppparse.TypeStruct
+		{
+			if !lt.isComplete { ensureClassComplete(c, lt) }
+			for mDel = collectMethodsInHierarchy(lt, "operator conv", false)
+			{
+				if mDel.opKind == cppparse.OpConv and !mDel.isExplicit and mDel.retType != nil and mDel.retType.kind == cppparse.TypePtr
+				{
+					ensureSigMangled(c, mDel)
+					ensureMethodInstantiated(c, mDel)
+					cDel = new cppparse.Expr(cppparse.ExprCall, e.left.span)
+					mDelE = new cppparse.Expr(cppparse.ExprMember, e.left.span)
+					mDelE.left = e.left
+					mDelE.name = mDel.name
+					cDel.left = mDelE
+					cDel.resolvedFunc = mDel
+					cDel.type = mDel.retType
+					e.left = cDel
+					lt = mDel.retType
+					break
+				}
+			}
+		}
 		if lt.kind != cppparse.TypePtr or lt.elem == nil
 		{
 			c.diags.addError(e.span, "delete requires a pointer operand")
@@ -3735,7 +3757,18 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 			ret e.type
 		}
-		fld, ownerCls, baseOff, ok = lookupFieldInHierarchy(base, e.name)
+		fld:cppparse.Field = nil
+		ownerCls:cppparse.Type = nil
+		baseOff:int64 = 0
+		ok = false
+		if len(e.qualifiers) > 0
+		{
+			fld, ownerCls, baseOff, ok = lookupFieldInQualifiedBase(base, e.qualifiers[len(e.qualifiers) - 1], e.name)
+		}
+		if !ok
+		{
+			fld, ownerCls, baseOff, ok = lookupFieldInHierarchy(base, e.name)
+		}
 		if !ok and e.left != nil and e.left.kind == cppparse.ExprIdent and strings.HasPrefix(e.left.name, "__sb_") and (e.name == "first" or e.name == "second")
 		{
 			wantIdx:int64 = 0
