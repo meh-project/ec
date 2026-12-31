@@ -794,31 +794,58 @@ fn findConvOp(srcT:cppparse.Type, dstT:cppparse.Type, allowExplicit:bool) cpppar
 
 fn resolveScalarCast(c:checker, e:cppparse.Expr, lt:cppparse.Type, rt:cppparse.Type)
 {
-	if lt == nil or rt == nil { ret }
-	ltBase = lt.stripRef()
-	rtBase = rt.stripRef()
-	if ltBase.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(ltBase, rtBase)
+	if lt != nil and rt != nil
 	{
-		conv = findConvOp(ltBase, rtBase, true)
-		if conv == nil
+		ltBase = lt.stripRef()
+		rtBase = rt.stripRef()
+		if ltBase.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(ltBase, rtBase)
 		{
-			conv = tryInstantiateConvOpTemplate(c, ltBase, rtBase, true, e.span)
+			conv = findConvOp(ltBase, rtBase, true)
+			if conv == nil
+			{
+				conv = tryInstantiateConvOpTemplate(c, ltBase, rtBase, true, e.span)
+			}
+			if conv != nil
+			{
+				e.resolvedOp = conv
+				ensureMethodInstantiated(c, conv)
+			}
 		}
-		if conv != nil
+		if ltBase.kind == cppparse.TypePtr and rtBase.kind == cppparse.TypePtr and ltBase.elem != nil and rtBase.elem != nil
 		{
-			e.resolvedOp = conv
-			ensureMethodInstantiated(c, conv)
+			off, okU = findBaseOffset(ltBase.elem, rtBase.elem)
+			if okU { e.baseOffset = off }
+			else
+			{
+				offD, okD = findBaseOffset(rtBase.elem, ltBase.elem)
+				if okD { e.baseOffset = -offD }
+			}
+		}
+		else if rt.isAnyRef() and ltBase.kind == cppparse.TypeStruct and rtBase.kind == cppparse.TypeStruct
+		{
+			off, okU = findBaseOffset(ltBase, rtBase)
+			if okU { e.baseOffset = off }
+			else
+			{
+				offD, okD = findBaseOffset(rtBase, ltBase)
+				if okD { e.baseOffset = -offD }
+			}
 		}
 	}
-	if ltBase.kind == cppparse.TypePtr and rtBase.kind == cppparse.TypePtr and ltBase.elem != nil and rtBase.elem != nil
+	if rt != nil and rt.kind == cppparse.TypeRef
 	{
-		off, okU = findBaseOffset(ltBase.elem, rtBase.elem)
-		if okU { e.baseOffset = off }
-		else
-		{
-			offD, okD = findBaseOffset(rtBase.elem, ltBase.elem)
-			if okD { e.baseOffset = -offD }
-		}
+		e.isLValue = true
+		e.valueCat = cppparse.ValLValue
+	}
+	else if rt != nil and rt.kind == cppparse.TypeRValueRef
+	{
+		e.isLValue = false
+		e.valueCat = cppparse.ValXValue
+	}
+	else
+	{
+		e.isLValue = false
+		e.valueCat = cppparse.ValPRValue
 	}
 }
 
@@ -4096,10 +4123,8 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			e.left = e.args[0]
 			e.args = nil
 			e.targetType = typ
-			resolveScalarCast(c, e, argTypes[0], typ)
 			e.type = typ.stripRef()
-			e.isLValue = false
-			e.valueCat = cppparse.ValPRValue
+			resolveScalarCast(c, e, argTypes[0], typ)
 			ret e.type
 		}
 		e.type = typ
@@ -4964,9 +4989,8 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 						e.targetType = memT
 						e.left = e.args[0]
 						e.args = nil
-						resolveScalarCast(c, e, argTypes[0], memT)
 						e.type = memT.stripRef()
-						e.isLValue = false
+						resolveScalarCast(c, e, argTypes[0], memT)
 						ret e.type
 					}
 					if memT.kind != cppparse.TypeStruct and len(e.args) == 0
@@ -5268,6 +5292,7 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			e.kind = cppparse.ExprCast
 			e.targetType = typ
+			e.type = typ.stripRef()
 			if len(e.args) >= 1
 			{
 				e.left = e.args[0]
@@ -5278,9 +5303,9 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				z = new cppparse.Expr(cppparse.ExprIntLit, e.span)
 				z.type = typ
 				e.left = z
+				e.isLValue = false
+				e.valueCat = cppparse.ValPRValue
 			}
-			e.type = typ.stripRef()
-			e.isLValue = false
 			ret e.type
 		}
 		if isTyp and typ.kind == cppparse.TypeStruct
