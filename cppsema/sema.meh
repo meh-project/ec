@@ -1334,6 +1334,22 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 				}
 			}
 
+			if len(d.qualifiers) > 0
+			{
+				qNs = d.nsPath
+				qStart:int64 = 0
+				if d.qualifiers[0] == ""
+				{
+					qNs = new([]string)
+					qStart = 1
+				}
+				for qi = qStart; qi < len(d.qualifiers); qi += 1
+				{
+					append(qNs, d.qualifiers[qi])
+				}
+				d.nsPath = qNs
+			}
+
 			sig = buildFuncSig(c, d, nil)
 			d.resolvedSig = sig
 			d.mangledName = sig.mangledName
@@ -1906,9 +1922,14 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 		if d.kind == cppparse.DeclFunc
 		{
 			prevCls = c.curClass
+			prevNs = c.nsPath
 			if d.ownerClass != nil
 			{
 				c.curClass = d.ownerClass
+			}
+			else if len(d.qualifiers) > 0 and len(d.nsPath) > 0
+			{
+				c.nsPath = d.nsPath
 			}
 			if canDeferHeaderInline(c, d)
 			{
@@ -1916,14 +1937,27 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 				c.lazyMethods[d.mangledName] = entFn
 				d.body = nil
 				c.curClass = prevCls
+				c.nsPath = prevNs
 				continue
 			}
 			checkFuncBody(c, d)
 			c.curClass = prevCls
+			c.nsPath = prevNs
 			continue
 		}
 		if d.kind == cppparse.DeclVar
 		{
+			if !d.isExtern and d.resolvedType != nil
+			{
+				if d.resolvedType.kind == cppparse.TypeStruct
+				{
+					ensureDtorInstantiated(c, d.resolvedType)
+				}
+				else if d.resolvedType.kind == cppparse.TypeArray and d.resolvedType.elem != nil and d.resolvedType.elem.kind == cppparse.TypeStruct
+				{
+					ensureDtorInstantiated(c, d.resolvedType.elem)
+				}
+			}
 			if d.hasDirectInit
 			{
 				gArgTs = new([]cppparse.Type)
@@ -2410,6 +2444,42 @@ fn ensureAssignOpsInstantiated(c:checker, t:cppparse.Type, isMove:bool)
 	ensureAssignOpsInstantiatedRec(c, t, isMove, 0)
 }
 
+fn ensureDtorInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
+{
+	if t == nil or depth > 12 { ret }
+	bt = t.stripRef()
+	if bt.kind == cppparse.TypeArray and bt.elem != nil { bt = bt.elem.stripRef() }
+	if bt.kind != cppparse.TypeStruct { ret }
+	if !bt.isComplete { ensureClassComplete(c, bt) }
+	if bt.dtor != nil and !bt.dtor.isDeleted
+	{
+		ensureMethodInstantiated(c, bt.dtor)
+	}
+	if !bt.isUnion and (bt.dtor == nil or bt.dtor.isDefaulted)
+	{
+		for bs = bt.bases
+		{
+			if bs.baseType != nil { ensureDtorInstantiatedRec(c, bs.baseType, depth + 1) }
+		}
+		for fld = bt.fields
+		{
+			if !fld.isStatic and !fld.inUnion and fld.type != nil
+			{
+				ft = fld.type.stripRef()
+				if ft.kind == cppparse.TypeStruct or (ft.kind == cppparse.TypeArray and ft.elem != nil and ft.elem.kind == cppparse.TypeStruct)
+				{
+					ensureDtorInstantiatedRec(c, ft, depth + 1)
+				}
+			}
+		}
+	}
+}
+
+fn ensureDtorInstantiated(c:checker, t:cppparse.Type)
+{
+	ensureDtorInstantiatedRec(c, t, 0)
+}
+
 fn isTemplateClassContext(cls:cppparse.Type) bool
 {
 	cur = cls
@@ -2426,12 +2496,7 @@ fn isTemplateClassContext(cls:cppparse.Type) bool
 fn checkInstClassMethod(c:checker, md:cppparse.Decl)
 {
 	if len(md.templateParams) > 0 { ret }
-	if md.isDtor
-	{
-		checkFuncBody(c, md)
-		ret
-	}
-	// Per C++ [temp.inst], member functions (including virtuals) of a class template
+	// Per C++ [temp.inst], member functions (including virtuals and destructors) of a class template
 	// are only instantiated when ODR-used (or when a ctor ODR-uses the vtable).
 	// Defer body checking (and hide md.body from lowering) until ensureMethodInstantiated is called.
 	if (md.body != nil or md.hasDeferredBody or (md.isDefaulted and !md.isDeleted)) and isTemplateClassContext(c.curClass)
@@ -2568,6 +2633,20 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 		}
 		ensureVtableMethods(c, c.curClass)
 	}
+	else if d.isDtor and c.curClass != nil and !c.curClass.isUnion
+	{
+		for bsD = c.curClass.bases
+		{
+			if bsD.baseType != nil { ensureDtorInstantiated(c, bsD.baseType) }
+		}
+		for fldD = c.curClass.fields
+		{
+			if !fldD.isStatic and !fldD.inUnion and fldD.type != nil
+			{
+				ensureDtorInstantiated(c, fldD.type)
+			}
+		}
+	}
 	else if d.isDefaulted and d.opKind == cppparse.OpAssign and len(d.params) == 1 and c.curClass != nil
 	{
 		isMoveA = d.resolvedSig != nil and len(d.resolvedSig.paramTypes) == 1 and d.resolvedSig.paramTypes[0] != nil and d.resolvedSig.paramTypes[0].kind == cppparse.TypeRValueRef
@@ -2664,6 +2743,14 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 			if !hasMiAlias
 			{
 				miAliasT, hasMiAlias = lookupType(c, new([]string), mi.fieldName)
+			}
+			if hasMiAlias and miAliasT != nil and miAliasT.kind == cppparse.TypeNamed
+			{
+				prevDT2 = c.diags
+				c.diags = new diag.List()
+				resMiAl = resolveType(c, miAliasT, mi.span)
+				if !c.diags.hasErrors() and resMiAl != nil { miAliasT = resMiAl }
+				c.diags = prevDT2
 			}
 			for bs = c.curClass.bases
 			{

@@ -396,10 +396,10 @@ fn applyCallRetType(c:checker, e:cppparse.Expr, sig:cppparse.FuncSig) cppparse.T
 	}
 	for pt = sig.paramTypes
 	{
-		if pt != nil and !pt.isAnyRef() and pt.kind == cppparse.TypeStruct { ensureClassComplete(c, pt); ensureCopyCtorsInstantiated(c, pt) }
+		if pt != nil and !pt.isAnyRef() and pt.kind == cppparse.TypeStruct { ensureClassComplete(c, pt); ensureCopyCtorsInstantiated(c, pt); ensureDtorInstantiated(c, pt) }
 	}
 	rt = resolveType(c, sig.retType, e.span)
-	if rt != nil and rt.kind == cppparse.TypeStruct { ensureClassComplete(c, rt); ensureCopyCtorsInstantiated(c, rt) }
+	if rt != nil and rt.kind == cppparse.TypeStruct { ensureClassComplete(c, rt); ensureCopyCtorsInstantiated(c, rt); ensureDtorInstantiated(c, rt) }
 	e.type = rt.stripRef()
 	if rt.kind == cppparse.TypeRef
 	{
@@ -1851,6 +1851,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			e.targetType = resolveType(c, lt.elem, e.span)
 			if e.targetType != nil and e.targetType.kind == cppparse.TypeStruct
 			{
+				ensureDtorInstantiated(c, e.targetType)
 				opDelName = "operator delete"
 				if e.isArrayNewDel { opDelName = "operator delete[]" }
 				delCands = collectMethodsInHierarchy(e.targetType, opDelName, false)
@@ -2836,6 +2837,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 		e.targetType = typ
 		if typ.kind == cppparse.TypeStruct
 		{
+			ensureDtorInstantiated(c, typ)
 			if len(typ.ctors) > 0
 			{
 				ctorSig, ambig = tryResolveOverloadCat(c, typ.ctors, argTypes, argValCats, e.span)
@@ -2963,6 +2965,31 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		if !mem.isArrow { recvCatM = exprValCat(mem.left) }
 		cands = collectMethodsInHierarchy(base, mem.name, base.isConst)
 		cands = filterMethodsByRefQual(cands, recvCatM != cppparse.ValLValue)
+		if mem.name == "operator conv" and mem.targetType != nil and len(cands) > 1
+		{
+			wantConvT = resolveType(c, mem.targetType, e.span)
+			convMatched = new([]cppparse.FuncSig)
+			for cm = cands
+			{
+				if cm.retType != nil
+				{
+					cmRet = resolveType(c, cm.retType, e.span)
+					if cppparse.TypesEqual(cmRet, wantConvT) { append(convMatched, cm) }
+				}
+			}
+			if len(convMatched) == 0
+			{
+				for cm = cands
+				{
+					if cm.retType != nil
+					{
+						cmRet = resolveType(c, cm.retType, e.span)
+						if cppparse.TypesEqualIgnoringTopConst(cmRet.stripRef(), wantConvT.stripRef()) { append(convMatched, cm) }
+					}
+				}
+			}
+			if len(convMatched) > 0 { cands = convMatched }
+		}
 		nonConstCands = new([]cppparse.FuncSig)
 		for m = cands
 		{
@@ -3722,6 +3749,31 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		{
 			thisIsConst = c.curFunc != nil and c.curFunc.isConstMethod
 			cands = collectMethodsInHierarchy(c.curClass, id.name, thisIsConst)
+			if id.name == "operator conv" and id.targetType != nil and len(cands) > 1
+			{
+				wantConvT2 = resolveType(c, id.targetType, e.span)
+				convMatched2 = new([]cppparse.FuncSig)
+				for cm2 = cands
+				{
+					if cm2.retType != nil
+					{
+						cmRet2 = resolveType(c, cm2.retType, e.span)
+						if cppparse.TypesEqual(cmRet2, wantConvT2) { append(convMatched2, cm2) }
+					}
+				}
+				if len(convMatched2) == 0
+				{
+					for cm2 = cands
+					{
+						if cm2.retType != nil
+						{
+							cmRet2 = resolveType(c, cm2.retType, e.span)
+							if cppparse.TypesEqualIgnoringTopConst(cmRet2.stripRef(), wantConvT2.stripRef()) { append(convMatched2, cm2) }
+						}
+					}
+				}
+				if len(convMatched2) > 0 { cands = convMatched2 }
+			}
 			nonConstCands = new([]cppparse.FuncSig)
 			for m = cands
 			{
