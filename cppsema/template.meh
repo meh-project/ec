@@ -112,6 +112,10 @@ fn templateArgKey(ta:cppparse.TemplateArg) string
 		}
 		if ta.exprArg.kind == cppparse.ExprUnary and ta.exprArg.op == cppparse.UnaryAddr and ta.exprArg.left != nil and ta.exprArg.left.kind == cppparse.ExprIdent
 		{
+			if ta.exprArg.left.targetType != nil
+			{
+				ret "@&" + cppmangle.CanonTypeKey(ta.exprArg.left.targetType) + "::" + ta.exprArg.left.name
+			}
 			ret "@&" + qualKey(ta.exprArg.left.qualifiers, ta.exprArg.left.name)
 		}
 	}
@@ -290,6 +294,21 @@ fn evalTemplateArgsEx(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppa
 				if ra.exprArg != nil and (ra.exprArg.kind == cppparse.ExprIdent or (ra.exprArg.kind == cppparse.ExprUnary and ra.exprArg.op == cppparse.UnaryAddr and ra.exprArg.left != nil and ra.exprArg.left.kind == cppparse.ExprIdent))
 				{
 					symE = ra.exprArg
+					if symE.kind == cppparse.ExprUnary and symE.op == cppparse.UnaryAddr and symE.left != nil and symE.left.kind == cppparse.ExprIdent and len(symE.left.qualifiers) > 0 and symE.left.targetType == nil
+					{
+						qClsS, okQCS = lookupType(c, symE.left.qualifiers[:len(symE.left.qualifiers) - 1], symE.left.qualifiers[len(symE.left.qualifiers) - 1])
+						if okQCS and qClsS != nil and qClsS.kind == cppparse.TypeStruct
+						{
+							idCopy = cppparse.NewExprShallow(cppparse.ExprIdent, symE.left.span)
+							idCopy.name = symE.left.name
+							idCopy.qualifiers = symE.left.qualifiers
+							idCopy.targetType = qClsS
+							uCopy = cppparse.NewExprShallow(cppparse.ExprUnary, symE.span)
+							uCopy.op = cppparse.UnaryAddr
+							uCopy.left = idCopy
+							symE = uCopy
+						}
+					}
 				}
 				else if ra.isType and ra.typeArg != nil and ra.typeArg.kind == cppparse.TypeNamed
 				{
@@ -993,6 +1012,11 @@ fn unifyTypePattern(c:checker, pat:cppparse.Type, concrete:cppparse.Type, tparam
 		if concrete.kind != cppparse.TypePtr { ret false }
 		if pat.isConst != concrete.isConst { ret false }
 		if pat.isVolatile != concrete.isVolatile { ret false }
+		if pat.enclosingClass != nil or concrete.enclosingClass != nil
+		{
+			if pat.enclosingClass == nil or concrete.enclosingClass == nil { ret false }
+			if !unifyTypePattern(c, pat.enclosingClass, concrete.enclosingClass, tparams, env, sp) { ret false }
+		}
 		ret unifyTypePattern(c, pat.elem, concrete.elem, tparams, env, sp)
 	}
 	if pat.kind == cppparse.TypeRef
@@ -2555,6 +2579,11 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 				}
 			}
 			ret false
+		}
+		if pat.enclosingClass != nil or eff.enclosingClass != nil
+		{
+			if pat.enclosingClass == nil or eff.enclosingClass == nil { ret false }
+			if !deduceParamType(c, pat.enclosingClass, eff.enclosingClass, cppparse.ValPRValue, tparams, env, explicitNames, sp) { ret false }
 		}
 		if pat.elem != nil and pat.elem.kind == cppparse.TypeNamed and len(pat.elem.qualifiers) == 0 and len(pat.elem.templateArgs) == 0 and !pat.elem.isConst and eff.elem != nil and eff.elem.isConst and isTemplateTypeParam(tparams, pat.elem.name)
 		{
