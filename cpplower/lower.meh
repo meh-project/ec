@@ -944,65 +944,15 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 					append(gv.relocs, new ir.GlobalReloc(0, true, strIdx, ""))
 				}
 			}
-			else if d.initExpr != nil and d.initExpr.kind == cppparse.ExprInitList and rt.kind == cppparse.TypeArray and rt.elem != nil and rt.elem.kind == cppparse.TypePtr
+			else if d.initExpr != nil and d.initExpr.kind == cppparse.ExprInitList and (rt.kind == cppparse.TypeArray or rt.kind == cppparse.TypeStruct)
 			{
-				allStaticPtrs = true
-				for el = d.initExpr.args
-				{
-					if el.kind != cppparse.ExprStringLit and el.kind != cppparse.ExprNullptr and !(el.kind == cppparse.ExprIntLit and el.intVal == 0)
-					{
-						allStaticPtrs = false
-						break
-					}
-				}
-				if allStaticPtrs
+				buf = bytes(sz)
+				tmpRelocs = new([]ir.GlobalReloc)
+				if tryEmitStaticGlobalInit(l, rt, d.initExpr, buf, 0, tmpRelocs)
 				{
 					gv.hasInit = true
-					gv.initData = bytes(sz)
-					for ei = 0; ei < len(d.initExpr.args); ei += 1
-					{
-						el = d.initExpr.args[ei]
-						if el.kind == cppparse.ExprStringLit
-						{
-							sv = el.strVal
-							rawS = bytes(len(sv))
-							for bi = 0; bi < len(sv); bi += 1 { rawS[bi] = sv[bi] }
-							strIdx = l.mod.addStringWide(rawS, cppparse.StrEncWideKind(el.strEnc))
-							append(gv.relocs, new ir.GlobalReloc(ei * 8, true, strIdx, ""))
-						}
-					}
-				}
-			}
-			else if d.initExpr != nil and d.initExpr.kind == cppparse.ExprInitList and rt.kind == cppparse.TypeArray and rt.elem != nil and (rt.elem.isIntegral() or rt.elem.kind == cppparse.TypeEnum) and rt.elem.size > 0 and rt.elem.size <= 8
-			{
-				esz = rt.elem.size
-				allStaticInts = true
-				vals = new([]int64)
-				for el = d.initExpr.args
-				{
-					v, okV = evalStaticConstInt(el)
-					if !okV
-					{
-						allStaticInts = false
-						break
-					}
-					append(vals, v)
-				}
-				if allStaticInts
-				{
-					gv.hasInit = true
-					buf = bytes(sz)
-					for ei = 0; ei < len(vals); ei += 1
-					{
-						off = ei * esz
-						if off >= sz { break }
-						u = uint64(vals[ei])
-						for b = 0; b < esz and off + b < sz; b += 1
-						{
-							buf[off + b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
-						}
-					}
 					gv.initData = buf
+					for r = tmpRelocs { append(gv.relocs, r) }
 				}
 			}
 			else if d.hasConstVal
@@ -2241,6 +2191,79 @@ fn emitContractCheck(l:lowerer, pred:cppparse.Expr, sp:diag.Span, kindStr:string
 	}
 	l.emitBr(okLbl)
 	l.emitLabel(okLbl)
+}
+
+fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]byte, baseOff:int64, relocs:[]ir.GlobalReloc) bool
+{
+	if rt == nil or e == nil { ret false }
+	if rt.kind == cppparse.TypeArray and rt.elem != nil
+	{
+		if e.kind == cppparse.ExprStringLit
+		{
+			sv = e.strVal
+			for bi = 0; bi < len(sv) and bi < rt.size and baseOff + bi < len(buf); bi += 1
+			{
+				buf[baseOff + bi] = sv[bi]
+			}
+			ret true
+		}
+		if e.kind != cppparse.ExprInitList { ret false }
+		esz = rt.elem.size
+		if esz <= 0 { ret false }
+		for ei = 0; ei < len(e.args); ei += 1
+		{
+			off = baseOff + ei * esz
+			if off + esz > len(buf) { break }
+			if !tryEmitStaticGlobalInit(l, rt.elem, e.args[ei], buf, off, relocs) { ret false }
+		}
+		ret true
+	}
+	if rt.kind == cppparse.TypeStruct
+	{
+		if e.kind != cppparse.ExprInitList { ret false }
+		if len(rt.bases) > 0 or rt.hasVtable or rt.isUnion { ret false }
+		fi:int64 = 0
+		for fld = rt.fields
+		{
+			if fld.isStatic or fld.inUnion { continue }
+			if fld.isBitfield { ret false }
+			if fi >= len(e.args)
+			{
+				if fld.defaultInit != nil { ret false }
+				continue
+			}
+			if !tryEmitStaticGlobalInit(l, fld.type, e.args[fi], buf, baseOff + fld.offset, relocs) { ret false }
+			fi += 1
+		}
+		if fi < len(e.args) { ret false }
+		ret true
+	}
+	if rt.kind == cppparse.TypePtr
+	{
+		if e.kind == cppparse.ExprNullptr or (e.kind == cppparse.ExprIntLit and e.intVal == 0) { ret true }
+		if e.kind == cppparse.ExprStringLit
+		{
+			sv = e.strVal
+			rawS = bytes(len(sv))
+			for bi = 0; bi < len(sv); bi += 1 { rawS[bi] = sv[bi] }
+			strIdx = l.mod.addStringWide(rawS, cppparse.StrEncWideKind(e.strEnc))
+			append(relocs, new ir.GlobalReloc(baseOff, true, strIdx, ""))
+			ret true
+		}
+		ret false
+	}
+	if (rt.isIntegral() or rt.kind == cppparse.TypeEnum or rt.kind == cppparse.TypeBool) and rt.size > 0 and rt.size <= 8
+	{
+		v, okV = evalStaticConstInt(e)
+		if !okV { ret false }
+		u = uint64(v)
+		for b = 0; b < rt.size and baseOff + b < len(buf); b += 1
+		{
+			buf[baseOff + b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
+		}
+		ret true
+	}
+	ret false
 }
 
 fn evalStaticConstInt(e:cppparse.Expr) int64, bool
