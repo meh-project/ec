@@ -202,40 +202,51 @@ class GenericInfo
 	}
 }
 
+const exprFlagUnsigned:int64 = 1
+const exprFlagLong:int64 = 2
+const exprFlagFloat32:int64 = 4
+const exprFlagBoolLit:int64 = 8
+const exprFlagNullptrLit:int64 = 16
+const exprFlagFuncRef:int64 = 32
+const exprFlagGlobalRef:int64 = 64
+const exprFlagEnumConst:int64 = 128
+const exprFlagArrow:int64 = 256
+const exprFlagVariadicCall:int64 = 512
+
+// ExprExtra holds rare payload fields for string literals, bitfield members,
+// variadic calls, _Generic, designated initialisers, and statement expressions.
+class ExprExtra
+{
+	strVal:[]byte
+	wideKind:int64
+	fieldBitWidth:int64
+	fieldBitOffset:int64
+	fixedArgCount:int64
+	generic:GenericInfo
+	designators:[]Designator
+	stmtBlock:Stmt
+
+	fn init()
+	{
+	}
+}
+
 // Expr represents a C expression node.
 class Expr
 {
 	kind:int64
+	flags:int64
 	span:diag.Span
 	type:Type
 	op:int64
 	intVal:uint64
-	isUnsigned:bool
-	isLong:bool
-	isFloat32:bool
-	isBoolLit:bool
-	isNullptrLit:bool
-	strVal:[]byte
-	wideKind:int64
 	name:string
 	localIndex:int64
-	isFuncRef:bool
-	isGlobalRef:bool
-	isEnumConst:bool
-	isArrow:bool
-	fieldName:string
-	fieldOffset:int64
-	fieldBitWidth:int64
-	fieldBitOffset:int64
-	fixedArgCount:int64
-	isVariadicCall:bool
 	left:Expr
 	right:Expr
 	cond:Expr
 	args:[]Expr
-	generic:GenericInfo
-	designators:[]Designator
-	stmtBlock:Stmt
+	extra:ExprExtra
 
 	fn init(kind:int64, span:diag.Span)
 	{
@@ -244,7 +255,8 @@ class Expr
 		self.localIndex = -1
 		if kind == ExprStringLit
 		{
-			self.strVal = bytes(0)
+			self.extra = new ExprExtra
+			self.extra.strVal = bytes(0)
 		}
 		else if kind == ExprCall or kind == ExprInitList or kind == ExprCompoundLit
 		{
@@ -252,13 +264,67 @@ class Expr
 		}
 		else if kind == ExprGeneric
 		{
-			self.generic = new GenericInfo
+			self.extra = new ExprExtra
+			self.extra.generic = new GenericInfo
 		}
 		else if kind == ExprDesignatedInit
 		{
-			self.designators = new([]Designator)
+			self.extra = new ExprExtra
+			self.extra.designators = new([]Designator)
 		}
 	}
+
+	fn ensureExtra() ExprExtra
+	{
+		if self.extra == nil
+		{
+			self.extra = new ExprExtra
+		}
+		ret self.extra
+	}
+
+	fn isUnsigned() bool { ret (self.flags & exprFlagUnsigned) != 0 }
+	fn setUnsigned(v:bool) { if v { self.flags |= exprFlagUnsigned } else { self.flags &= ~exprFlagUnsigned } }
+	fn isLong() bool { ret (self.flags & exprFlagLong) != 0 }
+	fn setLong(v:bool) { if v { self.flags |= exprFlagLong } else { self.flags &= ~exprFlagLong } }
+	fn isFloat32() bool { ret (self.flags & exprFlagFloat32) != 0 }
+	fn setFloat32(v:bool) { if v { self.flags |= exprFlagFloat32 } else { self.flags &= ~exprFlagFloat32 } }
+	fn isBoolLit() bool { ret (self.flags & exprFlagBoolLit) != 0 }
+	fn setBoolLit(v:bool) { if v { self.flags |= exprFlagBoolLit } else { self.flags &= ~exprFlagBoolLit } }
+	fn isNullptrLit() bool { ret (self.flags & exprFlagNullptrLit) != 0 }
+	fn setNullptrLit(v:bool) { if v { self.flags |= exprFlagNullptrLit } else { self.flags &= ~exprFlagNullptrLit } }
+	fn isFuncRef() bool { ret (self.flags & exprFlagFuncRef) != 0 }
+	fn setFuncRef(v:bool) { if v { self.flags |= exprFlagFuncRef } else { self.flags &= ~exprFlagFuncRef } }
+	fn isGlobalRef() bool { ret (self.flags & exprFlagGlobalRef) != 0 }
+	fn setGlobalRef(v:bool) { if v { self.flags |= exprFlagGlobalRef } else { self.flags &= ~exprFlagGlobalRef } }
+	fn isEnumConst() bool { ret (self.flags & exprFlagEnumConst) != 0 }
+	fn setEnumConst(v:bool) { if v { self.flags |= exprFlagEnumConst } else { self.flags &= ~exprFlagEnumConst } }
+	fn isArrow() bool { ret (self.flags & exprFlagArrow) != 0 }
+	fn setArrow(v:bool) { if v { self.flags |= exprFlagArrow } else { self.flags &= ~exprFlagArrow } }
+	fn isVariadicCall() bool { ret (self.flags & exprFlagVariadicCall) != 0 }
+	fn setVariadicCall(v:bool) { if v { self.flags |= exprFlagVariadicCall } else { self.flags &= ~exprFlagVariadicCall } }
+
+	fn getStrVal() []byte { if self.extra == nil { ret nil } ; ret self.extra.strVal }
+	fn setStrVal(v:[]byte) { self.ensureExtra().strVal = v }
+	fn getWideKind() int64 { if self.extra == nil { ret 0 } ; ret self.extra.wideKind }
+	fn setWideKind(v:int64) { self.ensureExtra().wideKind = v }
+	fn getFieldBitWidth() int64 { if self.extra == nil { ret 0 } ; ret self.extra.fieldBitWidth }
+	fn getFieldBitOffset() int64 { if self.extra == nil { ret 0 } ; ret self.extra.fieldBitOffset }
+	fn setFieldBits(bw:int64, bo:int64)
+	{
+		if bw == 0 and bo == 0 and self.extra == nil { ret }
+		ex = self.ensureExtra()
+		ex.fieldBitWidth = bw
+		ex.fieldBitOffset = bo
+	}
+	fn getFixedArgCount() int64 { if self.extra == nil { ret 0 } ; ret self.extra.fixedArgCount }
+	fn setFixedArgCount(v:int64) { if v == 0 and self.extra == nil { ret } ; self.ensureExtra().fixedArgCount = v }
+	fn getGeneric() GenericInfo { if self.extra == nil { ret nil } ; ret self.extra.generic }
+	fn setGeneric(g:GenericInfo) { self.ensureExtra().generic = g }
+	fn getDesignators() []Designator { if self.extra == nil { ret nil } ; ret self.extra.designators }
+	fn setDesignators(ds:[]Designator) { self.ensureExtra().designators = ds }
+	fn getStmtBlock() Stmt { if self.extra == nil { ret nil } ; ret self.extra.stmtBlock }
+	fn setStmtBlock(s:Stmt) { self.ensureExtra().stmtBlock = s }
 }
 
 // Stmt represents a C statement node.

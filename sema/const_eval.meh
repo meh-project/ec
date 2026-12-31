@@ -210,18 +210,19 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 	}
 	if t.isArray()
 	{
-		if e.kind == ast.ExprStringLit and t.elem.isInt() and (t.elem.size == 1 or t.elem.size == e.wideKind)
+		if e.kind == ast.ExprStringLit and t.elem.isInt() and (t.elem.size == 1 or t.elem.size == e.getWideKind())
 		{
 			maxBytes = t.arrayLen * t.elem.size
 			if t.arrayLen == 0
 			{
 				maxBytes = len(buf) - offset
 			}
-			for i = 0; i < len(e.strVal) and i < maxBytes; i += 1
+			sv = e.getStrVal()
+			for i = 0; i < len(sv) and i < maxBytes; i += 1
 			{
 				if offset + i < len(buf)
 				{
-					buf[offset + i] = e.strVal[i]
+					buf[offset + i] = sv[i]
 				}
 			}
 			ret
@@ -258,7 +259,7 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 	}
 	if e.kind == ast.ExprInitList
 		{
-			if len(e.args) == 1 and e.args[0].kind == ast.ExprStringLit and t.elem.isInt() and (t.elem.size == 1 or t.elem.size == e.args[0].wideKind)
+			if len(e.args) == 1 and e.args[0].kind == ast.ExprStringLit and t.elem.isInt() and (t.elem.size == 1 or t.elem.size == e.args[0].getWideKind())
 			{
 				c.encodeGlobalInit(g, t, e.args[0], buf, offset)
 				ret
@@ -269,9 +270,10 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 				item = e.args[i]
 				if item.kind == ast.ExprDesignatedInit
 				{
-					if len(item.designators) > 0 and item.designators[0].isRange
+					desigs = item.getDesignators()
+					if len(desigs) > 0 and desigs[0].isRange
 					{
-						d0 = item.designators[0]
+						d0 = desigs[0]
 						if d0.indexExpr != nil
 						{
 							c.checkExpr(d0.indexExpr)
@@ -285,9 +287,9 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 							if ok { d0.endVal = ev }
 						}
 						rest = new([]ast.Designator)
-						for ri = 1; ri < len(item.designators); ri += 1
+						for ri = 1; ri < len(desigs); ri += 1
 						{
-							append(rest, item.designators[ri])
+							append(rest, desigs[ri])
 						}
 						for rIdx = d0.indexVal; rIdx <= d0.endVal and (t.arrayLen == 0 or rIdx < t.arrayLen); rIdx += 1
 						{
@@ -314,7 +316,7 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 						curIdx = d0.endVal + 1
 						continue
 					}
-					subT, subOff, bw, bo, ok = resolveGlobalDesignators(c, t, offset, item.designators)
+					subT, subOff, bw, bo, ok = resolveGlobalDesignators(c, t, offset, desigs)
 					if ok
 					{
 						if bw > 0
@@ -326,11 +328,11 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 							clearGlobalInitRange(g, buf, subOff, subT.size)
 							c.encodeGlobalInit(g, subT, item.left, buf, subOff)
 						}
-						i = continueAfterGlobalDesignator(c, g, t, offset, item.designators, e.args, i, buf)
+						i = continueAfterGlobalDesignator(c, g, t, offset, desigs, e.args, i, buf)
 					}
-					if len(item.designators) > 0 and item.designators[0].isIndex
+					if len(desigs) > 0 and desigs[0].isIndex
 					{
-						curIdx = item.designators[0].indexVal + 1
+						curIdx = desigs[0].indexVal + 1
 					}
 				}
 				else
@@ -390,7 +392,8 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 				item = e.args[i]
 				if item.kind == ast.ExprDesignatedInit
 				{
-					subT, subOff, bw, bo, ok = resolveGlobalDesignators(c, t, offset, item.designators)
+					desigs = item.getDesignators()
+					subT, subOff, bw, bo, ok = resolveGlobalDesignators(c, t, offset, desigs)
 					if ok
 					{
 						if t.isUnion
@@ -409,11 +412,11 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 						{
 							c.encodeGlobalInit(g, subT, item.left, buf, subOff)
 						}
-						i = continueAfterGlobalDesignator(c, g, t, offset, item.designators, e.args, i, buf)
+						i = continueAfterGlobalDesignator(c, g, t, offset, desigs, e.args, i, buf)
 					}
-					if len(item.designators) > 0 and !item.designators[0].isIndex
+					if len(desigs) > 0 and !desigs[0].isIndex
 					{
-						fi = findTopFieldIndex(t, item.designators[0].fieldName)
+						fi = findTopFieldIndex(t, desigs[0].fieldName)
 						if fi >= 0
 						{
 							curIdx = fi + 1
@@ -540,8 +543,8 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 		{
 			rel = new ast.GlobalInitReloc(offset)
 			rel.isStr = true
-			rel.strVal = inner.strVal
-			rel.wideKind = inner.wideKind
+			rel.strVal = inner.getStrVal()
+			rel.wideKind = inner.getWideKind()
 			append(g.initRelocs, rel)
 			ret
 		}
@@ -638,8 +641,8 @@ fn encodeGlobalInitImpl(c:checker, g:ast.GlobalDecl, t:ast.Type, e:ast.Expr, buf
 		{
 			rel = new ast.GlobalInitReloc(offset)
 			rel.isStr = true
-			rel.strVal = inner.strVal
-			rel.wideKind = inner.wideKind
+			rel.strVal = inner.getStrVal()
+			rel.wideKind = inner.getWideKind()
 			append(g.initRelocs, rel)
 			ret
 		}
@@ -744,25 +747,25 @@ fn evalConstLvalueAddr(c:checker, e:ast.Expr) string, int64, bool
 			ret clName, 0, true
 		}
 	}
-	if e.kind == ast.ExprIdent and (e.isGlobalRef or e.isFuncRef)
+	if e.kind == ast.ExprIdent and (e.isGlobalRef() or e.isFuncRef())
 	{
 		ret e.name, 0, true
 	}
 	if e.kind == ast.ExprMember
 	{
-		if e.isArrow
+		if e.isArrow()
 		{
 			sym, off, ok = evalConstGlobalAddr(c, e.left)
 			if ok
 			{
-				ret sym, off + int64(e.fieldOffset), true
+				ret sym, off + int64(e.op), true
 			}
 			ret "", 0, false
 		}
 		sym, off, ok = evalConstLvalueAddr(c, e.left)
 		if ok
 		{
-			ret sym, off + int64(e.fieldOffset), true
+			ret sym, off + int64(e.op), true
 		}
 		ret "", 0, false
 	}
@@ -821,7 +824,7 @@ fn evalConstGlobalAddr(c:checker, e:ast.Expr) string, int64, bool
 	{
 		ret "", 0, false
 	}
-	if cur.kind == ast.ExprIdent and (cur.isFuncRef or (cur.isGlobalRef and cur.type != nil and cur.type.isArray()))
+	if cur.kind == ast.ExprIdent and (cur.isFuncRef() or (cur.isGlobalRef() and cur.type != nil and cur.type.isArray()))
 	{
 		ret cur.name, 0, true
 	}
@@ -902,7 +905,7 @@ fn evalConstFloatImpl(c:checker, e:ast.Expr) float64, bool
 	}
 	if e.kind == ast.ExprIntLit
 	{
-		if e.isUnsigned
+		if e.isUnsigned()
 		{
 			ret float64(e.intVal), true
 		}
@@ -1038,14 +1041,14 @@ fn evalConstMemberAddr(c:checker, m:ast.Expr) int64, bool
 	{
 		ret 0, false
 	}
-	if m.isArrow
+	if m.isArrow()
 	{
 		base, ok = c.evalConstInt(m.left)
 		if !ok
 		{
 			ret 0, false
 		}
-		ret base + m.fieldOffset, true
+		ret base + m.op, true
 	}
 	if m.left != nil and (m.left.kind == ast.ExprMember or (m.left.kind == ast.ExprUnary and m.left.op == ast.UnaryDeref))
 	{
@@ -1054,7 +1057,7 @@ fn evalConstMemberAddr(c:checker, m:ast.Expr) int64, bool
 		{
 			ret 0, false
 		}
-		ret base + m.fieldOffset, true
+		ret base + m.op, true
 	}
 	ret 0, false
 }
@@ -1099,7 +1102,7 @@ fn evalConstIntImpl(c:checker, e:ast.Expr) int64, bool
 	}
 	if e.kind == ast.ExprIdent
 	{
-		if e.isEnumConst
+		if e.isEnumConst()
 		{
 			ret int64(e.intVal), true
 		}
@@ -1503,7 +1506,7 @@ fn isUnsignedConstExprSema(e:ast.Expr) bool
 	}
 	if e.kind == ast.ExprIntLit
 	{
-		ret e.isUnsigned
+		ret e.isUnsigned()
 	}
 	if e.kind == ast.ExprCast
 	{
