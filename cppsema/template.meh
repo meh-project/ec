@@ -3315,17 +3315,36 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 		ret nil, nil, false
 	}
 
-	// 5. Return-type SFINAE check (e.g. `typename std::enable_if<...>::type`)
+	// 5. Return-type SFINAE check (e.g. `typename std::enable_if<...>::type`, `hb_head_t<Ret, decltype(E)>`)
 	if fnDecl.type != nil and (fnDecl.type.elem != nil or len(fnDecl.type.templateArgs) > 0)
 	{
 		prevNsS = c.nsPath
 		prevClsS = c.curClass
+		prevScopeS = c.scope
 		if len(fnDecl.nsPath) > 0 { c.nsPath = fnDecl.nsPath }
 		if fnDecl.ownerClass != nil { c.curClass = fnDecl.ownerClass }
 		prevDiagsS = c.diags
 		c.diags = new diag.List()
-		_ = resolveType(c, substType(fnDecl.type, env), sp)
+		substRetT = substType(fnDecl.type, env)
+		if len(fnDecl.params) > 0 and typeContainsDecltype(substRetT)
+		{
+			pScopeS = new Scope(prevScopeS)
+			sParams, _ = substParams(fnDecl.params, env)
+			for spP = sParams
+			{
+				if spP.name != "" and spP.type != nil
+				{
+					c.inPtrOrRefDepth += 1
+					ptS = resolveType(c, spP.type, sp)
+					c.inPtrOrRefDepth -= 1
+					pScopeS.define(new VarSym(spP.name, ptS))
+				}
+			}
+			c.scope = pScopeS
+		}
+		_ = resolveType(c, substRetT, sp)
 		sfinaeFailed = c.diags.hasErrors()
+		c.scope = prevScopeS
 		c.diags = prevDiagsS
 		c.nsPath = prevNsS
 		c.curClass = prevClsS
