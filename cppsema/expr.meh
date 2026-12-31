@@ -4125,6 +4125,58 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 						ret e.type
 					}
 				}
+				// Qualified non-static base-class method call inside a lambda capturing enclosing `this`
+				if c.lambdaOuterClass != nil and c.curClass != nil and (c.lambdaOuterClass == clsT or isDerivedFrom(c.lambdaOuterClass, clsT))
+				{
+					tfldQ, tokQ = c.curClass.findField("__this")
+					if tokQ
+					{
+						thisIsConstLQ = c.lambdaOuterClass.isConst
+						bcandsLQ = collectMethodsInHierarchy(clsT, id.name, thisIsConstLQ)
+						if len(bcandsLQ) > 0
+						{
+							if !thisIsConstLQ
+							{
+								ncBLQ = new([]cppparse.FuncSig)
+								for cm = bcandsLQ { if !cm.isConstMethod { append(ncBLQ, cm) } }
+								if len(ncBLQ) > 0 and len(ncBLQ) < len(bcandsLQ)
+								{
+									bnc, anc = tryResolveOverloadCat(c, ncBLQ, argTypes, argValCats, e.span)
+									if bnc != nil and !anc { bcandsLQ = ncBLQ }
+								}
+							}
+							sigBLQ, ambBLQ = tryResolveOverloadCat(c, bcandsLQ, argTypes, argValCats, e.span)
+							if sigBLQ == nil { sigBLQ, ambBLQ = tryMaterialiseInitListArgs(c, e, bcandsLQ, argTypes, argValCats) }
+							if sigBLQ == nil or ambBLQ { sigBLQ = resolveOverloadCat(c, bcandsLQ, argTypes, argValCats, e.span, clsT.name + "::" + id.name) }
+							if sigBLQ != nil
+							{
+								checkAccess(c, clsT, sigBLQ.access, sigBLQ.name, e.span)
+								capThisQ = new cppparse.Expr(cppparse.ExprIdent, e.span)
+								capThisQ.name = "__this"
+								capThisQ.resolvedField = tfldQ
+								capThisQ.resolvedFieldIsThis = true
+								capThisQ.type = cppparse.MakePtrType(c.lambdaOuterClass)
+								memQ = new cppparse.Expr(cppparse.ExprMember, e.span)
+								memQ.left = capThisQ
+								memQ.isArrow = true
+								memQ.name = id.name
+								bOffLQ:int64 = 0
+								if c.lambdaOuterClass != clsT
+								{
+									bo, okBO = findBaseOffset(c.lambdaOuterClass, clsT)
+									if okBO { bOffLQ = bo }
+								}
+								memQ.baseOffset = bOffLQ + sigBLQ.baseOffset
+								e.left = memQ
+								e.resolvedFunc = sigBLQ
+								e.baseOffset = bOffLQ + sigBLQ.baseOffset
+								ret applyCallRetType(c, e, sigBLQ)
+							}
+							e.type = cppparse.MakeVoidType()
+							ret e.type
+						}
+					}
+				}
 				mSigQ, okMQ = tryInstantiateMemberFuncTemplate(c, clsT, id.name, id.templateArgs, argTypes, argValCats, e.span)
 				if okMQ and mSigQ != nil
 				{
