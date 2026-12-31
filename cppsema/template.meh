@@ -3922,6 +3922,16 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 					if pt == nil or at == nil { continue }
 					atBase = at.stripRef()
 					ptBase = pt.stripRef()
+					if pt.kind == cppparse.TypeRef and pt.elem != nil and !pt.elem.isConst and at.kind != cppparse.TypeVoid and atBase != nil and atBase.kind != cppparse.TypeNamed and atBase.kind != cppparse.TypeAuto
+					{
+						catRef:int64 = cppparse.ValLValue
+						if pi < len(argCats) { catRef = argCats[pi] }
+						if conversionRankCat(at, pt, catRef) < 0
+						{
+							ok = false
+							break
+						}
+					}
 					if atBase != nil and ptBase != nil and atBase.kind == cppparse.TypeStruct and (ptBase.kind == cppparse.TypeInt or ptBase.kind == cppparse.TypeFloat or ptBase.kind == cppparse.TypeBool or ptBase.kind == cppparse.TypePtr or ptBase.kind == cppparse.TypeEnum)
 					{
 						if conversionRankCat(at, pt, cppparse.ValLValue) < 0
@@ -4108,6 +4118,24 @@ fn funcTemplateParamSpecificity(fnDecl:cppparse.Decl) int64
 	ret total
 }
 
+fn isFuncCandViable(sig:cppparse.FuncSig, argTypes:[]cppparse.Type, argCats:[]int64) bool
+{
+	if sig == nil { ret false }
+	if len(argTypes) < sig.minArgs or (!sig.isVariadic and len(argTypes) > len(sig.paramTypes)) { ret false }
+	n = len(argTypes)
+	if n > len(sig.paramTypes) { n = len(sig.paramTypes) }
+	for pi = 0; pi < n; pi += 1
+	{
+		pt = sig.paramTypes[pi]
+		at = argTypes[pi]
+		if pt == nil or at == nil { continue }
+		cat:int64 = cppparse.ValPRValue
+		if pi < len(argCats) { cat = argCats[pi] }
+		if conversionRankCat(at, pt, cat) < 0 { ret false }
+	}
+	ret true
+}
+
 fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRaw:[]cppparse.TemplateArg, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
 {
 	entries = lookupFuncTemplates(c, quals, name, argTypes)
@@ -4199,10 +4227,17 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 		else
 		{
 			// Tie-break ambiguous instantiated function templates by partial ordering score
-			// (non-pack > pack, fewer non-defaulted template parameters, definition > forward decl).
+			// (non-pack > pack, fewer non-defaulted template parameters, definition > forward decl),
+			// restricting to viable candidates when any exist.
+			anyViableF = false
+			for ci = 0; ci < len(cands); ci += 1
+			{
+				if isFuncCandViable(cands[ci], argTypes, argCats) { anyViableF = true; break }
+			}
 			topScore:int64 = -10000000
 			for ci = 0; ci < len(cands); ci += 1
 			{
+				if anyViableF and !isFuncCandViable(cands[ci], argTypes, argCats) { continue }
 				sc = bestScores[candIdxs[ci]]
 				if sc > topScore
 				{
@@ -4416,10 +4451,17 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 		else
 		{
 			// Tie-break ambiguous instantiated function templates by partial ordering score
-			// (non-pack > pack, fewer non-defaulted template parameters, definition > forward decl).
+			// (non-pack > pack, fewer non-defaulted template parameters, definition > forward decl),
+			// restricting to viable candidates when any exist.
+			anyViableF = false
+			for ci = 0; ci < len(cands); ci += 1
+			{
+				if isFuncCandViable(cands[ci], argTypes, argCats) { anyViableF = true; break }
+			}
 			topScore:int64 = -10000000
 			for ci = 0; ci < len(cands); ci += 1
 			{
+				if anyViableF and !isFuncCandViable(cands[ci], argTypes, argCats) { continue }
 				sc = bestScores[candIdxs[ci]]
 				if sc > topScore
 				{
