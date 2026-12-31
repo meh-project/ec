@@ -1392,6 +1392,29 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			e.resolvedGlobalMangled = fsig.mangledName
 			ret e.type
 		}
+		if c.inUnevaluated and len(e.qualifiers) == 0 and c.unit != nil
+		{
+			// During Pass 2 class field resolution (e.g. `decltype(freeFunc) *`), free functions are not yet registered in Pass 3.
+			for ud = c.unit.decls
+			{
+				if ud.kind == cppparse.DeclFunc and ud.name == e.name and len(ud.templateParams) == 0
+				{
+					rtU = resolveType(c, ud.type, e.span)
+					ptU = new([]cppparse.Type)
+					for up = ud.params { append(ptU, resolveType(c, up.type, e.span)) }
+					ftU = cppparse.MakeFuncType(rtU, ptU)
+					ftU.isVariadic = ud.isVariadic
+					e.type = cppparse.MakePtrType(ftU)
+					e.isLValue = false
+					fsU = new cppparse.FuncSig(ud.name)
+					fsU.mangledName = ud.name
+					fsU.retType = rtU
+					fsU.paramTypes = ptU
+					e.resolvedFunc = fsU
+					ret e.type
+				}
+			}
+		}
 
 		c.diags.addError(e.span, "undeclared identifier '" + qualKey(e.qualifiers, e.name) + "'")
 		e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
@@ -2040,7 +2063,36 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 	if e.kind == cppparse.ExprBinary
 	{
 		lt = checkExpr(c, e.left)
-		rt = checkExpr(c, e.right)
+		rt:cppparse.Type = nil
+		if (e.op == cppparse.BinShl or e.op == cppparse.BinShr) and lt.kind == cppparse.TypeStruct and e.right != nil and e.right.kind == cppparse.ExprIdent
+		{
+			// Stream manipulator function template (e.g. `os << std::endl`, `is >> std::ws`)
+			_, hasPlainF = lookupFuncSet(c, e.right.qualifiers, e.right.name)
+			if !hasPlainF
+			{
+				mArgT = new([]cppparse.Type)
+				mArgC = new([]int64)
+				append(mArgT, lt)
+				append(mArgC, cppparse.ValLValue)
+				mSig, okM = tryInstantiateFuncTemplate(c, e.right.qualifiers, e.right.name, e.right.templateArgs, mArgT, mArgC, e.right.span)
+				if okM and mSig != nil and len(mSig.paramTypes) == 1
+				{
+					ftM = cppparse.MakeFuncType(resolveType(c, mSig.retType, e.right.span), mSig.paramTypes)
+					ftM.isVariadic = mSig.isVariadic
+					e.right.type = cppparse.MakePtrType(ftM)
+					e.right.isLValue = false
+					e.right.resolvedFunc = mSig
+					ensureMethodInstantiated(c, mSig)
+					e.right.resolvedIsGlobal = true
+					e.right.resolvedGlobalMangled = mSig.mangledName
+					rt = e.right.type
+				}
+			}
+		}
+		if rt == nil
+		{
+			rt = checkExpr(c, e.right)
+		}
 		e.isLValue = false
 		if lt.kind == cppparse.TypeStruct and !lt.isComplete { ensureClassComplete(c, lt) }
 		if rt.kind == cppparse.TypeStruct and !rt.isComplete { ensureClassComplete(c, rt) }
@@ -2395,7 +2447,26 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 			}
 			if msig == nil and len(mcands) > 0
 			{
-				msig = resolveOverloadCat(c, mcands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(opK))
+				// If assigning T = T and none of the user-declared operator= overloads is a copy/move assignment,
+				// fall through to the implicitly-declared copy/move assignment operator.
+				hasImplicitCopyAssign = false
+				if opK == cppparse.OpAssign and rt != nil and rt.stripRef().kind == cppparse.TypeStruct and cppparse.TypesEqualIgnoringTopConst(lt, rt.stripRef())
+				{
+					hasUserCopyOrMove = false
+					for cm = mcands
+					{
+						if len(cm.paramTypes) == 1 and cppparse.TypesEqualIgnoringTopConst(lt, cm.paramTypes[0].stripRef())
+						{
+							hasUserCopyOrMove = true
+							break
+						}
+					}
+					if !hasUserCopyOrMove { hasImplicitCopyAssign = true }
+				}
+				if !hasImplicitCopyAssign
+				{
+					msig = resolveOverloadCat(c, mcands, aTypes, aCats, e.span, lt.name + "::" + opKindToName(opK))
+				}
 			}
 			if msig != nil
 			{
@@ -3740,6 +3811,38 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				e.type = cppparse.MakeVoidType()
 				ret e.type
 			}
+			// 2b-0b. Implicit `this->field(...)` where field is a function pointer or callable struct
+			cfld, _, _, okCF = lookupFieldInHierarchy(c.curClass, id.name)
+			if okCF and cfld != nil and !cfld.isStatic
+			{
+				ftC = checkExpr(c, id).stripRef()
+				if ftC.kind == cppparse.TypePtr and ftC.elem != nil and ftC.elem.kind == cppparse.TypeFunc
+				{
+					retT = resolveType(c, ftC.elem.elem, e.span)
+					e.type = retT.stripRef()
+					e.isLValue = retT.kind == cppparse.TypeRef
+					ret e.type
+				}
+				if ftC.kind == cppparse.TypeStruct
+				{
+					ocandsF = collectMethodsInHierarchy(ftC, "operator()", ftC.isConst)
+					if len(ocandsF) > 0
+					{
+						sigF, ambF = tryResolveMethodOverloadWithRecv(c, ocandsF, ftC, exprValCat(id), argTypes, argValCats, e.span)
+						if sigF != nil and !ambF
+						{
+							e.resolvedOp = sigF
+							ret applyCallRetType(c, e, sigF)
+						}
+					}
+					mSigF, okMF = tryInstantiateMemberFuncTemplateWithRecv(c, ftC, exprValCat(id), "operator()", id.templateArgs, argTypes, argValCats, e.span)
+					if okMF and mSigF != nil
+					{
+						e.resolvedOp = mSigF
+						ret applyCallRetType(c, e, mSigF)
+					}
+				}
+			}
 		}
 
 		// 2b-1. Implicit enclosing-class method via captured `this->__this->method(...)` inside a `[this]` lambda
@@ -4810,9 +4913,16 @@ fn tryMaterialiseInitListArgs(c:checker, e:cppparse.Expr, cands:[]cppparse.FuncS
 
 fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type, argValCats:[]int64, callSpan:diag.Span) cppparse.FuncSig, bool
 {
-	hasILArg = false
-	for a = args { if a.kind == cppparse.ExprInitList { hasILArg = true; break } }
-	if !hasILArg { ret nil, false }
+	hasSpecialArg = false
+	for a = args
+	{
+		if a.kind == cppparse.ExprInitList or (a.kind == cppparse.ExprIntLit and a.intVal == 0)
+		{
+			hasSpecialArg = true
+			break
+		}
+	}
+	if !hasSpecialArg { ret nil, false }
 	for cand = cands
 	{
 		if len(args) < cand.minArgs or (!cand.isVariadic and len(args) > len(cand.paramTypes)) { continue }
@@ -4828,6 +4938,11 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 		}
 		for ai = 0; ai < len(args); ai += 1
 		{
+			if args[ai].kind == cppparse.ExprIntLit and args[ai].intVal == 0 and ai < len(cand.paramTypes) and cand.paramTypes[ai].stripRef().kind == cppparse.TypePtr
+			{
+				argTypes[ai] = cppparse.MakeNullptrType()
+				continue
+			}
 			if args[ai].kind != cppparse.ExprInitList { continue }
 			if ai >= len(cand.paramTypes) { candOk = false; break }
 			pt = cand.paramTypes[ai].stripRef()
