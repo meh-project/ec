@@ -691,7 +691,7 @@ fn parseClassDeclEx(p:parser, isClass:bool, isUnion:bool, isExported:bool, isTyp
 		cquals, cname = p.parseQualifiedIdent()
 		p.typeNames[cname] = true
 	}
-	else if p.peekKind() != cpplex.TokLBrace
+	else if p.peekKind() != cpplex.TokLBrace and p.peekKind() != cpplex.TokColon
 	{
 		cname = p.expectText(cpplex.TokIdent, "class, struct, or union name")
 	}
@@ -1178,6 +1178,7 @@ fn parseClassDeclEx(p:parser, isClass:bool, isUnion:bool, isExported:bool, isTyp
 					fd = new Decl(DeclVar, ed.decls[di].name, ed.decls[di].span)
 					fd.access = curAccess
 					fd.type = ed.decls[di].type
+					fd.initExpr = ed.decls[di].initExpr
 					append(d.fields, fd)
 				}
 				continue
@@ -1187,10 +1188,10 @@ fn parseClassDeclEx(p:parser, isClass:bool, isUnion:bool, isExported:bool, isTyp
 			continue
 		}
 		if (p.peekKind() == cpplex.TokStruct or p.peekKind() == cpplex.TokClass or p.peekKind() == cpplex.TokUnion) and
-			(p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokLBracket or p.peekAtKind(1) == cpplex.TokAlignas or
+			(p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon or p.peekAtKind(1) == cpplex.TokLBracket or p.peekAtKind(1) == cpplex.TokAlignas or
 			(p.peekAtKind(1) == cpplex.TokIdent and (p.peekAtText(1) == "__attribute__" or p.peekAtText(1) == "__attribute" or p.peekAtKind(2) == cpplex.TokLBrace or p.peekAtKind(2) == cpplex.TokSemi or (len(memTParams) > 0 and p.peekAtKind(2) == cpplex.TokLT) or p.peekAtKind(2) == cpplex.TokColon or (p.peekAtKind(2) == cpplex.TokIdent and p.peekAtText(2) == "final"))))
 		{
-			isAnonNested = p.peekAtKind(1) == cpplex.TokLBrace
+			isAnonNested = p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon
 			nkw = p.advance().kind
 			ncd = parseClassDecl(p, nkw == cpplex.TokClass, nkw == cpplex.TokUnion, false, msp)
 			if isAnonNested and ncd.kind == DeclClass and ncd.name != ""
@@ -1558,7 +1559,7 @@ fn parseClassDeclEx(p:parser, isClass:bool, isUnion:bool, isExported:bool, isTyp
 	if len(d.fields) == 0 { d.fields = nil }
 	if len(d.methods) == 0 { d.methods = nil }
 	_ = p.parseAttributes()
-	if p.peekKind() == cpplex.TokIdent and d.name == "" and p.peekAtKind(1) != cpplex.TokComma
+	if isTypedef and p.peekKind() == cpplex.TokIdent and d.name == "" and p.peekAtKind(1) != cpplex.TokComma
 	{
 		d.name = p.advanceText()
 		p.typeNames[d.name] = true
@@ -1691,7 +1692,7 @@ fn parseEnumClassDeclEx(p:parser, isExported:bool, isTypedef:bool, sp:diag.Span)
 	}
 	p.expectKind(cpplex.TokRBrace, "'}'")
 	_ = p.parseAttributes()
-	if p.peekKind() == cpplex.TokIdent and d.name == "" and p.peekAtKind(1) != cpplex.TokComma
+	if isTypedef and p.peekKind() == cpplex.TokIdent and d.name == "" and p.peekAtKind(1) != cpplex.TokComma
 	{
 		d.name = p.advanceText()
 		p.typeNames[d.name] = true
@@ -2440,22 +2441,31 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 	}
 
 	isDirectInitVar = false
-	if p.peekKind() == cpplex.TokLParen and isConstexpr and len(quals) > 0
+	if p.peekKind() == cpplex.TokLParen
 	{
-		// Out-of-line `inline constexpr T C::x(args);` is a static data member definition, not a function.
-		scanIdx:int64 = 1
-		scanDepth:int64 = 1
-		for scanDepth > 0
+		k1 = p.peekAtKind(1)
+		maybeDirectInit = (isConstexpr and len(quals) > 0) or
+			k1 == cpplex.TokStringLit or k1 == cpplex.TokIntLit or k1 == cpplex.TokFloatLit or k1 == cpplex.TokCharLit or
+			k1 == cpplex.TokTrue or k1 == cpplex.TokFalse or k1 == cpplex.TokNullptr or
+			k1 == cpplex.TokMinus or k1 == cpplex.TokPlus or k1 == cpplex.TokBang or k1 == cpplex.TokTilde or
+			k1 == cpplex.TokAmp or k1 == cpplex.TokLBrace or k1 == cpplex.TokLBracket
+		if maybeDirectInit
 		{
-			sk = p.peekAtKind(scanIdx)
-			if sk == cpplex.TokEOF { break }
-			if sk == cpplex.TokLParen { scanDepth += 1 }
-			else if sk == cpplex.TokRParen { scanDepth -= 1 }
-			scanIdx += 1
-		}
-		if scanDepth == 0 and p.peekAtKind(scanIdx) == cpplex.TokSemi
-		{
-			isDirectInitVar = true
+			scanIdx:int64 = 1
+			scanDepth:int64 = 1
+			for scanDepth > 0
+			{
+				sk = p.peekAtKind(scanIdx)
+				if sk == cpplex.TokEOF { break }
+				if sk == cpplex.TokLParen { scanDepth += 1 }
+				else if sk == cpplex.TokRParen { scanDepth -= 1 }
+				scanIdx += 1
+			}
+			afterK = p.peekAtKind(scanIdx)
+			if scanDepth == 0 and (afterK == cpplex.TokSemi or afterK == cpplex.TokComma)
+			{
+				isDirectInitVar = true
+			}
 		}
 	}
 
