@@ -3825,14 +3825,16 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 	}
 	if len(entries) == 0 { ret nil, false }
 
-	// Prefer more-specialised non-variadic member templates (fewer non-defaulted template parameters,
-	// e.g. `mp_size_t<0>` over `mp_size_t<I>`) before instantiating bodies, avoiding bogus recursive
-	// instantiations such as `I - 1` when `I == 0` while preserving SFINAE `class = ...` defaults.
+	// Prefer more-specialised non-variadic member templates before instantiating bodies,
+	// matching tryInstantiateFuncTemplate: non-pack templates beat pack templates,
+	// among non-pack templates fewer non-defaulted template params win (e.g. mp_size_t<0>
+	// over mp_size_t<I>), and among pack templates more fixed non-pack parameters win
+	// (e.g. invokeMethod(..., RetArg<R>, Args&&...) over invokeMethod(..., Args&&...)).
 	bestEntries = new([]TemplateEntry)
 	bestTargets = new([]cppparse.Type)
 	bestEnvs = new([]substEnv)
 	bestArgs = new([][]cppparse.TemplateArg)
-	bestTPCount:int64 = 1000000
+	bestScore:int64 = -1000000
 	for ei = 0; ei < len(entries); ei += 1
 	{
 		entry = entries[ei]
@@ -3840,13 +3842,31 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 		fnDecl = entry.getDecl()
 		if fnDecl == nil { continue }
 		if targetCls.isConst and !fnDecl.isConstMethod and !fnDecl.isStatic and !fnDecl.isCtor and !fnDecl.hasExplicitThis { continue }
-		tpCount:int64 = 0
+		hasPack = false
 		for tp = fnDecl.templateParams
 		{
-			if tp.defaultType == nil and tp.defaultExpr == nil { tpCount += 1 }
+			if tp.isPack { hasPack = true; break }
 		}
-		if fnDecl.isVariadic { tpCount += 1000 }
-		if tpCount > bestTPCount { continue }
+		score:int64 = 0
+		if !hasPack
+		{
+			nonDefTP:int64 = 0
+			for tp = fnDecl.templateParams
+			{
+				if tp.defaultType == nil and tp.defaultExpr == nil { nonDefTP += 1 }
+			}
+			score = 1000 - nonDefTP * 2
+		}
+		else
+		{
+			for fp = fnDecl.params
+			{
+				if !fp.isPack { score += 2 }
+			}
+		}
+		if fnDecl.isVariadic { score -= 10000 }
+		if !fnDecl.isForwardDecl { score += 1 }
+		if score < bestScore { continue }
 		pArgTypes = argTypes
 		pArgCats = argCats
 		if fnDecl.hasExplicitThis
@@ -3860,15 +3880,15 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 		}
 		env, concreteArgs, okD = probeFuncTemplateSubst(c, entry, targetCls, fnDecl, explicitRaw, pArgTypes, pArgCats, sp)
 		if !okD { continue }
-		if tpCount < bestTPCount
+		if score > bestScore
 		{
-			bestTPCount = tpCount
+			bestScore = score
 			bestEntries = new([]TemplateEntry)
 			bestTargets = new([]cppparse.Type)
 			bestEnvs = new([]substEnv)
 			bestArgs = new([][]cppparse.TemplateArg)
 		}
-		if tpCount == bestTPCount
+		if score == bestScore
 		{
 			append(bestEntries, entry)
 			append(bestTargets, targetCls)
