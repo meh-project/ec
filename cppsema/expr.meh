@@ -773,11 +773,38 @@ fn tryInstantiateConvOpTemplate(c:checker, st:cppparse.Type, dstT:cppparse.Type,
 {
 	if st == nil or st.kind != cppparse.TypeStruct or dstT == nil { ret nil }
 	if !st.isComplete { ensureClassComplete(c, st) }
-	mftList, okMFT = c.memberFuncTemplates[classKey(st) + "::operator conv"]
-	if !okMFT or len(mftList) == 0 { ret nil }
-	dstClean = dstT.stripRef()
-	for entry = mftList
+	// Walk st and its base classes for conversion operator templates (e.g. hb_lazy_loader_t::operator const C*()).
+	entries = new([]TemplateEntry)
+	entryTargets = new([]cppparse.Type)
+	stack = new([]cppparse.Type)
+	append(stack, st)
+	for len(stack) > 0
 	{
+		cur = stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		if !cur.isComplete { ensureClassComplete(c, cur) }
+		mftList, okMFT = c.memberFuncTemplates[classKey(cur) + "::operator conv"]
+		if okMFT and len(mftList) > 0
+		{
+			tc = cur
+			if st.isConst { tc = tc.withConst(true) }
+			for me = mftList
+			{
+				append(entries, me)
+				append(entryTargets, tc)
+			}
+		}
+		for bi = len(cur.bases) - 1; bi >= 0; bi -= 1
+		{
+			if cur.bases[bi].baseType != nil { append(stack, cur.bases[bi].baseType) }
+		}
+	}
+	if len(entries) == 0 { ret nil }
+	dstClean = dstT.stripRef()
+	for ei = 0; ei < len(entries); ei += 1
+	{
+		entry = entries[ei]
+		targetCls = entryTargets[ei]
 		fnDecl = entry.getDecl()
 		if fnDecl == nil or fnDecl.type == nil { continue }
 		if fnDecl.isExplicit and !allowExplicit { continue }
@@ -785,6 +812,12 @@ fn tryInstantiateConvOpTemplate(c:checker, st:cppparse.Type, dstT:cppparse.Type,
 		if len(fnDecl.params) != 0 { continue }
 		env = new substEnv()
 		if !unifyTypePattern(c, fnDecl.type, dstClean, fnDecl.templateParams, env, sp) { continue }
+		prevD = c.diags
+		prevNs = c.nsPath
+		prevCls = c.curClass
+		c.diags = new diag.List()
+		c.nsPath = entry.nsPath
+		c.curClass = targetCls
 		allBound = true
 		concreteArgs = new([]cppparse.TemplateArg)
 		for tp = fnDecl.templateParams
@@ -794,7 +827,12 @@ fn tryInstantiateConvOpTemplate(c:checker, st:cppparse.Type, dstT:cppparse.Type,
 				bt, okB = env.typeParams[tp.name]
 				if !okB
 				{
-					if tp.defaultType != nil { bt = resolveType(c, substType(tp.defaultType, env), sp); env.typeParams[tp.name] = bt }
+					if tp.defaultType != nil
+					{
+						bt = resolveType(c, substType(tp.defaultType, env), sp)
+						if c.diags.hasErrors() { allBound = false; break }
+						env.typeParams[tp.name] = bt
+					}
 					else { allBound = false; break }
 				}
 				ta = new cppparse.TemplateArg(true)
@@ -803,22 +841,48 @@ fn tryInstantiateConvOpTemplate(c:checker, st:cppparse.Type, dstT:cppparse.Type,
 			}
 			else
 			{
+				vt:cppparse.Type = nil
+				if tp.valueType != nil
+				{
+					vt = resolveType(c, substType(tp.valueType, env), sp)
+					if c.diags.hasErrors() { allBound = false; break }
+				}
+				else { vt = cppparse.MakeIntType(cppparse.IntULong, 8, true) }
 				bv, okV = env.valParams[tp.name]
-				if !okV { allBound = false; break }
+				if !okV
+				{
+					if tp.defaultExpr != nil
+					{
+						cv, okC = evalConstInt(c, substExpr(tp.defaultExpr, env))
+						if !okC or c.diags.hasErrors() { allBound = false; break }
+						bv = cv
+						env.setValParam(tp.name, bv)
+					}
+					else { allBound = false; break }
+				}
 				ta = new cppparse.TemplateArg(false)
-				ie = new cppparse.Expr(cppparse.ExprIntLit, sp)
-				ie.intVal = uint64(bv)
-				ta.exprArg = ie
+				ta.hasConstVal = true
+				ta.constVal = bv
+				ta.typeArg = vt
+				env.setValParamType(tp.name, vt)
 				append(concreteArgs, ta)
 			}
 		}
-		if !allBound { continue }
-		prevD = c.diags
-		c.diags = new diag.List()
-		sig = instantiateFuncFromEntry(c, entry, st, env, concreteArgs)
-		hadErr = c.diags.hasErrors()
-		c.diags = prevD
-		if !hadErr and sig != nil and !sig.isDeleted { ret sig }
+		if allBound and !c.diags.hasErrors() and checkTemplateConstraints(c, fnDecl, env, sp)
+		{
+			sig = instantiateFuncFromEntry(c, entry, targetCls, env, concreteArgs)
+			hadErr = c.diags.hasErrors()
+			c.diags = prevD
+			c.nsPath = prevNs
+			c.curClass = prevCls
+			if !hadErr and sig != nil and !sig.isDeleted { ret sig }
+		}
+		else
+		{
+			c.diags = prevD
+			c.nsPath = prevNs
+			c.curClass = prevCls
+		}
 	}
 	ret nil
 }
@@ -1282,6 +1346,11 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 							arrowBestD = m
 						}
 					}
+				}
+				if arrowBestD == nil
+				{
+					tmArrD, okArrD = tryInstantiateMemberFuncTemplateWithRecv(c, base, cppparse.ValLValue, "operator->", new([]cppparse.TemplateArg), new([]cppparse.Type), new([]int64), e.span)
+					if okArrD and tmArrD != nil { arrowBestD = tmArrD }
 				}
 				if arrowBestD == nil { break }
 				ensureMethodInstantiated(c, arrowBestD)
@@ -2503,6 +2572,16 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 					ret applyCallRetType(c, e, sig)
 				}
 			}
+			else
+			{
+				tmSig, okTM = tryInstantiateMemberFuncTemplateWithRecv(c, lt, exprValCat(e.left), opKindToName(wantOp), new([]cppparse.TemplateArg), aTypes, aCats, e.span)
+				if okTM and tmSig != nil
+				{
+					checkAccess(c, lt, tmSig.access, tmSig.name, e.span)
+					e.resolvedOp = tmSig
+					ret applyCallRetType(c, e, tmSig)
+				}
+			}
 		}
 		if e.op == cppparse.UnaryAddr
 		{
@@ -3433,6 +3512,11 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 						}
 					}
 				}
+				if arrowBest == nil
+				{
+					tmArr, okArr = tryInstantiateMemberFuncTemplateWithRecv(c, lt, cppparse.ValLValue, "operator->", new([]cppparse.TemplateArg), new([]cppparse.Type), new([]int64), e.span)
+					if okArr and tmArr != nil { arrowBest = tmArr }
+				}
 				if arrowBest == nil { break }
 				ensureMethodInstantiated(c, arrowBest)
 				if arrowStep == 0 { e.resolvedOp = arrowBest }
@@ -3781,6 +3865,11 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 							arrowBest2 = m
 						}
 					}
+				}
+				if arrowBest2 == nil
+				{
+					tmArr2, okArr2 = tryInstantiateMemberFuncTemplateWithRecv(c, lt, cppparse.ValLValue, "operator->", new([]cppparse.TemplateArg), new([]cppparse.Type), new([]int64), e.span)
+					if okArr2 and tmArr2 != nil { arrowBest2 = tmArr2 }
 				}
 				if arrowBest2 == nil { break }
 				ensureMethodInstantiated(c, arrowBest2)
