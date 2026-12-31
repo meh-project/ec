@@ -2385,21 +2385,29 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 	f = from.stripRef()
 	isLVal = fromValCat == cppparse.ValLValue
 
-	// Rvalue reference parameter binding: binds only to prvalue or xvalue
+	// Rvalue reference parameter binding: binds directly only to prvalue or xvalue,
+	// or to a materialised prvalue temporary from a conversion of a non-reference-related type.
 	if to.kind == cppparse.TypeRValueRef
 	{
 		target = to.elem
-		if target == nil or isLVal { ret -1 }
+		if target == nil { ret -1 }
 		if cppparse.TypesEqualIgnoringTopConst(f, target)
 		{
-			if !target.isConst and f.isConst { ret -1 }
+			if isLVal or (!target.isConst and f.isConst) { ret -1 }
 			if f.isConst == target.isConst { ret 0 }
 			ret 1
 		}
 		// Derived&& -> Base&& / const Base&&
 		if f.kind == cppparse.TypeStruct and target.kind == cppparse.TypeStruct and isDerivedFrom(f, target)
 		{
-			if !target.isConst and f.isConst { ret -1 }
+			if isLVal or (!target.isConst and f.isConst) { ret -1 }
+			if f.isConst == target.isConst { ret 2 }
+			ret 3
+		}
+		sub = conversionRankCat(f, target.withConst(false), fromValCat)
+		if sub >= 0
+		{
+			if sub > 2 { ret sub }
 			ret 2
 		}
 		ret -1
@@ -2425,9 +2433,12 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 		// Array qualification binding: T[N] -> const T (&)[N]
 		if f.kind == cppparse.TypeArray and target.kind == cppparse.TypeArray and f.elem != nil and target.elem != nil and f.arrayLen == target.arrayLen
 		{
-			if cppparse.TypesEqualIgnoringTopConst(f.elem, target.elem) and (!f.elem.isConst or target.elem.isConst)
+			fArrC = f.isConst or f.elem.isConst
+			tArrC = target.isConst or target.elem.isConst
+			if cppparse.TypesEqualIgnoringTopConst(f.elem, target.elem) and (!fArrC or tArrC)
 			{
-				if f.elem.isConst == target.elem.isConst { ret 0 }
+				if !tArrC and !isLVal { ret -1 }
+				if fArrC == tArrC and isLVal { ret 0 }
 				ret 1
 			}
 		}
@@ -2435,7 +2446,8 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 		if f.kind == cppparse.TypeStruct and target.kind == cppparse.TypeStruct and isDerivedFrom(f, target)
 		{
 			if !target.isConst and (!isLVal or f.isConst) { ret -1 }
-			ret 2
+			if isLVal and f.isConst == target.isConst { ret 2 }
+			ret 3
 		}
 		// const T& can bind to a materialised temporary via standard or user-defined conversion
 		if target.isConst
@@ -2467,14 +2479,21 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 		// Array-to-pointer decay: T[N] -> T* or const T*
 		if f.kind == cppparse.TypeArray and f.elem != nil and to.elem != nil
 		{
+			fElemC = f.isConst or f.elem.isConst
 			if cppparse.TypesEqualIgnoringTopConst(f.elem, to.elem)
 			{
-				if !f.elem.isConst or to.elem.isConst
+				if !fElemC or to.elem.isConst
 				{
-					ret 0
+					if fElemC == to.elem.isConst { ret 0 }
+					ret 1
 				}
 			}
-			if to.elem.kind == cppparse.TypeVoid and (!f.elem.isConst or to.elem.isConst)
+			if f.elem.kind == cppparse.TypeStruct and to.elem.kind == cppparse.TypeStruct and isDerivedFrom(f.elem, to.elem)
+			{
+				if fElemC == to.elem.isConst { ret 2 }
+				if !fElemC and to.elem.isConst { ret 3 }
+			}
+			if to.elem.kind == cppparse.TypeVoid and (!fElemC or to.elem.isConst)
 			{
 				ret 2
 			}
@@ -2504,6 +2523,7 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 				for fe != nil and te != nil and fe.kind == cppparse.TypePtr and te.kind == cppparse.TypePtr
 				{
 					if fe.isConst and !te.isConst { qualOk = false; break }
+					if !fe.isConst and te.isConst and !allInterConst { qualOk = false; break }
 					if !te.isConst { allInterConst = false }
 					fe = fe.elem
 					te = te.elem
@@ -2670,7 +2690,8 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 				{
 					if pt0.stripRef().kind == cppparse.TypeStruct
 					{
-						if cppparse.TypesEqualIgnoringTopConst(f, pt0.stripRef()) or (f.kind == cppparse.TypeStruct and isDerivedFrom(f, pt0.stripRef()))
+						subS = conversionRankCat(f, pt0, fromValCat)
+						if subS >= 0 and subS <= 4
 						{
 							ret 5
 						}
