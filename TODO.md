@@ -4,7 +4,7 @@
 
 ## Codegen & Runtime Optimisations (Deferred — `libwebp` ≤ 1.00× vs Scalar Clang)
 
-- **Giant-function register allocation & VP8 decode kernels**: `zlib` and `libpng` are now at parity (`0.997×–1.01×` vs scalar Clang `-O2 -fno-vectorize -fno-slp-vectorize`); remaining `libwebp` gaps (`wle` 1.11×, `wld` 1.30×, `wlle` 1.15×, `wlld` 1.18×) centre on live-hole splitting for `>1536`-vreg linear-scan functions (`_DecodeImageData`, `_GetBackwardReferences`) and VP8 lossy decode kernels. (Pressure-aware constant hoisting was evaluated and dropped: ARM64's 23-GP-register ceiling causes hoisted constants in wide leaf loops like `_UpsampleRgbLinePair_C` to spill/rematerialise and regress `wle`.)
+- **Remaining `libwebp` scalar gaps**: `zlib`, `libpng`, and 4/5 Lua 5.4 benchmarks are at or ahead of Clang `-O2`; remaining `libwebp` gaps vs scalar Clang `-O2 -fno-vectorize -fno-slp-vectorize` have narrowed to `wle` ~1.10×, `wld` ~1.08×, `wlle` ~1.08×, `wlld` ~1.11× (with `dsp/enc.c` and `dsp/dec.c` already at `1.00×`, and `sieve` at `1.12×`). Raising the `1536`-vreg Chaitin-Briggs cutoff and enabling `split.meh` on linear-scan functions were evaluated and reverted due to `+30–94 MiB` `sqlite3.c -O2` RSS regressions; pressure-aware constant hoisting was also dropped due to `wle` spills on ARM64's 23-GPR ceiling. Remaining headroom is mostly NEON loop vectorisation (e.g. `VP8LAddGreenToBlueAndRed_C` / `PredictorAdd*_C` in `dsp/lossless.c`) and VP8 residual/entropy hot paths (`_DecodeImageData`, `_GetBackwardReferences`).
 
 ## Compile-Time Parallelism & Throughput
 
