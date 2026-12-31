@@ -3973,6 +3973,423 @@ fn mcMatchLsr32Imm(it:mcItem, sh:int64) int64, int64, bool
 	ret -1, -1, false
 }
 
+fn mcFnUsesAnySIMD(items:[]mcItem) bool
+{
+	for it = items
+	{
+		if it.kind == mcKindInst and it.ins != nil
+		{
+			ins = it.ins
+			if mcIsSIMD(ins.rd) or mcIsSIMD(ins.rn) or mcIsSIMD(ins.rm) or mcIsSIMD(ins.ra) or mcIsSIMD(ins.rt2)
+			{
+				ret true
+			}
+		}
+		else if it.kind == mcKindRaw
+		{
+			if len(it.raw) != 4
+			{
+				ret true
+			}
+			w = uint32(it.raw[0]) | (uint32(it.raw[1]) << 8) | (uint32(it.raw[2]) << 16) | (uint32(it.raw[3]) << 24)
+			if (w & uint32(0x04000000)) != 0
+			{
+				ret true
+			}
+		}
+	}
+	ret false
+}
+
+fn mcItemWord(it:mcItem) uint32, bool
+{
+	if it.kind == mcKindRaw and len(it.raw) == 4
+	{
+		w = uint32(it.raw[0]) | (uint32(it.raw[1]) << 8) | (uint32(it.raw[2]) << 16) | (uint32(it.raw[3]) << 24)
+		ret w, true
+	}
+	ret uint32(0), false
+}
+
+fn mcMatchMul32(it:mcItem) int64, int64, int64, bool
+{
+	if mcIsPlainInst(it) and it.ins.opcode == arm64.MADD and mcIsGPR(it.ins.rd) and it.ins.rd.width == 32 and mcIsGPR(it.ins.rn) and mcIsGPR(it.ins.rm) and mcIsZR(it.ins.ra)
+	{
+		ret it.ins.rd.number, it.ins.rn.number, it.ins.rm.number, true
+	}
+	w, ok = mcItemWord(it)
+	if ok and (w & uint32(0xffe0fc00)) == uint32(0x1b007c00)
+	{
+		ret int64(w & uint32(31)), int64((w >> 5) & uint32(31)), int64((w >> 16) & uint32(31)), true
+	}
+	ret -1, -1, -1, false
+}
+
+fn mcMatchAnd32ImmWord(it:mcItem, wantWordMask:uint32) int64, int64, bool
+{
+	w, ok = mcItemWord(it)
+	if ok and (w & uint32(0xfffffc00)) == wantWordMask
+	{
+		ret int64(w & uint32(31)), int64((w >> 5) & uint32(31)), true
+	}
+	if mcIsPlainInst(it) and it.ins.opcode == arm64.ANDImm and mcIsGPR(it.ins.rd) and it.ins.rd.width == 32 and mcIsGPR(it.ins.rn)
+	{
+		if wantWordMask == uint32(0x12001c00) and it.ins.immediate == 0xff
+		{
+			ret it.ins.rd.number, it.ins.rn.number, true
+		}
+		if wantWordMask == uint32(0x12089c00) and (uint32(it.ins.immediate) == uint32(0xff00ff00))
+		{
+			ret it.ins.rd.number, it.ins.rn.number, true
+		}
+	}
+	ret -1, -1, false
+}
+
+fn mcMatchSxtb(it:mcItem) int64, int64, bool
+{
+	if mcIsPlainInst(it) and it.ins.opcode == arm64.SBFM and mcIsGPR(it.ins.rd) and mcIsGPR(it.ins.rn) and it.ins.shift == 0 and it.ins.bit == 7
+	{
+		ret it.ins.rd.number, it.ins.rn.number, true
+	}
+	w, ok = mcItemWord(it)
+	if ok and ((w & uint32(0xfffffc00)) == uint32(0x93401c00) or (w & uint32(0xfffffc00)) == uint32(0x13001c00))
+	{
+		ret int64(w & uint32(31)), int64((w >> 5) & uint32(31)), true
+	}
+	ret -1, -1, false
+}
+
+fn mcMatchOrr32Reg(it:mcItem) int64, int64, int64, bool
+{
+	if mcIsPlainInst(it) and it.ins.opcode == arm64.ORRReg and mcIsGPR(it.ins.rd) and it.ins.rd.width == 32 and mcIsGPR(it.ins.rn) and mcIsGPR(it.ins.rm) and it.ins.shift == 0
+	{
+		ret it.ins.rd.number, it.ins.rn.number, it.ins.rm.number, true
+	}
+	w, ok = mcItemWord(it)
+	if ok and (w & uint32(0xffe0fc00)) == uint32(0x2a000000)
+	{
+		ret int64(w & uint32(31)), int64((w >> 5) & uint32(31)), int64((w >> 16) & uint32(31)), true
+	}
+	ret -1, -1, -1, false
+}
+
+fn mcRegDefIsLdrsbBefore(items:[]mcItem, beforeIdx:int64, regNum:int64) bool
+{
+	lim = beforeIdx - 8
+	if lim < 0 { lim = 0 }
+	for k = beforeIdx - 1; k >= lim; k -= 1
+	{
+		it = items[k]
+		if it.kind == mcKindLabel { ret false }
+		if it.kind == mcKindInst and it.ins != nil
+		{
+			ins = it.ins
+			if ins.opcode == arm64.LDRSB and mcIsGPR(ins.rd) and ins.rd.number == regNum
+			{
+				ret true
+			}
+			if mcIsGPR(ins.rd) and ins.rd.number == regNum
+			{
+				ret false
+			}
+		}
+	}
+	ret false
+}
+
+// peepholeArm64NeonColorTransformInv vectorises 32-bit ARGB inverse colour-transform
+// loops (WebP VP8LTransformColorInverse_C) into an 8-pixel-per-iteration NEON LD4.8B /
+// SXTL.8H / MUL.8H / SSHR.8H / XTN.8B / ADD.8B / ST4.8B main loop with overlap guard
+// and exact scalar tail.
+fn peepholeArm64NeonColorTransformInv(items:[]mcItem) []mcItem
+{
+	n = len(items)
+	if n < 22 or mcFnUsesAnySIMD(items)
+	{
+		ret items
+	}
+	nMark = mem.Mark()
+	labelRefs = mcBuildLabelRefs(items)
+	out = new([]mcItem)
+	vecSeq:int64 = 0
+	i:int64 = 0
+	for i < n
+	{
+		it = items[i]
+		if it.kind == mcKindLabel and labelRefs[it.label] == 1 and i + 19 < n
+		{
+			loopLbl = it.label
+			k0 = mcSkipDeadLabels(items, i + 1, labelRefs)
+			if k0 + 18 < n
+			{
+				// k0: ldr wPx, [xSrc, xIdx, lsl #2]
+				w0, ok0 = mcItemWord(items[k0])
+				// k1: sbfx wG, wPx, #8, #8
+				w1, ok1 = mcItemWord(items[k0 + 1])
+				gReg:int64 = -1
+				gSrc:int64 = -1
+				if ok1 and (w1 & uint32(0xfffffc00)) == uint32(0x13083c00)
+				{
+					gReg = int64(w1 & uint32(31))
+					gSrc = int64((w1 >> 5) & uint32(31))
+				}
+				else if mcIsPlainInst(items[k0 + 1]) and items[k0 + 1].ins.opcode == arm64.SBFM and mcIsGPR(items[k0 + 1].ins.rd) and items[k0 + 1].ins.rd.width == 32 and mcIsGPR(items[k0 + 1].ins.rn) and items[k0 + 1].ins.shift == 8 and items[k0 + 1].ins.bit == 15
+				{
+					gReg = items[k0 + 1].ins.rd.number
+					gSrc = items[k0 + 1].ins.rn.number
+				}
+				if ok0 and (w0 & uint32(0xffe0fc00)) == uint32(0xb8607800) and gReg >= 0
+				{
+					pxReg = int64(w0 & uint32(31))
+					srcReg = int64((w0 >> 5) & uint32(31))
+					idxReg = int64((w0 >> 16) & uint32(31))
+					r0Reg, r0Src, ok2 = mcMatchLsr32Imm(items[k0 + 2], 16)
+					t1Reg, m1A, m1B, ok3 = mcMatchMul32(items[k0 + 3])
+					w4, ok4 = mcItemWord(items[k0 + 4])
+					r1Reg, r1Src, ok5 = mcMatchAnd32ImmWord(items[k0 + 5], uint32(0x12001c00))
+					t2Reg, m2A, m2B, ok6 = mcMatchMul32(items[k0 + 6])
+					w7, ok7 = mcItemWord(items[k0 + 7])
+					rsReg, rsSrc, ok8 = mcMatchSxtb(items[k0 + 8])
+					t3Reg, m3A, m3B, ok9 = mcMatchMul32(items[k0 + 9])
+					w10, ok10 = mcItemWord(items[k0 + 10])
+					b1Reg, b1Src, ok11 = mcMatchAnd32ImmWord(items[k0 + 11], uint32(0x12001c00))
+					agReg, agSrc, ok12 = mcMatchAnd32ImmWord(items[k0 + 12], uint32(0x12089c00))
+					w13, ok13 = mcItemWord(items[k0 + 13])
+					o2Reg, o2A, o2B, ok14 = mcMatchOrr32Reg(items[k0 + 14])
+					w15, ok15 = mcItemWord(items[k0 + 15])
+					if gSrc == pxReg and ok2 and r0Src == pxReg and ok3 and ok4 and ok5 and ok6 and ok7 and ok8 and ok9 and ok10 and ok11 and ok12 and ok13 and ok14 and ok15
+					{
+						g2rReg:int64 = -1
+						if m1B == gReg { g2rReg = m1A }
+						else if m1A == gReg { g2rReg = m1B }
+						g2bReg:int64 = -1
+						if m2B == gReg { g2bReg = m2A }
+						else if m2A == gReg { g2bReg = m2B }
+						r2bReg:int64 = -1
+						if m3B == rsReg { r2bReg = m3A }
+						else if m3A == rsReg { r2bReg = m3B }
+
+						// Verify k4: add wT1b, wR0, wT1, asr #5
+						t1bReg = int64(w4 & uint32(31))
+						add4OK = (w4 & uint32(0xffe0fc00)) == uint32(0x0b801400) and int64((w4 >> 5) & uint32(31)) == r0Reg and int64((w4 >> 16) & uint32(31)) == t1Reg
+						// Verify k7: add wB0, wPx, wT2, asr #5
+						b0Reg = int64(w7 & uint32(31))
+						add7OK = (w7 & uint32(0xffe0fc00)) == uint32(0x0b801400) and int64((w7 >> 5) & uint32(31)) == pxReg and int64((w7 >> 16) & uint32(31)) == t2Reg
+						// Verify k10: add wT3b, wB0, wT3, asr #5
+						t3bReg = int64(w10 & uint32(31))
+						add10OK = (w10 & uint32(0xffe0fc00)) == uint32(0x0b801400) and int64((w10 >> 5) & uint32(31)) == b0Reg and int64((w10 >> 16) & uint32(31)) == t3Reg
+						// Verify k13: orr wO1, wAG, wR1, lsl #16
+						o1Reg = int64(w13 & uint32(31))
+						orr13OK = (w13 & uint32(0xffe0fc00)) == uint32(0x2a004000) and int64((w13 >> 5) & uint32(31)) == agReg and int64((w13 >> 16) & uint32(31)) == r1Reg
+						// Verify k14: orr wO2, wO1, wB1
+						orr14OK = (o2A == o1Reg and o2B == b1Reg) or (o2A == b1Reg and o2B == o1Reg)
+						// Verify k15: str wO2, [xDst, xIdx, lsl #2]
+						dstReg = int64((w15 >> 5) & uint32(31))
+						str15OK = (w15 & uint32(0xffe0fc00)) == uint32(0xb8207800) and int64(w15 & uint32(31)) == o2Reg and int64((w15 >> 16) & uint32(31)) == idxReg
+						// Verify k16: add xIdx, xIdx, #1
+						add16OK = mcIsPlainInst(items[k0 + 16]) and items[k0 + 16].ins.opcode == arm64.ADDImm and items[k0 + 16].ins.immediate == 1 and items[k0 + 16].ins.shift == 0 and mcIsGPR(items[k0 + 16].ins.rd) and items[k0 + 16].ins.rd.width == 64 and items[k0 + 16].ins.rd.number == idxReg and mcIsGPR(items[k0 + 16].ins.rn) and items[k0 + 16].ins.rn.number == idxReg
+						// Verify k17: cmp wIdx, wLen (SUBSReg wzr, wIdx, wLen)
+						lenReg:int64 = -1
+						if mcIsPlainInst(items[k0 + 17]) and items[k0 + 17].ins.opcode == arm64.SUBSReg and mcIsZR(items[k0 + 17].ins.rd) and items[k0 + 17].ins.rd.width == 32 and mcIsGPR(items[k0 + 17].ins.rn) and items[k0 + 17].ins.rn.number == idxReg and mcIsGPR(items[k0 + 17].ins.rm)
+						{
+							lenReg = items[k0 + 17].ins.rm.number
+						}
+						// Verify k18: b.lt loopLbl (cond 11)
+						br18OK = items[k0 + 18].kind == mcKindInst and items[k0 + 18].ins != nil and items[k0 + 18].ins.opcode == arm64.BCond and items[k0 + 18].ins.condition == 11 and items[k0 + 18].expr != nil and items[k0 + 18].expr.symbol == loopLbl
+
+						if g2rReg >= 0 and g2bReg >= 0 and r2bReg >= 0 and add4OK and r1Src == t1bReg and add7OK and rsSrc == r1Reg and add10OK and b1Src == t3bReg and agSrc == pxReg and orr13OK and orr14OK and str15OK and add16OK and lenReg >= 0 and br18OK
+						{
+							// Ensure scratch tmp reg t1Reg is distinct from all loop-live inputs
+							// and all 3 multipliers are sign-extended 8-bit loads (so int16 MUL never overflows).
+							tmpReg = t1Reg
+							regsDistinct = tmpReg != srcReg and tmpReg != dstReg and tmpReg != idxReg and tmpReg != lenReg and tmpReg != g2rReg and tmpReg != g2bReg and tmpReg != r2bReg and tmpReg != 16 and tmpReg != 17
+							liveNot1617 = srcReg != 16 and srcReg != 17 and dstReg != 16 and dstReg != 17 and idxReg != 16 and idxReg != 17 and lenReg != 16 and lenReg != 17 and g2rReg != 16 and g2rReg != 17 and g2bReg != 16 and g2bReg != 17 and r2bReg != 16 and r2bReg != 17
+							if regsDistinct and liveNot1617 and mcRegDefIsLdrsbBefore(items, i, g2rReg) and mcRegDefIsLdrsbBefore(items, i, g2bReg) and mcRegDefIsLdrsbBefore(items, i, r2bReg)
+							{
+								vecSeq += 1
+								vecLbl = loopLbl + "_ctinv" + vecSeq.str()
+								doneLbl = loopLbl + "_ctdone" + vecSeq.str()
+								orig = it.origOff
+
+								// Overlap guard: allow dst == src or (uint64)(dst - src) >= 32
+								// sub x16, xDst, xSrc ; sub x16, x16, #1 ; cmp x16, #31 ; b.lo loopLbl
+								subO = new arm64.Instruction
+								subO.opcode = arm64.SUBReg
+								subO.rd = cgGPR(16, 64)
+								subO.rn = cgGPR(dstReg, 64)
+								subO.rm = cgGPR(srcReg, 64)
+								subOItem = new mcItem(mcKindInst, orig)
+								subOItem.ins = subO
+								append(out, subOItem)
+
+								subO1 = new arm64.Instruction
+								subO1.opcode = arm64.SUBImm
+								subO1.rd = cgGPR(16, 64)
+								subO1.rn = cgGPR(16, 64)
+								subO1.immediate = 1
+								subO1Item = new mcItem(mcKindInst, orig)
+								subO1Item.ins = subO1
+								append(out, subO1Item)
+
+								cmpO = new arm64.Instruction
+								cmpO.opcode = arm64.SUBSImm
+								cmpO.rd = cgZR(64)
+								cmpO.rn = cgGPR(16, 64)
+								cmpO.immediate = 31
+								cmpOItem = new mcItem(mcKindInst, orig)
+								cmpOItem.ins = cmpO
+								append(out, cmpOItem)
+
+								bLoO = new arm64.Instruction
+								bLoO.opcode = arm64.BCond
+								bLoO.condition = 3 // LO
+								bLoOItem = new mcItem(mcKindInst, orig)
+								bLoOItem.ins = bLoO
+								bLoOItem.expr = new arm64obj.Expression(loopLbl, 0)
+								append(out, bLoOItem)
+
+								// Count guard: sub w16, wLen, wIdx ; cmp w16, #8 ; b.lt loopLbl
+								subC = new arm64.Instruction
+								subC.opcode = arm64.SUBReg
+								subC.rd = cgGPR(16, 32)
+								subC.rn = cgGPR(lenReg, 32)
+								subC.rm = cgGPR(idxReg, 32)
+								subCItem = new mcItem(mcKindInst, orig)
+								subCItem.ins = subC
+								append(out, subCItem)
+
+								cmpC = new arm64.Instruction
+								cmpC.opcode = arm64.SUBSImm
+								cmpC.rd = cgZR(32)
+								cmpC.rn = cgGPR(16, 32)
+								cmpC.immediate = 8
+								cmpCItem = new mcItem(mcKindInst, orig)
+								cmpCItem.ins = cmpC
+								append(out, cmpCItem)
+
+								bLtC = new arm64.Instruction
+								bLtC.opcode = arm64.BCond
+								bLtC.condition = 11 // LT
+								bLtCItem = new mcItem(mcKindInst, orig)
+								bLtCItem.ins = bLtC
+								bLtCItem.expr = new arm64obj.Expression(loopLbl, 0)
+								append(out, bLtCItem)
+
+								// Broadcast multipliers into v18.8h, v19.8h, v20.8h
+								append(out, mcMakeRaw32(uint32(0x4e020c12) | (uint32(g2rReg) << 5), orig))
+								append(out, mcMakeRaw32(uint32(0x4e020c13) | (uint32(g2bReg) << 5), orig))
+								append(out, mcMakeRaw32(uint32(0x4e020c14) | (uint32(r2bReg) << 5), orig))
+
+								// x16 = xSrc + (xIdx << 2), x17 = xDst + (xIdx << 2)
+								// ADD Xd, Xn, Xm, LSL #2: 0x8b000800 | (rm<<16) | (rn<<5) | rd
+								append(out, mcMakeRaw32(uint32(0x8b000800) | (uint32(idxReg) << 16) | (uint32(srcReg) << 5) | uint32(16), orig))
+								append(out, mcMakeRaw32(uint32(0x8b000800) | (uint32(idxReg) << 16) | (uint32(dstReg) << 5) | uint32(17), orig))
+
+								// Vector loop: 8 pixels per iteration
+								vLblItem = new mcItem(mcKindLabel, orig)
+								vLblItem.label = vecLbl
+								append(out, vLblItem)
+
+								append(out, mcMakeRaw32(uint32(0x0cdf0200), orig)) // ld4.8b {v0..v3}, [x16], #32
+								append(out, mcMakeRaw32(uint32(0x0f08a424), orig)) // sxtl v4.8h, v1.8b
+								append(out, mcMakeRaw32(uint32(0x4e729c85), orig)) // mul.8h v5, v4, v18
+								append(out, mcMakeRaw32(uint32(0x4f1b04a5), orig)) // sshr.8h v5, v5, #5
+								append(out, mcMakeRaw32(uint32(0x0e2128a5), orig)) // xtn.8b v5, v5
+								append(out, mcMakeRaw32(uint32(0x0e258442), orig)) // add.8b v2, v2, v5
+								append(out, mcMakeRaw32(uint32(0x4e739c85), orig)) // mul.8h v5, v4, v19
+								append(out, mcMakeRaw32(uint32(0x4f1b04a5), orig)) // sshr.8h v5, v5, #5
+								append(out, mcMakeRaw32(uint32(0x0e2128a5), orig)) // xtn.8b v5, v5
+								append(out, mcMakeRaw32(uint32(0x0e258400), orig)) // add.8b v0, v0, v5
+								append(out, mcMakeRaw32(uint32(0x0f08a446), orig)) // sxtl v6.8h, v2.8b
+								append(out, mcMakeRaw32(uint32(0x4e749cc5), orig)) // mul.8h v5, v6, v20
+								append(out, mcMakeRaw32(uint32(0x4f1b04a5), orig)) // sshr.8h v5, v5, #5
+								append(out, mcMakeRaw32(uint32(0x0e2128a5), orig)) // xtn.8b v5, v5
+								append(out, mcMakeRaw32(uint32(0x0e258400), orig)) // add.8b v0, v0, v5
+								append(out, mcMakeRaw32(uint32(0x0c9f0220), orig)) // st4.8b {v0..v3}, [x17], #32
+
+								// add xIdx, xIdx, #8 ; sub wTmp, wLen, wIdx ; cmp wTmp, #8 ; b.ge vecLbl
+								add8 = new arm64.Instruction
+								add8.opcode = arm64.ADDImm
+								add8.rd = cgGPR(idxReg, 64)
+								add8.rn = cgGPR(idxReg, 64)
+								add8.immediate = 8
+								add8Item = new mcItem(mcKindInst, orig)
+								add8Item.ins = add8
+								append(out, add8Item)
+
+								subR = new arm64.Instruction
+								subR.opcode = arm64.SUBReg
+								subR.rd = cgGPR(tmpReg, 32)
+								subR.rn = cgGPR(lenReg, 32)
+								subR.rm = cgGPR(idxReg, 32)
+								subRItem = new mcItem(mcKindInst, orig)
+								subRItem.ins = subR
+								append(out, subRItem)
+
+								cmpR = new arm64.Instruction
+								cmpR.opcode = arm64.SUBSImm
+								cmpR.rd = cgZR(32)
+								cmpR.rn = cgGPR(tmpReg, 32)
+								cmpR.immediate = 8
+								cmpRItem = new mcItem(mcKindInst, orig)
+								cmpRItem.ins = cmpR
+								append(out, cmpRItem)
+
+								bGeV = new arm64.Instruction
+								bGeV.opcode = arm64.BCond
+								bGeV.condition = 10 // GE
+								bGeVItem = new mcItem(mcKindInst, orig)
+								bGeVItem.ins = bGeV
+								bGeVItem.expr = new arm64obj.Expression(vecLbl, 0)
+								append(out, bGeVItem)
+
+								// If idx >= len, skip scalar tail
+								cmpDone = new arm64.Instruction
+								cmpDone.opcode = arm64.SUBSReg
+								cmpDone.rd = cgZR(32)
+								cmpDone.rn = cgGPR(idxReg, 32)
+								cmpDone.rm = cgGPR(lenReg, 32)
+								cmpDoneItem = new mcItem(mcKindInst, orig)
+								cmpDoneItem.ins = cmpDone
+								append(out, cmpDoneItem)
+
+								bGeDone = new arm64.Instruction
+								bGeDone.opcode = arm64.BCond
+								bGeDone.condition = 10 // GE
+								bGeDoneItem = new mcItem(mcKindInst, orig)
+								bGeDoneItem.ins = bGeDone
+								bGeDoneItem.expr = new arm64obj.Expression(doneLbl, 0)
+								append(out, bGeDoneItem)
+
+								// Emit original scalar loop + doneLbl after it
+								for m = i; m <= k0 + 18; m += 1
+								{
+									append(out, items[m])
+								}
+								dLblItem = new mcItem(mcKindLabel, orig)
+								dLblItem.label = doneLbl
+								append(out, dLblItem)
+
+								i = k0 + 19
+								continue
+							}
+						}
+					}
+				}
+			}
+		}
+		append(out, it)
+		i += 1
+	}
+	if vecSeq == 0
+	{
+		mem.Rewind(nMark)
+		ret items
+	}
+	ret out
+}
+
 // peepholeArm64NeonBGRA2RGBA vectorises 4-byte pixel R<->B channel-swap loops
 // (e.g. libwebp VP8LConvertBGRAToRGBA_C):
 //   Lloop:
@@ -4628,6 +5045,7 @@ fn peepholeArm64FullWithScratch(items:[]mcItem, ps:arm64PeepScratch, optLevel:in
 		cur = peepholeArm64NeonSaturatingSub16(cur)
 		cur = peepholeArm64NeonStridedByteCount(cur)
 		cur = peepholeArm64NeonBGRA2RGBA(cur)
+		cur = peepholeArm64NeonColorTransformInv(cur)
 	}
 	ret relaxFarTbz(cur)
 }
