@@ -2,7 +2,6 @@
 
 ## Immediate
 
-- **`ecp` C++20/26 compiler (M8)**: Large real-world C++ codebase gauntlet — expand `libecxx` and C++17–26 compatibility to compile large external C++ codebases (QtGui/QtWidgets and other real-world libraries/applications).
 - **Itanium ABI diamond virtual-base / VTT layout**: Implement full virtual-base table (VTT), construction vtables, and vbase-offset thunks so libc++ diamond-inheritance streams such as `std::stringstream` / `std::iostream` work cleanly.
 
 ## Compile-Time Parallelism & Throughput
