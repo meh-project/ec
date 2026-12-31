@@ -2706,61 +2706,124 @@ fn dumpEngineMacros(eng:engine) string
 	ret joinLines(lines)
 }
 
-// packMacroOrigins serializes a string->string map into a persistent rawAlloc buffer
-// so it can survive mem.Rewind under --memory=arena without leaking.
-fn packMacroOrigins(m:map[string]string) uint64, int64
+// packMacroOrigins serializes diag.List's deduplicated macro-origin table into a
+// persistent rawAlloc buffer so it survives mem.Rewind under --memory=arena.
+fn packMacroOrigins(d:diag.List) uint64, int64
 {
-	total:int64 = 0
-	for k, v = m
+	nFiles = len(d.moFiles)
+	nNames = len(d.moNames)
+	nEnt = len(d.moEntryLine)
+	if nEnt == 0 { ret 0, 0 }
+	total:int64 = 24 + nEnt * 16
+	for i = 0; i < nFiles; i += 1
 	{
-		total += 16 + len(k) + len(v)
+		total += 8 + len(d.moFiles[i])
 	}
-	if total == 0 { ret 0, 0 }
+	for i = 0; i < nNames; i += 1
+	{
+		total += 8 + len(d.moNames[i])
+	}
 	p:uint64 = 0
 	unsafe { p = rawAlloc(uint64(total)) }
 	off:int64 = 0
-	for k, v = m
+	unsafe
 	{
-		kn = len(k)
-		vn = len(v)
-		unsafe
+		rawStore64(p, 0, nFiles)
+		rawStore64(p, 8, nNames)
+		rawStore64(p, 16, nEnt)
+		off = 24
+		for i = 0; i < nFiles; i += 1
 		{
-			rawStore64(p, off, kn)
-			rawStore64(p, off + 8, vn)
-			for j = 0; j < kn; j += 1 { rawStore8(p, off + 16 + j, int64(k[j])) }
-			for j = 0; j < vn; j += 1 { rawStore8(p, off + 16 + kn + j, int64(v[j])) }
+			s = d.moFiles[i]
+			sn = len(s)
+			rawStore64(p, off, sn)
+			off += 8
+			for j = 0; j < sn; j += 1 { rawStore8(p, off + j, int64(s[j])) }
+			off += sn
 		}
-		off += 16 + kn + vn
+		for i = 0; i < nNames; i += 1
+		{
+			s = d.moNames[i]
+			sn = len(s)
+			rawStore64(p, off, sn)
+			off += 8
+			for j = 0; j < sn; j += 1 { rawStore8(p, off + j, int64(s[j])) }
+			off += sn
+		}
+		for i = 0; i < nEnt; i += 1
+		{
+			rawStore64(p, off, d.moEntryLine[i])
+			rawStore64(p, off + 8, (d.moEntryFile[i] & 4294967295) | (d.moEntryName[i] << 32))
+			off += 16
+		}
 	}
 	ret p, total
 }
 
-fn unpackMacroOrigins(p:uint64, total:int64) map[string]string
+fn unpackMacroOrigins(d:diag.List, p:uint64)
 {
-	m = new(map[string]string)
-	if p == 0 or total <= 0 { ret m }
-	off:int64 = 0
-	for off < total
+	if p == 0 { ret }
+	nFiles:int64 = 0
+	nNames:int64 = 0
+	nEnt:int64 = 0
+	unsafe
 	{
-		kn:int64 = 0
-		vn:int64 = 0
+		nFiles = rawLoad64(p, 0)
+		nNames = rawLoad64(p, 8)
+		nEnt = rawLoad64(p, 16)
+	}
+	off:int64 = 24
+	files = new([]string)
+	names = new([]string)
+	for i = 0; i < nFiles; i += 1
+	{
+		sn:int64 = 0
+		unsafe { sn = rawLoad64(p, off) }
+		off += 8
+		sb = bytes(sn)
+		unsafe { if sn > 0 { rawCopyToBytes(p + uint64(off), sb, sn) } }
+		append(files, str(sb))
+		off += sn
+	}
+	for i = 0; i < nNames; i += 1
+	{
+		sn:int64 = 0
+		unsafe { sn = rawLoad64(p, off) }
+		off += 8
+		sb = bytes(sn)
+		unsafe { if sn > 0 { rawCopyToBytes(p + uint64(off), sb, sn) } }
+		append(names, str(sb))
+		off += sn
+	}
+	eFile = new([]int64)
+	eLine = new([]int64)
+	eName = new([]int64)
+	for i = 0; i < nEnt; i += 1
+	{
+		ln:int64 = 0
+		packed:int64 = 0
 		unsafe
 		{
-			kn = rawLoad64(p, off)
-			vn = rawLoad64(p, off + 8)
+			ln = rawLoad64(p, off)
+			packed = rawLoad64(p, off + 8)
 		}
-		kb = bytes(kn)
-		vb = bytes(vn)
-		unsafe
-		{
-			if kn > 0 { rawCopyToBytes(p + uint64(off + 16), kb, kn) }
-			if vn > 0 { rawCopyToBytes(p + uint64(off + 16 + kn), vb, vn) }
-		}
-		m[str(kb)] = str(vb)
-		off += 16 + kn + vn
+		append(eLine, ln)
+		append(eFile, packed & 4294967295)
+		append(eName, packed >> 32)
+		off += 16
 	}
 	unsafe { rawFree(p) }
-	ret m
+	d.moFiles = files
+	d.moNames = names
+	d.moFileIdx = new(map[string]int64)
+	d.moNameIdx = new(map[string]int64)
+	d.moLastFile = ""
+	d.moLastFileId = -1
+	d.moLastName = ""
+	d.moLastNameId = -1
+	d.moEntryFile = eFile
+	d.moEntryLine = eLine
+	d.moEntryName = eName
 }
 
 fn runEngine(file:string, src:string, srcBytes:[]byte, useBytes:bool, opts:Options, diags:diag.List) string
@@ -2793,14 +2856,15 @@ fn runEngine(file:string, src:string, srcBytes:[]byte, useBytes:bool, opts:Optio
 		eng.close()
 		moPtr:uint64 = 0
 		moLen:int64 = 0
-		if diags != nil and len(diags.macroOrigins) > 0
+		if diags != nil and len(diags.moEntryLine) > 0
 		{
-			moPtr, moLen = packMacroOrigins(diags.macroOrigins)
+			moPtr, moLen = packMacroOrigins(diags)
 		}
+		_ = moLen
 		mem.Rewind(ppMark)
 		if diags != nil and moPtr != 0
 		{
-			diags.macroOrigins = unpackMacroOrigins(moPtr, moLen)
+			unpackMacroOrigins(diags, moPtr)
 		}
 		if outLen == 0
 		{
