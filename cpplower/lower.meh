@@ -76,6 +76,7 @@ class lowerer
 	fnStaticIdx:int64
 	externSet:map[string]bool
 	definedSet:map[string]bool
+	tlsGlobals:map[string]bool
 	noexceptSyms:map[string]bool
 	emittedFuncs:map[string]bool
 	enableRTTI:bool
@@ -111,6 +112,7 @@ class lowerer
 		self.nextPreScopeId = 1
 		self.externSet = new(map[string]bool)
 		self.definedSet = new(map[string]bool)
+		self.tlsGlobals = new(map[string]bool)
 		self.noexceptSyms = new(map[string]bool)
 		self.emittedFuncs = new(map[string]bool)
 		self.tryStack = new([]tryFrame)
@@ -120,6 +122,29 @@ class lowerer
 		self.deferredPadMap = new(map[string]int64)
 		self.tbaaStructIds = new(map[string]int64)
 		self.nextTbaaStructId = 1
+	}
+
+	fn emitGlobalAddr(name:string) int64
+	{
+		if self.tlsGlobals[name]
+		{
+			helper = "__ec_tls_addr_" + name
+			self.noteCallee(helper)
+			ci = new ir.Inst(ir.OpCall)
+			ci.dst = self.fnCur.newVreg()
+			ci.callee = helper
+			ci.size = 8
+			self.fnCur.emit(ci)
+			ret ci.dst
+		}
+		self.noteCallee(name)
+		v = self.fnCur.newVreg()
+		inst = new ir.Inst(ir.OpAddrGlobal)
+		inst.dst = v
+		inst.globalName = name
+		inst.size = 8
+		self.fnCur.emit(inst)
+		ret v
 	}
 
 	fn internTbaaStruct(st:cppparse.Type) int64
@@ -932,6 +957,10 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 		}
 		if d.kind == cppparse.DeclVar
 		{
+			if d.isThreadLocal and d.mangledName != ""
+			{
+				l.tlsGlobals[d.mangledName] = true
+			}
 			if d.isExtern { continue }
 			rt = d.resolvedType
 			if rt == nil { continue }
@@ -1046,6 +1075,10 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 					}
 				}
 			}
+			else if d.isThreadLocal
+			{
+				emitTLSGlobal(l, gv, gvStatic)
+			}
 			else
 			{
 				append(l.mod.globals, gv)
@@ -1153,7 +1186,14 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 									gv.isConst = false
 									append(l.dynInitGlobals, dynD)
 								}
-								append(l.mod.globals, gv)
+								if varDecl != nil and varDecl.isThreadLocal
+								{
+									emitTLSGlobal(l, gv, false)
+								}
+								else
+								{
+									append(l.mod.globals, gv)
+								}
 							}
 						}
 					}
@@ -2204,12 +2244,7 @@ fn emitGlobalVarInitCtor(l:lowerer)
 	{
 		rt = d.resolvedType
 		if rt == nil { continue }
-		valAddr = f.newVreg()
-		vaI = new ir.Inst(ir.OpAddrGlobal)
-		vaI.dst = valAddr
-		vaI.globalName = d.mangledName
-		vaI.size = 8
-		f.emit(vaI)
+		valAddr = l.emitGlobalAddr(d.mangledName)
 		if rt.kind == cppparse.TypeStruct
 		{
 			if d.hasDirectInit and d.resolvedCtor != nil
@@ -2800,6 +2835,73 @@ fn evalStaticConstInt(e:cppparse.Expr) int64, bool
 	ret 0, false
 }
 
+fn emitTLSGlobal(l:lowerer, gv:ir.GlobalVar, isStatic:bool)
+{
+	gName = gv.name
+	l.tlsGlobals[gName] = true
+	stateName = "__ec_tls_state_" + gName
+	keyName = "__ec_tls_key_" + gName
+	l.definedSet[stateName] = true
+	l.definedSet[keyName] = true
+	append(l.mod.globals, new ir.GlobalVar(stateName, 8, 8, true))
+	append(l.mod.globals, new ir.GlobalVar(keyName, 8, 8, true))
+	initSym = ""
+	if gv.hasInit and len(gv.initData) > 0
+	{
+		initSym = "__ec_tls_init_" + gName
+		gv.name = initSym
+		gv.isStatic = true
+		l.definedSet[initSym] = true
+		append(l.mod.globals, gv)
+	}
+	helperName = "__ec_tls_addr_" + gName
+	l.definedSet[helperName] = true
+	l.noteCallee("pthread_key_create")
+	l.noteCallee("pthread_getspecific")
+	l.noteCallee("pthread_setspecific")
+	l.noteCallee("calloc")
+	l.noteCallee("free")
+	if initSym != "" { l.noteCallee("memcpy") }
+	ir.EmitTLSAddrFunc(l.mod, helperName, stateName, keyName, gv.size, isStatic, initSym)
+}
+
+fn collectTLSDecls(l:lowerer, decls:[]cppparse.Decl)
+{
+	for d = decls
+	{
+		if d == nil { continue }
+		if d.kind == cppparse.DeclVar and d.isThreadLocal and d.mangledName != ""
+		{
+			l.tlsGlobals[d.mangledName] = true
+		}
+		else if d.kind == cppparse.DeclNamespace or d.kind == cppparse.DeclExportBlock or d.kind == cppparse.DeclExternC
+		{
+			collectTLSDecls(l, d.decls)
+		}
+		else if d.kind == cppparse.DeclClass
+		{
+			if d.resolvedType != nil
+			{
+				for fld = d.resolvedType.fields
+				{
+					if fld.isStatic and fld.mangledName != ""
+					{
+						for fd = d.fields
+						{
+							if fd.isStatic and fd.isThreadLocal and fd.name == fld.name
+							{
+								l.tlsGlobals[fld.mangledName] = true
+								break
+							}
+						}
+					}
+				}
+			}
+			collectTLSDecls(l, d.decls)
+		}
+	}
+}
+
 fn Lower(unit:cppparse.Unit) ir.Module
 {
 	l = new lowerer(unit.file)
@@ -2815,6 +2917,7 @@ fn Lower(unit:cppparse.Unit) ir.Module
 		emitEHRuntime(l, unit.isDarwin)
 	}
 	collectDefinedSymbols(l, unit.decls)
+	collectTLSDecls(l, unit.decls)
 	lowerDecls(l, unit.decls)
 	if len(l.dynInitGlobals) > 0
 	{
