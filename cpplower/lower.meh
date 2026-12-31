@@ -2237,6 +2237,22 @@ fn structNeedsDynDefaultInit(st:cppparse.Type, depth:int64) bool
 	ret false
 }
 
+fn collectExprGlobalRefs(e:cppparse.Expr, refs:map[string]bool)
+{
+	if e == nil { ret }
+	if len(e.resolvedGlobalMangled) > 0 { refs[e.resolvedGlobalMangled] = true }
+	if e.resolvedField != nil and len(e.resolvedField.mangledName) > 0 { refs[e.resolvedField.mangledName] = true }
+	collectExprGlobalRefs(e.left, refs)
+	collectExprGlobalRefs(e.right, refs)
+	collectExprGlobalRefs(e.cond, refs)
+	collectExprGlobalRefs(e.placementExpr, refs)
+	collectExprGlobalRefs(e.arrayCountExpr, refs)
+	for a = e.args
+	{
+		collectExprGlobalRefs(a, refs)
+	}
+}
+
 fn emitGlobalVarInitCtor(l:lowerer)
 {
 	refGlobals = new(map[string]bool)
@@ -2254,14 +2270,46 @@ fn emitGlobalVarInitCtor(l:lowerer)
 			if !mr.isStr and len(mr.symName) > 0 { refGlobals[mr.symName] = true }
 		}
 	}
-	activeDyn = new([]cppparse.Decl)
-	for d = l.dynInitGlobals
+	// Fixed-point reachability: active dynamic global initialisers (such as
+	// QMetaObject::staticMetaObject) can reference constexpr variable templates
+	// (such as qt_incomplete_metaTypeArray) that are also in dynInitGlobals.
+	nDyn = len(l.dynInitGlobals)
+	isActive = new([]bool, nDyn)
+	changed = true
+	for changed
 	{
-		if (d.isConstexpr or (d.isInline and d.ownerClass != nil)) and (d.isStatic or d.isInline or d.ownerClass == nil) and !refGlobals[d.mangledName]
+		changed = false
+		for i = 0; i < nDyn; i += 1
 		{
-			continue
+			if isActive[i] { continue }
+			d = l.dynInitGlobals[i]
+			if (d.isConstexpr or (d.isInline and d.ownerClass != nil)) and (d.isStatic or d.isInline or d.ownerClass == nil) and !refGlobals[d.mangledName]
+			{
+				continue
+			}
+			isActive[i] = true
+			changed = true
+			collectExprGlobalRefs(d.initExpr, refGlobals)
+			for a = d.initArgs
+			{
+				collectExprGlobalRefs(a, refGlobals)
+			}
 		}
-		append(activeDyn, d)
+	}
+	activeDyn = new([]cppparse.Decl)
+	for i = 0; i < nDyn; i += 1
+	{
+		if isActive[i] and l.dynInitGlobals[i].isConstexpr
+		{
+			append(activeDyn, l.dynInitGlobals[i])
+		}
+	}
+	for i = 0; i < nDyn; i += 1
+	{
+		if isActive[i] and !l.dynInitGlobals[i].isConstexpr
+		{
+			append(activeDyn, l.dynInitGlobals[i])
+		}
 	}
 	if len(activeDyn) == 0 { ret }
 	f = new ir.Function("__ecxx_global_var_init", true, 0, false)
