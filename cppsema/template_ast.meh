@@ -9,6 +9,7 @@ mut emptyTypeMap:map[string]cppparse.Type = new(map[string]cppparse.Type)
 mut emptyTypeSliceMap:map[string][]cppparse.Type = new(map[string][]cppparse.Type)
 mut emptyStrSliceMap:map[string][]string = new(map[string][]string)
 mut emptyIntSliceMap:map[string][]int64 = new(map[string][]int64)
+mut emptyExprSliceMap:map[string][]cppparse.Expr = new(map[string][]cppparse.Expr)
 mut emptyBoolMap:map[string]bool = new(map[string]bool)
 mut emptyExprMap:map[string]cppparse.Expr = new(map[string]cppparse.Expr)
 
@@ -22,6 +23,7 @@ class substEnv
 	typePacks:map[string][]cppparse.Type
 	valPacks:map[string][]string
 	constPacks:map[string][]int64
+	exprPacks:map[string][]cppparse.Expr
 	deferredPacks:map[string]bool
 	hasValParams:bool
 	hasValParamTypes:bool
@@ -29,6 +31,7 @@ class substEnv
 	hasTypePacks:bool
 	hasValPacks:bool
 	hasConstPacks:bool
+	hasExprPacks:bool
 	hasDeferredPacks:bool
 
 	fn init()
@@ -40,6 +43,7 @@ class substEnv
 		self.typePacks = emptyTypeSliceMap
 		self.valPacks = emptyStrSliceMap
 		self.constPacks = emptyIntSliceMap
+		self.exprPacks = emptyExprSliceMap
 		self.deferredPacks = emptyBoolMap
 	}
 
@@ -77,6 +81,12 @@ class substEnv
 	{
 		if !self.hasConstPacks { self.constPacks = new(map[string][]int64); self.hasConstPacks = true }
 		self.constPacks[k] = v
+	}
+
+	fn setExprPack(k:string, v:[]cppparse.Expr)
+	{
+		if !self.hasExprPacks { self.exprPacks = new(map[string][]cppparse.Expr); self.hasExprPacks = true }
+		self.exprPacks[k] = v
 	}
 
 	fn setDeferredPack(k:string, v:bool)
@@ -149,6 +159,12 @@ class substEnv
 			e.constPacks = new(map[string][]int64)
 			e.hasConstPacks = true
 			for k, v = self.constPacks { e.constPacks[k] = v }
+		}
+		if self.hasExprPacks
+		{
+			e.exprPacks = new(map[string][]cppparse.Expr)
+			e.hasExprPacks = true
+			for k, v = self.exprPacks { e.exprPacks[k] = v }
 		}
 		if self.hasDeferredPacks
 		{
@@ -273,6 +289,8 @@ fn findPackInExpr(e:cppparse.Expr, env:substEnv) string, bool
 		if ok { ret e.name, true }
 		_, okC = env.constPacks[e.name]
 		if okC { ret e.name, false }
+		_, okE = env.exprPacks[e.name]
+		if okE { ret e.name, false }
 		_, ok2 = env.typePacks[e.name]
 		if ok2 { ret e.name, false }
 	}
@@ -400,6 +418,18 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 					}
 					continue
 				}
+				epack, okEP = env.exprPacks[ta.typeArg.name]
+				if okEP
+				{
+					for ei = 0; ei < len(epack); ei += 1
+					{
+						nta = new cppparse.TemplateArg(false)
+						nta.hasConstVal = false
+						nta.exprArg = epack[ei]
+						append(out, nta)
+					}
+					continue
+				}
 			}
 			pName = findPackInType(ta.typeArg, env)
 			if pName != ""
@@ -448,7 +478,12 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 				{
 					cp, okCP2 = env.constPacks[pName]
 					if okCP2 { packLen = len(cp) }
-					else { packLen = len(env.typePacks[pName]) }
+					else
+					{
+						ep, okEP2 = env.exprPacks[pName]
+						if okEP2 { packLen = len(ep) }
+						else { packLen = len(env.typePacks[pName]) }
+					}
 				}
 				for i = 0; i < packLen; i += 1
 				{
@@ -460,6 +495,10 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 					for cpName, cpList = env.constPacks
 					{
 						if i < len(cpList) { subEnv.setValParam(cpName, cpList[i]) }
+					}
+					for epName, epList = env.exprPacks
+					{
+						if i < len(epList) { subEnv.setExprParam(epName, epList[i]) }
 					}
 					for vpName, vpList = env.valPacks
 					{
@@ -840,7 +879,12 @@ fn expandFoldPack(pattern:cppparse.Expr, env:substEnv) []cppparse.Expr
 	{
 		cp, okCP = env.constPacks[pName]
 		if okCP { packLen = len(cp) }
-		else { packLen = len(env.typePacks[pName]) }
+		else
+		{
+			ep, okEP = env.exprPacks[pName]
+			if okEP { packLen = len(ep) }
+			else { packLen = len(env.typePacks[pName]) }
+		}
 	}
 	for i = 0; i < packLen; i += 1
 	{
@@ -852,6 +896,10 @@ fn expandFoldPack(pattern:cppparse.Expr, env:substEnv) []cppparse.Expr
 		for cpName, cpList = env.constPacks
 		{
 			if i < len(cpList) { subEnv.setValParam(cpName, cpList[i]) }
+		}
+		for epName, epList = env.exprPacks
+		{
+			if i < len(epList) { subEnv.setExprParam(epName, epList[i]) }
 		}
 		for vpName, vpList = env.valPacks
 		{
