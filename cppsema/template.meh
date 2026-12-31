@@ -275,12 +275,16 @@ fn evalTemplateArgsEx(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppa
 				}
 				else if ra.isType and ra.typeArg != nil and ra.typeArg.kind == cppparse.TypeNamed
 				{
-					idE = new cppparse.Expr(cppparse.ExprIdent, sp)
-					idE.qualifiers = ra.typeArg.qualifiers
-					idE.name = ra.typeArg.name
-					idE.templateArgs = ra.typeArg.templateArgs
-					idE.targetType = ra.typeArg.elem
-					symE = idE
+					_, isKnownT = lookupType(c, ra.typeArg.qualifiers, ra.typeArg.name)
+					if !isKnownT
+					{
+						idE = new cppparse.Expr(cppparse.ExprIdent, sp)
+						idE.qualifiers = ra.typeArg.qualifiers
+						idE.name = ra.typeArg.name
+						idE.templateArgs = ra.typeArg.templateArgs
+						idE.targetType = ra.typeArg.elem
+						symE = idE
+					}
 				}
 				if symE != nil
 				{
@@ -2726,12 +2730,16 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 					}
 					else if ra.isType and ra.typeArg != nil and ra.typeArg.kind == cppparse.TypeNamed
 					{
-						idE = new cppparse.Expr(cppparse.ExprIdent, sp)
-						idE.qualifiers = ra.typeArg.qualifiers
-						idE.name = ra.typeArg.name
-						idE.templateArgs = ra.typeArg.templateArgs
-						idE.targetType = ra.typeArg.elem
-						symE = idE
+						_, isKnownT = lookupType(c, ra.typeArg.qualifiers, ra.typeArg.name)
+						if !isKnownT
+						{
+							idE = new cppparse.Expr(cppparse.ExprIdent, sp)
+							idE.qualifiers = ra.typeArg.qualifiers
+							idE.name = ra.typeArg.name
+							idE.templateArgs = ra.typeArg.templateArgs
+							idE.targetType = ra.typeArg.elem
+							symE = idE
+						}
 					}
 					if symE != nil
 					{
@@ -3615,19 +3623,23 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 	if ownerCls == nil { ret nil, false }
 	// Walk ownerCls and its base classes (for inherited / `using Base::fn;` / `using Base::Base;` member templates)
 	isCtorLookup = name == ownerCls.name
-	entries:[]TemplateEntry = nil
-	targetCls = ownerCls
+	entries = new([]TemplateEntry)
+	entryTargets = new([]cppparse.Type)
 	directList, okDirect = c.memberFuncTemplates[classKey(ownerCls) + "::" + name]
 	if okDirect and len(directList) > 0
 	{
-		entries = directList
+		for de = directList
+		{
+			append(entries, de)
+			append(entryTargets, ownerCls)
+		}
 	}
 	else if name != "operator=" and len(ownerCls.bases) > 0
 	{
 		stack = new([]cppparse.Type)
-		for bs = ownerCls.bases
+		for bi = len(ownerCls.bases) - 1; bi >= 0; bi -= 1
 		{
-			if bs.baseType != nil { append(stack, bs.baseType) }
+			if ownerCls.bases[bi].baseType != nil { append(stack, ownerCls.bases[bi].baseType) }
 		}
 		for len(stack) > 0
 		{
@@ -3639,14 +3651,18 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 			foundList, okF = c.memberFuncTemplates[clsKey + "::" + lookupName]
 			if okF and len(foundList) > 0
 			{
-				entries = foundList
-				targetCls = cur
-				if ownerCls.isConst and !isCtorLookup { targetCls = targetCls.withConst(true) }
-				break
+				tc = cur
+				if ownerCls.isConst and !isCtorLookup { tc = tc.withConst(true) }
+				for fe = foundList
+				{
+					append(entries, fe)
+					append(entryTargets, tc)
+				}
+				continue
 			}
-			for bs = cur.bases
+			for bi = len(cur.bases) - 1; bi >= 0; bi -= 1
 			{
-				if bs.baseType != nil { append(stack, bs.baseType) }
+				if cur.bases[bi].baseType != nil { append(stack, cur.bases[bi].baseType) }
 			}
 		}
 	}
@@ -3656,11 +3672,14 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 	// e.g. `mp_size_t<0>` over `mp_size_t<I>`) before instantiating bodies, avoiding bogus recursive
 	// instantiations such as `I - 1` when `I == 0` while preserving SFINAE `class = ...` defaults.
 	bestEntries = new([]TemplateEntry)
+	bestTargets = new([]cppparse.Type)
 	bestEnvs = new([]substEnv)
 	bestArgs = new([][]cppparse.TemplateArg)
 	bestTPCount:int64 = 1000000
-	for entry = entries
+	for ei = 0; ei < len(entries); ei += 1
 	{
+		entry = entries[ei]
+		targetCls = entryTargets[ei]
 		fnDecl = entry.getDecl()
 		if fnDecl == nil { continue }
 		if targetCls.isConst and !fnDecl.isConstMethod and !fnDecl.isStatic and !fnDecl.isCtor and !fnDecl.hasExplicitThis { continue }
@@ -3688,12 +3707,14 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 		{
 			bestTPCount = tpCount
 			bestEntries = new([]TemplateEntry)
+			bestTargets = new([]cppparse.Type)
 			bestEnvs = new([]substEnv)
 			bestArgs = new([][]cppparse.TemplateArg)
 		}
 		if tpCount == bestTPCount
 		{
 			append(bestEntries, entry)
+			append(bestTargets, targetCls)
 			append(bestEnvs, env)
 			append(bestArgs, concreteArgs)
 		}
@@ -3719,7 +3740,7 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 	}
 	if len(bestEntries) == 1
 	{
-		sig = instantiateFuncFromEntry(c, bestEntries[0], targetCls, bestEnvs[0], bestArgs[0])
+		sig = instantiateFuncFromEntry(c, bestEntries[0], bestTargets[0], bestEnvs[0], bestArgs[0])
 		if sig != nil { ret sig, true }
 		ret nil, false
 	}
@@ -3729,7 +3750,7 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 	candIdxs = new([]int64)
 	for bi = 0; bi < len(bestEntries); bi += 1
 	{
-		sig = instantiateFuncFromEntry(c, bestEntries[bi], targetCls, bestEnvs[bi], bestArgs[bi])
+		sig = instantiateFuncFromEntry(c, bestEntries[bi], bestTargets[bi], bestEnvs[bi], bestArgs[bi])
 		if sig != nil
 		{
 			append(cands, sig)
@@ -3738,6 +3759,26 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 	}
 	c.inUnevaluated = prevUnevalM
 	if len(cands) == 0 { ret nil, false }
+	if !ownerCls.isConst and len(cands) > 1
+	{
+		// On a non-const receiver, prefer non-const member template overloads over const ones
+		// when both match the arguments (e.g. `T *getTrailingObjects()` vs `const T *getTrailingObjects() const`).
+		ncCands = new([]cppparse.FuncSig)
+		ncIdxs = new([]int64)
+		for ci = 0; ci < len(cands); ci += 1
+		{
+			if !cands[ci].isConstMethod
+			{
+				append(ncCands, cands[ci])
+				append(ncIdxs, candIdxs[ci])
+			}
+		}
+		if len(ncCands) > 0 and len(ncCands) < len(cands)
+		{
+			cands = ncCands
+			candIdxs = ncIdxs
+		}
+	}
 	winBi = candIdxs[0]
 	if len(cands) > 1
 	{
@@ -3771,7 +3812,7 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 			}
 		}
 	}
-	winSig = instantiateFuncFromEntry(c, bestEntries[winBi], targetCls, bestEnvs[winBi], bestArgs[winBi])
+	winSig = instantiateFuncFromEntry(c, bestEntries[winBi], bestTargets[winBi], bestEnvs[winBi], bestArgs[winBi])
 	if winSig != nil { ret winSig, true }
 	ret nil, false
 }

@@ -4275,10 +4275,19 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 						{
 							sig, ambO = tryMaterialiseInitListArgs(c, e, ocands, argTypes, argValCats)
 						}
-						if sig == nil or ambO
+						if sig != nil and !ambO
 						{
-							sig = resolveMethodOverloadWithRecv(c, ocands, ft, exprValCat(e.left), argTypes, argValCats, e.span, ft.name + "::operator()")
+							checkAccess(c, ft, sig.access, sig.name, e.span)
+							e.resolvedOp = sig
+							ret applyCallRetType(c, e, sig)
 						}
+						mSigF, okMF = tryInstantiateMemberFuncTemplateWithRecv(c, ft, exprValCat(e.left), "operator()", new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+						if okMF and mSigF != nil
+						{
+							e.resolvedOp = mSigF
+							ret applyCallRetType(c, e, mSigF)
+						}
+						sig = resolveMethodOverloadWithRecv(c, ocands, ft, exprValCat(e.left), argTypes, argValCats, e.span, ft.name + "::operator()")
 						if sig != nil
 						{
 							checkAccess(c, ft, sig.access, sig.name, e.span)
@@ -4604,7 +4613,28 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		}
 		if lt.kind == cppparse.TypeStruct
 		{
+			if !lt.isComplete { ensureClassComplete(c, lt) }
 			ocands = collectMethodsInHierarchy(lt, "operator()", lt.isConst)
+			if len(ocands) > 0
+			{
+				sig, ambL = tryResolveMethodOverloadWithRecv(c, ocands, lt, exprValCat(e.left), argTypes, argValCats, e.span)
+				if sig == nil
+				{
+					sig, ambL = tryMaterialiseInitListArgs(c, e, ocands, argTypes, argValCats)
+				}
+				if sig != nil and !ambL
+				{
+					checkAccess(c, lt, sig.access, sig.name, e.span)
+					e.resolvedOp = sig
+					ret applyCallRetType(c, e, sig)
+				}
+			}
+			mSigL, okML = tryInstantiateMemberFuncTemplateWithRecv(c, lt, exprValCat(e.left), "operator()", new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
+			if okML and mSigL != nil
+			{
+				e.resolvedOp = mSigL
+				ret applyCallRetType(c, e, mSigL)
+			}
 			if len(ocands) > 0
 			{
 				sig = resolveMethodOverloadWithRecv(c, ocands, lt, exprValCat(e.left), argTypes, argValCats, e.span, lt.name + "::operator()")
@@ -4616,12 +4646,6 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 				}
 				e.type = cppparse.MakeVoidType()
 				ret e.type
-			}
-			mSigL, okML = tryInstantiateMemberFuncTemplateWithRecv(c, lt, exprValCat(e.left), "operator()", new([]cppparse.TemplateArg), argTypes, argValCats, e.span)
-			if okML and mSigL != nil
-			{
-				e.resolvedOp = mSigL
-				ret applyCallRetType(c, e, mSigL)
 			}
 		}
 	}
