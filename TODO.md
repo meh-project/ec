@@ -2,12 +2,8 @@
 
 ## Immediate
 
-- **`ecp` C++20/26 compiler (M8)**: Large real-world C++ codebase gauntlet — expand `libecxx` and C++17–26 compatibility to compile large external C++ codebases (including Qt and other real-world libraries/applications).
-  - **Qt 6 bring-up order of operations**:
-    1. **Claim Clang to CMake**: Let `ecp` match Clang's `--version` / `__clang__` identification (or pass `-DCMAKE_CXX_COMPILER_ID=Clang`) so Qt 6's CMake accepts the compiler and macOS Apple/Clang flag vocabulary (`-fvisibility=hidden`, `libc++`).
-    2. **Disable PCH and unity builds up front**: Configure with `-DCMAKE_DISABLE_PRECOMPILE_HEADERS=ON -DQT_BUILD_TESTS=OFF -DQT_BUILD_EXAMPLES=OFF` to avoid `.pch` / `-x c++-header` plumbing before compiling `.cpp` files.
-    3. **Split `.mm` files on macOS**: Use a small wrapper script that delegates Objective-C++ (`.mm`, e.g. `qcore_mac.mm`, `qstandardpaths_mac.mm`) to `clang++` while routing `.cpp`/`.c` to `ecp` so `QtCore` can link without an Objective-C++ frontend.
-    4. **Swallow unrecognised `-W*` / `-f*` flags**: Ignore unknown warning and tuning flags in `ecp` rather than patching `CMakeLists.txt` across `qtbase`.
+- **`ecp` C++20/26 compiler (M8)**: Large real-world C++ codebase gauntlet — expand `libecxx` and C++17–26 compatibility to compile large external C++ codebases (QtGui/QtWidgets and other real-world libraries/applications).
+- **Itanium ABI diamond virtual-base / VTT layout**: Implement full virtual-base table (VTT), construction vtables, and vbase-offset thunks so libc++ diamond-inheritance streams such as `std::stringstream` / `std::iostream` work cleanly.
 
 ## Compile-Time Parallelism & Throughput
 
