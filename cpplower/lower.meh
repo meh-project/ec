@@ -1491,7 +1491,7 @@ fn emitFieldDefaultInit(l:lowerer, fld:cppparse.Field, fAddr:int64)
 		{
 			emitCtorCallOnAddr(l, fld.defaultInit.resolvedFunc, fAddr, fld.defaultInit.args)
 		}
-		else if fld.defaultInit.kind == cppparse.ExprConstruct and fld.defaultInit.resolvedFunc == nil
+		else if (fld.defaultInit.kind == cppparse.ExprConstruct and fld.defaultInit.resolvedFunc == nil) or fld.defaultInit.kind == cppparse.ExprInitList
 		{
 			emitAggregateStructInit(l, fld.type, fAddr, fld.defaultInit.args)
 		}
@@ -1500,10 +1500,77 @@ fn emitFieldDefaultInit(l:lowerer, fld:cppparse.Field, fAddr:int64)
 			emitCopyOrMoveElideStruct(l, fld.type, fAddr, fld.defaultInit)
 		}
 	}
+	else if fld.type.kind == cppparse.TypeArray and fld.type.elem != nil
+	{
+		emitZeroMem(l, fAddr, fld.type.size)
+		if fld.defaultInit.kind == cppparse.ExprInitList
+		{
+			elemT = fld.type.elem
+			elemSz = elemT.size
+			if elemSz <= 0 { elemSz = 1 }
+			arrLen = fld.type.arrayLen
+			if arrLen <= 0 { arrLen = fld.type.size / elemSz }
+			for ei = 0; ei < len(fld.defaultInit.args) and ei < arrLen; ei += 1
+			{
+				ae = fld.defaultInit.args[ei]
+				eAddr = l.emitPtrAddConst(fAddr, ei * elemSz)
+				if elemT.kind == cppparse.TypeStruct
+				{
+					if ae.kind == cppparse.ExprConstruct and ae.resolvedFunc != nil
+					{
+						emitCtorCallOnAddr(l, ae.resolvedFunc, eAddr, ae.args)
+					}
+					else if (ae.kind == cppparse.ExprConstruct and ae.resolvedFunc == nil) or ae.kind == cppparse.ExprInitList
+					{
+						emitAggregateStructInit(l, elemT, eAddr, ae.args)
+					}
+					else
+					{
+						emitCopyOrMoveElideStruct(l, elemT, eAddr, ae)
+					}
+				}
+				else
+				{
+					ev = lowerExpr(l, ae)
+					ev = emitConvert(l, ev, ae.type, elemT)
+					l.emitStoreMem(eAddr, ev, elemSz, elemT.isFloat())
+				}
+			}
+			if elemT.kind == cppparse.TypeStruct
+			{
+				for ei = len(fld.defaultInit.args); ei < arrLen; ei += 1
+				{
+					emitDefaultConstruct(l, elemT, l.emitPtrAddConst(fAddr, ei * elemSz))
+				}
+			}
+		}
+	}
 	else
 	{
-		v = lowerExpr(l, fld.defaultInit)
-		v = emitConvert(l, v, fld.defaultInit.type, fld.type)
+		v:int64 = 0
+		if fld.defaultInit.kind == cppparse.ExprInitList
+		{
+			if len(fld.defaultInit.args) == 0
+			{
+				if fld.isBitfield
+				{
+					_ = emitStoreBitfield(l, fAddr, fld, l.emitConst(0, fld.type.size))
+				}
+				else
+				{
+					emitZeroMem(l, fAddr, fld.type.size)
+				}
+				ret
+			}
+			a0 = fld.defaultInit.args[0]
+			v = lowerExpr(l, a0)
+			v = emitConvert(l, v, a0.type, fld.type)
+		}
+		else
+		{
+			v = lowerExpr(l, fld.defaultInit)
+			v = emitConvert(l, v, fld.defaultInit.type, fld.type)
+		}
 		if fld.isBitfield
 		{
 			_ = emitStoreBitfield(l, fAddr, fld, v)
@@ -1539,7 +1606,7 @@ fn emitAggregateStructInit(l:lowerer, st:cppparse.Type, dstAddr:int64, args:[]cp
 					{
 						emitCtorCallOnAddr(l, argE.resolvedFunc, fAddr, argE.args)
 					}
-					else if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc == nil
+					else if (argE.kind == cppparse.ExprConstruct and argE.resolvedFunc == nil) or argE.kind == cppparse.ExprInitList
 					{
 						emitAggregateStructInit(l, fld.type, fAddr, argE.args)
 					}
@@ -1605,7 +1672,7 @@ fn emitAggregateStructInit(l:lowerer, st:cppparse.Type, dstAddr:int64, args:[]cp
 				{
 					emitCtorCallOnAddr(l, argE.resolvedFunc, fAddr, argE.args)
 				}
-				else if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc == nil
+				else if (argE.kind == cppparse.ExprConstruct and argE.resolvedFunc == nil) or argE.kind == cppparse.ExprInitList
 				{
 					emitAggregateStructInit(l, fld.type, fAddr, argE.args)
 				}
