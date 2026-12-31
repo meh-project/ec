@@ -2874,10 +2874,18 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 		pParam = fnDecl.params[fixedParams]
 		// Find pack template param name actually mentioned in pParam.type
 		packName = ""
+		arrPackName = ""
 		ptBase = pParam.type
 		for ptBase != nil and (ptBase.kind == cppparse.TypeRef or ptBase.kind == cppparse.TypeRValueRef or ptBase.kind == cppparse.TypePtr)
 		{
 			ptBase = ptBase.elem
+		}
+		if ptBase != nil and ptBase.kind == cppparse.TypeArray and ptBase.arrayLenExpr != nil and ptBase.arrayLenExpr.kind == cppparse.ExprIdent
+		{
+			for tp = tparams
+			{
+				if tp.isPack and !tp.isType and tp.name == ptBase.arrayLenExpr.name { arrPackName = tp.name; break }
+			}
 		}
 		if ptBase != nil and ptBase.kind == cppparse.TypeNamed
 		{
@@ -2886,11 +2894,31 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 				if tp.isPack and tp.isType and tp.name == ptBase.name { packName = tp.name; break }
 			}
 		}
-		if packName == ""
+		if packName == "" and arrPackName == ""
 		{
 			for tp = tparams
 			{
 				if tp.isPack and tp.isType { packName = tp.name }
+			}
+		}
+		if arrPackName != ""
+		{
+			_, alreadyBoundCP = env.constPacks[arrPackName]
+			if !alreadyBoundCP
+			{
+				cvals = new([]int64)
+				for i = fixedParams; i < len(argTypes); i += 1
+				{
+					ab = argTypes[i].stripRef()
+					if ab.kind != cppparse.TypeArray or ab.arrayLen < 0
+					{
+						c.nsPath = prevDefNs
+						c.curClass = prevDefCls
+						ret nil, nil, false
+					}
+					append(cvals, ab.arrayLen)
+				}
+				env.setConstPack(arrPackName, cvals)
 			}
 		}
 		if packName != ""
