@@ -1548,7 +1548,10 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			}
 			else if fd.initExpr.kind != cppparse.ExprStringLit
 			{
+				prevDiagsP = c.diags
+				if len(decl.methods) > 0 { c.diags = new diag.List() }
 				cvP, okP = evalConstInt(c, fd.initExpr)
+				c.diags = prevDiagsP
 				if okP
 				{
 					symPre.hasConstVal = true
@@ -1581,6 +1584,8 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	// Resolve member `using` aliases and `friend` declarations
 	deferredUsings = new([]cppparse.Decl)
 	deferredMethodUsings = new([]cppparse.Decl)
+	deferredStaticFields = new([]cppparse.Decl)
+	deferredStaticSyms = new([]VarSym)
 	for sd = decl.decls
 	{
 		if sd.kind == cppparse.DeclUsing
@@ -1856,7 +1861,10 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 				}
 				else
 				{
+					prevDiagsSF = c.diags
+					if len(decl.methods) > 0 { c.diags = new diag.List() }
 					cv, ok = evalConstInt(c, fd.initExpr)
+					c.diags = prevDiagsSF
 					if ok
 					{
 						if fd.isConstexpr or sym.isConst
@@ -1866,6 +1874,11 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 						}
 						fd.hasConstVal = true
 						fd.constIntVal = cv
+					}
+					else if len(decl.methods) > 0
+					{
+						append(deferredStaticFields, fd)
+						append(deferredStaticSyms, sym)
 					}
 				}
 			}
@@ -2210,6 +2223,28 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 		c.inPtrOrRefDepth -= 1
 		c.curClass = prevClsDMU
+	}
+	if len(deferredStaticFields) > 0
+	{
+		prevClsDSF = c.curClass
+		c.curClass = st
+		for dsfi = 0; dsfi < len(deferredStaticFields); dsfi += 1
+		{
+			dfd = deferredStaticFields[dsfi]
+			dsym = deferredStaticSyms[dsfi]
+			cvD, okD = evalConstInt(c, dfd.initExpr)
+			if okD
+			{
+				if dfd.isConstexpr or dsym.isConst
+				{
+					dsym.hasConstVal = true
+					dsym.constIntVal = cvD
+				}
+				dfd.hasConstVal = true
+				dfd.constIntVal = cvD
+			}
+		}
+		c.curClass = prevClsDSF
 	}
 	// Process member `using Base::Base;` (inheriting constructors) and `using Base::member;` declarations
 	for sd = decl.decls
