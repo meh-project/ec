@@ -270,7 +270,79 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 
 	if s.kind == cppparse.StmtVarDecl
 	{
-		vt = resolveType(c, s.varType, s.span)
+		checkedInit = false
+		varInitType:cppparse.Type = nil
+		vt:cppparse.Type = nil
+		// C++17 CTAD for variable declarations (`const QSimpleParsedNumber r = ...;`, `QVarLengthArray a(first, last);`)
+		if s.varType != nil and s.varType.kind == cppparse.TypeNamed and len(s.varType.templateArgs) == 0
+		{
+			ctEntries, okCTE = lookupClassTemplates(c, s.varType.qualifiers, s.varType.name)
+			if okCTE and len(ctEntries) > 0
+			{
+				primE:TemplateEntry = nil
+				for ce = ctEntries
+				{
+					if ce.isSpec { continue }
+					cd = ce.getDecl()
+					if cd != nil and len(cd.methods) > 0 { primE = ce; break }
+					if primE == nil { primE = ce }
+				}
+				_, isNonTpl = lookupType(c, s.varType.qualifiers, s.varType.name)
+				if !isNonTpl and primE != nil and primE.getDecl() != nil
+				{
+					if s.varInit != nil
+					{
+						varInitType = checkExpr(c, s.varInit)
+						checkedInit = true
+						ib = varInitType.stripRef()
+						if ib != nil and ib.kind == cppparse.TypeStruct and ib.name == s.varType.name
+						{
+							vt = ib
+							if s.varType.isConst { vt = vt.withConst(true) }
+						}
+					}
+					else if s.hasDirectInit and len(s.varInitArgs) > 0
+					{
+						ctArgTs = new([]cppparse.Type)
+						ctArgCs = new([]int64)
+						for a = s.varInitArgs
+						{
+							at = checkExpr(c, a)
+							append(ctArgTs, at)
+							append(ctArgCs, exprValCat(a))
+						}
+						primD = primE.getDecl()
+						for md = primD.methods
+						{
+							if md.isCtor and len(md.params) >= len(ctArgTs)
+							{
+								dummyD = new cppparse.Decl(cppparse.DeclFunc, md.name, md.span)
+								dummyD.templateParams = primD.templateParams
+								dummyD.params = md.params
+								prevD = c.diags
+								c.diags = new diag.List()
+								_, cArgs, okDed = deduceFuncArgs(c, dummyD, new([]cppparse.TemplateArg), ctArgTs, ctArgCs, s.span)
+								c.diags = prevD
+								if okDed and len(cArgs) > 0
+								{
+									ctInst, okInst = instantiateClassTemplate(c, s.varType.qualifiers, s.varType.name, cArgs, s.span)
+									if okInst and ctInst != nil and ctInst.kind == cppparse.TypeStruct
+									{
+										vt = ctInst
+										if s.varType.isConst { vt = vt.withConst(true) }
+										break
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if vt == nil
+		{
+			vt = resolveType(c, s.varType, s.span)
+		}
 		if s.isConstexpr { vt = vt.withConst(true) }
 		aOv = evalAlignas(c, s.alignExpr, s.alignType, s.span)
 		if aOv > vt.align
@@ -279,8 +351,6 @@ fn checkStmtInner(c:checker, s:cppparse.Stmt)
 			vt.align = aOv
 			vt.alignOverride = aOv
 		}
-		checkedInit = false
-		varInitType:cppparse.Type = nil
 
 		if containsAuto(vt)
 		{
