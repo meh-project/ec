@@ -28,7 +28,7 @@ for a in "$@"; do
 			;;
 		-L/opt/homebrew/opt/llvm/lib/c++|-Wl,-rpath,/opt/homebrew/opt/llvm/lib/c++)
 			;;
-		-Wl,-z,*)
+		-Wl,-z,*|-Wl,--no-undefined)
 			;;
 		*)
 			FILTERED_ARGS+=("$a")
@@ -40,4 +40,4 @@ if [ "$HAS_COMPILE" -eq 0 ] && [ "$HAS_FRAMEWORK" -eq 1 ]; then
 	exec /usr/bin/clang++ "${FILTERED_ARGS[@]}"
 fi
 
-exec "$ECP_BIN" -stdlib=libc++ -D__clang__=1 -D__clang_major__=17 -D__clang_minor__=0 -D__clang_patchlevel__=6 "${FILTERED_ARGS[@]}"
+exec "$ECP_BIN" -stdlib=libc++ -frtti -D__clang__=1 -D__clang_major__=17 -D__clang_minor__=0 -D__clang_patchlevel__=6 "${FILTERED_ARGS[@]}"

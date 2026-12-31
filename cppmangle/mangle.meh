@@ -276,7 +276,6 @@ fn CanonTypeKeyUnqual(t:cppparse.Type) string
 			}
 			out = "N"
 			rootNs = chain[len(chain) - 1].nsPath
-			if len(rootNs) == 0 { rootNs = t.nsPath }
 			for ns = rootNs { out = out + encodeSourceNameStr(ns) }
 			for ci = len(chain) - 1; ci >= 0; ci -= 1
 			{
@@ -621,7 +620,6 @@ class mangler
 					depth += 1
 				}
 				rootNs = chain[len(chain) - 1].nsPath
-				if len(rootNs) == 0 { rootNs = t.nsPath }
 				key = "N"
 				out = "N"
 				rootStart:int64 = 0
@@ -716,7 +714,20 @@ class mangler
 			}
 			if len(t.nsPath) == 0
 			{
-				full = modPfx + self.encodeSourceName(t.name) + self.encodeTemplateArgsPack(t.templateArgs, t.packStartIdx)
+				nameSeg = modPfx + self.encodeSourceName(t.name)
+				if (len(t.templateArgs) > 0 or t.packStartIdx >= 0) and t.ownerModule == ""
+				{
+					tplIdx = self.findSub(nameSeg)
+					if tplIdx >= 0
+					{
+						nameSeg = self.encodeSubIndex(tplIdx)
+					}
+					else
+					{
+						self.addSub(nameSeg)
+					}
+				}
+				full = nameSeg + self.encodeTemplateArgsPack(t.templateArgs, t.packStartIdx)
 				self.addSub(ck)
 				ret full
 			}
@@ -810,6 +821,17 @@ class mangler
 		out = nestedPfx
 		key = "N"
 		startIdx:int64 = 0
+		if ownerClsType != nil and ownerClsType.enclosingClass != nil
+		{
+			curRoot = ownerClsType.enclosingClass
+			rDepth:int64 = 0
+			for curRoot.enclosingClass != nil and rDepth < 16
+			{
+				curRoot = curRoot.enclosingClass
+				rDepth += 1
+			}
+			nsPath = curRoot.nsPath
+		}
 		if len(nsPath) > 0 and nsPath[0] == "std" and ownerModule == ""
 		{
 			out = out + "St"
@@ -874,7 +896,11 @@ class mangler
 			}
 			clsSeg = modPfx + self.encodeSourceName(ownerClass) + self.encodeTemplateArgsPack(clsTArgs, ownerClsPack)
 			clsKey = modPfx + self.encodeSourceName(ownerClass) + clsTaKey
-			if len(nsPath) > 0
+			if len(nsPath) == 1 and nsPath[0] == "std" and ownerModule == "" and (ownerClsType == nil or ownerClsType.enclosingClass == nil)
+			{
+				clsKey = "St" + clsKey
+			}
+			else if len(nsPath) > 0
 			{
 				clsKey = key + clsKey + "E"
 			}
@@ -900,13 +926,12 @@ class mangler
 		}
 		else
 		{
-			if specialTag != ""
+			leafSeg = specialTag
+			if leafSeg == "" { leafSeg = self.encodeSourceName(leafName) }
+			out = out + modPfx + leafSeg
+			if len(fnTArgs) > 0
 			{
-				out = out + modPfx + specialTag
-			}
-			else
-			{
-				out = out + modPfx + self.encodeSourceName(leafName)
+				self.addSub(key + modPfx + leafSeg)
 			}
 			out = out + self.encodeTemplateArgs(fnTArgs)
 		}
@@ -1000,8 +1025,26 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 	}
 	else
 	{
-		for pt = sig.paramTypes
+		for pi = 0; pi < len(sig.paramTypes); pi += 1
 		{
+			if pi < len(sig.paramTplIdx) and sig.paramTplIdx[pi] >= 0
+			{
+				tIdx = sig.paramTplIdx[pi]
+				tKey = "T_"
+				if tIdx > 0 { tKey = "T" + (tIdx - 1).str() + "_" }
+				subIdx = m.findSub(tKey)
+				if subIdx >= 0
+				{
+					out = out + m.encodeSubIndex(subIdx)
+				}
+				else
+				{
+					out = out + tKey
+					m.addSub(tKey)
+				}
+				continue
+			}
+			pt = sig.paramTypes[pi]
 			// Top-level const/volatile on by-value parameter is dropped in C++ function signatures
 			pNorm = pt
 			if pNorm != nil and (pNorm.isConst or pNorm.isVolatile) and pNorm.kind != cppparse.TypeRef and pNorm.kind != cppparse.TypeRValueRef

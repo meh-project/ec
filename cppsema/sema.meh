@@ -600,7 +600,7 @@ fn importBMI(c:checker, bmi:cppbmi.ModuleInterface)
 
 fn isTemplateOrConceptDecl(d:cppparse.Decl) bool
 {
-	if d.kind == cppparse.DeclFunc and d.isExplicitSpec and len(d.templateParams) == 0 and len(d.qualifiers) == 0
+	if d.kind == cppparse.DeclFunc and d.isExplicitSpec and len(d.templateParams) == 0 and len(d.qualifiers) == 0 and d.body != nil
 	{
 		ret false
 	}
@@ -1044,6 +1044,21 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 			c.moduleName = prevMod
 			continue
 		}
+		if d.kind == cppparse.DeclExplicitInst
+		{
+			if d.type != nil
+			{
+				d.nsPath = c.cloneNsPath()
+				rtEI = resolveType(c, d.type, d.span)
+				if rtEI != nil and rtEI.kind == cppparse.TypeStruct
+				{
+					ensureClassComplete(c, rtEI)
+					d.resolvedType = rtEI
+				}
+			}
+			c.moduleName = prevMod
+			continue
+		}
 		if d.kind == cppparse.DeclExportBlock
 		{
 			pass2ResolveTypes(c, d.decls, true)
@@ -1339,6 +1354,11 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			c.moduleName = prevMod
 			continue
 		}
+		if d.kind == cppparse.DeclExplicitInst
+		{
+			c.moduleName = prevMod
+			continue
+		}
 		if d.kind == cppparse.DeclExportBlock
 		{
 			pass3RegisterDecls(c, d.decls, true, extC)
@@ -1513,7 +1533,7 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			d.resolvedSig = sig
 			d.mangledName = sig.mangledName
 			key = qualKey(d.nsPath, d.name)
-			c.addFuncSig(key, sig)
+			if !d.isExplicitSpec or len(d.specArgs) == 0 { c.addFuncSig(key, sig) }
 			d.mangledName = sig.mangledName
 			d.isExternC = sig.isExternC
 			if exp and c.isModuleInterface
@@ -1572,7 +1592,14 @@ fn pass3RegisterDecls(c:checker, decls:[]cppparse.Decl, isExp:bool, isExtC:bool)
 			}
 			if !isStaticMemDef
 			{
-				d.mangledName = cppmangle.MangleVar(d.name, d.nsPath, c.moduleName, extC)
+				varNs = d.nsPath
+				if len(d.qualifiers) > 0
+				{
+					varNs = new([]string)
+					for segN = d.nsPath { append(varNs, segN) }
+					for segQ = d.qualifiers { append(varNs, segQ) }
+				}
+				d.mangledName = cppmangle.MangleVar(d.name, varNs, c.moduleName, extC)
 			}
 
 			sym = new VarSym(d.name, rt)
@@ -1999,6 +2026,41 @@ fn buildFuncSigEx(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type, skipMangle
 		d.isNoexcept = sig.isNoexcept
 		c.scope = prevSc
 		c.diags = prevDg
+	}
+	if d.isExplicitSpec and len(d.specArgs) > 0 and len(sig.templateArgs) == 0
+	{
+		specTParams:[]cppparse.TemplateParam = nil
+		specDefNs:[]string = sig.nsPath
+		ftKey = qualKey(sig.nsPath, d.name)
+		ftList, hasFT = c.funcTemplates[ftKey]
+		if hasFT and len(ftList) > 0
+		{
+			for fe = ftList
+			{
+				pd = fe.getDecl()
+				if pd != nil and len(pd.templateParams) == len(d.specArgs) and len(pd.params) == len(d.params)
+				{
+					specTParams = pd.templateParams
+					specDefNs = pd.nsPath
+					break
+				}
+			}
+			if specTParams == nil
+			{
+				primDecl = ftList[0].getDecl()
+				if primDecl != nil
+				{
+					specTParams = primDecl.templateParams
+					specDefNs = primDecl.nsPath
+				}
+			}
+		}
+		specConcrete, okSC = evalTemplateArgs(c, d.specArgs, specTParams, specDefNs, d.span)
+		if okSC
+		{
+			sig.templateArgs = specConcrete
+			sig.hasTemplateArgs = true
+		}
 	}
 	if !skipMangle
 	{
@@ -3355,6 +3417,15 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 			mKey2 = qualKey(ool.qualifiers[:len(ool.qualifiers) - 1], clsNameO) + "::" + ool.name
 			mfList, okMF = c.memberFuncTemplates[mKey2]
 		}
+		if !okMF
+		{
+			clsTypeO, okCTO = lookupType(c, clsNsO, clsNameO)
+			if !okCTO { clsTypeO, okCTO = lookupType(c, ool.qualifiers[:len(ool.qualifiers) - 1], clsNameO) }
+			if okCTO and clsTypeO != nil and clsTypeO.kind == cppparse.TypeStruct
+			{
+				mfList, okMF = c.memberFuncTemplates[classKey(clsTypeO) + "::" + ool.name]
+			}
+		}
 		if okMF and len(mfList) > 0
 		{
 			attachedMF = false
@@ -3613,7 +3684,17 @@ fn filterLowerableDecls(decls:[]cppparse.Decl) []cppparse.Decl
 			}
 			continue
 		}
-		if len(d.templateParams) > 0 or len(d.specArgs) > 0 { continue }
+		if len(d.templateParams) > 0 { continue }
+		if len(d.specArgs) > 0 and !(k == cppparse.DeclFunc and d.isExplicitSpec and len(d.qualifiers) == 0) { continue }
+		if k == cppparse.DeclExplicitInst
+		{
+			if d.resolvedType != nil
+			{
+				if out == nil { out = new([]cppparse.Decl) }
+				append(out, d)
+			}
+			continue
+		}
 		if k == cppparse.DeclVar
 		{
 			if d.isExtern { continue }

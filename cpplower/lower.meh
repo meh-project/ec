@@ -91,6 +91,7 @@ class lowerer
 	stdBadCast:cppparse.Type
 	stdBadTypeid:cppparse.Type
 	dynInitGlobals:[]cppparse.Decl
+	explicitInstGlobals:map[string]bool
 	tbaaStructIds:map[string]int64
 	nextTbaaStructId:int64
 
@@ -114,6 +115,7 @@ class lowerer
 		self.emittedFuncs = new(map[string]bool)
 		self.tryStack = new([]tryFrame)
 		self.dynInitGlobals = new([]cppparse.Decl)
+		self.explicitInstGlobals = new(map[string]bool)
 		self.deferredPads = new([]deferredPad)
 		self.deferredPadMap = new(map[string]int64)
 		self.tbaaStructIds = new(map[string]int64)
@@ -834,7 +836,7 @@ fn collectDefinedSymbols(l:lowerer, decls:[]cppparse.Decl)
 			collectDefinedSymbols(l, d.decls)
 			continue
 		}
-		if len(d.templateParams) > 0 or len(d.specArgs) > 0 or d.kind == cppparse.DeclConcept { continue }
+		if len(d.templateParams) > 0 or (len(d.specArgs) > 0 and d.kind != cppparse.DeclFunc) or d.kind == cppparse.DeclConcept { continue }
 		if d.kind == cppparse.DeclClass
 		{
 			if d.resolvedType != nil and len(d.resolvedType.nsPath) == 1 and d.resolvedType.nsPath[0] == "std"
@@ -903,7 +905,26 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			lowerDecls(l, d.decls)
 			continue
 		}
-		if len(d.templateParams) > 0 or len(d.specArgs) > 0 or d.kind == cppparse.DeclConcept { continue }
+		if len(d.templateParams) > 0 or (len(d.specArgs) > 0 and d.kind != cppparse.DeclFunc) or d.kind == cppparse.DeclConcept { continue }
+		if d.kind == cppparse.DeclExplicitInst
+		{
+			if d.resolvedType != nil
+			{
+				if d.resolvedType.hasVtable and d.resolvedType.vtableMangled != ""
+				{
+					emitVtableAndThunks(l, d.resolvedType)
+					l.explicitInstGlobals[d.resolvedType.vtableMangled] = true
+				}
+				for fld = d.resolvedType.fields
+				{
+					if fld.isStatic and fld.mangledName != ""
+					{
+						l.explicitInstGlobals[fld.mangledName] = true
+					}
+				}
+			}
+			continue
+		}
 		if d.kind == cppparse.DeclVar
 		{
 			if d.isExtern { continue }
@@ -915,7 +936,7 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 			if al <= 0 { al = 1 }
 			gvStatic = d.isStatic or l.inAnonNs
 			if d.ownerClass != nil and !l.inAnonNs { gvStatic = false }
-			if d.ownerClass == nil and !d.isInline and (d.isConstexpr or rt.isConst) { gvStatic = true }
+			if d.ownerClass == nil and !d.isInline and len(d.qualifiers) == 0 and (d.isConstexpr or rt.isConst) { gvStatic = true }
 			gv = new ir.GlobalVar(d.mangledName, sz, al, gvStatic)
 			if d.isInline or (d.ownerClass != nil and d.isStatic and d.isConstexpr)
 			{
@@ -1179,6 +1200,7 @@ fn lowerFuncDecl(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 	isStatic = d.isStatic
 	if ownerCls != nil { isStatic = false }
 	isWeak = d.isInline or sig.isInline or d.isTemplateInst or d.isConstexpr or (d.isDefaulted and len(d.qualifiers) == 0) or len(sig.templateArgs) > 0 or len(sig.ownerClassTArgs) > 0
+	if d.isExplicitSpec and !d.isInline and !sig.isInline and !d.isConstexpr { isWeak = false }
 	if l.inAnonNs and !d.isExternC
 	{
 		isStatic = true
@@ -2482,6 +2504,45 @@ fn Lower(unit:cppparse.Unit) ir.Module
 	if len(l.dynInitGlobals) > 0
 	{
 		emitGlobalVarInitCtor(l)
+	}
+	// Keep vtables (and their typeinfo) as weak_odr (non-prunable) when any of their virtual slot
+	// targets is a strong/non-linkonce function defined in this TU (Itanium ABI key-function rule),
+	// and keep static data members/vtables of explicit class template instantiations non-prunable.
+	strongFuncs = new(map[string]bool)
+	for fnIR = l.mod.functions
+	{
+		if !fnIR.isLinkOnce and !fnIR.isStatic { strongFuncs[fnIR.name] = true }
+	}
+	keptTI = new(map[string]bool)
+	for gv = l.mod.globals
+	{
+		if gv.isLinkOnce and l.explicitInstGlobals[gv.name]
+		{
+			gv.isLinkOnce = false
+		}
+		if gv.isLinkOnce and strings.HasPrefix(gv.name, "_ZTV")
+		{
+			hasKeyDef = false
+			for rel = gv.relocs
+			{
+				if !rel.isStr and strongFuncs[rel.symName] { hasKeyDef = true; break }
+			}
+			if hasKeyDef
+			{
+				gv.isLinkOnce = false
+				for rel = gv.relocs
+				{
+					if !rel.isStr and strings.HasPrefix(rel.symName, "_ZTI") { keptTI[rel.symName] = true }
+				}
+			}
+		}
+	}
+	if len(keptTI) > 0
+	{
+		for gv = l.mod.globals
+		{
+			if gv.isLinkOnce and keptTI[gv.name] { gv.isLinkOnce = false }
+		}
 	}
 	// Strip any symbol that ended up defined in this module (e.g. implicit ctors/dtors, vtables, thunks, aliases)
 	for al = l.mod.aliases { l.definedSet[al.name] = true }
