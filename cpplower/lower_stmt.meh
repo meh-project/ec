@@ -2,6 +2,103 @@
 @inc cppparse
 @inc ir
 
+fn emitArrayInit(l:lowerer, arrT:cppparse.Type, dstAddr:int64, initArgs:[]cppparse.Expr, zeroTail:bool)
+{
+	if arrT == nil or arrT.elem == nil { ret }
+	et = arrT.elem
+	es:int64 = et.size
+	if es <= 0 { es = 1 }
+	arrLen = arrT.arrayLen
+	if arrLen <= 0 { arrLen = len(initArgs) }
+	for idx:int64 = 0; idx < arrLen; idx += 1
+	{
+		elemAddr = l.emitPtrAddConst(dstAddr, idx * es)
+		if idx < len(initArgs)
+		{
+			argE = initArgs[idx]
+			if et.kind == cppparse.TypeArray and et.elem != nil
+			{
+				if argE.kind == cppparse.ExprStringLit
+				{
+					srcAddr = lowerExpr(l, argE)
+					nulSz = cppparse.StrEncUnitSize(argE.strEnc)
+					copySz:int64 = len(argE.strVal) + nulSz
+					if es < copySz { copySz = es }
+					l.emitCopyMem(elemAddr, srcAddr, copySz)
+					if es > copySz
+					{
+						emitZeroMem(l, l.emitPtrAddConst(elemAddr, copySz), es - copySz)
+					}
+				}
+				else if argE.kind == cppparse.ExprInitList or argE.kind == cppparse.ExprConstruct
+				{
+					emitArrayInit(l, et, elemAddr, argE.args, zeroTail)
+				}
+				else
+				{
+					srcAddr = lowerAddr(l, argE)
+					l.emitCopyMem(elemAddr, srcAddr, es)
+				}
+			}
+			else if et.kind == cppparse.TypeStruct
+			{
+				if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc != nil
+				{
+					emitCtorCallOnAddr(l, argE.resolvedFunc, elemAddr, argE.args)
+				}
+				else if (argE.kind == cppparse.ExprConstruct or argE.kind == cppparse.ExprInitList) and argE.resolvedFunc == nil
+				{
+					emitAggregateStructInit(l, et, elemAddr, argE.args)
+				}
+				else
+				{
+					raiiTop = len(l.cleanupScopes) - 1
+					raiiBefore:int64 = 0
+					if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
+					srcAddr = lowerAddr(l, argE)
+					if argE.isLValue or argE.valueCat == cppparse.ValXValue
+					{
+						emitCopyOrMoveConstruct(l, et, elemAddr, srcAddr, argE.valueCat == cppparse.ValXValue)
+					}
+					else
+					{
+						l.emitCopyMem(elemAddr, srcAddr, es)
+						if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+						{
+							topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+							if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, et)
+							{
+								l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+							}
+						}
+					}
+				}
+			}
+			else
+			{
+				v = lowerExpr(l, argE)
+				v = emitConvert(l, v, argE.type, et)
+				l.emitStoreMem(elemAddr, v, es, et.isFloat())
+			}
+		}
+		else
+		{
+			if et.kind == cppparse.TypeStruct
+			{
+				emitDefaultConstruct(l, et, elemAddr)
+			}
+			else if et.kind == cppparse.TypeArray and et.elem != nil
+			{
+				emitArrayInit(l, et, elemAddr, new([]cppparse.Expr), zeroTail)
+			}
+			else if zeroTail
+			{
+				emitZeroMem(l, elemAddr, es)
+			}
+		}
+	}
+}
+
 fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 {
 	if s == nil { ret }
@@ -225,9 +322,6 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				}
 				else
 				{
-					et = vt.elem
-					es:int64 = et.size
-					if es <= 0 { es = 1 }
 					initArgs = new([]cppparse.Expr)
 					if s.hasDirectInit and len(s.varInitArgs) > 0
 					{
@@ -237,60 +331,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					{
 						initArgs = s.varInit.args
 					}
-					arrLen = vt.arrayLen
-					if arrLen <= 0 { arrLen = len(initArgs) }
-					for idx:int64 = 0; idx < arrLen; idx += 1
-					{
-						elemAddr = l.emitPtrAddConst(valAddr, idx * es)
-						if idx < len(initArgs)
-						{
-							argE = initArgs[idx]
-							if et.kind == cppparse.TypeStruct
-							{
-								if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc != nil
-								{
-									emitCtorCallOnAddr(l, argE.resolvedFunc, elemAddr, argE.args)
-								}
-								else if (argE.kind == cppparse.ExprConstruct or argE.kind == cppparse.ExprInitList) and argE.resolvedFunc == nil
-								{
-									emitAggregateStructInit(l, et, elemAddr, argE.args)
-								}
-								else
-								{
-									raiiTop = len(l.cleanupScopes) - 1
-									raiiBefore:int64 = 0
-									if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
-									srcAddr = lowerAddr(l, argE)
-									if argE.isLValue or argE.valueCat == cppparse.ValXValue
-									{
-										emitCopyOrMoveConstruct(l, et, elemAddr, srcAddr, argE.valueCat == cppparse.ValXValue)
-									}
-									else
-									{
-										l.emitCopyMem(elemAddr, srcAddr, es)
-										if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
-										{
-											topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
-											if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, et)
-											{
-												l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
-											}
-										}
-									}
-								}
-							}
-							else
-							{
-								v = lowerExpr(l, argE)
-								v = emitConvert(l, v, argE.type, et)
-								l.emitStoreMem(elemAddr, v, es, et.isFloat())
-							}
-						}
-						else if et.kind == cppparse.TypeStruct
-						{
-							emitDefaultConstruct(l, et, elemAddr)
-						}
-					}
+					emitArrayInit(l, vt, valAddr, initArgs, false)
 				}
 			}
 			else if s.hasDirectInit and len(s.varInitArgs) > 0
@@ -475,70 +516,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 			initArgs = s.varInitArgs
 			if !s.hasDirectInit and s.varInit != nil { initArgs = s.varInit.args }
 			slotAddr = l.emitAddrLocal(slot)
-			et = vt.elem
-			es:int64 = et.size
-			if es <= 0 { es = 1 }
-			arrLen = vt.arrayLen
-			if arrLen <= 0 { arrLen = len(initArgs) }
-			for idx:int64 = 0; idx < arrLen; idx += 1
-			{
-				elemAddr = l.emitPtrAddConst(slotAddr, idx * es)
-				if idx < len(initArgs)
-				{
-					argE = initArgs[idx]
-					if et.kind == cppparse.TypeStruct
-					{
-						if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc != nil
-						{
-							emitCtorCallOnAddr(l, argE.resolvedFunc, elemAddr, argE.args)
-						}
-						else if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc == nil
-						{
-							emitAggregateStructInit(l, et, elemAddr, argE.args)
-						}
-						else
-						{
-							raiiTop = len(l.cleanupScopes) - 1
-							raiiBefore:int64 = 0
-							if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
-							srcAddr = lowerAddr(l, argE)
-							if argE.isLValue or argE.valueCat == cppparse.ValXValue
-							{
-								emitCopyOrMoveConstruct(l, et, elemAddr, srcAddr, argE.valueCat == cppparse.ValXValue)
-							}
-							else
-							{
-								l.emitCopyMem(elemAddr, srcAddr, es)
-								if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
-								{
-									topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
-									if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, et)
-									{
-										l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
-									}
-								}
-							}
-						}
-					}
-					else
-					{
-						v = lowerExpr(l, argE)
-						v = emitConvert(l, v, argE.type, et)
-						l.emitStoreMem(elemAddr, v, es, et.isFloat())
-					}
-				}
-				else
-				{
-					if et.kind == cppparse.TypeStruct
-					{
-						emitDefaultConstruct(l, et, elemAddr)
-					}
-					else
-					{
-						emitZeroMem(l, elemAddr, es)
-					}
-				}
-			}
+			emitArrayInit(l, vt, slotAddr, initArgs, true)
 			l.registerRAII(slot, vt)
 			for extra = s.stmts { lowerStmt(l, extra) }
 			ret
