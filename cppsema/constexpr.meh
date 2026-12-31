@@ -471,11 +471,18 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 				if len(t0.ctors) > 0
 				{
 					hasDefCtor = false
+					defNoexcept = false
 					for ct = t0.ctors
 					{
-						if !ct.isDeleted and ct.minArgs == 0 { hasDefCtor = true; break }
+						if !ct.isDeleted and ct.minArgs == 0
+						{
+							hasDefCtor = true
+							if ct.isNoexcept { defNoexcept = true }
+							break
+						}
 					}
 					if !hasDefCtor { ret 0, true }
+					if name == "__is_nothrow_constructible" and !defNoexcept { ret 0, true }
 				}
 			}
 			ret 1, true
@@ -490,8 +497,10 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 				{
 					hasCopy = false
 					copyDel = false
+					copyNE = false
 					hasMove = false
 					moveDel = false
+					moveNE = false
 					for ct = t0.ctors
 					{
 						if ct.minArgs <= 1 and len(ct.paramTypes) >= 1
@@ -503,11 +512,13 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 								{
 									hasMove = true
 									if ct.isDeleted { moveDel = true }
+									if ct.isNoexcept { moveNE = true }
 								}
 								else if p0.kind == cppparse.TypeRef
 								{
 									hasCopy = true
 									if ct.isDeleted { copyDel = true }
+									if ct.isNoexcept { copyNE = true }
 								}
 							}
 						}
@@ -517,6 +528,7 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 						if hasCopy
 						{
 							if copyDel { ret 0, true }
+							if name == "__is_nothrow_constructible" and !copyNE { ret 0, true }
 							ret 1, true
 						}
 						if hasMove { ret 0, true }
@@ -526,11 +538,13 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 					if hasMove
 					{
 						if moveDel { ret 0, true }
+						if name == "__is_nothrow_constructible" and !moveNE { ret 0, true }
 						ret 1, true
 					}
 					if hasCopy
 					{
 						if copyDel { ret 0, true }
+						if name == "__is_nothrow_constructible" and !copyNE { ret 0, true }
 						ret 1, true
 					}
 					if hasNonCopyableBase(t0, true) { ret 0, true }
@@ -539,6 +553,7 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 				for ct = t0.ctors
 				{
 					if ct.isDeleted { continue }
+					if name == "__is_nothrow_constructible" and !ct.isNoexcept { continue }
 					if len(ct.paramTypes) >= 1 and conversionRankCat(a0, ct.paramTypes[0], cppparse.ValPRValue) >= 0 { ret 1, true }
 				}
 				if c.deduceConvDepth < 2
@@ -557,7 +572,11 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 					c.inUnevaluated = prevUnevalC
 					c.diags = prevD
 					c.deduceConvDepth -= 1
-					if okMT and mSig != nil and !mSig.isDeleted { ret 1, true }
+					if okMT and mSig != nil and !mSig.isDeleted
+					{
+						if name == "__is_nothrow_constructible" and !mSig.isNoexcept { ret 0, true }
+						ret 1, true
+					}
 				}
 				ret 0, true
 			}
@@ -582,7 +601,7 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 		if t0.isConst or (t0.isAnyRef() and t0.elem != nil and t0.elem.isConst) { ret 0, true }
 		base0 = t0.stripRef()
 		if name == "__is_trivially_assignable" and !isTriviallyCopyableType(base0) { ret 0, true }
-		if canImplicitlyConvert(c, t1, base0, sp) { ret 1, true }
+		if name != "__is_nothrow_assignable" and canImplicitlyConvert(c, t1, base0, sp) { ret 1, true }
 		if base0.kind == cppparse.TypeStruct and c.deduceConvDepth < 2
 		{
 			c.deduceConvDepth += 1
@@ -612,7 +631,17 @@ fn evalTypeTraitIntrinsic(c:checker, name:string, targs:[]cppparse.TemplateArg, 
 			c.inUnevaluated = prevUnevalA
 			c.diags = prevD
 			c.deduceConvDepth -= 1
-			if msig != nil and !msig.isDeleted { ret 1, true }
+			if msig != nil
+			{
+				if msig.isDeleted { ret 0, true }
+				if name == "__is_nothrow_assignable" and !msig.isNoexcept { ret 0, true }
+				ret 1, true
+			}
+			if name == "__is_nothrow_assignable" and canImplicitlyConvert(c, t1, base0, sp) { ret 1, true }
+		}
+		else if name == "__is_nothrow_assignable" and canImplicitlyConvert(c, t1, base0, sp)
+		{
+			ret 1, true
 		}
 		ret 0, true
 	}
