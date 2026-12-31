@@ -272,6 +272,73 @@ fn wrapImplicitArg(c:checker, a:cppparse.Expr, paramT:cppparse.Type) cppparse.Ex
 {
 	if a == nil or paramT == nil { ret a }
 	pt = paramT.stripRef()
+	if pt != nil and pt.kind == cppparse.TypePtr and pt.elem != nil and pt.elem.kind == cppparse.TypeFunc
+	{
+		idFP:cppparse.Expr = nil
+		if a.kind == cppparse.ExprIdent { idFP = a }
+		else if a.kind == cppparse.ExprUnary and a.op == cppparse.UnaryAddr and a.left != nil and a.left.kind == cppparse.ExprIdent { idFP = a.left }
+		if idFP != nil
+		{
+			fpCands:[]cppparse.FuncSig = nil
+			wantStatic = pt.elem.enclosingClass == nil
+			if idFP.targetType != nil
+			{
+				qClsFP = resolveType(c, idFP.targetType, a.span)
+				if qClsFP != nil and qClsFP.kind == cppparse.TypeStruct
+				{
+					fpCands = collectMethodsInHierarchy(qClsFP, idFP.name, false)
+				}
+			}
+			else if len(idFP.qualifiers) > 0
+			{
+				qClsFP, okQCFP = lookupType(c, idFP.qualifiers[:len(idFP.qualifiers) - 1], idFP.qualifiers[len(idFP.qualifiers) - 1])
+				if okQCFP and qClsFP != nil and qClsFP.kind == cppparse.TypeStruct
+				{
+					fpCands = collectMethodsInHierarchy(qClsFP, idFP.name, false)
+				}
+				else
+				{
+					fpCands, _ = lookupFuncSet(c, idFP.qualifiers, idFP.name)
+				}
+			}
+			else
+			{
+				fpCands, _ = lookupFuncSet(c, idFP.qualifiers, idFP.name)
+			}
+			if fpCands != nil and len(fpCands) > 1
+			{
+				for mcFP = fpCands
+				{
+					if mcFP.ownerClass != nil and mcFP.isStatic != wantStatic { continue }
+					if len(mcFP.paramTypes) != len(pt.elem.paramTypes) { continue }
+					matchFP = cppparse.TypesEqualIgnoringTopConst(resolveType(c, mcFP.retType, a.span), resolveType(c, pt.elem.elem, a.span))
+					for piFP = 0; matchFP and piFP < len(mcFP.paramTypes); piFP += 1
+					{
+						if !cppparse.TypesEqualIgnoringTopConst(resolveType(c, mcFP.paramTypes[piFP], a.span), resolveType(c, pt.elem.paramTypes[piFP], a.span))
+						{
+							matchFP = false
+						}
+					}
+					if matchFP
+					{
+						ensureSigMangled(c, mcFP)
+						ensureMethodInstantiated(c, mcFP)
+						a.resolvedFunc = mcFP
+						a.resolvedIsGlobal = true
+						a.resolvedGlobalMangled = mcFP.mangledName
+						if idFP != a
+						{
+							idFP.resolvedFunc = mcFP
+							idFP.resolvedIsGlobal = true
+							idFP.resolvedGlobalMangled = mcFP.mangledName
+						}
+						a.type = pt
+						ret a
+					}
+				}
+			}
+		}
+	}
 	if pt != nil and pt.kind == cppparse.TypeStruct and pt.isConst { pt = pt.withConst(false) }
 	if pt != nil and pt.kind == cppparse.TypeStruct { ensureClassComplete(c, pt) }
 	if pt != nil and pt.kind == cppparse.TypeStruct and a.kind == cppparse.ExprInitList
