@@ -69,7 +69,17 @@ fn lowerRefBinding(l:lowerer, e:cppparse.Expr, refType:cppparse.Type) int64
 		}
 		if e.kind == cppparse.ExprCast and e.targetType != nil and e.targetType.isAnyRef()
 		{
-			ret lowerAddr(l, e.left)
+			addr = l.emitPtrAddConst(lowerAddr(l, e.left), e.baseOffset)
+			if target != nil and target.kind == cppparse.TypeStruct and e.targetType.elem != nil and e.targetType.elem.stripRef().kind == cppparse.TypeStruct
+			{
+				offC, isVC, okC = findBasePathLower(e.targetType.elem.stripRef(), target)
+				if okC
+				{
+					if isVC { ret emitVBaseAdjust(l, addr, offC) }
+					ret l.emitPtrAddConst(addr, offC)
+				}
+			}
+			ret addr
 		}
 		if e.type != nil and (e.isLValue or e.valueCat == cppparse.ValXValue) and cppparse.TypesEqualIgnoringTopConst(e.type.stripRef(), target)
 		{
@@ -442,14 +452,37 @@ fn appendDefaultCallArg(l:lowerer, call:ir.Inst, sig:cppparse.FuncSig, i:int64)
 		ret
 	}
 	dv:int64 = -1
-	if i < len(sig.hasConstDefaults) and sig.hasConstDefaults[i]
+	if pt.isAnyRef() and pt.elem != nil
+	{
+		tmpSlot = l.defineLocal("", pt.elem, false)
+		if i < len(sig.hasConstDefaults) and sig.hasConstDefaults[i]
+		{
+			cv = l.emitConst(sig.constDefaultVals[i], pt.elem.size)
+			l.emitStoreLocal(tmpSlot, cv, pt.elem.size, pt.elem.isFloat())
+		}
+		else if pt.elem.kind == cppparse.TypeStruct
+		{
+			emitDefaultConstruct(l, pt.elem, l.emitAddrLocal(tmpSlot))
+			l.registerRAII(tmpSlot, pt.elem)
+		}
+		else
+		{
+			l.emitStoreLocal(tmpSlot, l.emitConst(0, pt.elem.size), pt.elem.size, pt.elem.isFloat())
+		}
+		dv = l.emitAddrLocal(tmpSlot)
+	}
+	else if i < len(sig.hasConstDefaults) and sig.hasConstDefaults[i]
 	{
 		dv = l.emitConst(sig.constDefaultVals[i], pt.size)
 	}
-	else if pt.isAnyRef() and pt.elem != nil
+	else if pt.kind == cppparse.TypeStruct
 	{
-		tmpSlot = l.defineLocal("", pt.elem, false)
-		dv = l.emitAddrLocal(tmpSlot)
+		tmpSlot = l.defineLocal("", pt, false)
+		tmpAddr = l.emitAddrLocal(tmpSlot)
+		emitDefaultConstruct(l, pt, tmpAddr)
+		l.registerRAII(tmpSlot, pt)
+		appendStructCallArg(l, call, pt, tmpAddr, false, false)
+		ret
 	}
 	else
 	{
@@ -790,20 +823,21 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 
 	if e.kind == cppparse.ExprTernary
 	{
-		if e.isLValue and e.type != nil and e.type.kind != cppparse.TypeVoid
+		if (e.isLValue or e.valueCat == cppparse.ValXValue) and e.type != nil and e.type.kind != cppparse.TypeVoid
 		{
+			etT = e.type.stripRef()
 			tLbl = l.fnCur.newLabel()
 			fLbl = l.fnCur.newLabel()
 			endLbl = l.fnCur.newLabel()
-			ptrSlot = l.defineLocal("", cppparse.MakePtrType(e.type), false)
+			ptrSlot = l.defineLocal("", cppparse.MakePtrType(etT), false)
 			cv = lowerCond(l, e.cond)
 			l.emitCondBr(cv, tLbl, fLbl)
 			l.emitLabel(tLbl)
 			l.pushScope()
 			ta = lowerAddr(l, e.left)
-			if e.type.kind == cppparse.TypeStruct and e.left.type != nil and e.left.type.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(e.left.type, e.type)
+			if etT.kind == cppparse.TypeStruct and e.left.type != nil and e.left.type.stripRef().kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(e.left.type.stripRef(), etT)
 			{
-				bOff, ok = findBaseOffsetLower(e.left.type, e.type)
+				bOff, ok = findBaseOffsetLower(e.left.type.stripRef(), etT)
 				if ok and bOff != 0 { ta = l.emitPtrAddConst(ta, bOff) }
 			}
 			l.emitStoreLocal(ptrSlot, ta, 8, false)
@@ -812,9 +846,9 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 			l.emitLabel(fLbl)
 			l.pushScope()
 			fa = lowerAddr(l, e.right)
-			if e.type.kind == cppparse.TypeStruct and e.right.type != nil and e.right.type.kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(e.right.type, e.type)
+			if etT.kind == cppparse.TypeStruct and e.right.type != nil and e.right.type.stripRef().kind == cppparse.TypeStruct and !cppparse.TypesEqualIgnoringTopConst(e.right.type.stripRef(), etT)
 			{
-				bOff, ok = findBaseOffsetLower(e.right.type, e.type)
+				bOff, ok = findBaseOffsetLower(e.right.type.stripRef(), etT)
 				if ok and bOff != 0 { fa = l.emitPtrAddConst(fa, bOff) }
 			}
 			l.emitStoreLocal(ptrSlot, fa, 8, false)
@@ -823,7 +857,7 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 			l.emitLabel(endLbl)
 			ret l.emitLoadLocal(ptrSlot, 8, true, false)
 		}
-		if e.type != nil and e.type.kind == cppparse.TypeStruct
+		if e.type != nil and e.type.stripRef().kind == cppparse.TypeStruct
 		{
 			ret lowerExpr(l, e)
 		}
@@ -1132,14 +1166,36 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			if fld.type.isAnyRef()
 			{
 				refAddr:int64 = -1
-				if lv.isRef { refAddr = l.emitLoadLocal(lv.slotIndex, 8, true, false) }
+				if lv.staticGlobalName != ""
+				{
+					gvA = l.fnCur.newVreg()
+					gvI = new ir.Inst(ir.OpAddrGlobal)
+					gvI.dst = gvA
+					gvI.globalName = lv.staticGlobalName
+					gvI.size = 8
+					l.fnCur.emit(gvI)
+					if lv.isRef { refAddr = l.emitLoadMem(gvA, 8, true, false) }
+					else { refAddr = gvA }
+				}
+				else if lv.isRef { refAddr = l.emitLoadLocal(lv.slotIndex, 8, true, false) }
 				else { refAddr = l.emitAddrLocal(lv.slotIndex) }
 				l.emitStoreMem(fAddr, refAddr, 8, false)
 			}
 			else if fld.type.kind == cppparse.TypeStruct
 			{
 				srcAddr:int64 = -1
-				if lv.isRef { srcAddr = l.emitLoadLocal(lv.slotIndex, 8, true, false) }
+				if lv.staticGlobalName != ""
+				{
+					gvA = l.fnCur.newVreg()
+					gvI = new ir.Inst(ir.OpAddrGlobal)
+					gvI.dst = gvA
+					gvI.globalName = lv.staticGlobalName
+					gvI.size = 8
+					l.fnCur.emit(gvI)
+					if lv.isRef { srcAddr = l.emitLoadMem(gvA, 8, true, false) }
+					else { srcAddr = gvA }
+				}
+				else if lv.isRef { srcAddr = l.emitLoadLocal(lv.slotIndex, 8, true, false) }
 				else { srcAddr = l.emitAddrLocal(lv.slotIndex) }
 				copiedByCtor = false
 				if len(fld.type.ctors) > 0
@@ -3022,13 +3078,21 @@ fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
 			{
 				commonT = cppparse.MakeIntType(cppparse.IntULong, 8, true)
 			}
-			else if rt.size > lt.size
+			else
 			{
-				commonT = rt
-			}
-			else if rt.size == lt.size and rt.isUnsigned and !lt.isUnsigned
-			{
-				commonT = rt
+				ltP = lt
+				if ltP.size < 4 { ltP = cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+				rtP = rt
+				if rtP.size < 4 { rtP = cppparse.MakeIntType(cppparse.IntInt, 4, false) }
+				commonT = ltP
+				if rtP.size > ltP.size
+				{
+					commonT = rtP
+				}
+				else if rtP.size == ltP.size and rtP.isUnsigned and !ltP.isUnsigned
+				{
+					commonT = rtP
+				}
 			}
 		}
 		if commonT == nil { commonT = rt }
