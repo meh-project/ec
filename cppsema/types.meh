@@ -1570,6 +1570,10 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 					sd.friendDecl.ownerModule = st.ownerModule
 					if sd.friendDecl.body != nil or sd.friendDecl.hasDeferredBody { sd.friendDecl.isInline = true }
 					fsig = buildFuncSig(c, sd.friendDecl, nil)
+					if sd.friendDecl.body != nil or sd.friendDecl.hasDeferredBody
+					{
+						fsig.friendOwnerClass = st.name
+					}
 					sd.friendDecl.resolvedSig = fsig
 					sd.friendDecl.mangledName = fsig.mangledName
 					c.addFuncSig(qualKey(st.nsPath, sd.friendDecl.name), fsig)
@@ -2591,6 +2595,39 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 }
 
 // tryResolveOverloadCat finds the best viable overload without emitting diagnostics.
+fn isHiddenFriendVisible(c:checker, friendCls:string, argTypes:[]cppparse.Type) bool
+{
+	if friendCls == "" { ret true }
+	cur = c.curClass
+	depth:int64 = 0
+	for cur != nil and depth < 16
+	{
+		if cur.name == friendCls { ret true }
+		cur = cur.enclosingClass
+		depth += 1
+	}
+	for at = argTypes
+	{
+		if at == nil { continue }
+		bt = at.stripRef()
+		if bt.kind == cppparse.TypePtr and bt.elem != nil { bt = bt.elem.stripRef() }
+		if bt.kind == cppparse.TypeStruct
+		{
+			if bt.name == friendCls { ret true }
+			bStack = new([]cppparse.Type)
+			for bs = bt.bases { if bs.baseType != nil { append(bStack, bs.baseType) } }
+			for len(bStack) > 0
+			{
+				curB = bStack[len(bStack) - 1]
+				bStack = bStack[:len(bStack) - 1]
+				if curB.name == friendCls { ret true }
+				for bs2 = curB.bases { if bs2.baseType != nil { append(bStack, bs2.baseType) } }
+			}
+		}
+	}
+	ret false
+}
+
 fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cppparse.Type, argValCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
 {
 	nArgs = len(argTypes)
@@ -2601,6 +2638,10 @@ fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cpppars
 
 	for cand = cands
 	{
+		if cand.friendOwnerClass != "" and !isHiddenFriendVisible(c, cand.friendOwnerClass, argTypes)
+		{
+			continue
+		}
 		nParams = len(cand.paramTypes)
 		if nArgs < cand.minArgs or (!cand.isVariadic and nArgs > nParams)
 		{
