@@ -130,12 +130,21 @@ fn parseTemplateParamListBody(p:parser) []TemplateParam
 		}
 		else
 		{
-			// Non-type template parameter (`size_t N = 4`) or C++20 concept-constrained type parameter (`Concept T = DefaultT`)
+			// Non-type template parameter (`size_t N = 4`), parenthesised ref/ptr NTTP (`auto (&Arr)`), or C++20 concept-constrained type parameter (`Concept T = DefaultT`)
 			vt = p.parseType()
 			isPack = vt.isPack or p.eat(cpplex.TokEllipsis)
 			isConceptTP = vt.kind == TypeNamed and p.concepts[vt.name]
 			pname = ""
-			if p.peekKind() == cpplex.TokIdent
+			if p.peekKind() == cpplex.TokLParen and (p.peekAtKind(1) == cpplex.TokAmp or p.peekAtKind(1) == cpplex.TokStar)
+			{
+				p.advance() // (
+				isRefTP = p.advance().kind == cpplex.TokAmp
+				if p.peekKind() == cpplex.TokIdent { pname = p.advanceText() }
+				p.expectKind(cpplex.TokRParen, "')'")
+				vt = p.parseArraySuffixes(vt)
+				if isRefTP { vt = MakeRefType(vt) } else { vt = MakePtrType(vt) }
+			}
+			else if p.peekKind() == cpplex.TokIdent
 			{
 				pname = p.advanceText()
 				if isConceptTP { p.typeNames[pname] = true }
@@ -2502,7 +2511,14 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 		break
 	}
 
-	// Inline class/struct/union definition with leading specifiers, e.g. `inline constexpr struct Tag_t { ... } Tag{};`
+	// Inline class/struct/union definition with leading specifiers, e.g. `inline constexpr struct Tag_t { ... } Tag{};` or `static const struct { ... } arr[] = ...;`
+	saveStructSpecPos = p.pos
+	leadingConstStruct = false
+	for p.peekKind() == cpplex.TokConst or (p.peekKind() == cpplex.TokIdent and p.peekText() == "volatile")
+	{
+		if p.peekKind() == cpplex.TokConst { leadingConstStruct = true }
+		p.skip()
+	}
 	if (p.peekKind() == cpplex.TokStruct or p.peekKind() == cpplex.TokClass or p.peekKind() == cpplex.TokUnion) and
 		(p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon or
 		(p.peekAtKind(1) == cpplex.TokIdent and (p.peekAtKind(2) == cpplex.TokLBrace or p.peekAtKind(2) == cpplex.TokColon or p.peekAtText(2) == "final")))
@@ -2519,11 +2535,13 @@ fn parseTopLevelDecl(p:parser, inheritedExport:bool, inheritedExternC:bool) Decl
 					sub.isStatic = sub.isStatic or isStatic
 					sub.isConstexpr = sub.isConstexpr or isConstexpr
 					sub.isExtern = sub.isExtern or isExtern
+					if leadingConstStruct and sub.type != nil { sub.type = sub.type.withConst(true) }
 				}
 			}
 		}
 		ret cd
 	}
+	p.pos = saveStructSpecPos
 
 	// Non-templated C++17 CTAD deduction guide: `[explicit] Name(params...) -> TargetType;`
 	if p.peekKind() == cpplex.TokIdent and p.peekAtKind(1) == cpplex.TokLParen and
