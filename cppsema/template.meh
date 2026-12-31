@@ -686,6 +686,49 @@ fn lookupNsSymbol[V](c:checker, names:map[string]bool, tbl:map[string]V, quals:[
 
 fn lookupVarTemplate(c:checker, quals:[]string, name:string) []TemplateEntry, bool
 {
+	if !c.varTemplateNames[name] { ret nil, false }
+	if len(quals) == 0 and c.curClass != nil
+	{
+		vStack = new([]cppparse.Type)
+		append(vStack, c.curClass)
+		encV = c.curClass.enclosingClass
+		for encV != nil
+		{
+			append(vStack, encV)
+			encV = encV.enclosingClass
+		}
+		for vi = 0; vi < len(vStack); vi += 1
+		{
+			curV = vStack[vi]
+			vk = classKey(curV) + "::" + name
+			vtL, okVL = c.varTemplates[vk]
+			if okVL { ret vtL, true }
+			for bs = curV.bases
+			{
+				if bs.baseType != nil { append(vStack, bs.baseType) }
+			}
+		}
+	}
+	if len(quals) > 0
+	{
+		qClsV, okQV = lookupType(c, quals[:len(quals) - 1], quals[len(quals) - 1])
+		if okQV and qClsV != nil and qClsV.kind == cppparse.TypeStruct
+		{
+			vStack2 = new([]cppparse.Type)
+			append(vStack2, qClsV)
+			for vi = 0; vi < len(vStack2); vi += 1
+			{
+				curV = vStack2[vi]
+				vk = classKey(curV) + "::" + name
+				vtL, okVL = c.varTemplates[vk]
+				if okVL { ret vtL, true }
+				for bs = curV.bases
+				{
+					if bs.baseType != nil { append(vStack2, bs.baseType) }
+				}
+			}
+		}
+	}
 	ret lookupNsSymbol(c, c.varTemplateNames, c.varTemplates, quals, name)
 }
 
@@ -2268,12 +2311,15 @@ fn instantiateVarTemplate(c:checker, entries:[]TemplateEntry, rawArgs:[]cppparse
 		chosenEnv = env
 	}
 	prevNs = c.nsPath
+	prevClsV = c.curClass
 	c.nsPath = chosenEntry.nsPath
+	if chosenEntry.enclosingClass != nil { c.curClass = chosenEntry.enclosingClass }
 	diagBeforeV = len(c.diags.items)
 	vt = resolveType(c, substType(chosenDecl.type, chosenEnv), sp)
 	initE = substExpr(chosenDecl.initExpr, chosenEnv)
 	cv, okC = evalConstInt(c, initE)
 	c.nsPath = prevNs
+	c.curClass = prevClsV
 	sym = new VarSym(chosenEntry.name, vt)
 	sym.isGlobal = true
 	sym.isConst = true
