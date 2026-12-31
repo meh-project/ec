@@ -1731,6 +1731,7 @@ class emitter
 	{
 		mangled = self.tgt.mangle(f.name)
 		self.epilogueLabel = ".L.ec.epilogue." + fnIdx.str()
+		self.switchSeq = 0
 		funcItemStart = len(self.text.items)
 
 		liveOut, instBB = self.allocateAMD64Regs(f)
@@ -2351,6 +2352,121 @@ fn buildAliasMap(mod:ir.Module) map[string][]ir.SymbolAlias
 	ret m
 }
 
+class amd64CgFuncResult
+{
+	items:[]amd64obj.Item
+	textBytes:int64
+
+	fn init(items:[]amd64obj.Item, textBytes:int64)
+	{
+		self.items = items
+		self.textBytes = textBytes
+	}
+}
+
+fn sortAMD64CGFuncIndicesDesc(mod:ir.Module) []int64
+{
+	n = int64(len(mod.functions))
+	order = make([]int64, n, n)
+	for i:int64 = 0; i < n; i += 1
+	{
+		order[i] = i
+	}
+	gap = n >> 1
+	for gap > 0
+	{
+		for i:int64 = gap; i < n; i += 1
+		{
+			fi = order[i]
+			sz = int64(len(mod.functions[fi].insts))
+			j = i
+			for j >= gap and int64(len(mod.functions[order[j - gap]].insts)) < sz
+			{
+				order[j] = order[j - gap]
+				j -= gap
+			}
+			order[j] = fi
+		}
+		gap = gap >> 1
+	}
+	ret order
+}
+
+fn initAMD64CgWorkerEmitter(master:emitter) emitter
+{
+	wem = new emitter(master.tgt)
+	wem.opts = master.opts
+	wem.aliasesByTarget = master.aliasesByTarget
+	ret wem
+}
+
+fn amd64CgWorker(master:emitter, mod:ir.Module, order:[]int64, nextPos:[]int64, mu:mutex, results:[]amd64CgFuncResult, wg:waitgroup)
+{
+	defer wg.done()
+	wem = initAMD64CgWorkerEmitter(master)
+	n = int64(len(order))
+	for
+	{
+		mu.lock()
+		pos = nextPos[0]
+		nextPos[0] = pos + 1
+		mu.unlock()
+		if pos >= n
+		{
+			break
+		}
+		fi = order[pos]
+		f = mod.functions[fi]
+		wem.text.items = new([]amd64obj.Item)
+		wem.textBytes = 0
+		wem.emitFunction(fi, f)
+		results[fi] = new amd64CgFuncResult(wem.text.items, wem.textBytes)
+	}
+}
+
+fn emitAllFunctions(em:emitter, mod:ir.Module)
+{
+	jobs = ir.ParallelJobs()
+	if !mod.enableEH and !mod.hasInlineAsm and jobs > 1 and len(mod.functions) >= 16
+	{
+		nFns = int64(len(mod.functions))
+		order = sortAMD64CGFuncIndicesDesc(mod)
+		nWorkers = jobs
+		if nWorkers > nFns
+		{
+			nWorkers = nFns
+		}
+		results = make([]amd64CgFuncResult, nFns, nFns)
+		nextPos = make([]int64, 1, 1)
+		mu = new mutex
+		wg = new waitgroup
+		wg.add(nWorkers)
+		for w:int64 = 0; w < nWorkers; w += 1
+		{
+			_ = co amd64CgWorker(em, mod, order, nextPos, mu, results, wg)
+		}
+		wg.join()
+		runningTextBytes:int64 = em.textBytes
+		for fi:int64 = 0; fi < nFns; fi += 1
+		{
+			f = mod.functions[fi]
+			r = results[fi]
+			f.codeStart = runningTextBytes
+			runningTextBytes += r.textBytes
+			for it = r.items
+			{
+				append(em.text.items, it)
+			}
+		}
+		em.textBytes = runningTextBytes
+		ret
+	}
+	for i, f = mod.functions
+	{
+		em.emitFunction(i, f)
+	}
+}
+
 // EmitELF lowers an IR Module into an amd64obj.ELFProgram for Linux or FreeBSD x86-64.
 fn EmitELF(mod:ir.Module, tgt:target.Target) amd64obj.ELFProgram
 {
@@ -2368,10 +2484,7 @@ fn EmitELFWithOpts(mod:ir.Module, tgt:target.Target, opts:EmitOptions) amd64obj.
 	em.aliasesByTarget = buildAliasMap(mod)
 	em.emitStrings(mod)
 	em.emitGlobals(mod)
-	for i, f = mod.functions
-	{
-		em.emitFunction(i, f)
-	}
+	emitAllFunctions(em, mod)
 
 	append(em.prog.sections, em.text)
 	if len(em.rodata.items) > 0
