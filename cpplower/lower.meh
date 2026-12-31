@@ -985,6 +985,24 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 					for r = tmpRelocs { append(gv.relocs, r) }
 				}
 			}
+			else if d.initExpr == nil and d.hasDirectInit and (d.resolvedCtor == nil or d.resolvedCtor.isConstexpr) and (rt.kind == cppparse.TypeArray or rt.kind == cppparse.TypeStruct)
+			{
+				tmpE = new cppparse.Expr(cppparse.ExprInitList, d.span)
+				if d.resolvedCtor != nil
+				{
+					tmpE.kind = cppparse.ExprConstruct
+					tmpE.resolvedFunc = d.resolvedCtor
+				}
+				tmpE.args = d.initArgs
+				buf = bytes(sz)
+				tmpRelocs = new([]ir.GlobalReloc)
+				if tryEmitStaticGlobalInit(l, rt, tmpE, buf, 0, tmpRelocs)
+				{
+					gv.hasInit = true
+					gv.initData = buf
+					for r = tmpRelocs { append(gv.relocs, r) }
+				}
+			}
 			else if d.hasConstVal
 			{
 				gv.hasInit = true
@@ -1087,9 +1105,14 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 									}
 									gv.initData = buf
 								}
-								else if initE == nil and varDecl != nil and varDecl.hasDirectInit and varDecl.resolvedCtor == nil and len(varDecl.initArgs) > 0 and (fld.type.kind == cppparse.TypeStruct or fld.type.kind == cppparse.TypeArray)
+								else if initE == nil and varDecl != nil and varDecl.hasDirectInit and (varDecl.resolvedCtor == nil or varDecl.resolvedCtor.isConstexpr) and (fld.type.kind == cppparse.TypeStruct or fld.type.kind == cppparse.TypeArray)
 								{
 									tmpIL = new cppparse.Expr(cppparse.ExprInitList, d.span)
+									if varDecl.resolvedCtor != nil
+									{
+										tmpIL.kind = cppparse.ExprConstruct
+										tmpIL.resolvedFunc = varDecl.resolvedCtor
+									}
 									tmpIL.args = varDecl.initArgs
 									buf = bytes(fsz)
 									tmpRelocs = new([]ir.GlobalReloc)
@@ -2484,6 +2507,44 @@ fn tryResolveStaticPtrExpr(e:cppparse.Expr) string, int64, bool
 	ret "", 0, false
 }
 
+fn isSimpleConstexprPassThroughCtor(ctor:cppparse.FuncSig) bool
+{
+	if ctor == nil or !ctor.isConstexpr { ret false }
+	if ctor.isDefaulted and len(ctor.paramTypes) == 0 { ret true }
+	d = ctor.ctorDecl
+	if d == nil { d = ctor.lazyDecl }
+	if d == nil { ret false }
+	if d.body != nil and len(d.body.stmts) > 0 { ret false }
+	if len(ctor.paramTypes) == 0
+	{
+		ret len(d.memInits) == 0
+	}
+	if len(ctor.paramTypes) == 1 and len(ctor.paramNames) == 1
+	{
+		if len(d.memInits) != 1 or len(d.memInits[0].args) != 1 { ret false }
+		cur = d.memInits[0].args[0]
+		for cur != nil
+		{
+			if cur.kind == cppparse.ExprCast { cur = cur.left; continue }
+			if cur.kind == cppparse.ExprConstruct and len(cur.args) == 1 { cur = cur.args[0]; continue }
+			break
+		}
+		if cur != nil and cur.kind == cppparse.ExprIdent and cur.name == ctor.paramNames[0] { ret true }
+	}
+	ret false
+}
+
+fn hasPassThroughConstexprCtor(rt:cppparse.Type) bool
+{
+	if rt == nil or rt.kind != cppparse.TypeStruct { ret false }
+	if len(rt.ctors) == 0 { ret true }
+	for ct = rt.ctors
+	{
+		if len(ct.paramTypes) == 1 and isSimpleConstexprPassThroughCtor(ct) { ret true }
+	}
+	ret false
+}
+
 fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]byte, baseOff:int64, relocs:[]ir.GlobalReloc) bool
 {
 	if rt == nil or e == nil { ret false }
@@ -2513,9 +2574,8 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 	{
 		if e.kind != cppparse.ExprInitList and !(e.kind == cppparse.ExprConstruct and e.resolvedFunc == nil)
 		{
-			if len(rt.bases) == 0 and !rt.hasVtable and !rt.isUnion
+			if !rt.hasVtable and !rt.isUnion
 			{
-				// Single-pointer-field constexpr wrapper struct (e.g. QMetaObject::SuperData).
 				singleFld:cppparse.Field = nil
 				nNonStatic:int64 = 0
 				for fld = rt.fields
@@ -2524,20 +2584,66 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 					nNonStatic += 1
 					singleFld = fld
 				}
-				if nNonStatic == 1 and singleFld != nil and singleFld.type != nil and (singleFld.type.kind == cppparse.TypePtr or singleFld.type.isIntegral() or singleFld.type.kind == cppparse.TypeEnum or singleFld.type.kind == cppparse.TypeBool)
+				if len(rt.bases) == 0 and nNonStatic == 1 and singleFld != nil and singleFld.type != nil
 				{
-					if e.kind == cppparse.ExprNullptr { ret true }
-					if e.kind == cppparse.ExprConstruct and len(e.args) == 1 and e.resolvedFunc != nil and e.resolvedFunc.isConstexpr
+					isScalarOrPtr = singleFld.type.kind == cppparse.TypePtr or singleFld.type.isIntegral() or singleFld.type.kind == cppparse.TypeEnum or singleFld.type.kind == cppparse.TypeBool
+					if e.kind == cppparse.ExprNullptr and isScalarOrPtr { ret true }
+					if e.kind == cppparse.ExprConstruct and e.resolvedFunc != nil and e.resolvedFunc.isConstexpr
 					{
-						ret tryEmitStaticGlobalInit(l, singleFld.type, e.args[0], buf, baseOff + singleFld.offset, relocs)
+						if len(e.args) == 1 and (isScalarOrPtr or isSimpleConstexprPassThroughCtor(e.resolvedFunc))
+						{
+							ret tryEmitStaticGlobalInit(l, singleFld.type, e.args[0], buf, baseOff + singleFld.offset, relocs)
+						}
+						if len(e.args) == 0 and (isScalarOrPtr or isSimpleConstexprPassThroughCtor(e.resolvedFunc))
+						{
+							if singleFld.defaultInit != nil
+							{
+								ret tryEmitStaticGlobalInit(l, singleFld.type, singleFld.defaultInit, buf, baseOff + singleFld.offset, relocs)
+							}
+							ret true
+						}
 					}
-					if e.kind == cppparse.ExprConstruct and len(e.args) == 0 and e.resolvedFunc != nil and e.resolvedFunc.isConstexpr
+					else if e.kind != cppparse.ExprConstruct and hasPassThroughConstexprCtor(rt)
 					{
-						ret true
+						ret tryEmitStaticGlobalInit(l, singleFld.type, e, buf, baseOff + singleFld.offset, relocs)
+					}
+				}
+				else if len(rt.bases) == 1 and !rt.bases[0].isVirtual and nNonStatic == 0 and rt.bases[0].baseType != nil
+				{
+					if e.kind == cppparse.ExprConstruct and e.resolvedFunc != nil and isSimpleConstexprPassThroughCtor(e.resolvedFunc)
+					{
+						if len(e.args) == 1
+						{
+							ret tryEmitStaticGlobalInit(l, rt.bases[0].baseType, e.args[0], buf, baseOff + rt.bases[0].offset, relocs)
+						}
+						if len(e.args) == 0
+						{
+							ret true
+						}
+					}
+					else if e.kind != cppparse.ExprConstruct and hasPassThroughConstexprCtor(rt)
+					{
+						ret tryEmitStaticGlobalInit(l, rt.bases[0].baseType, e, buf, baseOff + rt.bases[0].offset, relocs)
 					}
 				}
 			}
 			ret false
+		}
+		if len(rt.bases) == 1 and !rt.bases[0].isVirtual and !rt.hasVtable and !rt.isUnion and rt.bases[0].baseType != nil
+		{
+			hasOwnFld = false
+			for fld = rt.fields
+			{
+				if !fld.isStatic and !fld.inUnion { hasOwnFld = true; break }
+			}
+			if !hasOwnFld
+			{
+				if len(e.args) == 0 { ret true }
+				if len(e.args) == 1
+				{
+					ret tryEmitStaticGlobalInit(l, rt.bases[0].baseType, e.args[0], buf, baseOff + rt.bases[0].offset, relocs)
+				}
+			}
 		}
 		if rt.name == "initializer_list" and len(rt.templateArgs) == 1 and rt.templateArgs[0].isType and baseOff + 16 <= len(buf)
 		{
