@@ -2304,7 +2304,8 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	{
 		if ent.decl.isDefaulted and len(ent.decl.params) == 1
 		{
-			ensureCopyCtorsInstantiated(c, ent.ownerClass)
+			isMoveC = ent.decl.resolvedSig != nil and len(ent.decl.resolvedSig.paramTypes) == 1 and ent.decl.resolvedSig.paramTypes[0] != nil and ent.decl.resolvedSig.paramTypes[0].kind == cppparse.TypeRValueRef
+			ensureCopyOrMoveCtorsInstantiated(c, ent.ownerClass, isMoveC)
 		}
 		else
 		{
@@ -2338,45 +2339,74 @@ fn ensureMethodInstantiated(c:checker, sig:cppparse.FuncSig)
 	append(c.pendingLazyMethods, ent)
 }
 
-fn ensureCopyCtorsInstantiatedRec(c:checker, t:cppparse.Type, depth:int64)
+fn ensureCopyOrMoveCtorsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool, depth:int64)
 {
 	if t == nil or depth > 12 { ret }
 	bt = t.stripRef()
 	if bt.kind != cppparse.TypeStruct { ret }
-	needMemberwise = false
-	foundAny = false
+	copyCtor:cppparse.FuncSig = nil
+	moveCtor:cppparse.FuncSig = nil
 	for ctor = bt.ctors
 	{
 		if len(ctor.paramTypes) == 1 and ctor.paramTypes[0] != nil and cppparse.TypesEqualIgnoringTopConst(ctor.paramTypes[0].stripRef(), bt)
 		{
-			foundAny = true
-			if !ctor.isDeleted
+			if ctor.paramTypes[0].kind == cppparse.TypeRValueRef
 			{
-				ensureMethodInstantiated(c, ctor)
-				if ctor.isDefaulted { needMemberwise = true }
+				if moveCtor == nil { moveCtor = ctor }
+			}
+			else
+			{
+				if copyCtor == nil { copyCtor = ctor }
 			}
 		}
 	}
-	if !foundAny and !bt.hasTrivialDtor { needMemberwise = true }
+	chosen:cppparse.FuncSig = nil
+	if isMove
+	{
+		chosen = moveCtor
+		if chosen == nil { chosen = copyCtor }
+	}
+	else
+	{
+		chosen = copyCtor
+	}
+	needMemberwise = false
+	if chosen != nil
+	{
+		if !chosen.isDeleted
+		{
+			ensureMethodInstantiated(c, chosen)
+			if chosen.isDefaulted { needMemberwise = true }
+		}
+	}
+	else if !bt.hasTrivialDtor
+	{
+		needMemberwise = true
+	}
 	if needMemberwise and !bt.isUnion
 	{
 		for bs = bt.bases
 		{
-			if bs.baseType != nil { ensureCopyCtorsInstantiatedRec(c, bs.baseType, depth + 1) }
+			if bs.baseType != nil { ensureCopyOrMoveCtorsInstantiatedRec(c, bs.baseType, isMove, depth + 1) }
 		}
 		for fld = bt.fields
 		{
 			if !fld.isStatic and fld.type != nil and fld.type.kind == cppparse.TypeStruct
 			{
-				ensureCopyCtorsInstantiatedRec(c, fld.type, depth + 1)
+				ensureCopyOrMoveCtorsInstantiatedRec(c, fld.type, isMove, depth + 1)
 			}
 		}
 	}
 }
 
+fn ensureCopyOrMoveCtorsInstantiated(c:checker, t:cppparse.Type, isMove:bool)
+{
+	ensureCopyOrMoveCtorsInstantiatedRec(c, t, isMove, 0)
+}
+
 fn ensureCopyCtorsInstantiated(c:checker, t:cppparse.Type)
 {
-	ensureCopyCtorsInstantiatedRec(c, t, 0)
+	ensureCopyOrMoveCtorsInstantiatedRec(c, t, false, 0)
 }
 
 fn ensureAssignOpsInstantiatedRec(c:checker, t:cppparse.Type, isMove:bool, depth:int64)
@@ -2625,15 +2655,16 @@ fn checkFuncBody(c:checker, d:cppparse.Decl)
 	{
 		if d.isDefaulted and len(d.params) == 1
 		{
-			ensureCopyCtorsInstantiated(c, c.curClass)
+			isMoveC2 = d.resolvedSig != nil and len(d.resolvedSig.paramTypes) == 1 and d.resolvedSig.paramTypes[0] != nil and d.resolvedSig.paramTypes[0].kind == cppparse.TypeRValueRef
+			ensureCopyOrMoveCtorsInstantiated(c, c.curClass, isMoveC2)
 		}
-		else
+		else if d.body != nil or d.isDefaulted
 		{
 			ensureMemberDefaultCtors(c, c.curClass)
 		}
 		ensureVtableMethods(c, c.curClass)
 	}
-	else if d.isDtor and c.curClass != nil and !c.curClass.isUnion
+	else if d.isDtor and (d.body != nil or d.isDefaulted) and c.curClass != nil and !c.curClass.isUnion
 	{
 		for bsD = c.curClass.bases
 		{
