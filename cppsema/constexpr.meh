@@ -878,7 +878,17 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 		rv, okR = evalConstExprInFrame(c, e.right, fr)
 		if !okL or !okR { ret 0, false }
 		isUnsL = isCppConstExprUnsigned(c, e.left)
+		if !isUnsL and fr != nil and e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.qualifiers) == 0
+		{
+			vtL, okVTL = fr.varTypes[e.left.name]
+			if okVTL and vtL != nil and vtL.stripRef().isIntegral() { isUnsL = vtL.stripRef().isUnsigned }
+		}
 		isUnsR = isCppConstExprUnsigned(c, e.right)
+		if !isUnsR and fr != nil and e.right != nil and e.right.kind == cppparse.ExprIdent and len(e.right.qualifiers) == 0
+		{
+			vtR, okVTR = fr.varTypes[e.right.name]
+			if okVTR and vtR != nil and vtR.stripRef().isIntegral() { isUnsR = vtR.stripRef().isUnsigned }
+		}
 		isUnsCmp = isUnsL or isUnsR
 		if e.op == cppparse.BinAdd { ret lv + rv, true }
 		if e.op == cppparse.BinSub { ret lv - rv, true }
@@ -955,7 +965,17 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 	{
 		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.args) <= 1
 		{
-			ct, okCT = lookupType(c, e.left.qualifiers, e.left.name)
+			ct:cppparse.Type = nil
+			okCT = false
+			if e.left.targetType != nil
+			{
+				ownCT = resolveType(c, e.left.targetType, e.span)
+				if ownCT != nil and ownCT.kind == cppparse.TypeStruct
+				{
+					ct, okCT = lookupMemberAliasInBases(c, ownCT, e.left.name)
+				}
+			}
+			if !okCT { ct, okCT = lookupType(c, e.left.qualifiers, e.left.name) }
 			if okCT and ct != nil
 			{
 				tt = ct.stripRef()
@@ -1400,6 +1420,26 @@ fn evalConstPtrArg(c:checker, e:cppparse.Expr, fr:cexprFrame) []int64, int64, bo
 	ret nil, 0, false
 }
 
+fn lookupMemberAliasInBases(c:checker, st:cppparse.Type, name:string) cppparse.Type, bool
+{
+	if st == nil or st.kind != cppparse.TypeStruct { ret nil, false }
+	stack = new([]cppparse.Type)
+	append(stack, st)
+	for len(stack) > 0
+	{
+		cur = stack[len(stack) - 1]
+		stack = stack[:len(stack) - 1]
+		if !cur.isComplete { ensureClassComplete(c, cur) }
+		al, ok = c.aliases[classKey(cur) + "::" + name]
+		if ok and al != nil { ret al, true }
+		for bs = cur.bases
+		{
+			if bs.baseType != nil { append(stack, bs.baseType) }
+		}
+	}
+	ret nil, false
+}
+
 fn inferConstArgType(c:checker, a:cppparse.Expr, callerFr:cexprFrame) cppparse.Type
 {
 	if a == nil { ret cppparse.MakeIntType(cppparse.IntInt, 4, false) }
@@ -1431,6 +1471,21 @@ fn inferConstArgType(c:checker, a:cppparse.Expr, callerFr:cexprFrame) cppparse.T
 	if (a.kind == cppparse.ExprCast or a.kind == cppparse.ExprConstruct) and a.targetType != nil
 	{
 		ret resolveType(c, a.targetType, a.span)
+	}
+	if a.kind == cppparse.ExprCall and a.left != nil and a.left.kind == cppparse.ExprIdent and len(a.args) <= 1
+	{
+		ctA:cppparse.Type = nil
+		okCTA = false
+		if a.left.targetType != nil
+		{
+			ownCTA = resolveType(c, a.left.targetType, a.span)
+			if ownCTA != nil and ownCTA.kind == cppparse.TypeStruct
+			{
+				ctA, okCTA = lookupMemberAliasInBases(c, ownCTA, a.left.name)
+			}
+		}
+		if !okCTA { ctA, okCTA = lookupType(c, a.left.qualifiers, a.left.name) }
+		if okCTA and ctA != nil { ret ctA.stripRef() }
 	}
 	if a.kind == cppparse.ExprBinary
 	{
@@ -1713,13 +1768,23 @@ fn evalConstexprCallWithFrameInner(c:checker, e:cppparse.Expr, callerFr:cexprFra
 		cands, found = lookupFuncSet(c, id.qualifiers, id.name)
 		if found
 		{
+			ceCands = new([]cppparse.FuncSig)
 			for cand = cands
 			{
 				if cand.isConstexpr and len(argVals) >= cand.minArgs and len(argVals) <= len(cand.paramTypes)
 				{
-					sig = cand
-					break
+					append(ceCands, cand)
 				}
+			}
+			if len(ceCands) == 1
+			{
+				sig = ceCands[0]
+			}
+			else if len(ceCands) > 1
+			{
+				bestCE, _ = tryResolveOverloadCat(c, ceCands, argTypes, argCats, e.span)
+				if bestCE != nil { sig = bestCE }
+				else { sig = ceCands[0] }
 			}
 		}
 	}

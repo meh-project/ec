@@ -89,19 +89,30 @@ fn addADLFromType(c:checker, name:string, at:cppparse.Type, seen:map[string]bool
 	_, visited = seenTypes[tk]
 	if visited { ret out }
 	seenTypes[tk] = true
-	k = qualKey(base.nsPath, name)
-	list, ok = c.funcs[k]
-	if ok
+	nsLen = len(base.nsPath)
+	for
 	{
-		for s = list
+		k = qualKey(base.nsPath[:nsLen], name)
+		list, ok = c.funcs[k]
+		if ok
 		{
-			_, dup = seen[s.mangledName]
-			if !dup
+			for s = list
 			{
-				seen[s.mangledName] = true
-				append(out, s)
+				_, dup = seen[s.mangledName]
+				if !dup
+				{
+					seen[s.mangledName] = true
+					append(out, s)
+				}
 			}
 		}
+		if nsLen == 0 { break }
+		// If the trailing nsPath component is an enclosing class (e.g. nested enum `QtCbor::Element::ValueFlag`),
+		// also include the enclosing namespace (`QtCbor`) in ADL.
+		parentClsKey = qualKey(base.nsPath[:nsLen - 1], base.nsPath[nsLen - 1])
+		_, isEnclosingCls = c.types[parentClsKey]
+		if !isEnclosingCls { break }
+		nsLen -= 1
 	}
 	for bs = base.bases
 	{
@@ -4120,6 +4131,10 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					if len(ocandsF) > 0
 					{
 						sigF, ambF = tryResolveMethodOverloadWithRecv(c, ocandsF, ftC, exprValCat(id), argTypes, argValCats, e.span)
+						if sigF == nil
+						{
+							sigF, ambF = tryMaterialiseInitListArgs(c, e, ocandsF, argTypes, argValCats)
+						}
 						if sigF != nil and !ambF
 						{
 							e.resolvedOp = sigF
@@ -4212,7 +4227,15 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					if len(ocands) > 0
 					{
 						checkExpr(c, e.left)
-						sig = resolveMethodOverloadWithRecv(c, ocands, ft, exprValCat(e.left), argTypes, argValCats, e.span, ft.name + "::operator()")
+						sig, ambO = tryResolveMethodOverloadWithRecv(c, ocands, ft, exprValCat(e.left), argTypes, argValCats, e.span)
+						if sig == nil
+						{
+							sig, ambO = tryMaterialiseInitListArgs(c, e, ocands, argTypes, argValCats)
+						}
+						if sig == nil or ambO
+						{
+							sig = resolveMethodOverloadWithRecv(c, ocands, ft, exprValCat(e.left), argTypes, argValCats, e.span, ft.name + "::operator()")
+						}
 						if sig != nil
 						{
 							checkAccess(c, ft, sig.access, sig.name, e.span)
