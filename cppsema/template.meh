@@ -99,6 +99,17 @@ fn templateArgKey(ta:cppparse.TemplateArg) string
 		if t.isVolatile { ret "V" + cppmangle.CanonTypeKey(t) }
 		ret cppmangle.CanonTypeKey(t)
 	}
+	if !ta.isType and !ta.hasConstVal and ta.exprArg != nil
+	{
+		if ta.exprArg.kind == cppparse.ExprIdent
+		{
+			ret "@" + qualKey(ta.exprArg.qualifiers, ta.exprArg.name)
+		}
+		if ta.exprArg.kind == cppparse.ExprUnary and ta.exprArg.op == cppparse.UnaryAddr and ta.exprArg.left != nil and ta.exprArg.left.kind == cppparse.ExprIdent
+		{
+			ret "@&" + qualKey(ta.exprArg.left.qualifiers, ta.exprArg.left.name)
+		}
+	}
 	ret "#" + ta.constVal.str()
 }
 
@@ -254,7 +265,37 @@ fn evalTemplateArgsEx(c:checker, rawArgs:[]cppparse.TemplateArg, tparams:[]cpppa
 			{
 				cv, ok = evalSpeculativeTypeAsConstInt(c, ra.typeArg, sp)
 			}
-			if !ok { ret nil, false }
+			if !ok
+			{
+				// Non-type template argument naming a function or global symbol (e.g. `QAppleRefCounted<T, CFTypeRef, CFRetain, CFRelease>`)
+				symE:cppparse.Expr = nil
+				if ra.exprArg != nil and (ra.exprArg.kind == cppparse.ExprIdent or (ra.exprArg.kind == cppparse.ExprUnary and ra.exprArg.op == cppparse.UnaryAddr and ra.exprArg.left != nil and ra.exprArg.left.kind == cppparse.ExprIdent))
+				{
+					symE = ra.exprArg
+				}
+				else if ra.isType and ra.typeArg != nil and ra.typeArg.kind == cppparse.TypeNamed
+				{
+					idE = new cppparse.Expr(cppparse.ExprIdent, sp)
+					idE.qualifiers = ra.typeArg.qualifiers
+					idE.name = ra.typeArg.name
+					idE.templateArgs = ra.typeArg.templateArgs
+					idE.targetType = ra.typeArg.elem
+					symE = idE
+				}
+				if symE != nil
+				{
+					taSym = new cppparse.TemplateArg(false)
+					taSym.hasConstVal = false
+					taSym.exprArg = symE
+					append(out, taSym)
+					if argEnv != nil and i < len(tparams) and !tparams[i].isPack and tparams[i].name != ""
+					{
+						argEnv.setExprParam(tparams[i].name, symE)
+					}
+					continue
+				}
+				ret nil, false
+			}
 			ta = new cppparse.TemplateArg(false)
 			ta.hasConstVal = true
 			ta.constVal = cv
@@ -1507,8 +1548,15 @@ fn bindPrimaryEnv(tparams:[]cppparse.TemplateParam, concreteArgs:[]cppparse.Temp
 		else
 		{
 			if ca.isType { ret nil, false }
-			env.setValParam(tp.name, ca.constVal)
-			if ca.typeArg != nil { env.setValParamType(tp.name, ca.typeArg) }
+			if !ca.hasConstVal and ca.exprArg != nil
+			{
+				env.setExprParam(tp.name, ca.exprArg)
+			}
+			else
+			{
+				env.setValParam(tp.name, ca.constVal)
+				if ca.typeArg != nil { env.setValParamType(tp.name, ca.typeArg) }
+			}
 		}
 	}
 	if argIdx != len(concreteArgs) { ret nil, false }

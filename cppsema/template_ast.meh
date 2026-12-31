@@ -10,6 +10,7 @@ mut emptyTypeSliceMap:map[string][]cppparse.Type = new(map[string][]cppparse.Typ
 mut emptyStrSliceMap:map[string][]string = new(map[string][]string)
 mut emptyIntSliceMap:map[string][]int64 = new(map[string][]int64)
 mut emptyBoolMap:map[string]bool = new(map[string]bool)
+mut emptyExprMap:map[string]cppparse.Expr = new(map[string]cppparse.Expr)
 
 // substEnv holds template parameter bindings for AST cloning and substitution.
 class substEnv
@@ -17,12 +18,14 @@ class substEnv
 	typeParams:map[string]cppparse.Type
 	valParams:map[string]int64
 	valParamTypes:map[string]cppparse.Type
+	exprParams:map[string]cppparse.Expr
 	typePacks:map[string][]cppparse.Type
 	valPacks:map[string][]string
 	constPacks:map[string][]int64
 	deferredPacks:map[string]bool
 	hasValParams:bool
 	hasValParamTypes:bool
+	hasExprParams:bool
 	hasTypePacks:bool
 	hasValPacks:bool
 	hasConstPacks:bool
@@ -33,10 +36,17 @@ class substEnv
 		self.typeParams = new(map[string]cppparse.Type)
 		self.valParams = emptyIntMap
 		self.valParamTypes = emptyTypeMap
+		self.exprParams = emptyExprMap
 		self.typePacks = emptyTypeSliceMap
 		self.valPacks = emptyStrSliceMap
 		self.constPacks = emptyIntSliceMap
 		self.deferredPacks = emptyBoolMap
+	}
+
+	fn setExprParam(k:string, v:cppparse.Expr)
+	{
+		if !self.hasExprParams { self.exprParams = new(map[string]cppparse.Expr); self.hasExprParams = true }
+		self.exprParams[k] = v
 	}
 
 	fn setValParam(k:string, v:int64)
@@ -115,6 +125,12 @@ class substEnv
 			e.valParamTypes = new(map[string]cppparse.Type)
 			e.hasValParamTypes = true
 			for k, v = self.valParamTypes { e.valParamTypes[k] = v }
+		}
+		if self.hasExprParams
+		{
+			e.exprParams = new(map[string]cppparse.Expr)
+			e.hasExprParams = true
+			for k, v = self.exprParams { e.exprParams[k] = v }
 		}
 		if self.hasTypePacks
 		{
@@ -466,6 +482,18 @@ fn substTemplateArgs(targs:[]cppparse.TemplateArg, env:substEnv) []cppparse.Temp
 					nta.constVal = v
 					append(out, nta)
 					continue
+				}
+				if env.hasExprParams
+				{
+					ep, okEP = env.exprParams[ta.typeArg.name]
+					if okEP and ep != nil
+					{
+						nta.isType = false
+						nta.hasConstVal = false
+						nta.exprArg = substExpr(ep, new substEnv())
+						append(out, nta)
+						continue
+					}
 				}
 			}
 			nta.typeArg = substType(ta.typeArg, env)
@@ -1109,6 +1137,14 @@ fn substExpr(e:cppparse.Expr, env:substEnv) cppparse.Expr
 
 	if e.kind == cppparse.ExprIdent and len(e.qualifiers) == 0 and len(e.templateArgs) == 0 and e.targetType == nil
 	{
+		if env.hasExprParams
+		{
+			ep, okEP = env.exprParams[e.name]
+			if okEP and ep != nil
+			{
+				ret substExpr(ep, new substEnv())
+			}
+		}
 		// Non-type template parameter value
 		val, okVal = env.valParams[e.name]
 		if okVal
