@@ -1134,13 +1134,31 @@ class parser
 				else { t = MakeRValueRefType(t) }
 				ret t
 			}
-			isPtrToFunc = (self.peekAtKind(1) == cpplex.TokStar or self.peekAtKind(1) == cpplex.TokAmp) and self.peekAtKind(2) == cpplex.TokRParen and self.peekAtKind(3) == cpplex.TokLParen
-			isPtrConstToFunc = self.peekAtKind(1) == cpplex.TokStar and self.peekAtKind(2) == cpplex.TokConst and self.peekAtKind(3) == cpplex.TokRParen and self.peekAtKind(4) == cpplex.TokLParen
-			isPtrToMemFunc = self.peekAtKind(1) == cpplex.TokIdent and self.peekAtKind(2) == cpplex.TokColonColon and self.peekAtKind(3) == cpplex.TokStar and self.peekAtKind(4) == cpplex.TokRParen and self.peekAtKind(5) == cpplex.TokLParen
-			if isPtrToFunc or isPtrConstToFunc or isPtrToMemFunc
+			// Match `( [Class::] (*|&) [const] [&|&&] )(Args...)`
+			fpIdx:int64 = 1
+			isPtrToMemFunc = false
+			if self.peekAtKind(fpIdx) == cpplex.TokIdent and self.peekAtKind(fpIdx + 1) == cpplex.TokColonColon and self.peekAtKind(fpIdx + 2) == cpplex.TokStar
+			{
+				isPtrToMemFunc = true
+				fpIdx += 2
+			}
+			isPtrOrRefFunc = false
+			if self.peekAtKind(fpIdx) == cpplex.TokStar or self.peekAtKind(fpIdx) == cpplex.TokAmp
+			{
+				fpIdx += 1
+				if self.peekAtKind(fpIdx) == cpplex.TokConst { fpIdx += 1 }
+				if self.peekAtKind(fpIdx) == cpplex.TokAmp or self.peekAtKind(fpIdx) == cpplex.TokAndAnd { fpIdx += 1 }
+				if self.peekAtKind(fpIdx) == cpplex.TokRParen and self.peekAtKind(fpIdx + 1) == cpplex.TokLParen
+				{
+					isPtrOrRefFunc = true
+				}
+			}
+			if isPtrOrRefFunc
 			{
 				self.advance() // (
 				isRefFunc = false
+				isPtrConstToFunc = false
+				ptrRefKind:int64 = 0
 				memClsName = ""
 				if isPtrToMemFunc
 				{
@@ -1149,7 +1167,8 @@ class parser
 				}
 				if self.peekKind() == cpplex.TokAmp { isRefFunc = true }
 				self.advance() // * or &
-				if isPtrConstToFunc { self.advance() } // const
+				if self.eat(cpplex.TokConst) { isPtrConstToFunc = true }
+				if self.peekKind() == cpplex.TokAmp or self.peekKind() == cpplex.TokAndAnd { ptrRefKind = self.advance().kind }
 				self.advance() // )
 				self.advance() // (
 				prevInTA = self.inTemplateArgs
@@ -1226,7 +1245,13 @@ class parser
 				if isConstMemFn { ft.isConst = true }
 				if memClsName != "" { ft.enclosingClass = MakeNamedType(nil, memClsName) }
 				if isRefFunc { t = MakeRefType(ft) }
-				else { t = MakePtrType(ft) }
+				else
+				{
+					t = MakePtrType(ft)
+					if isPtrConstToFunc { t = t.withConst(true) }
+					if ptrRefKind == cpplex.TokAmp { t = MakeRefType(t) }
+					else if ptrRefKind == cpplex.TokAndAnd { t = MakeRValueRefType(t) }
+				}
 			}
 			else if self.inTemplateArgs
 			{
