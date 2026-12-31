@@ -1275,7 +1275,11 @@ fn typeMentionsTemplateParam(t:cppparse.Type, tparams:[]cppparse.TemplateParam) 
 	for ta = t.templateArgs
 	{
 		if ta.isType and typeMentionsTemplateParam(ta.typeArg, tparams) { ret true }
-		if !ta.isType and ta.exprArg != nil and ta.exprArg.kind == cppparse.ExprIdent and len(ta.exprArg.qualifiers) == 0 and isTemplateValParam(tparams, ta.exprArg.name)
+		if !ta.isType and ta.exprArg != nil and ta.exprArg.kind == cppparse.ExprIdent and len(ta.exprArg.qualifiers) == 0 and (isTemplateValParam(tparams, ta.exprArg.name) or isTemplatePackParam(tparams, ta.exprArg.name))
+		{
+			ret true
+		}
+		if !ta.isType and ta.exprArg != nil and ta.exprArg.kind == cppparse.ExprPackExpand and ta.exprArg.left != nil and ta.exprArg.left.kind == cppparse.ExprIdent and len(ta.exprArg.left.qualifiers) == 0 and isTemplatePackParam(tparams, ta.exprArg.left.name)
 		{
 			ret true
 		}
@@ -2740,8 +2744,57 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 					for ai = 0; ai < len(pat.templateArgs); ai += 1
 					{
 						atp = atDecl.templateParams[ai]
+						if atp.isPack
+						{
+							if atp.isType
+							{
+								tpList = new([]cppparse.Type)
+								for aj = ai; aj < len(pat.templateArgs); aj += 1
+								{
+									ptaJ = pat.templateArgs[aj]
+									if ptaJ.isType and ptaJ.typeArg != nil { append(tpList, ptaJ.typeArg) }
+									else { canExp = false; break }
+								}
+								expEnv.setTypePack(atp.name, tpList)
+							}
+							else
+							{
+								epList = new([]cppparse.Expr)
+								for aj = ai; aj < len(pat.templateArgs); aj += 1
+								{
+									ptaJ = pat.templateArgs[aj]
+									if !ptaJ.isType and ptaJ.exprArg != nil
+									{
+										append(epList, ptaJ.exprArg)
+									}
+									else if !ptaJ.isType and ptaJ.hasConstVal
+									{
+										ilE = new cppparse.Expr(cppparse.ExprIntLit, sp)
+										ilE.intVal = uint64(ptaJ.constVal)
+										append(epList, ilE)
+									}
+									else if ptaJ.isType and ptaJ.typeArg != nil and ptaJ.typeArg.kind == cppparse.TypeNamed and len(ptaJ.typeArg.qualifiers) == 0
+									{
+										idE = new cppparse.Expr(cppparse.ExprIdent, sp)
+										idE.name = ptaJ.typeArg.name
+										if ptaJ.typeArg.isPack
+										{
+											peE = new cppparse.Expr(cppparse.ExprPackExpand, sp)
+											peE.left = idE
+											append(epList, peE)
+										}
+										else
+										{
+											append(epList, idE)
+										}
+									}
+									else { canExp = false; break }
+								}
+								expEnv.setExprPack(atp.name, epList)
+							}
+							break
+						}
 						pta = pat.templateArgs[ai]
-						if atp.isPack { canExp = false; break }
 						if atp.isType and pta.isType
 						{
 							expEnv.typeParams[atp.name] = pta.typeArg
