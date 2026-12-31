@@ -1682,6 +1682,47 @@ fn segmentsOverlapList(aStart:[]int64, aEnd:[]int64, bStart:[]int64, bEnd:[]int6
 	ret false
 }
 
+// segmentsOverlapCopy is like segmentsOverlapList, but allows a segment of a
+// starting at copyP (a single-def copy dst = src) to touch b at copyP.
+fn segmentsOverlapCopy(aStart:[]int64, aEnd:[]int64, bStart:[]int64, bEnd:[]int64, copyP:int64) bool
+{
+	na = len(aStart)
+	nb = len(bStart)
+	if na == 0 or nb == 0
+	{
+		ret false
+	}
+	ia:int64 = 0
+	ib:int64 = 0
+	for ia < na and ib < nb
+	{
+		as = aStart[ia]
+		ae = aEnd[ia]
+		if as == copyP
+		{
+			if ae <= copyP
+			{
+				ia += 1
+				continue
+			}
+			as = copyP + 1
+		}
+		if ae < bStart[ib]
+		{
+			ia += 1
+		}
+		else if bEnd[ib] < as
+		{
+			ib += 1
+		}
+		else
+		{
+			ret true
+		}
+	}
+	ret false
+}
+
 fn mergeSegmentsIntoList(hotS:[]int64, hotE:[]int64, addS:[]int64, addE:[]int64) []int64, []int64
 {
 	na = len(addS)
@@ -2020,6 +2061,25 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		}
 	}
 
+	// Collect single-def copy sources (OpZeroExt/OpSignExt with fromSize >= 8) so
+	// linear scan can coalesce dst into src1's register when src1 dies at the copy.
+	copySrc = make([]int64, n, n)
+	copyPos = make([]int64, n, n)
+	for v = 0; v < n; v += 1
+	{
+		copySrc[v] = -1
+		copyPos[v] = -1
+	}
+	for i = 0; i < numInsts; i += 1
+	{
+		inst = f.insts[i]
+		if (inst.op == ir.OpSignExt or inst.op == ir.OpZeroExt) and !inst.isFloat and inst.fromSize >= 8 and inst.dst >= 0 and inst.dst < n and inst.src1 >= 0 and inst.src1 < n and inst.dst != inst.src1 and !excluded[inst.dst] and !excluded[inst.src1] and rematDefCnt[inst.dst] == 1
+		{
+			copySrc[inst.dst] = inst.src1
+			copyPos[inst.dst] = i
+		}
+	}
+
 	// Phase A1: allocate all call-crossing vregs in descending weight order into
 	// callee-saved registers (availRegs) first, so hot promoted locals/params and
 	// loop variables in giant functions (e.g. sqlite3VdbeExec, JS_CallInternal)
@@ -2061,16 +2121,34 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		pickedHot[bestV] = true
 		vS = segStart[bestV]
 		vE = segEnd[bestV]
-		for r = availRegs
+		assignedA1 = false
+		cs = copySrc[bestV]
+		if cs >= 0 and res.vregReg[cs] >= 19
 		{
-			if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
+			pr = res.vregReg[cs]
+			if !segmentsOverlapCopy(vS, vE, hotStart[pr], hotEnd[pr], copyPos[bestV])
 			{
-				res.vregReg[bestV] = r
-				hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
-				hotStart[r] = hs
-				hotEnd[r] = he
-				usedMask = usedMask | (uint64(1) << uint64(r))
-				break
+				res.vregReg[bestV] = pr
+				hs, he = mergeSegmentsIntoList(hotStart[pr], hotEnd[pr], vS, vE)
+				hotStart[pr] = hs
+				hotEnd[pr] = he
+				usedMask = usedMask | (uint64(1) << uint64(pr))
+				assignedA1 = true
+			}
+		}
+		if !assignedA1
+		{
+			for r = availRegs
+			{
+				if !segmentsOverlapList(vS, vE, hotStart[r], hotEnd[r])
+				{
+					res.vregReg[bestV] = r
+					hs, he = mergeSegmentsIntoList(hotStart[r], hotEnd[r], vS, vE)
+					hotStart[r] = hs
+					hotEnd[r] = he
+					usedMask = usedMask | (uint64(1) << uint64(r))
+					break
+				}
 			}
 		}
 	}
@@ -2097,8 +2175,22 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		vS = segStart[bestV]
 		vE = segEnd[bestV]
 		assigned = false
+		cs = copySrc[bestV]
+		if cs >= 0 and res.vregReg[cs] >= 0
+		{
+			pr = res.vregReg[cs]
+			if !segmentsOverlapCopy(vS, vE, hotStart[pr], hotEnd[pr], copyPos[bestV])
+			{
+				res.vregReg[bestV] = pr
+				hs, he = mergeSegmentsIntoList(hotStart[pr], hotEnd[pr], vS, vE)
+				hotStart[pr] = hs
+				hotEnd[pr] = he
+				if pr >= 19 { usedMask = usedMask | (uint64(1) << uint64(pr)) }
+				assigned = true
+			}
+		}
 		ah = abiHint[bestV]
-		if ah >= 0 and !segmentsOverlapList(vS, vE, hotStart[ah], hotEnd[ah])
+		if !assigned and ah >= 0 and !segmentsOverlapList(vS, vE, hotStart[ah], hotEnd[ah])
 		{
 			res.vregReg[bestV] = ah
 			hs, he = mergeSegmentsIntoList(hotStart[ah], hotEnd[ah], vS, vE)
@@ -2150,8 +2242,22 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 		assigned = false
 		if !crossesCall[v]
 		{
+			cs = copySrc[v]
+			if cs >= 0 and res.vregReg[cs] >= 0
+			{
+				pr = res.vregReg[cs]
+				if !segmentsOverlapCopy(vS, vE, hotStart[pr], hotEnd[pr], copyPos[v])
+				{
+					res.vregReg[v] = pr
+					hs, he = mergeSegmentsIntoList(hotStart[pr], hotEnd[pr], vS, vE)
+					hotStart[pr] = hs
+					hotEnd[pr] = he
+					if pr >= 19 { usedMask = usedMask | (uint64(1) << uint64(pr)) }
+					assigned = true
+				}
+			}
 			ah = abiHint[v]
-			if ah >= 0 and !segmentsOverlapList(vS, vE, hotStart[ah], hotEnd[ah])
+			if !assigned and ah >= 0 and !segmentsOverlapList(vS, vE, hotStart[ah], hotEnd[ah])
 			{
 				res.vregReg[v] = ah
 				hs, he = mergeSegmentsIntoList(hotStart[ah], hotEnd[ah], vS, vE)

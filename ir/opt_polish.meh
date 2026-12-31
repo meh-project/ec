@@ -529,6 +529,23 @@ fn eliminateRedundantExtendsAndMasksWithScratch(f:Function, sc:optScratch) bool
 			{
 				zw = zeroW[inst.src1]
 				if inst.size <= 4 and zw > 4 { zw = 4 }
+				if inst.src2 >= 0 and inst.src2 < nV and constKnown[inst.src2]
+				{
+					sh = int64(constVal[inst.src2])
+					if inst.size == 4 and sh >= 1 and sh < 32
+					{
+						if sh >= 24 { zw = 1 }
+						else if sh >= 16 and zw > 2 { zw = 2 }
+						if sw > 4 { sw = 4 }
+					}
+					else if inst.size == 8 and sh >= 32 and sh < 64
+					{
+						if sh >= 56 { zw = 1 }
+						else if sh >= 48 and zw > 2 { zw = 2 }
+						else if zw > 4 { zw = 4 }
+						if sh >= 33 and sw > 4 { sw = 4 }
+					}
+				}
 				if zw == 1 { sw = 2 }
 				else if zw == 2 { sw = 4 }
 			}
@@ -4060,8 +4077,52 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 	}
 	if !hasCandSh { ret false }
 
-	// Verify every use of each candidate sh is a same-block OpAdd(8, base, sh) + OpLoadMem/OpStoreMem(size == 1<<k)
-	// and that shSrc is not redefined between shIdx and the use.
+	// Map labels and record the earliest branch source targeting each label so cross-block
+	// unsharing can prove no branch from before shIdx[v] enters (shIdx[v], i].
+	lc = f.labelCount
+	labelPos = make([]int64, lc, lc)
+	for l = 0; l < lc; l += 1 { labelPos[l] = -1 }
+	hasIndirectBr = false
+	for i = 0; i < n; i += 1
+	{
+		inst = insts[i]
+		if inst.op == OpLabel and inst.labelId >= 0 and inst.labelId < lc { labelPos[inst.labelId] = i }
+		else if inst.op == OpIndirectBr or inst.op == OpAddrLabel or (inst.op == OpInlineAsm and len(inst.asmLabels) > 0) { hasIndirectBr = true }
+	}
+	minSrcToLabel = make([]int64, n, n)
+	for i = 0; i < n; i += 1 { minSrcToLabel[i] = n }
+	for i = 0; i < n; i += 1
+	{
+		inst = insts[i]
+		if inst.op == OpBr or inst.op == OpCondBr or inst.op == OpSwitch
+		{
+			if inst.labelId >= 0 and inst.labelId < lc
+			{
+				p = labelPos[inst.labelId]
+				if p >= 0 and i < minSrcToLabel[p] { minSrcToLabel[p] = i }
+			}
+			if inst.falseLabel >= 0 and inst.falseLabel < lc
+			{
+				p = labelPos[inst.falseLabel]
+				if p >= 0 and i < minSrcToLabel[p] { minSrcToLabel[p] = i }
+			}
+			if inst.op == OpSwitch
+			{
+				for ci = 0; ci < len(inst.switchLabels); ci += 1
+				{
+					sl = inst.switchLabels[ci]
+					if sl >= 0 and sl < lc
+					{
+						p = labelPos[sl]
+						if p >= 0 and i < minSrcToLabel[p] { minSrcToLabel[p] = i }
+					}
+				}
+			}
+		}
+	}
+
+	// Verify every use of each candidate sh is an OpAdd(8, base, sh) + [OpConst(0)] + OpLoadMem/OpStoreMem(size == 1<<k)
+	// and that shSrc is not redefined on any path from shIdx to the use.
 	curBlock = 0
 	sc.cvFirstPos = optEnsureInt(sc.cvFirstPos, n, -1)
 	addUnshare = sc.cvFirstPos
@@ -4084,20 +4145,36 @@ fn unshareScaledIndexShift(f:Function, sc:optScratch) bool
 			{
 				sv = shSrc[v]
 				sameBlk = curBlock == shBlock[v]
-				invariantDef = defCount[sv] == 1 and defBlock[sv] == shBlock[v] and defIdx[sv] < shIdx[v]
-				if sameBlk or invariantDef
+				invariantDef = defCount[sv] == 1 and defIdx[sv] < shIdx[v]
+				allDefsBefore = !hasIndirectBr and defIdx[sv] < shIdx[v]
+				if sameBlk or invariantDef or allDefsBefore
 				{
-					mInst = insts[i + 1]
 					wantSz = int64(1) << shK[v]
-					if mInst.size == wantSz and ((mInst.op == OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
+					mInst = insts[i + 1]
+					matchedMem = mInst.size == wantSz and ((mInst.op == OpLoadMem and mInst.src1 == inst.dst) or (mInst.op == OpStoreMem and mInst.src1 == inst.dst and mInst.src2 != inst.dst))
+					if !matchedMem and i + 2 < n and mInst.op == OpConst and !mInst.isFloat and mInst.imm == uint64(0) and mInst.dst >= 0 and mInst.dst < vc and useCount[mInst.dst] == 1
 					{
-						// Verify shSrc[v] is not redefined between shIdx[v] and i.
+						m2 = insts[i + 2]
+						if m2.op == OpStoreMem and m2.size == wantSz and m2.src1 == inst.dst and m2.src2 == mInst.dst and m2.src2 != inst.dst
+						{
+							matchedMem = true
+						}
+					}
+					if matchedMem
+					{
+						// Verify shSrc[v] is not redefined between shIdx[v] and i, and for cross-block
+						// multi-def sv that no branch from before shIdx[v] enters (shIdx[v], i].
 						srcSafe = true
 						if !invariantDef
 						{
 							for k = shIdx[v] + 1; k < i; k += 1
 							{
 								if insts[k].dst == sv or insts[k].dst2 == sv
+								{
+									srcSafe = false
+									break
+								}
+								if !sameBlk and insts[k].op == OpLabel and minSrcToLabel[k] < shIdx[v]
 								{
 									srcSafe = false
 									break

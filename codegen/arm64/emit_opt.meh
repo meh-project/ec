@@ -2460,6 +2460,19 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 								i += 3 + used
 								continue
 							}
+							// Fold scaled 64-bit store of 0: OpConst(k) + OpShl + OpAdd + OpConst(0) + OpStoreMem(ptr, zero)
+							if baseV >= 0 and baseV < f.vregCount and baseV != inst.dst and baseV != next.dst and i + 4 < n and mInst.op == ir.OpConst and !mInst.isFloat and mInst.imm == uint64(0) and mInst.dst >= 0 and mInst.dst < f.vregCount and mInst.dst != baseV and mInst.dst != otherSrc and mInst.dst != aInst.dst and isDeadAfter(f.insts, ra, i + 4, mInst.dst, vregUses)
+							{
+								m2 = f.insts[i + 4]
+								if m2.op == ir.OpStoreMem and !m2.isFloat and isValidRegMemSize(m2.size, false) and m2.size == (int64(1) << int64(inst.imm)) and m2.src1 == aInst.dst and m2.src2 == mInst.dst and isDeadAfter(f.insts, ra, i + 4, aInst.dst, vregUses)
+								{
+									rbase = em.loadVregReg(baseV, 9)
+									ridx = em.loadVregReg(otherSrc, 10)
+									em.emitStoreMemReg(31, rbase, ridx, 3, true, m2.size, false)
+									i += 5
+									continue
+								}
+							}
 							// RMW pair: OpConst(k) + OpShl + OpAdd(base, sh) + OpLoadMem + 1..4 pure ALU + OpStoreMem(same ptr).
 							if rmwStoreIdx < 0 and baseV >= 0 and baseV < f.vregCount and baseV != inst.dst and baseV != next.dst and baseV < len(ra.vregReg) and otherSrc < len(ra.vregReg) and ra.vregReg[baseV] >= 0 and ra.vregReg[otherSrc] >= 0 and mInst.op == ir.OpLoadMem and mInst.src1 == aInst.dst and mInst.dst != baseV and mInst.dst != otherSrc and mInst.dst != aInst.dst and isValidRegMemSize(mInst.size, mInst.isFloat) and mInst.size == (int64(1) << int64(inst.imm))
 							{
@@ -3365,5 +3378,118 @@ fn emitFunctionBody(em:emitter, fnIdx:int64, f:ir.Function, ra:regAllocResult)
 
 		emitIRInst(em, fnIdx, inst)
 		i += 1
+	}
+}
+
+// arm64UseOnlyReadsLow32 reports whether instruction u only reads the low 32 bits
+// (or low 6 shift-count bits) of vreg v on ARM64.
+fn arm64UseOnlyReadsLow32(u:ir.Inst, v:int64) bool
+{
+	op = u.op
+	for a = u.args
+	{
+		if a == v { ret false }
+	}
+	if u.sretVreg == v
+	{
+		if op == ir.OpSelect and !u.isFloat and u.size <= 4 and u.src1 != v
+		{
+			// OK as false-arm of 32-bit select; still check src2 below if also v.
+		}
+		else
+		{
+			ret false
+		}
+	}
+	if u.isFloat { ret false }
+	// 64-bit or 32-bit variable shift count: ARM64 LSLV/LSRV/ASRV only reads Rm[5:0] / Rm[4:0].
+	if u.src2 == v and u.src1 != v and (op == ir.OpShl or op == ir.OpLShr or op == ir.OpAShr) and (u.size == 4 or u.size == 8)
+	{
+		ret true
+	}
+	if op == ir.OpSignExt or op == ir.OpZeroExt
+	{
+		ret u.fromSize <= 4
+	}
+	if u.size > 4 { ret false }
+	if op == ir.OpStoreMem
+	{
+		ret u.src2 == v and u.src1 != v
+	}
+	if op == ir.OpStoreLocal
+	{
+		ret u.src1 == v
+	}
+	if op == ir.OpSelect
+	{
+		ret u.src1 != v
+	}
+	if (op >= ir.OpAdd and op <= ir.OpBitNot) or (op >= ir.OpCmpEq and op <= ir.OpCmpUGe) or op == ir.OpClz or op == ir.OpCtz or op == ir.OpBswap or op == ir.OpAbs
+	{
+		ret true
+	}
+	ret false
+}
+
+// stripDeadArm64Extends converts 4->8 OpSignExt/OpZeroExt whose dst is only consumed
+// by 32-bit ops or ARM64 variable shift counts into coalesceable 8->8 copies.
+fn stripDeadArm64Extends(f:ir.Function)
+{
+	vc = f.vregCount
+	n = len(f.insts)
+	if vc <= 0 or n <= 0 { ret }
+	defCnt = make([]int64, vc, vc)
+	candIdx = make([]int64, vc, vc)
+	for v = 0; v < vc; v += 1 { candIdx[v] = -1 }
+	hasCand = false
+	for i = 0; i < n; i += 1
+	{
+		inst = f.insts[i]
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCnt[inst.dst] += 1
+			if (inst.op == ir.OpSignExt or inst.op == ir.OpZeroExt) and !inst.isFloat and inst.fromSize == 4 and inst.size == 8 and inst.src1 >= 0 and inst.src1 < vc
+			{
+				candIdx[inst.dst] = i
+				hasCand = true
+			}
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc
+		{
+			defCnt[inst.dst2] += 1
+		}
+	}
+	if !hasCand { ret }
+	for v = 0; v < vc; v += 1
+	{
+		if candIdx[v] >= 0 and defCnt[v] != 1 { candIdx[v] = -1 }
+	}
+	for i = 0; i < n; i += 1
+	{
+		u = f.insts[i]
+		if u.src1 >= 0 and u.src1 < vc and candIdx[u.src1] >= 0
+		{
+			if !arm64UseOnlyReadsLow32(u, u.src1) { candIdx[u.src1] = -1 }
+		}
+		if u.src2 >= 0 and u.src2 < vc and candIdx[u.src2] >= 0
+		{
+			if !arm64UseOnlyReadsLow32(u, u.src2) { candIdx[u.src2] = -1 }
+		}
+		if u.sretVreg >= 0 and u.sretVreg < vc and candIdx[u.sretVreg] >= 0
+		{
+			if !arm64UseOnlyReadsLow32(u, u.sretVreg) { candIdx[u.sretVreg] = -1 }
+		}
+		for a = u.args
+		{
+			if a >= 0 and a < vc and candIdx[a] >= 0 { candIdx[a] = -1 }
+		}
+	}
+	for v = 0; v < vc; v += 1
+	{
+		idx = candIdx[v]
+		if idx >= 0
+		{
+			f.insts[idx].fromSize = 8
+		}
 	}
 }
