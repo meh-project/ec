@@ -136,12 +136,89 @@ fn parseTemplateParamListBody(p:parser) []TemplateParam
 		}
 		else
 		{
-			// Non-type template parameter (`size_t N = 4`), parenthesised ref/ptr NTTP (`auto (&Arr)`), or C++20 concept-constrained type parameter (`Concept T = DefaultT`)
+			// Non-type template parameter (`size_t N = 4`), parenthesised ref/ptr/member-ptr NTTP (`auto (&Arr)`, `R(I::*func)(Args...) const`), or C++20 concept-constrained type parameter (`Concept T = DefaultT`)
 			vt = p.parseType()
 			isPack = vt.isPack or p.eat(cpplex.TokEllipsis)
 			isConceptTP = vt.kind == TypeNamed and p.concepts[vt.name]
 			pname = ""
-			if p.peekKind() == cpplex.TokLParen and (p.peekAtKind(1) == cpplex.TokAmp or p.peekAtKind(1) == cpplex.TokStar)
+			isMemPtrTP = false
+			if p.peekKind() == cpplex.TokLParen
+			{
+				mpIdx:int64 = 1
+				if p.peekAtKind(mpIdx) == cpplex.TokColonColon { mpIdx += 1 }
+				for p.peekAtKind(mpIdx) == cpplex.TokIdent and p.peekAtKind(mpIdx + 1) == cpplex.TokColonColon
+				{
+					mpIdx += 2
+					if p.peekAtKind(mpIdx) == cpplex.TokStar { isMemPtrTP = true; break }
+				}
+			}
+			if isMemPtrTP
+			{
+				p.advance() // (
+				if p.peekKind() == cpplex.TokColonColon { p.advance() }
+				mpParts = new([]string)
+				for p.peekKind() == cpplex.TokIdent and p.peekAtKind(1) == cpplex.TokColonColon
+				{
+					append(mpParts, p.advanceText())
+					p.advance()
+					if p.peekKind() == cpplex.TokStar { break }
+				}
+				p.advance() // *
+				for p.eat(cpplex.TokConst) or (p.peekKind() == cpplex.TokIdent and p.peekText() == "volatile")
+				{
+					if p.peekKind() == cpplex.TokIdent and p.peekText() == "volatile" { p.skip() }
+				}
+				_ = p.parseAttributes()
+				if p.eat(cpplex.TokEllipsis) { isPack = true }
+				if p.peekKind() == cpplex.TokIdent { pname = p.advanceText() }
+				p.expectKind(cpplex.TokRParen, "')'")
+				if p.peekKind() == cpplex.TokLParen
+				{
+					fpParams, _ = parseParamListVariadic(p)
+					fpTypes = new([]Type)
+					for fpp = fpParams
+					{
+						fpt = fpp.type
+						if fpp.isPack and fpt != nil and !fpt.isPack
+						{
+							fpt = fpt.clone()
+							fpt.isPack = true
+						}
+						append(fpTypes, fpt)
+					}
+					mpIsConst = false
+					for
+					{
+						if p.eat(cpplex.TokConst) { mpIsConst = true; continue }
+						if p.eat(cpplex.TokAmp) or p.eat(cpplex.TokAndAnd) { continue }
+						if p.peekKind() == cpplex.TokIdent and p.peekText() == "volatile" { p.skip(); continue }
+						if p.eat(cpplex.TokNoexcept)
+						{
+							if p.eat(cpplex.TokLParen)
+							{
+								_ = parseExpr(p)
+								p.expectKind(cpplex.TokRParen, "')'")
+							}
+							continue
+						}
+						break
+					}
+					ftTP = MakeFuncType(vt, fpTypes)
+					ftTP.isConst = mpIsConst
+					if len(mpParts) > 0
+					{
+						mpQuals:[]string = nil
+						if len(mpParts) > 1 { mpQuals = mpParts[:len(mpParts) - 1] }
+						ftTP.enclosingClass = MakeNamedType(mpQuals, mpParts[len(mpParts) - 1])
+					}
+					vt = MakePtrType(ftTP)
+				}
+				else
+				{
+					vt = MakePtrType(vt)
+				}
+			}
+			else if p.peekKind() == cpplex.TokLParen and (p.peekAtKind(1) == cpplex.TokAmp or p.peekAtKind(1) == cpplex.TokStar)
 			{
 				p.advance() // (
 				isRefTP = p.advance().kind == cpplex.TokAmp
@@ -1511,6 +1588,66 @@ fn parseClassDeclEx(p:parser, isClass:bool, isUnion:bool, isExported:bool, isTyp
 				continue
 			}
 			break
+		}
+
+		// Inline struct/class/union with leading storage-class specifiers, e.g. `static struct Foo { ... } bar;`
+		if (p.peekKind() == cpplex.TokStruct or p.peekKind() == cpplex.TokClass or p.peekKind() == cpplex.TokUnion) and
+			(p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon or p.peekAtKind(1) == cpplex.TokLBracket or p.peekAtKind(1) == cpplex.TokAlignas or
+			(p.peekAtKind(1) == cpplex.TokIdent and (p.peekAtText(1) == "__attribute__" or p.peekAtText(1) == "__attribute" or p.peekAtKind(2) == cpplex.TokLBrace or p.peekAtKind(2) == cpplex.TokColon or (p.peekAtKind(2) == cpplex.TokIdent and p.peekAtText(2) == "final"))))
+		{
+			isAnonNested2 = p.peekAtKind(1) == cpplex.TokLBrace or p.peekAtKind(1) == cpplex.TokColon
+			nkw2 = p.advance().kind
+			ncd2 = parseClassDecl(p, nkw2 == cpplex.TokClass, nkw2 == cpplex.TokUnion, false, msp)
+			if isAnonNested2 and ncd2.kind == DeclClass and ncd2.name != ""
+			{
+				fldName2 = ncd2.name
+				ncd2.name = "__anon_member_" + msp.line.str() + "_" + p.nextAnonId().str()
+				ncd2.access = curAccess
+				ncd2.templateParams = memTParams
+				append(d.decls, ncd2)
+				fd2 = new Decl(DeclVar, fldName2, msp)
+				fd2.access = curAccess
+				fd2.isStatic = isStatic
+				fd2.isInline = isInline
+				fd2.isConstexpr = isConstexpr
+				fd2.isConstinit = isConstinit
+				fd2.isMutable = isMutable
+				fd2.type = MakeNamedType(nil, ncd2.name)
+				if leadingConst { fd2.type = fd2.type.withConst(true) }
+				fd2.alignExpr = fAlignE
+				fd2.alignType = fAlignT
+				append(d.fields, fd2)
+				continue
+			}
+			if ncd2.kind == DeclExportBlock and len(ncd2.decls) >= 2 and ncd2.decls[0].kind == DeclClass
+			{
+				ncd2.decls[0].access = curAccess
+				ncd2.decls[0].templateParams = memTParams
+				append(d.decls, ncd2.decls[0])
+				for di2 = 1; di2 < len(ncd2.decls); di2 += 1
+				{
+					fd2 = new Decl(DeclVar, ncd2.decls[di2].name, ncd2.decls[di2].span)
+					fd2.access = curAccess
+					fd2.isStatic = isStatic
+					fd2.isInline = isInline
+					fd2.isConstexpr = isConstexpr
+					fd2.isConstinit = isConstinit
+					fd2.isMutable = isMutable
+					fd2.type = ncd2.decls[di2].type
+					if leadingConst and !fd2.type.isConst { fd2.type = fd2.type.withConst(true) }
+					fd2.initExpr = ncd2.decls[di2].initExpr
+					fd2.hasDirectInit = ncd2.decls[di2].hasDirectInit
+					fd2.initArgs = ncd2.decls[di2].initArgs
+					fd2.alignExpr = fAlignE
+					fd2.alignType = fAlignT
+					append(d.fields, fd2)
+				}
+				continue
+			}
+			ncd2.access = curAccess
+			ncd2.templateParams = memTParams
+			append(d.decls, ncd2)
+			continue
 		}
 
 		// Destructor: `~ClassName() { ... }` or `virtual ~ClassName() = default;`
