@@ -1,6 +1,7 @@
 @mod cppsema
 @inc cppparse
 @inc diag
+@inc strings
 
 // Compile-time constexpr function interpreter and type-trait compiler intrinsics.
 
@@ -803,6 +804,50 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 			if okFV2 { ret fv2, true }
 		}
 	}
+	if e.kind == cppparse.ExprAssign and e.left != nil and e.left.kind == cppparse.ExprMember and e.left.left != nil and fr.hasStructs
+	{
+		arrBase:cppparse.Expr = nil
+		arrIdxExpr:cppparse.Expr = nil
+		if e.left.left.kind == cppparse.ExprIndex and e.left.left.left != nil and e.left.left.left.kind == cppparse.ExprIdent
+		{
+			arrBase = e.left.left.left
+			arrIdxExpr = e.left.left.right
+		}
+		else if e.left.left.kind == cppparse.ExprCall and e.left.left.left != nil and e.left.left.left.kind == cppparse.ExprMember and e.left.left.left.name == "operator[]" and e.left.left.left.left != nil and e.left.left.left.left.kind == cppparse.ExprIdent and len(e.left.left.args) == 1
+		{
+			arrBase = e.left.left.left.left
+			arrIdxExpr = e.left.left.args[0]
+		}
+		if arrBase != nil and arrIdxExpr != nil
+		{
+			smArr, okSMA = fr.structs[arrBase.name]
+			if okSMA
+			{
+				idxV, okIdx = evalConstExprInFrame(c, arrIdxExpr, fr)
+				if !okIdx { ret 0, false }
+				rv, okR = evalConstExprInFrame(c, e.right, fr)
+				if !okR { ret 0, false }
+				fkey = "[" + idxV.str() + "]." + e.left.name
+				if e.op == cppparse.AssignEq
+				{
+					smArr[fkey] = rv
+					ret rv, true
+				}
+				cur, okC = smArr[fkey]
+				if !okC { cur = 0 }
+				nv = cur
+				if e.op == cppparse.AssignAdd { nv = cur + rv }
+				else if e.op == cppparse.AssignSub { nv = cur - rv }
+				else if e.op == cppparse.AssignMul { nv = cur * rv }
+				else if e.op == cppparse.AssignAnd { nv = cur & rv }
+				else if e.op == cppparse.AssignOr { nv = cur | rv }
+				else if e.op == cppparse.AssignXor { nv = cur ^ rv }
+				else { ret 0, false }
+				smArr[fkey] = nv
+				ret nv, true
+			}
+		}
+	}
 	if e.kind == cppparse.ExprAssign and e.left != nil and e.left.kind == cppparse.ExprMember and e.left.left != nil and e.left.left.kind == cppparse.ExprIdent and fr.hasStructs
 	{
 		sm, okSM = fr.structs[e.left.left.name]
@@ -1142,7 +1187,7 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 				ret v0, true
 			}
 		}
-		if e.left != nil and e.left.kind == cppparse.ExprIdent and (e.left.name == "min" or e.left.name == "max") and len(e.args) == 1 and e.args[0].kind == cppparse.ExprInitList and len(e.args[0].args) > 0
+		if e.left != nil and e.left.kind == cppparse.ExprIdent and (e.left.name == "min" or e.left.name == "max") and len(e.args) == 1 and (e.args[0].kind == cppparse.ExprInitList or e.args[0].kind == cppparse.ExprConstruct) and len(e.args[0].args) > 0
 		{
 			bestVal, okBest = evalConstExprInFrame(c, e.args[0].args[0], fr)
 			if okBest
@@ -1226,7 +1271,9 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 		}
 		if s.varType != nil
 		{
+			prevScVT = pushConstFrameScope(c, fr)
 			vtS = resolveType(c, s.varType, s.span).stripRef()
+			c.scope = prevScVT
 			if vtS != nil and vtS.kind == cppparse.TypeStruct
 			{
 				sm = emptyIntMap
@@ -2146,7 +2193,36 @@ fn evalConstexprCallWithFrameInner(c:checker, e:cppparse.Expr, callerFr:cexprFra
 		else
 		{
 			lmEnt, hasLM = c.lazyMethods[sig.mangledName]
-			if hasLM and lmEnt.body != nil { fnDecl.body = lmEnt.body }
+			if hasLM
+			{
+				if lmEnt.body == nil and lmEnt.decl != nil and lmEnt.decl.hasDeferredBody
+				{
+					materializeDeferredBody(c, lmEnt.decl)
+					lmEnt.body = lmEnt.decl.body
+				}
+				if lmEnt.body != nil { fnDecl.body = lmEnt.body }
+			}
+		}
+	}
+	if !hasBody or fnDecl == nil or fnDecl.body == nil
+	{
+		lmEnt2, hasLM2 = c.lazyMethods[sig.mangledName]
+		if hasLM2 and lmEnt2.decl != nil
+		{
+			if lmEnt2.body == nil and lmEnt2.decl.hasDeferredBody
+			{
+				materializeDeferredBody(c, lmEnt2.decl)
+				lmEnt2.body = lmEnt2.decl.body
+			}
+			if lmEnt2.decl.body == nil and lmEnt2.body != nil
+			{
+				lmEnt2.decl.body = lmEnt2.body
+			}
+			if lmEnt2.decl.body != nil
+			{
+				fnDecl = lmEnt2.decl
+				hasBody = true
+			}
 		}
 	}
 	if !hasBody or fnDecl == nil or fnDecl.body == nil
@@ -2241,7 +2317,36 @@ fn loadConstexprBodyDecl(c:checker, sig:cppparse.FuncSig, sp:diag.Span) cppparse
 		else
 		{
 			lmEnt, hasLM = c.lazyMethods[sig.mangledName]
-			if hasLM and lmEnt.body != nil { fnDecl.body = lmEnt.body }
+			if hasLM
+			{
+				if lmEnt.body == nil and lmEnt.decl != nil and lmEnt.decl.hasDeferredBody
+				{
+					materializeDeferredBody(c, lmEnt.decl)
+					lmEnt.body = lmEnt.decl.body
+				}
+				if lmEnt.body != nil { fnDecl.body = lmEnt.body }
+			}
+		}
+	}
+	if !hasBody or fnDecl == nil or fnDecl.body == nil
+	{
+		lmEnt2, hasLM2 = c.lazyMethods[sig.mangledName]
+		if hasLM2 and lmEnt2.decl != nil
+		{
+			if lmEnt2.body == nil and lmEnt2.decl.hasDeferredBody
+			{
+				materializeDeferredBody(c, lmEnt2.decl)
+				lmEnt2.body = lmEnt2.decl.body
+			}
+			if lmEnt2.decl.body == nil and lmEnt2.body != nil
+			{
+				lmEnt2.decl.body = lmEnt2.body
+			}
+			if lmEnt2.decl.body != nil
+			{
+				fnDecl = lmEnt2.decl
+				hasBody = true
+			}
 		}
 	}
 	if !hasBody or fnDecl == nil or fnDecl.body == nil
@@ -2358,14 +2463,79 @@ fn evalConstexprCtor(c:checker, st:cppparse.Type, ctor:cppparse.FuncSig, args:[]
 fn evalConstStructExpr(c:checker, e:cppparse.Expr, fr:cexprFrame, expectedT:cppparse.Type) map[string]int64, bool
 {
 	if e == nil { ret emptyIntMap, false }
-	if e.kind == cppparse.ExprIdent and len(e.qualifiers) == 0 and fr != nil and fr.hasStructs
+	if e.kind == cppparse.ExprIdent and len(e.qualifiers) == 0
 	{
-		sm, okSM = fr.structs[e.name]
-		if okSM
+		if fr != nil and fr.hasStructs
 		{
-			cp = new(map[string]int64)
-			for k, v = sm { cp[k] = v }
-			ret cp, true
+			sm, okSM = fr.structs[e.name]
+			if okSM
+			{
+				cp = new(map[string]int64)
+				for k, v = sm { cp[k] = v }
+				ret cp, true
+			}
+		}
+		if c.scope != nil
+		{
+			lvS, okLS = c.scope.lookup(e.name)
+			if okLS and lvS.hasConstStruct
+			{
+				cp2 = new(map[string]int64)
+				for k, v = lvS.constStructVals { cp2[k] = v }
+				ret cp2, true
+			}
+		}
+	}
+	if e.kind == cppparse.ExprIndex and e.left != nil and e.right != nil
+	{
+		baseM, okBM = evalConstStructExpr(c, e.left, fr, nil)
+		if okBM
+		{
+			idxV:int64 = 0
+			okIdx = false
+			if fr != nil { idxV, okIdx = evalConstExprInFrame(c, e.right, fr) }
+			else { idxV, okIdx = evalConstInt(c, e.right) }
+			if okIdx
+			{
+				pref = "[" + idxV.str() + "]."
+				sub = new(map[string]int64)
+				foundSub = false
+				for k, v = baseM
+				{
+					if strings.HasPrefix(k, pref)
+					{
+						sub[strings.Substring(k, len(pref), len(k) - len(pref))] = v
+						foundSub = true
+					}
+				}
+				if foundSub { ret sub, true }
+			}
+		}
+	}
+	if e.kind == cppparse.ExprCall and e.left != nil and e.left.kind == cppparse.ExprMember and e.left.name == "operator[]" and e.left.left != nil and len(e.args) == 1
+	{
+		baseM2, okBM2 = evalConstStructExpr(c, e.left.left, fr, nil)
+		if okBM2
+		{
+			idxV2:int64 = 0
+			okIdx2 = false
+			if fr != nil { idxV2, okIdx2 = evalConstExprInFrame(c, e.args[0], fr) }
+			else { idxV2, okIdx2 = evalConstInt(c, e.args[0]) }
+			if okIdx2
+			{
+				pref2 = "[" + idxV2.str() + "]."
+				sub2 = new(map[string]int64)
+				foundSub2 = false
+				for k, v = baseM2
+				{
+					if strings.HasPrefix(k, pref2)
+					{
+						sub2[strings.Substring(k, len(pref2), len(k) - len(pref2))] = v
+						foundSub2 = true
+					}
+				}
+				if foundSub2 { ret sub2, true }
+			}
 		}
 	}
 	if e.kind == cppparse.ExprInitList or e.kind == cppparse.ExprConstruct
@@ -2435,7 +2605,7 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 {
 	if c.constexprDepth >= 32 { ret emptyIntMap, false }
 	// Functional-style struct construction parsed as ExprCall: `Type(args...)` or `Template<Args...>(args...)`
-	if e.left != nil and e.left.kind == cppparse.ExprIdent
+	if (e.resolvedFunc == nil or e.resolvedFunc.isCtor) and e.left != nil and e.left.kind == cppparse.ExprIdent
 	{
 		ct:cppparse.Type = nil
 		okCT = false
@@ -2523,7 +2693,45 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 	}
 	if sig == nil and e.left != nil and e.left.kind == cppparse.ExprIdent
 	{
-		if len(e.left.templateArgs) == 0
+		if e.left.targetType != nil
+		{
+			ownerTS = resolveType(c, e.left.targetType, e.span)
+			if ownerTS != nil and ownerTS.kind == cppparse.TypeStruct
+			{
+				if !ownerTS.isComplete { ensureClassComplete(c, ownerTS) }
+				if len(e.left.templateArgs) == 0
+				{
+					for m = ownerTS.methods
+					{
+						if m.name == e.left.name and m.isStatic and m.isConstexpr and len(e.args) >= m.minArgs and len(e.args) <= len(m.paramTypes)
+						{
+							sig = m
+							break
+						}
+					}
+				}
+			}
+		}
+		if sig == nil and len(e.left.qualifiers) > 0
+		{
+			ownerTS2, okOTS2 = lookupType(c, e.left.qualifiers[:len(e.left.qualifiers) - 1], e.left.qualifiers[len(e.left.qualifiers) - 1])
+			if okOTS2 and ownerTS2 != nil and ownerTS2.kind == cppparse.TypeStruct
+			{
+				if !ownerTS2.isComplete { ensureClassComplete(c, ownerTS2) }
+				if len(e.left.templateArgs) == 0
+				{
+					for m = ownerTS2.methods
+					{
+						if m.name == e.left.name and m.isStatic and m.isConstexpr and len(e.args) >= m.minArgs and len(e.args) <= len(m.paramTypes)
+						{
+							sig = m
+							break
+						}
+					}
+				}
+			}
+		}
+		if sig == nil and len(e.left.templateArgs) == 0
 		{
 			cands, found = lookupFuncSet(c, e.left.qualifiers, e.left.name)
 			if found
