@@ -2123,6 +2123,133 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 				l.fnCur.emit(new ir.Inst(ir.OpAtomicFence))
 				ret l.emitConst(0, 8)
 			}
+			if e.left.name == "__atomic_load" and len(e.args) >= 3
+			{
+				addr = lowerExpr(l, e.args[0])
+				retAddr = lowerExpr(l, e.args[1])
+				ptA = e.args[0].type.stripRef()
+				sz:int64 = 8
+				isU = true
+				isF = false
+				if ptA.kind == cppparse.TypePtr and ptA.elem != nil
+				{
+					sz = ptA.elem.size
+					isU = ptA.elem.isUnsigned or ptA.elem.kind == cppparse.TypeStruct
+					isF = ptA.elem.isFloat()
+				}
+				if sz <= 0 or sz > 8 { sz = 8 }
+				ld = new ir.Inst(ir.OpAtomicLoad)
+				ld.dst = l.fnCur.newVreg()
+				ld.src1 = addr
+				ld.size = sz
+				ld.isUnsigned = isU
+				ld.isFloat = isF
+				l.fnCur.emit(ld)
+				l.emitStoreMem(retAddr, ld.dst, sz, isF)
+				ret l.emitConst(0, 8)
+			}
+			if e.left.name == "__atomic_store" and len(e.args) >= 3
+			{
+				addr = lowerExpr(l, e.args[0])
+				valAddr = lowerExpr(l, e.args[1])
+				ptA = e.args[0].type.stripRef()
+				sz:int64 = 8
+				isU = true
+				isF = false
+				if ptA.kind == cppparse.TypePtr and ptA.elem != nil
+				{
+					sz = ptA.elem.size
+					isU = ptA.elem.isUnsigned or ptA.elem.kind == cppparse.TypeStruct
+					isF = ptA.elem.isFloat()
+				}
+				if sz <= 0 or sz > 8 { sz = 8 }
+				val = l.emitLoadMem(valAddr, sz, isU, isF)
+				st = new ir.Inst(ir.OpAtomicStore)
+				st.src1 = addr
+				st.src2 = val
+				st.size = sz
+				st.isFloat = isF
+				l.fnCur.emit(st)
+				ret l.emitConst(0, 8)
+			}
+			if e.left.name == "__atomic_exchange" and len(e.args) >= 4
+			{
+				addr = lowerExpr(l, e.args[0])
+				valAddr = lowerExpr(l, e.args[1])
+				retAddr = lowerExpr(l, e.args[2])
+				ptA = e.args[0].type.stripRef()
+				sz:int64 = 8
+				isU = true
+				isF = false
+				if ptA.kind == cppparse.TypePtr and ptA.elem != nil
+				{
+					sz = ptA.elem.size
+					isU = ptA.elem.isUnsigned or ptA.elem.kind == cppparse.TypeStruct
+					isF = ptA.elem.isFloat()
+				}
+				if sz <= 0 or sz > 8 { sz = 8 }
+				val = l.emitLoadMem(valAddr, sz, isU, isF)
+				rmw = new ir.Inst(ir.OpAtomicRMW)
+				rmw.dst = l.fnCur.newVreg()
+				rmw.src1 = addr
+				rmw.src2 = val
+				rmw.imm = 0
+				rmw.size = sz
+				rmw.isUnsigned = isU
+				rmw.isFloat = isF
+				l.fnCur.emit(rmw)
+				l.emitStoreMem(retAddr, rmw.dst, sz, isF)
+				ret l.emitConst(0, 8)
+			}
+			if e.left.name == "__atomic_compare_exchange" and len(e.args) >= 6
+			{
+				addr = lowerExpr(l, e.args[0])
+				expAddr = lowerExpr(l, e.args[1])
+				desAddr = lowerExpr(l, e.args[2])
+				ptA = e.args[0].type.stripRef()
+				sz:int64 = 8
+				isU = true
+				isF = false
+				if ptA.kind == cppparse.TypePtr and ptA.elem != nil
+				{
+					sz = ptA.elem.size
+					isU = ptA.elem.isUnsigned or ptA.elem.kind == cppparse.TypeStruct
+					isF = ptA.elem.isFloat()
+				}
+				if sz <= 0 or sz > 8 { sz = 8 }
+				expVal = l.emitLoadMem(expAddr, sz, isU, isF)
+				desVal = l.emitLoadMem(desAddr, sz, isU, isF)
+				cas = new ir.Inst(ir.OpAtomicCAS)
+				cas.dst = l.fnCur.newVreg()
+				cas.src1 = addr
+				cas.src2 = expVal
+				append(cas.args, desVal)
+				cas.size = sz
+				cas.isUnsigned = isU
+				l.fnCur.emit(cas)
+				cmpSz = sz
+				if cmpSz < 4 { cmpSz = 4 }
+				eq = new ir.Inst(ir.OpCmpEq)
+				eq.dst = l.fnCur.newVreg()
+				eq.src1 = cas.dst
+				eq.src2 = expVal
+				eq.size = cmpSz
+				eq.isUnsigned = isU
+				l.fnCur.emit(eq)
+				lblFail = l.fnCur.newLabel()
+				lblDone = l.fnCur.newLabel()
+				l.emitCondBr(eq.dst, lblDone, lblFail)
+				l.emitLabel(lblFail)
+				l.emitStoreMem(expAddr, cas.dst, sz, isF)
+				l.emitBr(lblDone)
+				l.emitLabel(lblDone)
+				ret eq.dst
+			}
+			if (e.left.name == "__atomic_always_lock_free" or e.left.name == "__atomic_is_lock_free") and len(e.args) >= 1
+			{
+				if e.hasConstVal { ret l.emitConst(e.constIntVal, 1) }
+				ret l.emitConst(1, 1)
+			}
 			if e.left.name == "__atomic_load_n" and len(e.args) >= 2
 			{
 				addr = lowerExpr(l, e.args[0])

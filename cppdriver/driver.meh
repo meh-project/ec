@@ -515,15 +515,15 @@ fn findSystemLibcxxIncludeDir(opts:driver.Options, tgt:target.Target) string
 
 fn preprocessCppFile(inPath:string, opts:driver.Options, tgt:target.Target, diags:diag.List) string, error
 {
-	srcBytes, rerr = os.ReadfileBytes(inPath)
-	if rerr != nil
-	{
-		ret "", error("ecp: cannot read '" + inPath + "': " + rerr.str())
-	}
 	po = driver.BuildPreprocOptions(opts, tgt)
 	po.isCpp = true
 	po.cppExceptions = opts.cppExceptions
 	po.cppRtti = opts.cppRtti
+	if opts.depGen or len(opts.depFile) > 0
+	{
+		po.collectDeps = true
+		po.depExcludeSys = opts.depExcludeSys
+	}
 	if !opts.noStdInc
 	{
 		cxxIncDir = ""
@@ -551,7 +551,57 @@ fn preprocessCppFile(inPath:string, opts:driver.Options, tgt:target.Target, diag
 			po.systemDirs = newSys
 		}
 	}
-	outText = preproc.RunBytes(inPath, srcBytes, po, diags)
+	outText = ""
+	if inPath != "-" and len(opts.forceIncludes) == 0
+	{
+		srcBytes, rerr = os.ReadfileBytes(inPath)
+		if rerr != nil
+		{
+			ret "", error("ecp: cannot read '" + inPath + "': " + rerr.str())
+		}
+		outText = preproc.RunBytes(inPath, srcBytes, po, diags)
+	}
+	else
+	{
+		src = ""
+		if inPath == "-"
+		{
+			s, rerr = os.Readfile("/dev/fd/0")
+			if rerr == nil { src = s }
+		}
+		else
+		{
+			sb, rerr = os.ReadfileBytes(inPath)
+			if rerr != nil
+			{
+				ret "", error("ecp: cannot read '" + inPath + "': " + rerr.str())
+			}
+			src = str(sb)
+		}
+		if len(opts.forceIncludes) > 0
+		{
+			prefix = ""
+			for inc = opts.forceIncludes
+			{
+				resolvedInc = inc
+				if !strings.HasPrefix(inc, "/") and os.Exists(inc) and !os.Isdir(inc)
+				{
+					absInc, absErr = os.AbsPath(inc)
+					if absErr == nil and len(absInc) > 0
+					{
+						resolvedInc = absInc
+					}
+				}
+				prefix = prefix + "#include \"" + resolvedInc + "\"\n"
+			}
+			src = prefix + "# 1 \"" + inPath + "\"\n" + src
+		}
+		outText = preproc.Run(inPath, src, po, diags)
+	}
+	if opts.depGen or len(opts.depFile) > 0
+	{
+		opts.lastDeps = po.outDeps
+	}
 	if diags.hasErrors()
 	{
 		diags.printAll()
@@ -602,6 +652,16 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 	if opts.dumpVersion
 	{
 		println(driver.Version)
+		ret nil
+	}
+	if opts.dumpMachine
+	{
+		dtgt, dterr = driver.ResolveTarget(opts)
+		if dterr != nil
+		{
+			ret dterr
+		}
+		println(dtgt.triple)
 		ret nil
 	}
 	if len(opts.inputs) == 0
@@ -697,6 +757,22 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			}
 		}
 		mem.SwitchArena(origArena)
+		if len(opts.lastDeps) > 0
+		{
+			depsCopy = new([]string)
+			for di = 0; di < len(opts.lastDeps); di += 1
+			{
+				ds = opts.lastDeps[di]
+				db = bytes(len(ds))
+				for dbi = 0; dbi < len(ds); dbi += 1 { db[dbi] = ds[dbi] }
+				append(depsCopy, str(db))
+			}
+			opts.lastDeps = depsCopy
+		}
+		else
+		{
+			opts.lastDeps = nil
+		}
 		feArena = mem.NewArena()
 		mem.SwitchArena(feArena)
 		srcCopy = bytes(len(srcText))
@@ -874,6 +950,11 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			if werr != nil
 			{
 				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
+			}
+			depErr = driver.WriteDepFile(opts, outPath, inPath)
+			if depErr != nil
+			{
+				ret depErr
 			}
 			if canRewindTU { mem.Rewind(tuMark) }
 			continue

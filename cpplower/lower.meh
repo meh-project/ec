@@ -936,6 +936,38 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 					}
 				}
 			}
+			else if d.initExpr != nil and d.initExpr.kind == cppparse.ExprInitList and rt.kind == cppparse.TypeArray and rt.elem != nil and (rt.elem.isIntegral() or rt.elem.kind == cppparse.TypeEnum) and rt.elem.size > 0 and rt.elem.size <= 8
+			{
+				esz = rt.elem.size
+				allStaticInts = true
+				vals = new([]int64)
+				for el = d.initExpr.args
+				{
+					v, okV = evalStaticConstInt(el)
+					if !okV
+					{
+						allStaticInts = false
+						break
+					}
+					append(vals, v)
+				}
+				if allStaticInts
+				{
+					gv.hasInit = true
+					buf = bytes(sz)
+					for ei = 0; ei < len(vals); ei += 1
+					{
+						off = ei * esz
+						if off >= sz { break }
+						u = uint64(vals[ei])
+						for b = 0; b < esz and off + b < sz; b += 1
+						{
+							buf[off + b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
+						}
+					}
+					gv.initData = buf
+				}
+			}
 			else if d.hasConstVal
 			{
 				gv.hasInit = true
@@ -2046,6 +2078,75 @@ fn emitContractCheck(l:lowerer, pred:cppparse.Expr, sp:diag.Span, kindStr:string
 	}
 	l.emitBr(okLbl)
 	l.emitLabel(okLbl)
+}
+
+fn evalStaticConstInt(e:cppparse.Expr) int64, bool
+{
+	if e == nil { ret 0, false }
+	if e.hasConstVal { ret e.constIntVal, true }
+	if e.kind == cppparse.ExprIntLit { ret int64(e.intVal), true }
+	if e.kind == cppparse.ExprBoolLit
+	{
+		if e.boolVal { ret 1, true }
+		ret 0, true
+	}
+	if e.kind == cppparse.ExprCast
+	{
+		v, ok = evalStaticConstInt(e.left)
+		if !ok { ret 0, false }
+		if e.type != nil and e.type.kind == cppparse.TypeBool
+		{
+			if v != 0 { ret 1, true }
+			ret 0, true
+		}
+		ret v, true
+	}
+	if e.kind == cppparse.ExprUnary
+	{
+		v, ok = evalStaticConstInt(e.left)
+		if !ok { ret 0, false }
+		if e.op == cppparse.UnaryPlus { ret v, true }
+		if e.op == cppparse.UnaryNeg { ret -v, true }
+		if e.op == cppparse.UnaryBitNot { ret ~v, true }
+		if e.op == cppparse.UnaryNot
+		{
+			if v == 0 { ret 1, true }
+			ret 0, true
+		}
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprBinary
+	{
+		lv, okL = evalStaticConstInt(e.left)
+		if !okL { ret 0, false }
+		rv, okR = evalStaticConstInt(e.right)
+		if !okR { ret 0, false }
+		if e.op == cppparse.BinAdd { ret lv + rv, true }
+		if e.op == cppparse.BinSub { ret lv - rv, true }
+		if e.op == cppparse.BinMul { ret lv * rv, true }
+		if e.op == cppparse.BinDiv { if rv == 0 { ret 0, false }; ret lv / rv, true }
+		if e.op == cppparse.BinMod { if rv == 0 { ret 0, false }; ret lv % rv, true }
+		if e.op == cppparse.BinBitAnd { ret lv & rv, true }
+		if e.op == cppparse.BinBitOr { ret lv | rv, true }
+		if e.op == cppparse.BinBitXor { ret lv ^ rv, true }
+		if e.op == cppparse.BinShl { ret int64(uint64(lv) << uint64(rv)), true }
+		if e.op == cppparse.BinShr { ret lv >> rv, true }
+		if e.op == cppparse.BinEq { if lv == rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinNe { if lv != rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLt { if lv < rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinLe { if lv <= rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinGt { if lv > rv { ret 1, true }; ret 0, true }
+		if e.op == cppparse.BinGe { if lv >= rv { ret 1, true }; ret 0, true }
+		ret 0, false
+	}
+	if e.kind == cppparse.ExprTernary
+	{
+		cv, okC = evalStaticConstInt(e.cond)
+		if !okC { ret 0, false }
+		if cv != 0 { ret evalStaticConstInt(e.left) }
+		ret evalStaticConstInt(e.right)
+	}
+	ret 0, false
 }
 
 fn Lower(unit:cppparse.Unit) ir.Module
