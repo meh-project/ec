@@ -233,6 +233,7 @@ class checker
 	layoutInProgress:map[string]bool
 	deferredEnvs:map[int64]substEnv
 	nextDeferredEnvId:int64
+	staticLocalSeq:int64
 	curClass:cppparse.Type
 	enclosingClasses:[]cppparse.Type
 	lambdaOuterClass:cppparse.Type
@@ -1923,7 +1924,39 @@ fn pass4CheckBodies(c:checker, decls:[]cppparse.Decl)
 		}
 		if d.kind == cppparse.DeclVar
 		{
-			if d.initExpr != nil
+			if d.hasDirectInit
+			{
+				gArgTs = new([]cppparse.Type)
+				gArgVCs = new([]int64)
+				for ga = d.initArgs
+				{
+					gat = checkExpr(c, ga)
+					if gat.kind == cppparse.TypeArray and gat.elem != nil { gat = cppparse.MakePtrType(gat.elem) }
+					append(gArgTs, gat)
+					append(gArgVCs, exprValCat(ga))
+				}
+				if !d.isExtern and d.resolvedType != nil and d.resolvedType.kind == cppparse.TypeStruct
+				{
+					vtG = d.resolvedType
+					gCtor = resolveStructCtor(c, vtG, gArgTs, gArgVCs, d.span)
+					if gCtor == nil
+					{
+						mSigG, okMTG = tryInstantiateMemberFuncTemplate(c, vtG, vtG.name, new([]cppparse.TemplateArg), gArgTs, gArgVCs, d.span)
+						if okMTG and mSigG != nil { gCtor = mSigG }
+					}
+					if gCtor != nil
+					{
+						d.resolvedCtor = gCtor
+						ensureMethodInstantiated(c, gCtor)
+						wrapCtorArgs(c, d.initArgs, gCtor)
+					}
+					else if len(d.initArgs) > 0
+					{
+						wrapAggregateFieldArgs(c, vtG, d.initArgs)
+					}
+				}
+			}
+			else if d.initExpr != nil
 			{
 				checkExpr(c, d.initExpr)
 				if !d.isExtern and d.resolvedType != nil and d.resolvedType.kind == cppparse.TypeStruct
