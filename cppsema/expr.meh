@@ -765,6 +765,48 @@ fn tryApplyConvOp(c:checker, e:cppparse.Expr, dstT:cppparse.Type, allowExplicit:
 	ret ce, true
 }
 
+fn tryApplyScalarConvOp(c:checker, e:cppparse.Expr) cppparse.Expr, bool
+{
+	if e == nil or e.type == nil or e.type.kind != cppparse.TypeStruct { ret e, false }
+	st = e.type
+	if !st.isComplete { ensureClassComplete(c, st) }
+	convs = collectMethodsInHierarchy(st, "operator conv", st.isConst)
+	best:cppparse.FuncSig = nil
+	bestIsArith = false
+	ambig = false
+	for cv = convs
+	{
+		if cv.isExplicit or cv.isDeleted or cv.retType == nil { continue }
+		rt = cv.retType.stripRef()
+		isArith = rt.kind == cppparse.TypeInt or rt.kind == cppparse.TypeFloat or rt.kind == cppparse.TypeBool or rt.kind == cppparse.TypeEnum
+		isPtr = rt.kind == cppparse.TypePtr
+		if !isArith and !isPtr { continue }
+		if best == nil
+		{
+			best = cv
+			bestIsArith = isArith
+		}
+		else if isArith and !bestIsArith
+		{
+			best = cv
+			bestIsArith = true
+			ambig = false
+		}
+		else if isArith == bestIsArith
+		{
+			ambig = true
+		}
+	}
+	if best == nil or ambig { ret e, false }
+	ensureMethodInstantiated(c, best)
+	ce = new cppparse.Expr(cppparse.ExprCast, e.span)
+	ce.left = e
+	ce.targetType = best.retType
+	ce.type = best.retType.stripRef()
+	ce.resolvedOp = best
+	ret ce, true
+}
+
 fn tryResolveMethodOverloadWithRecv(c:checker, cands:[]cppparse.FuncSig, recvT:cppparse.Type, recvCat:int64, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
 {
 	normCands = new([]cppparse.FuncSig)
@@ -2708,6 +2750,17 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 					cr, okCR = tryApplyConvOp(c, e.right, cppparse.MakePtrType(cppparse.MakeVoidType().withConst(true)), false)
 				}
 				if okCR { e.right = cr; rt = cr.type; convFallback = true }
+			}
+			else if lt.kind == cppparse.TypeStruct and rt.kind == cppparse.TypeStruct
+			{
+				cl, okCL = tryApplyScalarConvOp(c, e.left)
+				cr, okCR = tryApplyScalarConvOp(c, e.right)
+				if okCL and okCR
+				{
+					e.left = cl; lt = cl.type
+					e.right = cr; rt = cr.type
+					convFallback = true
+				}
 			}
 			if !convFallback and !c.inSynthOp and e.op == cppparse.BinNe and !isEnumOnly
 			{
