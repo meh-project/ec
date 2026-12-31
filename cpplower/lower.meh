@@ -1590,6 +1590,55 @@ fn emitAggregateStructInit(l:lowerer, st:cppparse.Type, dstAddr:int64, args:[]cp
 		emitCopyOrMoveElideStruct(l, st, dstAddr, args[0])
 		ret
 	}
+	if st.name == "initializer_list" and len(st.templateArgs) == 1 and st.templateArgs[0].isType
+	{
+		elemT = st.templateArgs[0].typeArg
+		esz = elemT.size
+		if esz <= 0 { esz = 1 }
+		nElems = len(args)
+		arrBytes = nElems * esz
+		if arrBytes <= 0 { arrBytes = esz }
+		arrSlot = len(l.fnCur.locals)
+		append(l.fnCur.locals, new ir.LocalSlot(arrSlot, "__il_arr", arrBytes, false, false))
+		arrAddr = l.emitAddrLocal(arrSlot)
+		for i = 0; i < nElems; i += 1
+		{
+			elemAddr = arrAddr
+			if i > 0 { elemAddr = l.emitPtrAddConst(arrAddr, i * esz) }
+			a = args[i]
+			if elemT.kind == cppparse.TypeStruct
+			{
+				if a.kind == cppparse.ExprConstruct and a.resolvedFunc != nil
+				{
+					emitCtorCallOnAddr(l, a.resolvedFunc, elemAddr, a.args)
+				}
+				else if (a.kind == cppparse.ExprConstruct and a.resolvedFunc == nil) or a.kind == cppparse.ExprInitList
+				{
+					emitAggregateStructInit(l, elemT, elemAddr, a.args)
+				}
+				else
+				{
+					emitCopyOrMoveElideStruct(l, elemT, elemAddr, a)
+				}
+			}
+			else
+			{
+				v = lowerExpr(l, a)
+				v = emitConvert(l, v, a.type, elemT)
+				l.emitStoreMem(elemAddr, v, elemT.size, elemT.isFloat())
+			}
+		}
+		if elemT.kind == cppparse.TypeStruct and elemT.dtor != nil and !elemT.hasTrivialDtor and nElems > 0
+		{
+			arrType = cppparse.MakeArrayType(elemT, nElems)
+			arrType.size = arrBytes
+			l.registerRAII(arrSlot, arrType)
+		}
+		l.emitStoreMem(dstAddr, arrAddr, 8, false)
+		szAddr = l.emitPtrAddConst(dstAddr, 8)
+		l.emitStoreMem(szAddr, l.emitConst(nElems, 8), 8, false)
+		ret
+	}
 	emitZeroMem(l, dstAddr, st.size)
 	if st.isUnion
 	{
