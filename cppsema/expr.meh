@@ -1909,6 +1909,26 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 
 	if e.kind == cppparse.ExprCast
 	{
+		// Disambiguate `(ident) op expr` misparsed as C-style cast `(ident) unary_op expr` when `ident` is a variable, not a type.
+		if e.targetType != nil and e.targetType.kind == cppparse.TypeNamed and len(e.targetType.qualifiers) == 0 and len(e.targetType.templateArgs) == 0 and e.left != nil and e.left.kind == cppparse.ExprUnary and (e.left.op == cppparse.UnaryAddr or e.left.op == cppparse.UnaryDeref or e.left.op == cppparse.UnaryPlus or e.left.op == cppparse.UnaryNeg)
+		{
+			_, isTypeC = lookupType(c, e.targetType.qualifiers, e.targetType.name)
+			if !isTypeC
+			{
+				bop = cppparse.BinBitAnd
+				if e.left.op == cppparse.UnaryDeref { bop = cppparse.BinMul }
+				else if e.left.op == cppparse.UnaryPlus { bop = cppparse.BinAdd }
+				else if e.left.op == cppparse.UnaryNeg { bop = cppparse.BinSub }
+				idL = new cppparse.Expr(cppparse.ExprIdent, e.span)
+				idL.name = e.targetType.name
+				e.kind = cppparse.ExprBinary
+				e.op = bop
+				e.right = e.left.left
+				e.left = idL
+				e.targetType = nil
+				ret checkExpr(c, e)
+			}
+		}
 		lt = checkExpr(c, e.left)
 		rt = resolveType(c, e.targetType, e.span)
 		e.targetType = rt
@@ -2231,7 +2251,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 					ft = cppparse.MakeFuncType(m0.retType, m0.paramTypes)
 					ft.isConst = m0.isConstMethod
 					ft.isVariadic = m0.isVariadic
-					ft.enclosingClass = qCls
+					if !m0.isStatic { ft.enclosingClass = qCls }
 					e.type = cppparse.MakePtrType(ft)
 					e.resolvedFunc = m0
 					ensureMethodInstantiated(c, m0)
@@ -3123,6 +3143,29 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
 				ret e.type
 			}
+			// Fallback: struct with implicit conversion operator to pointer (e.g. `operator char**() const`)
+			if len(aTypes) == 1
+			{
+				for mConvI = collectMethodsInHierarchy(lt, "operator conv", lt.isConst)
+				{
+					if mConvI.isExplicit or len(mConvI.paramTypes) != 0 { continue }
+					crI = resolveType(c, mConvI.retType, e.span).stripRef()
+					if crI.kind == cppparse.TypePtr and crI.elem != nil
+					{
+						ensureMethodInstantiated(c, mConvI)
+						ceI = new cppparse.Expr(cppparse.ExprCall, e.left.span)
+						memI = new cppparse.Expr(cppparse.ExprMember, e.left.span)
+						memI.left = e.left
+						memI.name = mConvI.name
+						ceI.left = memI
+						ceI.resolvedFunc = mConvI
+						ceI.type = crI
+						e.left = ceI
+						lt = crI
+						break
+					}
+				}
+			}
 		}
 		if len(aTypes) == 1 and (lt.kind == cppparse.TypePtr or lt.kind == cppparse.TypeArray) and lt.elem != nil
 		{
@@ -3162,7 +3205,7 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				if arrowStep == 0 { e.resolvedOp = arrowBest }
 				lt = resolveType(c, arrowBest.retType, e.span).stripRef()
 			}
-			if lt.kind != cppparse.TypePtr or lt.elem == nil
+			if (lt.kind != cppparse.TypePtr and lt.kind != cppparse.TypeArray) or lt.elem == nil
 			{
 				c.diags.addError(e.span, "member access with '->' requires pointer type")
 				e.type = cppparse.MakeIntType(cppparse.IntInt, 4, false)
@@ -5168,8 +5211,16 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 					ret ctInst0
 				}
 			}
-			// Qualified global callable object / C++20 niebloid (e.g. `std::ranges::upper_bound(...)`)
+			// Qualified global callable object / C++20 niebloid (e.g. `std::ranges::upper_bound(...)`) or global function pointer
 			gvCall, okGVC = lookupGlobalVar(c, id.qualifiers, id.name)
+			if okGVC and gvCall != nil and gvCall.type != nil and gvCall.type.stripRef().kind == cppparse.TypePtr and gvCall.type.stripRef().elem != nil and gvCall.type.stripRef().elem.kind == cppparse.TypeFunc
+			{
+				gtFP = checkExpr(c, id).stripRef()
+				retFP = resolveType(c, gtFP.elem.elem, e.span)
+				e.type = retFP.stripRef()
+				e.isLValue = retFP.kind == cppparse.TypeRef
+				ret e.type
+			}
 			if okGVC and gvCall != nil and gvCall.type != nil and gvCall.type.stripRef().kind == cppparse.TypeStruct
 			{
 				gt = checkExpr(c, id).stripRef()
@@ -5810,12 +5861,56 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 				c.diags = prevDOp
 				if eBinClone.resolvedOp != nil and eBinClone.resolvedOp.isConstexpr
 				{
-					ret evalConstexprBinaryOp(c, eBinClone, nil)
+					vOp, okOp = evalConstexprBinaryOp(c, eBinClone, nil)
+					if okOp { ret vOp, true }
 				}
 			}
 			else if e.resolvedOp != nil and e.resolvedOp.isConstexpr
 			{
-				ret evalConstexprBinaryOp(c, e, nil)
+				vOp2, okOp2 = evalConstexprBinaryOp(c, e, nil)
+				if okOp2 { ret vOp2, true }
+			}
+			if e.op == cppparse.BinEq or e.op == cppparse.BinNe
+			{
+				arrL, idxL, okAL = evalConstPtrArg(c, e.left, nil)
+				arrR, idxR, okAR = evalConstPtrArg(c, e.right, nil)
+				if okAL and okAR and idxL >= 0 and idxR >= 0 and idxL <= len(arrL) and idxR <= len(arrR)
+				{
+					endL = len(arrL)
+					endR = len(arrR)
+					// Trim trailing NUL on C-string literals / char arrays when comparing against string_view
+					isCStrL = e.left.kind == cppparse.ExprStringLit or (e.left.type != nil and (e.left.type.stripRef().kind == cppparse.TypeArray or e.left.type.stripRef().kind == cppparse.TypePtr))
+					isCStrR = e.right.kind == cppparse.ExprStringLit or (e.right.type != nil and (e.right.type.stripRef().kind == cppparse.TypeArray or e.right.type.stripRef().kind == cppparse.TypePtr))
+					if !isCStrL and e.left.kind == cppparse.ExprIdent and c.scope != nil
+					{
+						lvL, okLL = c.scope.lookup(e.left.name)
+						if okLL and lvL.type != nil and (lvL.type.stripRef().kind == cppparse.TypeArray or lvL.type.stripRef().kind == cppparse.TypePtr) { isCStrL = true }
+					}
+					if !isCStrR and e.right.kind == cppparse.ExprIdent and c.scope != nil
+					{
+						lvR, okLR = c.scope.lookup(e.right.name)
+						if okLR and lvR.type != nil and (lvR.type.stripRef().kind == cppparse.TypeArray or lvR.type.stripRef().kind == cppparse.TypePtr) { isCStrR = true }
+					}
+					if isCStrL
+					{
+						for ci = idxL; ci < endL; ci += 1 { if arrL[ci] == 0 { endL = ci; break } }
+					}
+					if isCStrR
+					{
+						for ci = idxR; ci < endR; ci += 1 { if arrR[ci] == 0 { endR = ci; break } }
+					}
+					eqStr = (endL - idxL) == (endR - idxR)
+					if eqStr
+					{
+						for ci = 0; ci < endL - idxL; ci += 1
+						{
+							if arrL[idxL + ci] != arrR[idxR + ci] { eqStr = false; break }
+						}
+					}
+					if e.op == cppparse.BinEq { if eqStr { ret 1, true }; ret 0, true }
+					if !eqStr { ret 1, true }
+					ret 0, true
+				}
 			}
 			ret 0, false
 		}
@@ -6125,7 +6220,7 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 	hasSpecialArg = false
 	for a = args
 	{
-		if a.kind == cppparse.ExprInitList or (a.kind == cppparse.ExprIntLit and a.intVal == 0)
+		if a.kind == cppparse.ExprInitList or (a.kind == cppparse.ExprIntLit and a.intVal == 0) or (a.kind == cppparse.ExprUnary and a.op == cppparse.UnaryAddr and a.left != nil and a.left.kind == cppparse.ExprIdent and (len(a.left.qualifiers) > 0 or a.left.targetType != nil))
 		{
 			hasSpecialArg = true
 			break
@@ -6150,6 +6245,58 @@ fn tryMaterialiseInitListArgsSlice(c:checker, args:[]cppparse.Expr, cands:[]cppp
 			if args[ai].kind == cppparse.ExprIntLit and args[ai].intVal == 0 and ai < len(cand.paramTypes) and cand.paramTypes[ai].stripRef().kind == cppparse.TypePtr
 			{
 				argTypes[ai] = cppparse.MakeNullptrType()
+				continue
+			}
+			if args[ai].kind == cppparse.ExprUnary and args[ai].op == cppparse.UnaryAddr and args[ai].left != nil and args[ai].left.kind == cppparse.ExprIdent and (len(args[ai].left.qualifiers) > 0 or args[ai].left.targetType != nil) and ai < len(cand.paramTypes)
+			{
+				ptF = cand.paramTypes[ai].stripRef()
+				if ptF.kind == cppparse.TypePtr and ptF.elem != nil and ptF.elem.kind == cppparse.TypeFunc
+				{
+					qClsF:cppparse.Type = nil
+					okQCF = false
+					if args[ai].left.targetType != nil
+					{
+						qClsF = resolveType(c, args[ai].left.targetType, args[ai].span)
+						okQCF = qClsF != nil and qClsF.kind == cppparse.TypeStruct
+					}
+					else if len(args[ai].left.qualifiers) > 0
+					{
+						qClsF, okQCF = lookupType(c, args[ai].left.qualifiers[:len(args[ai].left.qualifiers) - 1], args[ai].left.qualifiers[len(args[ai].left.qualifiers) - 1])
+					}
+					if okQCF and qClsF != nil and qClsF.kind == cppparse.TypeStruct
+					{
+						wantStatic = ptF.elem.enclosingClass == nil
+						for mcF = collectMethodsInHierarchy(qClsF, args[ai].left.name, false)
+						{
+							if mcF.isStatic != wantStatic { continue }
+							if len(mcF.paramTypes) != len(ptF.elem.paramTypes) { continue }
+							matchP = cppparse.TypesEqualIgnoringTopConst(resolveType(c, mcF.retType, args[ai].span), resolveType(c, ptF.elem.elem, args[ai].span))
+							for piF = 0; matchP and piF < len(mcF.paramTypes); piF += 1
+							{
+								if !cppparse.TypesEqualIgnoringTopConst(resolveType(c, mcF.paramTypes[piF], args[ai].span), resolveType(c, ptF.elem.paramTypes[piF], args[ai].span))
+								{
+									matchP = false
+								}
+							}
+							if matchP
+							{
+								ftM = cppparse.MakeFuncType(mcF.retType, mcF.paramTypes)
+								ftM.isConst = mcF.isConstMethod
+								ftM.isVariadic = mcF.isVariadic
+								if !mcF.isStatic { ftM.enclosingClass = qClsF }
+								newA = new cppparse.Expr(cppparse.ExprUnary, args[ai].span)
+								newA.op = cppparse.UnaryAddr
+								newA.left = args[ai].left
+								newA.type = cppparse.MakePtrType(ftM)
+								newA.resolvedFunc = mcF
+								ensureMethodInstantiated(c, mcF)
+								args[ai] = newA
+								argTypes[ai] = newA.type
+								break
+							}
+						}
+					}
+				}
 				continue
 			}
 			if args[ai].kind != cppparse.ExprInitList { continue }
