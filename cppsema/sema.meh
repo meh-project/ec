@@ -1193,11 +1193,40 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 		else if d.kind == cppparse.DeclVar and len(d.qualifiers) == 0 and d.initExpr != nil and (d.isConstexpr or (d.type != nil and d.type.isConst))
 		{
 			nsV = c.cloneNsPath()
-			cvV, okV = evalConstInt(c, d.initExpr)
-			if okV
+			prevDV = c.diags
+			c.diags = new diag.List()
+			rtV = resolveType(c, d.type, d.span)
+			if rtV != nil and rtV.kind == cppparse.TypeArray and rtV.elem != nil
 			{
-				rtV = resolveType(c, d.type, d.span)
-				if rtV != nil and (rtV.isIntegral() or rtV.kind == cppparse.TypeEnum)
+				if d.initExpr.kind == cppparse.ExprStringLit and rtV.arrayLen < 0
+				{
+					rtV = rtV.clone()
+					unitSz = rtV.elem.size
+					if unitSz <= 0 { unitSz = 1 }
+					rtV.arrayLen = len(d.initExpr.strVal) / unitSz + 1
+					rtV.size = rtV.arrayLen * unitSz
+				}
+				else if d.initExpr.kind == cppparse.ExprInitList and rtV.arrayLen < 0
+				{
+					rtV = rtV.clone()
+					rtV.arrayLen = len(d.initExpr.args)
+					rtV.size = rtV.arrayLen * rtV.elem.size
+				}
+				if rtV.arrayLen >= 0
+				{
+					symA = new VarSym(d.name, rtV.withConst(true))
+					symA.isGlobal = true
+					symA.isConst = true
+					symA.isConstExpr = d.isConstexpr
+					symA.nsPath = nsV
+					symA.ownerModule = c.moduleName
+					c.globals[qualKey(nsV, d.name)] = symA
+				}
+			}
+			else
+			{
+				cvV, okV = evalConstInt(c, d.initExpr)
+				if okV and rtV != nil and (rtV.isIntegral() or rtV.kind == cppparse.TypeEnum)
 				{
 					symV = new VarSym(d.name, rtV.withConst(true))
 					symV.isGlobal = true
@@ -1210,6 +1239,7 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 					c.globals[qualKey(nsV, d.name)] = symV
 				}
 			}
+			c.diags = prevDV
 		}
 		else if d.kind == cppparse.DeclFunc and d.isConstexpr and len(d.templateParams) == 0 and (d.body != nil or d.hasDeferredBody) and d.ownerClass == nil
 		{
@@ -1733,6 +1763,7 @@ fn buildFuncSigEx(c:checker, d:cppparse.Decl, ownerCls:cppparse.Type, skipMangle
 	sig.isExternC = d.isExternC
 	sig.isNoReturn = d.isNoReturn
 	sig.isConstMethod = d.isConstMethod
+	sig.isVolatileMethod = d.isVolatileMethod
 	sig.hasExplicitThis = d.hasExplicitThis
 	if d.hasExplicitThis and ownerCls == nil
 	{
