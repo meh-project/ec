@@ -8864,9 +8864,203 @@ fn isPureNoSideEffectForSink(op:int64) bool
 	ret op == OpConst or op == OpAdd or op == OpSub or op == OpMul or op == OpSMulHi or op == OpUMulHi or op == OpAnd or op == OpOr or op == OpXor or op == OpShl or op == OpAShr or op == OpLShr or op == OpNeg or op == OpBitNot or op == OpLogNot or op == OpSignExt or op == OpZeroExt or op == OpAbs or op == OpClz or op == OpCtz or op == OpBswap
 }
 
-// sinkCmpBeforeSelect sinks a single-use integer OpCmp* (and its optional immediately
+// factorSelectCommonAdd factors a shared addend out of an OpSelect's two arms:
+//   t = OpAdd(a, off); f = OpAdd(b, off); d = OpSelect(cond, t, f)
+//   => sel = OpSelect(cond, a, b); d = OpAdd(sel, off)
+// When `off` is a single-purpose OpShl (+ optional OpConst) used only by the two
+// adds, it is also sunk between OpSelect and OpAdd so backends fold ADD ..., LSL #k.
+fn factorSelectCommonAdd(f:Function) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	if n < 3 or vc <= 0 { ret false }
+
+	useCnt = makeSlice[int64](vc, 0)
+	defCnt = makeSlice[int64](vc, 0)
+	defIdx = makeSlice[int64](vc, -1)
+	insts = f.insts
+	for i = 0; i < n; i += 1
+	{
+		inst = insts[i]
+		if inst.dst >= 0 and inst.dst < vc
+		{
+			defCnt[inst.dst] += 1
+			defIdx[inst.dst] = i
+		}
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCnt[inst.dst2] += 1 }
+		if inst.src1 >= 0 and inst.src1 < vc { useCnt[inst.src1] += 1 }
+		if inst.src2 >= 0 and inst.src2 < vc { useCnt[inst.src2] += 1 }
+		if inst.sretVreg >= 0 and inst.sretVreg < vc { useCnt[inst.sretVreg] += 1 }
+		for a = inst.args
+		{
+			if a >= 0 and a < vc { useCnt[a] += 1 }
+		}
+	}
+
+	bbStart:int64 = 0
+	changed = false
+	drop = makeSlice[bool](n, false)
+	replSel = make([]Inst, n, n)
+	replAdd = make([]Inst, n, n)
+	sinkSh = make([]Inst, n, n)
+	sinkShC = make([]Inst, n, n)
+	for i = 0; i < n; i += 1
+	{
+		inst = insts[i]
+		op = inst.op
+		if op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet or op == OpIndirectBr
+		{
+			bbStart = i + 1
+			continue
+		}
+		if op != OpSelect or inst.isFloat or inst.dst < 0 or inst.src2 < 0 or inst.sretVreg < 0 or inst.src2 == inst.sretVreg
+		{
+			continue
+		}
+		tv = inst.src2
+		fv = inst.sretVreg
+		if tv >= vc or fv >= vc or defCnt[tv] != 1 or useCnt[tv] != 1 or defCnt[fv] != 1 or useCnt[fv] != 1
+		{
+			continue
+		}
+		if inst.src1 == tv or inst.src1 == fv
+		{
+			continue
+		}
+		tIdx = defIdx[tv]
+		fIdx = defIdx[fv]
+		if tIdx < bbStart or tIdx >= i or fIdx < bbStart or fIdx >= i or drop[tIdx] or drop[fIdx]
+		{
+			continue
+		}
+		addT = insts[tIdx]
+		addF = insts[fIdx]
+		if addT.op != OpAdd or addF.op != OpAdd or addT.isFloat or addF.isFloat or addT.size != inst.size or addF.size != inst.size
+		{
+			continue
+		}
+		if addT.src1 < 0 or addT.src2 < 0 or addF.src1 < 0 or addF.src2 < 0
+		{
+			continue
+		}
+		off:int64 = -1
+		a:int64 = -1
+		b:int64 = -1
+		if addT.src2 == addF.src2 { off = addT.src2; a = addT.src1; b = addF.src1 }
+		else if addT.src1 == addF.src1 { off = addT.src1; a = addT.src2; b = addF.src2 }
+		else if addT.src2 == addF.src1 { off = addT.src2; a = addT.src1; b = addF.src2 }
+		else if addT.src1 == addF.src2 { off = addT.src1; a = addT.src2; b = addF.src1 }
+		if off < 0 or a == b or a == inst.dst or b == inst.dst or off == inst.dst or a == tv or a == fv or b == tv or b == fv or off == tv or off == fv
+		{
+			continue
+		}
+		lo = tIdx
+		if fIdx < lo { lo = fIdx }
+		clobbered = false
+		for k = lo + 1; k < i; k += 1
+		{
+			kd = insts[k].dst
+			kd2 = insts[k].dst2
+			if kd == a or kd == b or kd == off or (kd2 >= 0 and (kd2 == a or kd2 == b or kd2 == off))
+			{
+				clobbered = true
+				break
+			}
+		}
+		if clobbered
+		{
+			continue
+		}
+
+		// Reuse tv (addT.dst) as the intermediate OpSelect result.
+		newSel = new Inst(OpSelect)
+		newSel.dst = tv
+		newSel.src1 = inst.src1
+		newSel.src2 = a
+		newSel.sretVreg = b
+		newSel.size = inst.size
+		newSel.isUnsigned = inst.isUnsigned
+		newSel.line = inst.line
+
+		newAdd = new Inst(OpAdd)
+		newAdd.dst = inst.dst
+		newAdd.src1 = tv
+		newAdd.src2 = off
+		newAdd.size = inst.size
+		newAdd.isUnsigned = inst.isUnsigned
+		newAdd.line = inst.line
+
+		drop[tIdx] = true
+		drop[fIdx] = true
+		replSel[i] = newSel
+		replAdd[i] = newAdd
+
+		// If `off` is a same-block OpShl used only by addT and addF, sink it (and its
+		// optional preceding single-use OpConst) between newSel and newAdd so ARM64
+		// folds ADD xd, xsel, xidx, LSL #k.
+		if off < vc and defCnt[off] == 1 and useCnt[off] == 2
+		{
+			shIdx = defIdx[off]
+			if shIdx >= bbStart and shIdx < lo and !drop[shIdx]
+			{
+				sh = insts[shIdx]
+				if sh.op == OpShl and !sh.isFloat and sh.src1 >= 0 and sh.src2 >= 0 and sh.src1 != tv and sh.src2 != tv
+				{
+					shOk = true
+					for k = shIdx + 1; k < i; k += 1
+					{
+						if drop[k] { continue }
+						kd = insts[k].dst
+						kd2 = insts[k].dst2
+						if kd == sh.src1 or kd == sh.src2 or (kd2 >= 0 and (kd2 == sh.src1 or kd2 == sh.src2))
+						{
+							shOk = false
+							break
+						}
+					}
+					if shOk
+					{
+						drop[shIdx] = true
+						sinkSh[i] = sh
+						if shIdx > bbStart and !drop[shIdx - 1]
+						{
+							scInst = insts[shIdx - 1]
+							if scInst.op == OpConst and !scInst.isFloat and scInst.dst == sh.src2 and scInst.dst >= 0 and scInst.dst < vc and defCnt[scInst.dst] == 1 and useCnt[scInst.dst] == 1
+							{
+								drop[shIdx - 1] = true
+								sinkShC[i] = scInst
+							}
+						}
+					}
+				}
+			}
+		}
+		changed = true
+	}
+	if !changed { ret false }
+	out = make([]Inst, 0, n)
+	for i = 0; i < n; i += 1
+	{
+		if drop[i] { continue }
+		if replSel[i] != nil
+		{
+			append(out, replSel[i])
+			if sinkShC[i] != nil { append(out, sinkShC[i]) }
+			if sinkSh[i] != nil { append(out, sinkSh[i]) }
+			append(out, replAdd[i])
+		}
+		else
+		{
+			append(out, insts[i])
+		}
+	}
+	f.insts = out
+	ret true
+}
+
+// sinkCmpBeforeSelect sinks a single-use integer OpCmp* or OpAnd (and its optional immediately
 // preceding single-use OpConst operand) across 1..8 pure ALU instructions so it sits
-// directly before its consuming OpSelect, letting backends fuse CMP + CSEL with no CSET.
+// directly before its consuming OpSelect, letting backends fuse CMP/TST + CSEL with no CSET.
 fn sinkCmpBeforeSelect(f:Function) bool
 {
 	n = len(f.insts)
@@ -8894,7 +9088,7 @@ fn sinkCmpBeforeSelect(f:Function) bool
 	for i = 0; i + 2 < n; i += 1
 	{
 		cmp = insts[i]
-		if !(cmp.op >= OpCmpEq and cmp.op <= OpCmpUGe) or cmp.isFloat or cmp.dst < 0 or cmp.dst >= vc
+		if !((cmp.op >= OpCmpEq and cmp.op <= OpCmpUGe) or cmp.op == OpAnd) or cmp.isFloat or cmp.dst < 0 or cmp.dst >= vc
 		{
 			continue
 		}
@@ -8910,7 +9104,7 @@ fn sinkCmpBeforeSelect(f:Function) bool
 		for j = i + 1; j < lim; j += 1
 		{
 			cur = insts[j]
-			if cur.op == OpSelect and cur.src1 == cmp.dst and cur.src2 != cmp.dst and (len(cur.args) == 0 or cur.args[0] != cmp.dst)
+			if cur.op == OpSelect and cur.src1 == cmp.dst and cur.src2 != cmp.dst and cur.sretVreg != cmp.dst and (len(cur.args) == 0 or cur.args[0] != cmp.dst)
 			{
 				if j > i + 1
 				{

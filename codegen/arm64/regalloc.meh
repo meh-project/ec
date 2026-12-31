@@ -297,6 +297,60 @@ fn collectARM64ABIHints(f:ir.Function, n:int64) []int64
 	{
 		hints[i] = -1
 	}
+	// Hint entry-prefix direct integer parameter loads to their incoming ABI registers (x0..x7).
+	if f.paramCount > 0
+	{
+		paramIntReg = make([]int64, f.paramCount, f.paramCount)
+		intIdx:int64 = 0
+		for pi = 0; pi < f.paramCount; pi += 1
+		{
+			paramIntReg[pi] = -1
+			if f.paramIsFloat[pi]
+			{
+				continue
+			}
+			pSize = f.paramSizes[pi]
+			if pSize > 8 and pSize <= 16
+			{
+				if intIdx + 1 < 8
+				{
+					intIdx += 2
+				}
+				else
+				{
+					intIdx = 8
+				}
+			}
+			else if pSize > 16
+			{
+				if intIdx < 8
+				{
+					intIdx += 1
+				}
+			}
+			else
+			{
+				if intIdx < 8
+				{
+					paramIntReg[pi] = intIdx
+					intIdx += 1
+				}
+			}
+		}
+		for k = 0; k < len(f.insts); k += 1
+		{
+			inst = f.insts[k]
+			if inst.op != ir.OpLoadLocal
+			{
+				break
+			}
+			p = inst.localIndex
+			if p >= 0 and p < f.paramCount and paramIntReg[p] >= 0 and !inst.isFloat and inst.dst >= 0 and inst.dst < n and hints[inst.dst] < 0
+			{
+				hints[inst.dst] = paramIntReg[p]
+			}
+		}
+	}
 	for inst = f.insts
 	{
 		if inst.op == ir.OpCall or inst.op == ir.OpCallIndirect
@@ -1331,6 +1385,7 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 		{
 			v = stack[si]
 			taken:uint64 = 0
+			avoid:uint64 = 0
 			vOff = v * words
 			for w = 0; w < words; w += 1
 			{
@@ -1340,9 +1395,16 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 					bitIdx = ctz64(m)
 					m = m & (m - uint64(1))
 					u = w * 64 + bitIdx
-					if u < n and res.vregReg[u] >= 0
+					if u < n
 					{
-						taken = taken | (uint64(1) << uint64(res.vregReg[u]))
+						if res.vregReg[u] >= 0
+						{
+							taken = taken | (uint64(1) << uint64(res.vregReg[u]))
+						}
+						else if !crossesCall[u] and abiHint[u] >= 0
+						{
+							avoid = avoid | (uint64(1) << uint64(abiHint[u]))
+						}
 					}
 				}
 			}
@@ -1382,14 +1444,31 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 			}
 			if !assigned and !crossesCall[v]
 			{
-				for r = callerGPRPool
+				if avoid != uint64(0)
 				{
-					bit = uint64(1) << uint64(r)
-					if (taken & bit) == uint64(0)
+					takenOrAvoid = taken | avoid
+					for r = callerGPRPool
 					{
-						res.vregReg[v] = r
-						assigned = true
-						break
+						bit = uint64(1) << uint64(r)
+						if (takenOrAvoid & bit) == uint64(0)
+						{
+							res.vregReg[v] = r
+							assigned = true
+							break
+						}
+					}
+				}
+				if !assigned
+				{
+					for r = callerGPRPool
+					{
+						bit = uint64(1) << uint64(r)
+						if (taken & bit) == uint64(0)
+						{
+							res.vregReg[v] = r
+							assigned = true
+							break
+						}
 					}
 				}
 			}
