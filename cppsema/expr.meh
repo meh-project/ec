@@ -755,6 +755,10 @@ fn tryApplyConvOp(c:checker, e:cppparse.Expr, dstT:cppparse.Type, allowExplicit:
 	if e.type.kind != cppparse.TypeStruct { ret e, false }
 	if cppparse.TypesEqualIgnoringTopConst(e.type, dstT.stripRef()) { ret e, false }
 	conv = findConvOp(e.type, dstT, allowExplicit)
+	if conv == nil
+	{
+		conv = tryInstantiateConvOpTemplate(c, e.type, dstT, allowExplicit, e.span)
+	}
 	if conv == nil { ret e, false }
 	ensureMethodInstantiated(c, conv)
 	ce = new cppparse.Expr(cppparse.ExprCast, e.span)
@@ -763,6 +767,60 @@ fn tryApplyConvOp(c:checker, e:cppparse.Expr, dstT:cppparse.Type, allowExplicit:
 	ce.type = dstT.stripRef()
 	ce.resolvedOp = conv
 	ret ce, true
+}
+
+fn tryInstantiateConvOpTemplate(c:checker, st:cppparse.Type, dstT:cppparse.Type, allowExplicit:bool, sp:diag.Span) cppparse.FuncSig
+{
+	if st == nil or st.kind != cppparse.TypeStruct or dstT == nil { ret nil }
+	if !st.isComplete { ensureClassComplete(c, st) }
+	mftList, okMFT = c.memberFuncTemplates[classKey(st) + "::operator conv"]
+	if !okMFT or len(mftList) == 0 { ret nil }
+	dstClean = dstT.stripRef()
+	for entry = mftList
+	{
+		fnDecl = entry.getDecl()
+		if fnDecl == nil or fnDecl.type == nil { continue }
+		if fnDecl.isExplicit and !allowExplicit { continue }
+		if st.isConst and !fnDecl.isConstMethod { continue }
+		if len(fnDecl.params) != 0 { continue }
+		env = new substEnv()
+		if !unifyTypePattern(c, fnDecl.type, dstClean, fnDecl.templateParams, env, sp) { continue }
+		allBound = true
+		concreteArgs = new([]cppparse.TemplateArg)
+		for tp = fnDecl.templateParams
+		{
+			if tp.isType
+			{
+				bt, okB = env.typeParams[tp.name]
+				if !okB
+				{
+					if tp.defaultType != nil { bt = resolveType(c, substType(tp.defaultType, env), sp); env.typeParams[tp.name] = bt }
+					else { allBound = false; break }
+				}
+				ta = new cppparse.TemplateArg(true)
+				ta.typeArg = bt
+				append(concreteArgs, ta)
+			}
+			else
+			{
+				bv, okV = env.valParams[tp.name]
+				if !okV { allBound = false; break }
+				ta = new cppparse.TemplateArg(false)
+				ie = new cppparse.Expr(cppparse.ExprIntLit, sp)
+				ie.intVal = uint64(bv)
+				ta.exprArg = ie
+				append(concreteArgs, ta)
+			}
+		}
+		if !allBound { continue }
+		prevD = c.diags
+		c.diags = new diag.List()
+		sig = instantiateFuncFromEntry(c, entry, st, env, concreteArgs)
+		hadErr = c.diags.hasErrors()
+		c.diags = prevD
+		if !hadErr and sig != nil and !sig.isDeleted { ret sig }
+	}
+	ret nil
 }
 
 fn tryApplyScalarConvOp(c:checker, e:cppparse.Expr) cppparse.Expr, bool
@@ -4832,11 +4890,11 @@ fn checkCallExpr(c:checker, e:cppparse.Expr) cppparse.Type
 		// 2b. Implicit `this->method(...)` (or static method) inside member function
 		// Local variables in enclosing block scopes shadow class members.
 		shadowedByLocal = false
-		if len(id.qualifiers) == 0 and c.scope != nil
+		if len(id.qualifiers) == 0 and !id.isGlobalQual and c.scope != nil
 		{
 			_, shadowedByLocal = c.scope.lookup(id.name)
 		}
-		if len(id.qualifiers) == 0 and c.curClass != nil and !shadowedByLocal
+		if len(id.qualifiers) == 0 and !id.isGlobalQual and c.curClass != nil and !shadowedByLocal
 		{
 			thisIsConst = c.curFunc != nil and c.curFunc.isConstMethod
 			cands = collectMethodsInHierarchy(c.curClass, id.name, thisIsConst)
