@@ -368,6 +368,31 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 	ret off, maxAlign, hasVtable, trivialDtor
 }
 
+// collectSecondaryBaseSlotsRec gathers virtual slots from all non-primary (secondary and virtual) bases
+// so override/final checking and abstractness checking see them without merging them into the primary vtable.
+fn collectSecondaryBaseSlotsRec(st:cppparse.Type, includeSelf:bool, out:[]cppparse.VtableSlot)
+{
+	if st == nil or st.kind != cppparse.TypeStruct { ret }
+	if includeSelf and st.hasVtable
+	{
+		for sl = st.vtableSlots { append(out, sl) }
+	}
+	hasPB = len(st.bases) > 0 and !st.bases[0].isVirtual and st.bases[0].baseType.hasVtable
+	for bi = 0; bi < len(st.bases); bi += 1
+	{
+		bs = st.bases[bi]
+		if bs.baseType == nil { continue }
+		if bi == 0 and hasPB
+		{
+			collectSecondaryBaseSlotsRec(bs.baseType, false, out)
+		}
+		else
+		{
+			collectSecondaryBaseSlotsRec(bs.baseType, true, out)
+		}
+	}
+}
+
 // buildClassVtable constructs st.vtableSlots, checks override/final/abstractness, and sets vtableSlot indices.
 fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 {
@@ -375,8 +400,9 @@ fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	if st.vtableSlots == nil { st.vtableSlots = new([]cppparse.VtableSlot) }
 	st.vtableMangled = cppmangle.MangleVtable(st)
 
-	// 1. Copy primary base's vtable slots (if any)
-	if len(st.bases) > 0 and st.bases[0].baseType.hasVtable
+	// 1. Copy primary base's vtable slots only (Itanium ABI §2.5.2: secondary bases get their own
+	// secondary vtables in cpplower and are NOT appended into the primary vtable).
+	if len(st.bases) > 0 and !st.bases[0].isVirtual and st.bases[0].baseType.hasVtable
 	{
 		pb = st.bases[0].baseType
 		for ps = pb.vtableSlots
@@ -388,19 +414,9 @@ fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 	}
 
-	// 2. Also incorporate secondary polymorphic bases' virtual slots (with thunk/this-adjustment metadata)
-	for bi = 1; bi < len(st.bases); bi += 1
-	{
-		bs = st.bases[bi]
-		if !bs.baseType.hasVtable { continue }
-		for ps = bs.baseType.vtableSlots
-		{
-			ns = new cppparse.VtableSlot(ps.sig, ps.implSig, len(st.vtableSlots))
-			ns.thisAdjust = bs.offset
-			ns.isDtorSlot = ps.isDtorSlot
-			append(st.vtableSlots, ns)
-		}
-	}
+	// 2. Collect secondary bases' vtable slots for override/final/abstractness checks (not added to primary vtable).
+	secSlots = new([]cppparse.VtableSlot)
+	collectSecondaryBaseSlotsRec(st, false, secSlots)
 
 	// 3. Process this class's own methods (and dtor) in declaration order (Itanium ABI)
 	allOwn = new([]cppparse.FuncSig)
@@ -424,7 +440,7 @@ fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 
 	for m = allOwn
 	{
-		matchedAny = false
+		matchedPrimary = false
 		for sl = st.vtableSlots
 		{
 			if sigMatchesOverride(m, sl.sig)
@@ -434,23 +450,32 @@ fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 					c.diags.addError(decl.span, "cannot override 'final' virtual function '" + m.name + "'")
 				}
 				m.isVirtual = true
-				if !matchedAny
+				if !matchedPrimary
 				{
 					m.vtableSlot = sl.slotIndex
 				}
 				sl.implSig = m
-				if sl.thisAdjust != 0
-				{
-					sl.thunkName = cppmangle.MangleThunk(m, sl.thisAdjust)
-				}
-				matchedAny = true
+				matchedPrimary = true
 			}
 		}
-		if m.isOverride and !matchedAny
+		matchedSecondary = false
+		for ssl = secSlots
+		{
+			if sigMatchesOverride(m, ssl.sig)
+			{
+				if ssl.implSig != nil and ssl.implSig.isFinal
+				{
+					c.diags.addError(decl.span, "cannot override 'final' virtual function '" + m.name + "'")
+				}
+				m.isVirtual = true
+				matchedSecondary = true
+			}
+		}
+		if m.isOverride and !matchedPrimary and !matchedSecondary
 		{
 			c.diags.addError(decl.span, "method '" + m.name + "' marked 'override' does not override any base class virtual method")
 		}
-		if !matchedAny and (m.isVirtual or m.isPureVirtual)
+		if !matchedPrimary and (m.isVirtual or m.isPureVirtual)
 		{
 			idx = len(st.vtableSlots)
 			m.vtableSlot = idx
@@ -473,13 +498,34 @@ fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		}
 	}
 
-	// 4. Determine abstractness: any slot still pointing to a pure virtual function makes the class abstract
+	// 4. Determine abstractness: any unoverridden pure virtual in primary or secondary bases makes the class abstract
 	for sl = st.vtableSlots
 	{
 		if sl.implSig != nil and sl.implSig.isPureVirtual
 		{
 			st.isAbstract = true
 			break
+		}
+	}
+	if !st.isAbstract
+	{
+		for ssl = secSlots
+		{
+			if ssl.implSig == nil or !ssl.implSig.isPureVirtual { continue }
+			overridden = false
+			for sl = st.vtableSlots
+			{
+				if sigMatchesOverride(sl.sig, ssl.sig) and sl.implSig != nil and !sl.implSig.isPureVirtual
+				{
+					overridden = true
+					break
+				}
+			}
+			if !overridden
+			{
+				st.isAbstract = true
+				break
+			}
 		}
 	}
 }
