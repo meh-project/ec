@@ -2542,7 +2542,7 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 		{
 			ret 2
 		}
-		// Array-to-pointer decay: T[N] -> T* or const T*
+		// Array-to-pointer decay: T[N] -> T* or const T* (including multi-level T*[N] -> const T* const*)
 		if f.kind == cppparse.TypeArray and f.elem != nil and to.elem != nil
 		{
 			fElemC = f.isConst or f.elem.isConst
@@ -2552,6 +2552,27 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 				{
 					if fElemC == to.elem.isConst { ret 0 }
 					ret 1
+				}
+			}
+			if f.elem.kind == cppparse.TypePtr and to.elem.kind == cppparse.TypePtr
+			{
+				feA = f.elem
+				teA = to.elem
+				allInterConstA = true
+				qualOkA = true
+				for feA != nil and teA != nil and feA.kind == cppparse.TypePtr and teA.kind == cppparse.TypePtr
+				{
+					feIsC = feA.isConst or (feA == f.elem and f.isConst)
+					if feIsC and !teA.isConst { qualOkA = false; break }
+					if !feIsC and teA.isConst and !allInterConstA { qualOkA = false; break }
+					if !teA.isConst { allInterConstA = false }
+					feA = feA.elem
+					teA = teA.elem
+				}
+				if qualOkA and feA != nil and teA != nil and cppparse.TypesEqualIgnoringTopConst(feA, teA)
+				{
+					if !feA.isConst and teA.isConst and allInterConstA { ret 1 }
+					if feA.isConst == teA.isConst { ret 1 }
 				}
 			}
 			if f.elem.kind == cppparse.TypeStruct and to.elem.kind == cppparse.TypeStruct and isDerivedFrom(f.elem, to.elem)
@@ -2854,7 +2875,11 @@ fn tryResolveOverloadCat(c:checker, cands:[]cppparse.FuncSig, argTypes:[]cpppars
 			r = conversionRankCat(argTypes[i], pt, argValCats[i])
 			if r >= 4 and cand.isCtor and nArgs == 1 and pt.stripRef() != nil and cand.ownerClass == pt.stripRef().name
 			{
-				r = -1
+				argBaseC = argTypes[i].stripRef()
+				if argBaseC == nil or argBaseC.kind != cppparse.TypeStruct or findConvOp(argBaseC, pt.stripRef(), false) == nil
+				{
+					r = -1
+				}
 			}
 			if r < 0 and (best == nil or bestWorst >= 4)
 			{
