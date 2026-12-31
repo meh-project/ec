@@ -108,13 +108,13 @@ fn looksLikeVarDecl(p:parser) bool
 	}
 	if hasPtrOrRef
 	{
-		// Disambiguate `a * b;` / `a && fn(x)` vs `Type* p = ...;` / `Type& x : range`
+		// Disambiguate `a * b;` / `a && fn(x)` / `a && arr[i]` vs `Type* p = ...;` / `Type& x : range`
 		afterVar = p.peekAtKind(idx + 1)
-		if afterVar == cpplex.TokLParen
+		if afterVar == cpplex.TokLParen or afterVar == cpplex.TokLBracket
 		{
 			ret p.typeNames[p.peekText()] or p.peekAtKind(1) == cpplex.TokColonColon or p.peekAtKind(1) == cpplex.TokLT
 		}
-		ret afterVar == cpplex.TokAssign or afterVar == cpplex.TokSemi or afterVar == cpplex.TokColon or afterVar == cpplex.TokLBrace or afterVar == cpplex.TokLBracket
+		ret afterVar == cpplex.TokAssign or afterVar == cpplex.TokSemi or afterVar == cpplex.TokColon or afterVar == cpplex.TokLBrace
 	}
 	// `Type varName ...`: after varName must be `=`, `;`, `,`, `(`, `{`, `[`, or `:`
 	// Guard against comparison expressions like `if (nth < 0 || nth > lastCapturedIndex())`
@@ -288,8 +288,15 @@ fn parseVarDeclStmt(p:parser, eatSemi:bool) Stmt
 	for p.eat(cpplex.TokComma)
 	{
 		nty = baseTy
-		for p.eat(cpplex.TokStar) { nty = MakePtrType(nty) }
-		for p.eat(cpplex.TokAmp) { nty = MakeRefType(nty) }
+		for
+		{
+			if p.eat(cpplex.TokStar) { nty = MakePtrType(nty); continue }
+			if p.eat(cpplex.TokConst) { nty = nty.withConst(true); continue }
+			if p.peekKind() == cpplex.TokIdent and (p.peekText() == "volatile" or p.peekText() == "__volatile__") { p.advance(); continue }
+			if p.eat(cpplex.TokAmp) { nty = MakeRefType(nty); continue }
+			if p.eat(cpplex.TokAndAnd) { nty = MakeRValueRefType(nty); continue }
+			break
+		}
 		nsp = p.curSpan()
 		nvname = p.expectText(cpplex.TokIdent, "variable name")
 		nty = p.parseArraySuffixes(nty)
