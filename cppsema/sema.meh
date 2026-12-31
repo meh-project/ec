@@ -681,6 +681,12 @@ fn registerTemplateDecl(c:checker, d:cppparse.Decl, exp:bool)
 		// Out-of-line member definition of a class template: `template<...> Ret Cls<T...>::method(...) { ... }`
 		if len(d.qualifiers) > 0 and (d.body != nil or d.hasDeferredBody)
 		{
+			if d.isExplicitSpec and len(d.ownerTemplateArgs) > 0
+			{
+				d.nsPath = ns
+				append(c.pendingOutOfLineMemTpls, d)
+				ret
+			}
 			clsName = d.qualifiers[len(d.qualifiers) - 1]
 			clsNs = new([]string)
 			for s = ns { append(clsNs, s) }
@@ -3641,6 +3647,70 @@ fn Check(unit:cppparse.Unit, opts:CheckOptions, diags:diag.List) Result
 		clsNsO = new([]string)
 		for s = ool.nsPath { append(clsNsO, s) }
 		for qi = 0; qi < len(ool.qualifiers) - 1; qi += 1 { append(clsNsO, ool.qualifiers[qi]) }
+		if ool.isExplicitSpec and len(ool.ownerTemplateArgs) > 0 and (ool.body != nil or ool.hasDeferredBody)
+		{
+			prevNsO = c.nsPath
+			prevClsO = c.curClass
+			prevDiagsO = c.diags
+			c.nsPath = ool.nsPath
+			c.diags = new diag.List()
+			ownerRef = new cppparse.Type(cppparse.TypeNamed)
+			ownerRef.name = clsNameO
+			ownerRef.templateArgs = ool.ownerTemplateArgs
+			if len(ool.qualifiers) > 1 { ownerRef.qualifiers = ool.qualifiers[:len(ool.qualifiers) - 1] }
+			ownerCls = resolveType(c, ownerRef, ool.span)
+			if !c.diags.hasErrors() and ownerCls != nil and ownerCls.kind == cppparse.TypeStruct
+			{
+				ensureClassComplete(c, ownerCls)
+				if len(ool.templateParams) > 0
+				{
+					mfSpecList, okMFS = c.memberFuncTemplates[classKey(ownerCls) + "::" + ool.name]
+					if okMFS and len(mfSpecList) > 0
+					{
+						attachedMFS = false
+						for strictPass = 0; strictPass < 2; strictPass += 1
+						{
+							for me = mfSpecList
+							{
+								md = me.getDecl()
+								if md == nil or md.body != nil or md.hasDeferredBody { continue }
+								if len(md.params) != len(ool.params) or md.isConstMethod != ool.isConstMethod or md.refQual != ool.refQual { continue }
+								if len(md.templateParams) != len(ool.templateParams) { continue }
+								if strictPass == 0 and !rawParamsMatch(md.params, ool.params) { continue }
+								attachOutOfLineBody(md, ool)
+								for ti = 0; ti < len(md.templateParams); ti += 1
+								{
+									if ool.templateParams[ti].name != "" { md.templateParams[ti].name = ool.templateParams[ti].name }
+								}
+								attachedMFS = true
+								break
+							}
+							if attachedMFS { break }
+						}
+					}
+				}
+				else
+				{
+					c.curClass = ownerCls
+					ool.ownerClass = ownerCls
+					ool.isExplicitSpec = false
+					ool.specArgs = nil
+					sigO = buildFuncSig(c, ool, ownerCls)
+					if !c.diags.hasErrors() and sigO != nil and sigO.mangledName != ""
+					{
+						ool.resolvedSig = sigO
+						ool.mangledName = sigO.mangledName
+						entO = new lazyMethodEntry(ool, ool.body, ool.nsPath, ownerCls)
+						c.lazyMethods[sigO.mangledName] = entO
+						append(c.instantiatedDecls, ool)
+					}
+				}
+			}
+			c.diags = prevDiagsO
+			c.nsPath = prevNsO
+			c.curClass = prevClsO
+			continue
+		}
 		mKey1 = qualKey(clsNsO, clsNameO) + "::" + ool.name
 		mfList, okMF = c.memberFuncTemplates[mKey1]
 		if !okMF
