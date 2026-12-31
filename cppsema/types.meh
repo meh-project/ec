@@ -1380,6 +1380,29 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		if !fd.isStatic { continue }
 		if !fd.isConstexpr and (fd.initExpr == nil or fd.type == nil or !fd.type.isConst) { continue }
 		ftPre = resolveType(c, fd.type, fd.span)
+		if ftPre.kind == cppparse.TypeArray and ftPre.arrayLen < 0 and ftPre.elem != nil
+		{
+			if fd.initExpr != nil and fd.initExpr.kind == cppparse.ExprStringLit
+			{
+				ftPre = ftPre.clone()
+				uPre = ftPre.elem.size
+				if uPre <= 0 { uPre = 1 }
+				ftPre.arrayLen = len(fd.initExpr.strVal) / uPre + 1
+				ftPre.size = ftPre.arrayLen * uPre
+			}
+			else if fd.initExpr != nil and fd.initExpr.kind == cppparse.ExprInitList
+			{
+				ftPre = ftPre.clone()
+				ftPre.arrayLen = len(fd.initExpr.args)
+				ftPre.size = ftPre.arrayLen * ftPre.elem.size
+			}
+			else if fd.hasDirectInit and len(fd.initArgs) > 0
+			{
+				ftPre = ftPre.clone()
+				ftPre.arrayLen = len(fd.initArgs)
+				ftPre.size = ftPre.arrayLen * ftPre.elem.size
+			}
+		}
 		symPre = new VarSym(fd.name, ftPre)
 		symPre.mangledName = cppmangle.MangleStaticMember(st, fd.name)
 		symPre.isGlobal = true
@@ -2448,6 +2471,17 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 	if to.kind == cppparse.TypeBool and (f.kind == cppparse.TypePtr or f.kind == cppparse.TypeNullptr)
 	{
 		ret 4
+	}
+
+	// Integral promotion (bool/char/schar/uchar/short/ushort -> int) and floating promotion (float -> double)
+	// rank strictly better than other arithmetic conversions per [over.ics.rank]/3.2.2
+	if (f.kind == cppparse.TypeBool or (f.kind == cppparse.TypeInt and f.size < 4)) and to.kind == cppparse.TypeInt and to.intKind == cppparse.IntInt and !to.isUnsigned
+	{
+		ret 1
+	}
+	if f.kind == cppparse.TypeFloat and f.size == 4 and to.kind == cppparse.TypeFloat and to.size == 8
+	{
+		ret 1
 	}
 
 	// Arithmetic conversions (int <-> int, int <-> bool, int <-> float, float <-> double, unscoped enum <-> int)
