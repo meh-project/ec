@@ -3446,7 +3446,7 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 			{
 				ok = false
 			}
-			else
+			else if probeSig.isCtor
 			{
 				nCheck = len(argTypes)
 				if nCheck > len(probeSig.paramTypes) { nCheck = len(probeSig.paramTypes) }
@@ -3455,9 +3455,9 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 					pt = probeSig.paramTypes[pi]
 					if pt == nil { continue }
 					r = conversionRankCat(argTypes[pi], pt, argCats[pi])
-					if r < 0 and argTypes[pi] != nil and argTypes[pi].kind == cppparse.TypeVoid
+					if r < 0 and argTypes[pi] != nil and argTypes[pi].kind == cppparse.TypeVoid and pt.stripRef() != nil and pt.stripRef().kind == cppparse.TypeStruct
 					{
-						// Braced init-list argument (e.g. `unique_ptr<void, D> w(nullptr, {d_ptr})` or `{}`)
+						// Braced init-list argument (e.g. `unique_ptr<void, D> w(nullptr, {d_ptr})`)
 						r = 5
 					}
 					if r >= 4 and probeSig.isCtor and pt.stripRef() != nil and probeSig.ownerClass == pt.stripRef().name
@@ -3474,6 +3474,30 @@ fn probeFuncTemplateSubst(c:checker, entry:TemplateEntry, ownerCls:cppparse.Type
 							if hasMTC { hasTemplConv = true }
 						}
 						if !hasTemplConv
+						{
+							ok = false
+							break
+						}
+					}
+				}
+			}
+			else
+			{
+				// For non-constructor function templates, reject concrete scalar/pointer/enum parameters
+				// when the argument is an incompatible struct type (e.g. `operator<<(ostream&, char)`
+				// must not match `std::cout << std::string` just because it has fewer template params).
+				nCheck = len(argTypes)
+				if nCheck > len(probeSig.paramTypes) { nCheck = len(probeSig.paramTypes) }
+				for pi = 0; pi < nCheck; pi += 1
+				{
+					pt = probeSig.paramTypes[pi]
+					at = argTypes[pi]
+					if pt == nil or at == nil { continue }
+					atBase = at.stripRef()
+					ptBase = pt.stripRef()
+					if atBase != nil and ptBase != nil and atBase.kind == cppparse.TypeStruct and (ptBase.kind == cppparse.TypeInt or ptBase.kind == cppparse.TypeFloat or ptBase.kind == cppparse.TypeBool or ptBase.kind == cppparse.TypePtr or ptBase.kind == cppparse.TypeEnum)
+					{
+						if conversionRankCat(at, pt, cppparse.ValLValue) < 0
 						{
 							ok = false
 							break
