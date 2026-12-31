@@ -1022,7 +1022,7 @@ fn allocateARM64RegsWithScratch(f:ir.Function, generalRegsOnly:bool, sc:arm64Reg
 	{
 		sc.tmpUses = tmpUses
 		sc.tmpDefs = tmpDefs
-		ret allocateARM64RegsLinear(f, res, availRegs, excluded, bbStart, bbEnd, instToBB, liveIn, liveOut, words, weight, abiHint, rmwBase, rmwIdx)
+		ret allocateARM64RegsLinear(f, res, availRegs, excluded, bbStart, bbEnd, instToBB, liveIn, liveOut, words, weight, abiHint, rmwBase, rmwIdx, rematDefCnt, rematDefIdx, fnHasAlloca)
 	}
 
 	// 4. Build symmetric interference graph (flattened 1D adjacency bitset).
@@ -1651,7 +1651,7 @@ fn mergeSegmentsIntoList(hotS:[]int64, hotE:[]int64, addS:[]int64, addE:[]int64)
 
 // allocateARM64RegsLinear performs exact-CFG-liveness multi-segment linear-scan register
 // allocation + spill-slot colouring for giant functions (vregCount > 1536).
-fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64, excluded:[]bool, bbStart:[]int64, bbEnd:[]int64, instToBB:[]int64, liveIn:[]uint64, liveOut:[]uint64, words:int64, weight:[]int64, abiHint:[]int64, rmwBase:map[int64]int64, rmwIdx:map[int64]int64) regAllocResult
+fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64, excluded:[]bool, bbStart:[]int64, bbEnd:[]int64, instToBB:[]int64, liveIn:[]uint64, liveOut:[]uint64, words:int64, weight:[]int64, abiHint:[]int64, rmwBase:map[int64]int64, rmwIdx:map[int64]int64, rematDefCnt:[]int64, rematDefIdx:[]int64, fnHasAlloca:bool) regAllocResult
 {
 	n = f.vregCount
 	numInsts = len(f.insts)
@@ -1923,6 +1923,23 @@ fn allocateARM64RegsLinear(f:ir.Function, res:regAllocResult, availRegs:[]int64,
 
 	callerGPRPool = arm64CallerGPRPool()
 	usedMask:uint64 = 0
+
+	// Discount call-crossing rematerialisable vregs (OpConst, OpAddrLocal,
+	// OpAddrGlobal, OpAddrString) so they never steal scarce callee-saved x19..x28
+	// from real loop pointers in giant linear-scan functions.
+	for v = 0; v < n; v += 1
+	{
+		if !excluded[v] and crossesCall[v] and weight[v] > 1 and rematDefCnt[v] == 1 and rematDefIdx[v] >= 0
+		{
+			dInst = f.insts[rematDefIdx[v]]
+			dop = dInst.op
+			if (dop == ir.OpConst and !dInst.isFloat) or (dop == ir.OpAddrLocal and !fnHasAlloca) or dop == ir.OpAddrGlobal or dop == ir.OpAddrString
+			{
+				weight[v] = weight[v] / 4
+				if weight[v] < 1 { weight[v] = 1 }
+			}
+		}
+	}
 
 	// Phase A1: allocate all call-crossing vregs in descending weight order into
 	// callee-saved registers (availRegs) first, so hot promoted locals/params and
