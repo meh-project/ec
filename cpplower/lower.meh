@@ -27,6 +27,7 @@ class raiiEntry
 	isEndCatch:bool
 	guardAbortGlobal:string
 	arrayCount:int64
+	condSlots:[]int64
 
 	fn init(slotIndex:int64, st:cppparse.Type)
 	{
@@ -65,6 +66,7 @@ class lowerer
 	scopes:[]map[string]localVar
 	cleanupScopes:[][]raiiEntry
 	cleanupScopeIds:[]int64
+	condCleanupSlots:[]int64
 	ctrlStack:[]ctrlTarget
 	userLabels:map[string]int64
 	labelScopePath:map[string][]int64
@@ -245,6 +247,7 @@ class lowerer
 		{
 			ent = new raiiEntry(slotIndex, t.elem)
 			ent.arrayCount = t.arrayLen
+			if len(self.condCleanupSlots) > 0 { ent.condSlots = cloneInt64Slice(self.condCleanupSlots) }
 			append(self.cleanupScopes[top], ent)
 			ret
 		}
@@ -252,7 +255,23 @@ class lowerer
 		{
 			ret
 		}
-		append(self.cleanupScopes[top], new raiiEntry(slotIndex, t))
+		ent = new raiiEntry(slotIndex, t)
+		if len(self.condCleanupSlots) > 0 { ent.condSlots = cloneInt64Slice(self.condCleanupSlots) }
+		append(self.cleanupScopes[top], ent)
+	}
+
+	fn pushCondCleanup(flagSlot:int64)
+	{
+		self.emitStoreLocal(flagSlot, self.emitConst(1, 1), 1, false)
+		append(self.condCleanupSlots, flagSlot)
+	}
+
+	fn popCondCleanup()
+	{
+		if len(self.condCleanupSlots) > 0
+		{
+			self.condCleanupSlots = self.condCleanupSlots[:len(self.condCleanupSlots) - 1]
+		}
 	}
 
 	fn defineLocal(name:string, t:cppparse.Type, isRef:bool) int64
@@ -612,6 +631,18 @@ fn emitCleanupScopeExcept(l:lowerer, depth:int64, skipSlot:int64)
 		if skipSlot >= 0 and ent.slotIndex == skipSlot { continue }
 		if ent.structType != nil and ent.structType.dtor != nil
 		{
+			skipLbl:int64 = -1
+			if len(ent.condSlots) > 0
+			{
+				skipLbl = l.fnCur.newLabel()
+				for cs = ent.condSlots
+				{
+					runLbl = l.fnCur.newLabel()
+					fv = l.emitLoadLocal(cs, 1, true, false)
+					l.emitCondBr(fv, runLbl, skipLbl)
+					l.emitLabel(runLbl)
+				}
+			}
 			addr = l.emitAddrLocal(ent.slotIndex)
 			if ent.arrayCount > 0
 			{
@@ -625,6 +656,11 @@ fn emitCleanupScopeExcept(l:lowerer, depth:int64, skipSlot:int64)
 			else
 			{
 				l.emitCallDtor(ent.structType.dtor.mangledName, addr)
+			}
+			if skipLbl >= 0
+			{
+				l.emitBr(skipLbl)
+				l.emitLabel(skipLbl)
 			}
 		}
 	}
