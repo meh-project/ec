@@ -1661,44 +1661,13 @@ fn emitFieldDefaultInit(l:lowerer, fld:cppparse.Field, fAddr:int64)
 		emitZeroMem(l, fAddr, fld.type.size)
 		if fld.defaultInit.kind == cppparse.ExprInitList
 		{
-			elemT = fld.type.elem
-			elemSz = elemT.size
-			if elemSz <= 0 { elemSz = 1 }
-			arrLen = fld.type.arrayLen
-			if arrLen <= 0 { arrLen = fld.type.size / elemSz }
-			for ei = 0; ei < len(fld.defaultInit.args) and ei < arrLen; ei += 1
-			{
-				ae = fld.defaultInit.args[ei]
-				eAddr = l.emitPtrAddConst(fAddr, ei * elemSz)
-				if elemT.kind == cppparse.TypeStruct
-				{
-					if ae.kind == cppparse.ExprConstruct and ae.resolvedFunc != nil
-					{
-						emitCtorCallOnAddr(l, ae.resolvedFunc, eAddr, ae.args)
-					}
-					else if (ae.kind == cppparse.ExprConstruct and ae.resolvedFunc == nil) or ae.kind == cppparse.ExprInitList
-					{
-						emitAggregateStructInit(l, elemT, eAddr, ae.args)
-					}
-					else
-					{
-						emitCopyOrMoveElideStruct(l, elemT, eAddr, ae)
-					}
-				}
-				else
-				{
-					ev = lowerExpr(l, ae)
-					ev = emitConvert(l, ev, ae.type, elemT)
-					l.emitStoreMem(eAddr, ev, elemSz, elemT.isFloat())
-				}
-			}
-			if elemT.kind == cppparse.TypeStruct
-			{
-				for ei = len(fld.defaultInit.args); ei < arrLen; ei += 1
-				{
-					emitDefaultConstruct(l, elemT, l.emitPtrAddConst(fAddr, ei * elemSz))
-				}
-			}
+			emitArrayInit(l, fld.type, fAddr, fld.defaultInit.args, false)
+		}
+		else if fld.defaultInit.kind == cppparse.ExprStringLit
+		{
+			slArgs = new([]cppparse.Expr)
+			append(slArgs, fld.defaultInit)
+			emitArrayInit(l, fld.type, fAddr, slArgs, false)
 		}
 	}
 	else
@@ -1935,47 +1904,7 @@ fn emitAggregateStructInit(l:lowerer, st:cppparse.Type, dstAddr:int64, args:[]cp
 							fi += 1
 						}
 					}
-					for ei = 0; ei < len(arrElems) and ei < arrLen; ei += 1
-					{
-						ae = arrElems[ei]
-						eAddr = l.emitPtrAddConst(fAddr, ei * elemSz)
-						if elemT.kind == cppparse.TypeStruct
-						{
-							if ae.kind == cppparse.ExprConstruct and ae.resolvedFunc != nil
-							{
-								emitCtorCallOnAddr(l, ae.resolvedFunc, eAddr, ae.args)
-							}
-							else if ae.kind == cppparse.ExprConstruct and ae.resolvedFunc == nil
-							{
-								emitAggregateStructInit(l, elemT, eAddr, ae.args)
-							}
-							else if ae.kind == cppparse.ExprInitList
-							{
-								emitAggregateStructInit(l, elemT, eAddr, ae.args)
-							}
-							else
-							{
-								srcA = lowerAddr(l, ae)
-								if !isEmptyStructType(elemT)
-								{
-									emitCopyOrMoveConstruct(l, elemT, eAddr, srcA, !ae.isLValue)
-								}
-							}
-						}
-						else
-						{
-							ev = lowerExpr(l, ae)
-							ev = emitConvert(l, ev, ae.type, elemT)
-							l.emitStoreMem(eAddr, ev, elemSz, elemT.isFloat())
-						}
-					}
-					if elemT.kind == cppparse.TypeStruct
-					{
-						for ei = len(arrElems); ei < arrLen; ei += 1
-						{
-							emitDefaultConstruct(l, elemT, l.emitPtrAddConst(fAddr, ei * elemSz))
-						}
-					}
+					emitArrayInit(l, fld.type, fAddr, arrElems, false)
 				}
 			}
 			else
@@ -2130,40 +2059,7 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 			else if fld.type.kind == cppparse.TypeArray and len(varMi.args) > 0
 			{
 				emitZeroMem(l, fAddr, fld.type.size)
-				elemT = fld.type.elem
-				elemSz = elemT.size
-				if elemSz <= 0 { elemSz = 1 }
-				arrLen = fld.type.arrayLen
-				if arrLen <= 0 { arrLen = len(varMi.args) }
-				for ai = 0; ai < arrLen; ai += 1
-				{
-					eAddr = l.emitPtrAddConst(fAddr, ai * elemSz)
-					if ai < len(varMi.args)
-					{
-						ae = varMi.args[ai]
-						if elemT.kind == cppparse.TypeStruct
-						{
-							if ae.kind == cppparse.ExprInitList
-							{
-								emitAggregateStructInit(l, elemT, eAddr, ae.args)
-							}
-							else
-							{
-								emitCopyOrMoveElideStruct(l, elemT, eAddr, ae)
-							}
-						}
-						else
-						{
-							av = lowerExpr(l, ae)
-							av = emitConvert(l, av, ae.type, elemT)
-							l.emitStoreMem(eAddr, av, elemSz, elemT.isFloat())
-						}
-					}
-					else if elemT.kind == cppparse.TypeStruct or elemT.kind == cppparse.TypeArray
-					{
-						emitDefaultConstruct(l, elemT, eAddr)
-					}
-				}
+				emitArrayInit(l, fld.type, fAddr, varMi.args, false)
 			}
 			else if len(varMi.args) == 1
 			{
@@ -2435,59 +2331,12 @@ fn emitGlobalVarInitCtor(l:lowerer)
 			}
 			arrLen = rt.arrayLen
 			if arrLen <= 0 { arrLen = len(initArgs) }
-			for idx:int64 = 0; idx < arrLen; idx += 1
+			emitArrayInit(l, rt, valAddr, initArgs, false)
+			if et.kind == cppparse.TypeStruct and et.dtor != nil and !et.hasTrivialDtor
 			{
-				elemAddr = l.emitPtrAddConst(valAddr, idx * es)
-				if idx < len(initArgs)
+				for idx:int64 = 0; idx < arrLen; idx += 1
 				{
-					argE = initArgs[idx]
-					if et.kind == cppparse.TypeStruct
-					{
-						if argE.kind == cppparse.ExprConstruct and argE.resolvedFunc != nil
-						{
-							emitCtorCallOnAddr(l, argE.resolvedFunc, elemAddr, argE.args)
-						}
-						else if (argE.kind == cppparse.ExprConstruct or argE.kind == cppparse.ExprInitList) and argE.resolvedFunc == nil
-						{
-							emitAggregateStructInit(l, et, elemAddr, argE.args)
-						}
-						else
-						{
-							raiiTop = len(l.cleanupScopes) - 1
-							raiiBefore:int64 = 0
-							if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
-							srcAddr = lowerAddr(l, argE)
-							if argE.isLValue or argE.valueCat == cppparse.ValXValue
-							{
-								emitCopyOrMoveConstruct(l, et, elemAddr, srcAddr, argE.valueCat == cppparse.ValXValue)
-							}
-							else
-							{
-								l.emitCopyMem(elemAddr, srcAddr, es)
-								if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
-								{
-									topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
-									if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, et)
-									{
-										l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
-									}
-								}
-							}
-						}
-					}
-					else
-					{
-						v = lowerExpr(l, argE)
-						v = emitConvert(l, v, argE.type, et)
-						l.emitStoreMem(elemAddr, v, es, et.isFloat())
-					}
-				}
-				else if et.kind == cppparse.TypeStruct
-				{
-					emitDefaultConstruct(l, et, elemAddr)
-				}
-				if et.kind == cppparse.TypeStruct and et.dtor != nil and !et.hasTrivialDtor
-				{
+					elemAddr = l.emitPtrAddConst(valAddr, idx * es)
 					emitRegisterAtExitDtor(l, et.dtor.mangledName, elemAddr)
 				}
 			}
