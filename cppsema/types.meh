@@ -2024,6 +2024,36 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		if ft.kind == cppparse.TypeStruct and !ft.isComplete
 		{
 			ensureClassComplete(c, ft)
+			if !ft.isComplete
+			{
+				ftKey = classKey(ft)
+				_, ftInInst = c.instantiatedClasses[ftKey]
+				if c.layoutInProgress[ftKey] or (ftInInst and (c.templateDepth > 0 or c.layoutDepth > 1))
+				{
+					// Cyclic layout dependency: field type `ft` is currently mid-instantiation/layout on the call stack
+					// (e.g. a container template evaluating a member `using` before laying out its fields).
+					// Abort this premature layout so `ft` finishes first, then re-lay out `st` cleanly later.
+					st.fields = nil
+					st.bases = nil
+					st.size = 0
+					st.nvSize = 0
+					st.isComplete = false
+					c.curClass = prevCls
+					if pushedEnc and len(c.enclosingClasses) > 0
+					{
+						c.enclosingClasses = c.enclosingClasses[:len(c.enclosingClasses) - 1]
+					}
+					delete(c.layoutInProgress, stLayoutKey)
+					c.layoutDepth -= 1
+					c.inPtrOrRefDepth = prevPtrLS
+					if decl.isTemplateInst
+					{
+						decl.resolvedType = st
+						append(c.deferredLayouts, decl)
+					}
+					ret
+				}
+			}
 		}
 		else if ft.kind == cppparse.TypeArray and ft.elem != nil and ft.elem.kind == cppparse.TypeStruct and !ft.elem.isComplete
 		{
