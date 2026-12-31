@@ -1821,7 +1821,10 @@ fn evalConstexprCallWithFrame(c:checker, e:cppparse.Expr, callerFr:cexprFrame) i
 {
 	if c.constexprDepth >= 64 { ret 0, false }
 	c.constexprDepth += 1
+	prevUneval = c.inUnevaluated
+	c.inUnevaluated = true
 	v, ok = evalConstexprCallWithFrameInner(c, e, callerFr)
+	c.inUnevaluated = prevUneval
 	c.constexprDepth -= 1
 	ret v, ok
 }
@@ -2671,6 +2674,8 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 		}
 	}
 	c.constexprDepth += 1
+	prevUnevalS = c.inUnevaluated
+	c.inUnevaluated = true
 	sig = e.resolvedFunc
 	recvMap = emptyIntMap
 	hasRecv = false
@@ -2679,7 +2684,7 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 	{
 		if e.left.left.type != nil { recvT = e.left.left.type.stripRef() }
 		rm, okRM = evalConstStructExpr(c, e.left.left, callerFr, recvT)
-		if !okRM { c.constexprDepth -= 1; ret emptyIntMap, false }
+		if !okRM { c.inUnevaluated = prevUnevalS; c.constexprDepth -= 1; ret emptyIntMap, false }
 		recvMap = rm
 		hasRecv = true
 	}
@@ -2687,7 +2692,7 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 	{
 		if e.left.type != nil { recvT = e.left.type.stripRef() }
 		rm, okRM = evalConstStructExpr(c, e.left, callerFr, recvT)
-		if !okRM { c.constexprDepth -= 1; ret emptyIntMap, false }
+		if !okRM { c.inUnevaluated = prevUnevalS; c.constexprDepth -= 1; ret emptyIntMap, false }
 		recvMap = rm
 		hasRecv = true
 	}
@@ -2762,10 +2767,10 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 			}
 		}
 	}
-	if sig == nil or !sig.isConstexpr { c.constexprDepth -= 1; ret emptyIntMap, false }
+	if sig == nil or !sig.isConstexpr { c.inUnevaluated = prevUnevalS; c.constexprDepth -= 1; ret emptyIntMap, false }
 	if e.resolvedFunc == nil { e.resolvedFunc = sig }
 	fnDecl = loadConstexprBodyDecl(c, sig, e.span)
-	if fnDecl == nil { c.constexprDepth -= 1; ret emptyIntMap, false }
+	if fnDecl == nil { c.inUnevaluated = prevUnevalS; c.constexprDepth -= 1; ret emptyIntMap, false }
 
 	fr = new cexprFrame()
 	if callerFr != nil { fr.steps = callerFr.steps }
@@ -2787,7 +2792,7 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 			if pt != nil and pt.stripRef().kind == cppparse.TypeStruct
 			{
 				sm, okS = evalConstStructExpr(c, e.args[i], callerFr, pt.stripRef())
-				if !okS { c.constexprDepth -= 1; ret emptyIntMap, false }
+				if !okS { c.inUnevaluated = prevUnevalS; c.constexprDepth -= 1; ret emptyIntMap, false }
 				fr.setStruct(fnDecl.params[i].name, sm)
 			}
 			else
@@ -2796,7 +2801,7 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 				okA = false
 				if callerFr != nil { av, okA = evalConstExprInFrame(c, e.args[i], callerFr) }
 				else { av, okA = evalConstInt(c, e.args[i]) }
-				if !okA { c.constexprDepth -= 1; ret emptyIntMap, false }
+				if !okA { c.inUnevaluated = prevUnevalS; c.constexprDepth -= 1; ret emptyIntMap, false }
 				fr.locals[fnDecl.params[i].name] = av
 			}
 		}
@@ -2813,6 +2818,7 @@ fn evalConstexprStructCall(c:checker, e:cppparse.Expr, callerFr:cexprFrame) map[
 	okEval = evalConstStmtInFrame(c, fnDecl.body, fr) and fr.hasRet and fr.hasRetStruct
 	c.nsPath = prevNsC
 	c.curClass = prevClsC
+	c.inUnevaluated = prevUnevalS
 	c.constexprDepth -= 1
 	if !okEval { ret emptyIntMap, false }
 	if callerFr != nil { callerFr.steps = fr.steps }
