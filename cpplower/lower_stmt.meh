@@ -1552,7 +1552,47 @@ fn lowerCond(l:lowerer, e:cppparse.Expr) int64
 
 fn emitDefaultConstruct(l:lowerer, st:cppparse.Type, objAddr:int64)
 {
-	if st == nil or st.kind != cppparse.TypeStruct or st.size <= 0 { ret }
+	if st == nil or st.size <= 0 { ret }
+	if st.kind == cppparse.TypeArray
+	{
+		totalElems:int64 = 1
+		curArr = st
+		for curArr != nil and curArr.kind == cppparse.TypeArray
+		{
+			if curArr.arrayLen <= 0 { ret }
+			totalElems *= curArr.arrayLen
+			curArr = curArr.elem
+		}
+		if curArr == nil or curArr.kind != cppparse.TypeStruct or curArr.size <= 0 or !structNeedsDynDefaultInit(curArr, 0) { ret }
+		if totalElems <= 4
+		{
+			for ai:int64 = 0; ai < totalElems; ai += 1
+			{
+				emitDefaultConstruct(l, curArr, l.emitPtrAddConst(objAddr, ai * curArr.size))
+			}
+			ret
+		}
+		idxSlot = l.defineLocal("", cppparse.MakeIntType(cppparse.IntULong, 8, true), false)
+		l.emitStoreLocal(idxSlot, l.emitConst(0, 8), 8, false)
+		cCondLbl = l.fnCur.newLabel()
+		cBodyLbl = l.fnCur.newLabel()
+		cEndLbl = l.fnCur.newLabel()
+		l.emitBr(cCondLbl)
+		l.emitLabel(cCondLbl)
+		curI = l.emitLoadLocal(idxSlot, 8, true, false)
+		cmpV = emitBinInst(l, ir.OpCmpULt, curI, l.emitConst(totalElems, 8), 8, true)
+		l.emitCondBr(cmpV, cBodyLbl, cEndLbl)
+		l.emitLabel(cBodyLbl)
+		offV = emitBinInst(l, ir.OpMul, curI, l.emitConst(curArr.size, 8), 8, true)
+		elemAddr = emitBinInst(l, ir.OpAdd, objAddr, offV, 8, true)
+		emitDefaultConstruct(l, curArr, elemAddr)
+		nextI = emitBinInst(l, ir.OpAdd, curI, l.emitConst(1, 8), 8, true)
+		l.emitStoreLocal(idxSlot, nextI, 8, false)
+		l.emitBr(cCondLbl)
+		l.emitLabel(cEndLbl)
+		ret
+	}
+	if st.kind != cppparse.TypeStruct { ret }
 	for ct = st.ctors
 	{
 		if ct.minArgs == 0 and !ct.isDeleted
@@ -1602,7 +1642,7 @@ fn emitDefaultConstruct(l:lowerer, st:cppparse.Type, objAddr:int64)
 		{
 			emitFieldDefaultInit(l, fld, fAddr)
 		}
-		else if fld.type.kind == cppparse.TypeStruct and !isEmptyStructType(fld.type)
+		else if (fld.type.kind == cppparse.TypeStruct and !isEmptyStructType(fld.type)) or fld.type.kind == cppparse.TypeArray
 		{
 			emitDefaultConstruct(l, fld.type, fAddr)
 		}
