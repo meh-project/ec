@@ -198,9 +198,10 @@ class checker
 		}
 		if v == 0
 		{
-			if len(s.staticAssertMsg) > 0
+			saMsg = s.getStaticAssertMsg()
+			if len(saMsg) > 0
 			{
-				self.diags.addError(s.span, "static_assert failed: " + s.staticAssertMsg)
+				self.diags.addError(s.span, "static_assert failed: " + saMsg)
 			}
 			else
 			{
@@ -436,10 +437,10 @@ class checker
 		self.checkStmt(fnDecl.body)
 		for gs = self.gotoStmts
 		{
-			_, ok = self.definedLabels[gs.labelName]
+			_, ok = self.definedLabels[gs.varName]
 			if !ok
 			{
-				self.diags.addError(gs.span, "use of undeclared label '" + gs.labelName + "'")
+				self.diags.addError(gs.span, "use of undeclared label '" + gs.varName + "'")
 			}
 		}
 		self.popScope()
@@ -464,12 +465,12 @@ class checker
 		}
 		if s.kind == ast.StmtLabel
 		{
-			_, dup = self.definedLabels[s.labelName]
+			_, dup = self.definedLabels[s.varName]
 			if dup
 			{
-				self.diags.addError(s.span, "redefinition of label '" + s.labelName + "'")
+				self.diags.addError(s.span, "redefinition of label '" + s.varName + "'")
 			}
-			self.definedLabels[s.labelName] = true
+			self.definedLabels[s.varName] = true
 			if s.body != nil
 			{
 				self.checkStmt(s.body)
@@ -486,25 +487,29 @@ class checker
 			self.checkExpr(s.expr)
 			ret
 		}
-		if s.kind == ast.StmtAsm and s.asmInfo != nil
+		if s.kind == ast.StmtAsm
 		{
-			for op = s.asmInfo.outputs
+			ai = s.getAsmInfo()
+			if ai != nil
 			{
-				if op.expr != nil
+				for op = ai.outputs
 				{
-					self.checkExpr(op.expr)
-				}
-			}
-			for op = s.asmInfo.inputs
-			{
-				if op.expr != nil
-				{
-					self.checkExpr(op.expr)
-					cv, ok = self.evalConstInt(op.expr)
-					if ok
+					if op.expr != nil
 					{
-						op.hasImmVal = true
-						op.immVal = cv
+						self.checkExpr(op.expr)
+					}
+				}
+				for op = ai.inputs
+				{
+					if op.expr != nil
+					{
+						self.checkExpr(op.expr)
+						cv, ok = self.evalConstInt(op.expr)
+						if ok
+						{
+							op.hasImmVal = true
+							op.immVal = cv
+						}
 					}
 				}
 			}
@@ -526,7 +531,7 @@ class checker
 				ret
 			}
 			s.varType = self.resolveType(s.varType)
-			if s.isAuto
+			if s.isAuto()
 			{
 				if s.initExpr == nil
 				{
@@ -537,16 +542,17 @@ class checker
 					s.varType = decayArray(self.checkExpr(s.initExpr))
 				}
 			}
-			if s.isStatic
+			expAlign = s.getExplicitAlign()
+			if s.isStatic()
 			{
 				self.staticLocalCount += 1
 				gName = self.currentFn.name + "__static_" + s.varName + "_" + self.staticLocalCount.str()
 				g = new ast.GlobalDecl(gName, s.varType, s.span)
 				g.isStatic = true
-				g.isThreadLocal = s.isThreadLocal
-				g.isAuto = s.isAuto
-				g.isConstexpr = s.isConstexpr
-				g.explicitAlign = s.explicitAlign
+				g.isThreadLocal = s.isThreadLocal()
+				g.isAuto = s.isAuto()
+				g.isConstexpr = s.isConstexpr()
+				g.explicitAlign = expAlign
 				g.hasInit = s.initExpr != nil
 				g.initExpr = s.initExpr
 				self.globals[gName] = g
@@ -562,10 +568,10 @@ class checker
 				sym.type = g.type
 				ret
 			}
-			if s.explicitAlign > 0 and s.explicitAlign > s.varType.align
+			if expAlign > 0 and expAlign > s.varType.align
 			{
 				s.varType = s.varType.clone()
-				s.varType.align = s.explicitAlign
+				s.varType.align = expAlign
 			}
 			if s.initExpr != nil and s.initExpr.kind == ast.ExprStringLit and s.varType.isArray() and s.varType.elem.isInt() and (s.varType.elem.size == 1 or s.varType.elem.size == s.initExpr.getWideKind())
 			{
@@ -601,7 +607,7 @@ class checker
 			if s.initExpr != nil
 			{
 				initType = s.initExpr.type
-				if !s.isAuto
+				if !s.isAuto()
 				{
 					initType = self.checkExpr(s.initExpr)
 				}
@@ -609,7 +615,7 @@ class checker
 				{
 					self.diags.addError(s.span, "incompatible initialiser for '" + s.varName + "'")
 				}
-				if s.isConstexpr and !s.varType.isFloat()
+				if s.isConstexpr() and !s.varType.isFloat()
 				{
 					cv, ok = self.evalConstInt(s.initExpr)
 					if ok
