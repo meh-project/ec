@@ -660,6 +660,10 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 	{
 		ret evalOffsetof(c, e)
 	}
+	if e.kind == cppparse.ExprStringLit
+	{
+		ret 1, true
+	}
 	if e.kind == cppparse.ExprIdent
 	{
 		if len(e.qualifiers) == 0 and len(e.templateArgs) == 0 and e.targetType == nil
@@ -751,6 +755,22 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 			fr.locals[e.left.name] = next
 			if e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec { ret cur, true }
 			ret next, true
+		}
+		if (e.op == cppparse.UnaryPreInc or e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec) and e.left != nil and e.left.kind == cppparse.ExprIndex and e.left.left != nil and e.left.left.kind == cppparse.ExprIdent
+		{
+			arrI, okAI = fr.arrays[e.left.left.name]
+			if okAI
+			{
+				idxI, okIdxI = evalConstExprInFrame(c, e.left.right, fr)
+				if !okIdxI or idxI < 0 or idxI >= len(arrI) { ret 0, false }
+				curI = arrI[idxI]
+				deltaI:int64 = 1
+				if e.op == cppparse.UnaryPreDec or e.op == cppparse.UnaryPostDec { deltaI = -1 }
+				nextI = curI + deltaI
+				arrI[idxI] = nextI
+				if e.op == cppparse.UnaryPostInc or e.op == cppparse.UnaryPostDec { ret curI, true }
+				ret nextI, true
+			}
 		}
 		v, ok = evalConstExprInFrame(c, e.left, fr)
 		if !ok { ret 0, false }
@@ -1047,6 +1067,10 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 		{
 			ret 1, true
 		}
+		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.qualifiers) == 0 and e.left.name == "__builtin_expect" and len(e.args) >= 1
+		{
+			ret evalConstExprInFrame(c, e.args[0], fr)
+		}
 		if e.left != nil and e.left.kind == cppparse.ExprIdent and len(e.left.qualifiers) == 0 and len(e.args) == 1
 		{
 			bn = e.left.name
@@ -1236,6 +1260,31 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 				if !okS { ret false }
 				fr.setStruct(s.varName, sm)
 				fr.setVarType(s.varName, vtS)
+				ret true
+			}
+			if vtS != nil and vtS.kind == cppparse.TypeArray and vtS.arrayLen >= 0
+			{
+				arrT = new([]int64)
+				if s.hasDirectInit
+				{
+					for a = s.varInitArgs
+					{
+						iv, ok = evalConstExprInFrame(c, a, fr)
+						if !ok { ret false }
+						append(arrT, iv)
+					}
+				}
+				else if s.varInit != nil and s.varInit.kind == cppparse.ExprInitList
+				{
+					for a = s.varInit.args
+					{
+						iv, ok = evalConstExprInFrame(c, a, fr)
+						if !ok { ret false }
+						append(arrT, iv)
+					}
+				}
+				for len(arrT) < vtS.arrayLen { append(arrT, 0) }
+				fr.setArray(s.varName, arrT)
 				ret true
 			}
 		}
