@@ -1087,65 +1087,48 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 									}
 									gv.initData = buf
 								}
-								else if initE == nil and varDecl != nil and varDecl.hasDirectInit and len(varDecl.initArgs) > 0 and fld.type.kind == cppparse.TypeStruct
+								else if initE == nil and varDecl != nil and varDecl.hasDirectInit and varDecl.resolvedCtor == nil and len(varDecl.initArgs) > 0 and (fld.type.kind == cppparse.TypeStruct or fld.type.kind == cppparse.TypeArray)
 								{
+									tmpIL = new cppparse.Expr(cppparse.ExprInitList, d.span)
+									tmpIL.args = varDecl.initArgs
 									buf = bytes(fsz)
-									hasAny = false
-									ai:int64 = 0
-									for sf = fld.type.fields
-									{
-										if sf.isStatic { continue }
-										if ai >= len(varDecl.initArgs) { break }
-										arg = varDecl.initArgs[ai]
-										ai += 1
-										if arg.hasConstVal or arg.kind == cppparse.ExprIntLit
-										{
-											u = arg.intVal
-											if arg.hasConstVal { u = uint64(arg.constIntVal) }
-											ssz = sf.type.size
-											if ssz <= 0 { ssz = 8 }
-											for b = 0; b < ssz and b < 8 and sf.offset + b < fsz; b += 1
-											{
-												buf[sf.offset + b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
-											}
-											hasAny = true
-										}
-									}
-									if hasAny
+									tmpRelocs = new([]ir.GlobalReloc)
+									if tryEmitStaticGlobalInit(l, fld.type, tmpIL, buf, 0, tmpRelocs)
 									{
 										gv.hasInit = true
 										gv.initData = buf
+										for r = tmpRelocs { append(gv.relocs, r) }
 									}
 								}
-								else if initE != nil and (initE.kind == cppparse.ExprInitList or initE.kind == cppparse.ExprConstruct) and fld.type.kind == cppparse.TypeStruct
+								else if initE != nil and (initE.kind == cppparse.ExprInitList or initE.kind == cppparse.ExprConstruct) and (fld.type.kind == cppparse.TypeStruct or fld.type.kind == cppparse.TypeArray)
 								{
 									buf = bytes(fsz)
-									hasAny = false
-									ai:int64 = 0
-									for sf = fld.type.fields
-									{
-										if sf.isStatic { continue }
-										if ai >= len(initE.args) { break }
-										arg = initE.args[ai]
-										ai += 1
-										if arg.hasConstVal or arg.kind == cppparse.ExprIntLit
-										{
-											u = arg.intVal
-											if arg.hasConstVal { u = uint64(arg.constIntVal) }
-											ssz = sf.type.size
-											if ssz <= 0 { ssz = 8 }
-											for b = 0; b < ssz and b < 8 and sf.offset + b < fsz; b += 1
-											{
-												buf[sf.offset + b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
-											}
-											hasAny = true
-										}
-									}
-									if hasAny
+									tmpRelocs = new([]ir.GlobalReloc)
+									if tryEmitStaticGlobalInit(l, fld.type, initE, buf, 0, tmpRelocs)
 									{
 										gv.hasInit = true
 										gv.initData = buf
+										for r = tmpRelocs { append(gv.relocs, r) }
 									}
+								}
+								if !gv.hasInit and (initE != nil or (varDecl != nil and varDecl.hasDirectInit))
+								{
+									dynD = new cppparse.Decl(cppparse.DeclVar, fld.name, d.span)
+									dynD.mangledName = fld.mangledName
+									dynD.resolvedType = fld.type
+									dynD.initExpr = initE
+									dynD.ownerClass = d.resolvedType
+									dynD.isStatic = true
+									dynD.isInline = true
+									if varDecl != nil
+									{
+										dynD.isConstexpr = varDecl.isConstexpr
+										dynD.hasDirectInit = varDecl.hasDirectInit
+										dynD.initArgs = varDecl.initArgs
+										dynD.resolvedCtor = varDecl.resolvedCtor
+									}
+									gv.isConst = false
+									append(l.dynInitGlobals, dynD)
 								}
 								append(l.mod.globals, gv)
 							}
@@ -2176,7 +2159,7 @@ fn emitGlobalVarInitCtor(l:lowerer)
 	activeDyn = new([]cppparse.Decl)
 	for d = l.dynInitGlobals
 	{
-		if d.isConstexpr and (d.isStatic or d.isInline or d.ownerClass == nil) and !refGlobals[d.mangledName]
+		if (d.isConstexpr or (d.isInline and d.ownerClass != nil)) and (d.isStatic or d.isInline or d.ownerClass == nil) and !refGlobals[d.mangledName]
 		{
 			continue
 		}
@@ -2225,7 +2208,7 @@ fn emitGlobalVarInitCtor(l:lowerer)
 				{
 					emitCtorCallOnAddr(l, d.initExpr.resolvedFunc, valAddr, d.initExpr.args)
 				}
-				else if d.initExpr.kind == cppparse.ExprConstruct and d.initExpr.resolvedFunc == nil
+				else if (d.initExpr.kind == cppparse.ExprConstruct or d.initExpr.kind == cppparse.ExprInitList) and d.initExpr.resolvedFunc == nil
 				{
 					emitAggregateStructInit(l, rt, valAddr, d.initExpr.args)
 				}
@@ -2541,7 +2524,7 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 					nNonStatic += 1
 					singleFld = fld
 				}
-				if nNonStatic == 1 and singleFld != nil and singleFld.type != nil and singleFld.type.kind == cppparse.TypePtr
+				if nNonStatic == 1 and singleFld != nil and singleFld.type != nil and (singleFld.type.kind == cppparse.TypePtr or singleFld.type.isIntegral() or singleFld.type.kind == cppparse.TypeEnum or singleFld.type.kind == cppparse.TypeBool)
 				{
 					if e.kind == cppparse.ExprNullptr { ret true }
 					if e.kind == cppparse.ExprConstruct and len(e.args) == 1 and e.resolvedFunc != nil and e.resolvedFunc.isConstexpr

@@ -1874,21 +1874,26 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 					sym.hasConstArray = true
 					sym.constArrayVals = sArrM
 				}
-				else if fd.initExpr.kind == cppparse.ExprInitList and len(fd.initExpr.args) > 0 and (fd.isConstexpr or sym.isConst or (ft.kind == cppparse.TypeArray and ft.elem != nil and ft.elem.isConst))
+				else if fd.initExpr.kind == cppparse.ExprInitList and len(fd.initExpr.args) > 0
 				{
-					arrValsIL = new([]int64)
-					allOkIL = true
-					for iaIL = fd.initExpr.args
+					if ft.kind == cppparse.TypeArray and (fd.isConstexpr or sym.isConst or (ft.elem != nil and ft.elem.isConst))
 					{
-						cvAIL, okAIL = evalConstInt(c, iaIL)
-						if !okAIL { allOkIL = false; break }
-						append(arrValsIL, cvAIL)
+						arrValsIL = new([]int64)
+						allOkIL = true
+						for iaIL = fd.initExpr.args
+						{
+							cvAIL, okAIL = evalConstInt(c, iaIL)
+							if !okAIL { allOkIL = false; break }
+							append(arrValsIL, cvAIL)
+						}
+						if allOkIL
+						{
+							sym.hasConstArray = true
+							sym.constArrayVals = arrValsIL
+						}
 					}
-					if allOkIL
-					{
-						sym.hasConstArray = true
-						sym.constArrayVals = arrValsIL
-					}
+					append(deferredStaticFields, fd)
+					append(deferredStaticSyms, sym)
 				}
 				else
 				{
@@ -1906,28 +1911,33 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 						fd.hasConstVal = true
 						fd.constIntVal = cv
 					}
-					else if len(decl.methods) > 0
+					else if len(decl.methods) > 0 or fd.isInline or fd.isConstexpr
 					{
 						append(deferredStaticFields, fd)
 						append(deferredStaticSyms, sym)
 					}
 				}
 			}
-			else if fd.hasDirectInit and len(fd.initArgs) > 0
+			else if fd.hasDirectInit
 			{
-				arrVals = new([]int64)
-				allOk = true
-				for ia = fd.initArgs
+				if len(fd.initArgs) > 0 and ft.kind == cppparse.TypeArray and (fd.isConstexpr or sym.isConst or (ft.elem != nil and ft.elem.isConst))
 				{
-					cvA, okA = evalConstInt(c, ia)
-					if !okA { allOk = false; break }
-					append(arrVals, cvA)
+					arrVals = new([]int64)
+					allOk = true
+					for ia = fd.initArgs
+					{
+						cvA, okA = evalConstInt(c, ia)
+						if !okA { allOk = false; break }
+						append(arrVals, cvA)
+					}
+					if allOk
+					{
+						sym.hasConstArray = true
+						sym.constArrayVals = arrVals
+					}
 				}
-				if allOk
-				{
-					sym.hasConstArray = true
-					sym.constArrayVals = arrVals
-				}
+				append(deferredStaticFields, fd)
+				append(deferredStaticSyms, sym)
 			}
 			c.globals[qualKey(clsNs, fd.name)] = sym
 			c.globals[clsBaseKey + "::" + fd.name] = sym
@@ -2265,11 +2275,63 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 	if len(deferredStaticFields) > 0
 	{
 		prevClsDSF = c.curClass
+		prevNsDSF = c.nsPath
 		c.curClass = st
+		c.nsPath = st.nsPath
 		for dsfi = 0; dsfi < len(deferredStaticFields); dsfi += 1
 		{
 			dfd = deferredStaticFields[dsfi]
 			dsym = deferredStaticSyms[dsfi]
+			if dfd.hasDirectInit
+			{
+				prevDiagsDSF = c.diags
+				c.diags = new diag.List()
+				dsArgTs = new([]cppparse.Type)
+				dsArgVCs = new([]int64)
+				for dsa = dfd.initArgs
+				{
+					dsat = checkExpr(c, dsa)
+					if dsat != nil and dsat.kind == cppparse.TypeArray and dsat.elem != nil { dsat = cppparse.MakePtrType(dsat.elem) }
+					append(dsArgTs, dsat)
+					append(dsArgVCs, exprValCat(dsa))
+				}
+				if dsym.type != nil and dsym.type.kind == cppparse.TypeStruct
+				{
+					dsCtor = resolveStructCtor(c, dsym.type, dsArgTs, dsArgVCs, dfd.span)
+					if dsCtor == nil
+					{
+						mSigDS, okMTDS = tryInstantiateMemberFuncTemplate(c, dsym.type, dsym.type.name, new([]cppparse.TemplateArg), dsArgTs, dsArgVCs, dfd.span)
+						if okMTDS and mSigDS != nil { dsCtor = mSigDS }
+					}
+					if dsCtor != nil
+					{
+						dfd.resolvedCtor = dsCtor
+						ensureMethodInstantiated(c, dsCtor)
+						wrapCtorArgs(c, dfd.initArgs, dsCtor)
+					}
+					else if len(dfd.initArgs) > 0
+					{
+						wrapAggregateFieldArgs(c, dsym.type, dfd.initArgs)
+					}
+					ensureDtorInstantiated(c, dsym.type)
+				}
+				c.diags = prevDiagsDSF
+				continue
+			}
+			if dfd.initExpr != nil and dfd.initExpr.kind == cppparse.ExprInitList and dsym.type != nil and (dsym.type.kind == cppparse.TypeStruct or dsym.type.kind == cppparse.TypeArray)
+			{
+				prevDiagsDSF = c.diags
+				c.diags = new diag.List()
+				checkExpr(c, dfd.initExpr)
+				if dsym.type.kind == cppparse.TypeStruct
+				{
+					wrapAggregateFieldArgs(c, dsym.type, dfd.initExpr.args)
+				}
+				c.diags = prevDiagsDSF
+				continue
+			}
+			prevDiagsDSF = c.diags
+			c.diags = new diag.List()
 			cvD, okD = evalConstInt(c, dfd.initExpr)
 			if okD
 			{
@@ -2281,8 +2343,26 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 				dfd.hasConstVal = true
 				dfd.constIntVal = cvD
 			}
+			else if dfd.initExpr != nil
+			{
+				checkExpr(c, dfd.initExpr)
+				if dsym.type != nil
+				{
+					dfd.initExpr = wrapImplicitArg(c, dfd.initExpr, dsym.type)
+					for sfU = st.fields
+					{
+						if sfU.isStatic and sfU.name == dfd.name
+						{
+							sfU.defaultInit = dfd.initExpr
+							break
+						}
+					}
+				}
+			}
+			c.diags = prevDiagsDSF
 		}
 		c.curClass = prevClsDSF
+		c.nsPath = prevNsDSF
 	}
 	// Process member `using Base::Base;` (inheriting constructors) and `using Base::member;` declarations
 	for sd = decl.decls
