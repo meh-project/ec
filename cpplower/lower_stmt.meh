@@ -74,7 +74,7 @@ fn emitArrayInit(l:lowerer, arrT:cppparse.Type, dstAddr:int64, initArgs:[]cpppar
 					srcAddr = lowerAddr(l, argE)
 					if argE.isLValue or argE.valueCat == cppparse.ValXValue
 					{
-						emitCopyOrMoveConstruct(l, et, elemAddr, srcAddr, argE.valueCat == cppparse.ValXValue)
+						emitCopyOrMoveConstruct(l, et, elemAddr, srcAddr, exprIsMovableXValue(argE))
 					}
 					else
 					{
@@ -303,7 +303,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 						}
 						else if s.varInit.isLValue or s.varInit.valueCat == cppparse.ValXValue
 						{
-							emitCopyOrMoveConstruct(l, vt, valAddr, srcAddr, s.varInit.valueCat == cppparse.ValXValue)
+							emitCopyOrMoveConstruct(l, vt, valAddr, srcAddr, exprIsMovableXValue(s.varInit))
 						}
 						else
 						{
@@ -484,7 +484,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					}
 					else if s.varInit.isLValue or s.varInit.valueCat == cppparse.ValXValue
 					{
-						emitCopyOrMoveConstruct(l, vt, slotAddr, srcAddr, s.varInit.valueCat == cppparse.ValXValue)
+						emitCopyOrMoveConstruct(l, vt, slotAddr, srcAddr, exprIsMovableXValue(s.varInit))
 					}
 					else
 					{
@@ -692,7 +692,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 							{
 								// Construct directly into caller's sret slot (preserves self-referential types like SmallVector/DataLayout)
 								sretAddr = l.emitLoadLocal(l.curSretSlot, 8, true, false)
-								emitCopyOrMoveConstruct(l, rt, sretAddr, srcAddr, s.expr.valueCat == cppparse.ValXValue or isLocalOrParam)
+								emitCopyOrMoveConstruct(l, rt, sretAddr, srcAddr, exprIsMovableXValue(s.expr) or (isLocalOrParam and !exprIsConst(s.expr)))
 								skipCleanupSlot = -1
 								sretDirect = true
 							}
@@ -702,7 +702,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 								// (essential for non-trivial <=16 B types like std::unique_ptr returned from a parameter or member).
 								tmpSlot = l.defineLocal("", rt, false)
 								tmpAddr = l.emitAddrLocal(tmpSlot)
-								emitCopyOrMoveConstruct(l, rt, tmpAddr, srcAddr, s.expr.valueCat == cppparse.ValXValue or isLocalOrParam)
+								emitCopyOrMoveConstruct(l, rt, tmpAddr, srcAddr, exprIsMovableXValue(s.expr) or (isLocalOrParam and !exprIsConst(s.expr)))
 								srcAddr = tmpAddr
 							}
 						}
@@ -1693,6 +1693,20 @@ fn findMoveCtor(st:cppparse.Type) cppparse.FuncSig
 		}
 	}
 	ret nil
+}
+
+fn exprIsConst(e:cppparse.Expr) bool
+{
+	if e == nil or e.type == nil { ret false }
+	t = e.type
+	if t.isAnyRef() and t.elem != nil { t = t.elem }
+	ret t.isConst
+}
+
+fn exprIsMovableXValue(e:cppparse.Expr) bool
+{
+	if e == nil { ret false }
+	ret e.valueCat == cppparse.ValXValue and !exprIsConst(e)
 }
 
 fn emitCopyOrMoveConstruct(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
