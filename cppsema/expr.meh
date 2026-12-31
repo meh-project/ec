@@ -1530,7 +1530,10 @@ fn checkExprInner(c:checker, e:cppparse.Expr) cppparse.Type
 				idExpr = new cppparse.Expr(cppparse.ExprIdent, e.span)
 				idExpr.qualifiers = e.targetType.qualifiers
 				idExpr.name = e.targetType.name
+				prevUnevalSZ = c.inUnevaluated
+				c.inUnevaluated = true
 				et = checkExpr(c, idExpr)
+				c.inUnevaluated = prevUnevalSZ
 				e.type = cppparse.MakeIntType(cppparse.IntULong, 8, true)
 				e.hasConstVal = true
 				e.constIntVal = et.stripRef().size
@@ -4730,8 +4733,10 @@ fn evalRequiresExpr(c:checker, e:cppparse.Expr) bool
 	if e == nil { ret true }
 	prevD = c.diags
 	prevUneval = c.inUnevaluated
+	prevSynth = c.inSynthOp
 	prevScope = c.scope
 	c.inUnevaluated = true
+	c.inSynthOp = false
 	if len(e.reqParams) > 0
 	{
 		c.scope = new Scope(prevScope)
@@ -4744,6 +4749,7 @@ fn evalRequiresExpr(c:checker, e:cppparse.Expr) bool
 				c.scope = prevScope
 				c.diags = prevD
 				c.inUnevaluated = prevUneval
+				c.inSynthOp = prevSynth
 				ret false
 			}
 			if rp.name != ""
@@ -4763,6 +4769,7 @@ fn evalRequiresExpr(c:checker, e:cppparse.Expr) bool
 			c.scope = prevScope
 			c.diags = prevD
 			c.inUnevaluated = prevUneval
+			c.inSynthOp = prevSynth
 			ret false
 		}
 	}
@@ -4775,24 +4782,28 @@ fn evalRequiresExpr(c:checker, e:cppparse.Expr) bool
 			c.scope = prevScope
 			c.diags = prevD
 			c.inUnevaluated = prevUneval
+			c.inSynthOp = prevSynth
 			ret false
 		}
 	}
 	for ce = e.reqCheckExprs
 	{
 		c.diags = new diag.List()
-		_ = checkExpr(c, ce)
+		ceClone = substExpr(ce, new substEnv())
+		_ = checkExpr(c, ceClone)
 		if c.diags.hasErrors()
 		{
 			c.scope = prevScope
 			c.diags = prevD
 			c.inUnevaluated = prevUneval
+			c.inSynthOp = prevSynth
 			ret false
 		}
 	}
 	c.scope = prevScope
 	c.diags = prevD
 	c.inUnevaluated = prevUneval
+	c.inSynthOp = prevSynth
 	ret true
 }
 
@@ -4951,7 +4962,13 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 				idExpr = new cppparse.Expr(cppparse.ExprIdent, e.span)
 				idExpr.qualifiers = e.targetType.qualifiers
 				idExpr.name = e.targetType.name
+				prevUnevalSZC = c.inUnevaluated
+				prevDiagsSZC = c.diags
+				c.inUnevaluated = true
+				c.diags = new diag.List()
 				et = checkExpr(c, idExpr)
+				c.inUnevaluated = prevUnevalSZC
+				c.diags = prevDiagsSZC
 				ret et.stripRef().size, true
 			}
 		}
@@ -4986,9 +5003,12 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 			}
 		}
 		prevUnevalSE = c.inUnevaluated
+		prevDiagsSE = c.diags
 		c.inUnevaluated = true
-		lt = checkExpr(c, e.left)
+		c.diags = new diag.List()
+		lt = checkExpr(c, substExpr(e.left, new substEnv()))
 		c.inUnevaluated = prevUnevalSE
+		c.diags = prevDiagsSE
 		ret lt.stripRef().size, true
 	}
 	if e.kind == cppparse.ExprAlignofType
@@ -5179,11 +5199,16 @@ fn evalConstInt(c:checker, e:cppparse.Expr) int64, bool
 				prevUOp = c.inUnevaluated
 				c.diags = new diag.List()
 				c.inUnevaluated = true
-				checkExpr(c, e)
+				eBinClone = substExpr(e, new substEnv())
+				checkExpr(c, eBinClone)
 				c.inUnevaluated = prevUOp
 				c.diags = prevDOp
+				if eBinClone.resolvedOp != nil and eBinClone.resolvedOp.isConstexpr
+				{
+					ret evalConstexprBinaryOp(c, eBinClone, nil)
+				}
 			}
-			if e.resolvedOp != nil and e.resolvedOp.isConstexpr
+			else if e.resolvedOp != nil and e.resolvedOp.isConstexpr
 			{
 				ret evalConstexprBinaryOp(c, e, nil)
 			}
