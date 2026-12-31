@@ -2746,8 +2746,11 @@ fn findPrimaryVBaseOffset(st:cppparse.Type) int64, bool
 	if st == nil or st.kind != cppparse.TypeStruct { ret 0, false }
 	for bs = st.bases
 	{
-		if bs.baseType == nil { continue }
-		if bs.isVirtual { ret bs.offset, true }
+		if bs.baseType != nil and bs.isVirtual { ret bs.offset, true }
+	}
+	for bs = st.bases
+	{
+		if bs.baseType == nil or bs.isVirtual { continue }
 		subOff, ok = findPrimaryVBaseOffset(bs.baseType)
 		if ok { ret bs.offset + subOff, true }
 	}
@@ -2784,7 +2787,8 @@ fn emitStoreVptrs(l:lowerer, ownerCls:cppparse.Type, thisV:int64)
 		sai.globalName = secName
 		sai.size = 8
 		l.fnCur.emit(sai)
-		if l.enableRTTI { svp = l.emitPtrAddConst(svp, 16) }
+		if hasVBase { svp = l.emitPtrAddConst(svp, 24) }
+		else if l.enableRTTI { svp = l.emitPtrAddConst(svp, 16) }
 		bAddr = l.emitPtrAddConst(thisV, secOff)
 		l.emitStoreMem(bAddr, svp, 8, false)
 	}
@@ -3038,14 +3042,25 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 		bn = len(baseT.vtableSlots)
 		if bn == 0 { continue }
 		secHdrBytes:int64 = 0
-		if l.enableRTTI { secHdrBytes = 16 }
+		if hasVBase { secHdrBytes = 24 }
+		else if l.enableRTTI { secHdrBytes = 16 }
 		sgv = new ir.GlobalVar(secName, secHdrBytes + bn * 8, 8, false)
 		sgv.isWeak = true
 		sgv.isLinkOnce = true
 		sgv.isConst = true
 		sgv.hasInit = true
 		sgv.initData = bytes(secHdrBytes + bn * 8)
-		if l.enableRTTI
+		if hasVBase
+		{
+			writeLE64(sgv.initData, 0, vbaseOff - secOff)
+			writeLE64(sgv.initData, 8, -secOff)
+			if l.enableRTTI
+			{
+				l.noteCallee(tiSym)
+				append(sgv.relocs, new ir.GlobalReloc(16, false, 0, tiSym))
+			}
+		}
+		else if l.enableRTTI
 		{
 			writeLE64(sgv.initData, 0, -secOff)
 			l.noteCallee(tiSym)
