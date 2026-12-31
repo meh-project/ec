@@ -9189,13 +9189,13 @@ fn sinkCmpBeforeSelect(f:Function) bool
 				}
 				break
 			}
-			if !isPureNoSideEffectForSink(cur.op) or cur.isFloat
+			if (!isPureNoSideEffectForSink(cur.op) and cur.op != OpSelect and !(cur.op >= OpCmpEq and cur.op <= OpCmpUGe)) or cur.isFloat
 			{
 				ok = false
 				break
 			}
 			// Intervening instruction must not read cmp.dst or overwrite cmp's operands.
-			if cur.src1 == cmp.dst or cur.src2 == cmp.dst
+			if cur.src1 == cmp.dst or cur.src2 == cmp.dst or cur.sretVreg == cmp.dst
 			{
 				ok = false
 				break
@@ -9964,4 +9964,522 @@ fn shadowPromoteEntryFieldLoadsWithScratch(f:Function, sc:optScratch) bool
 
 	f.insts = out
 	ret true
+}
+
+// forwardDiamondStoreToLoad forwards a non-volatile OpLoadMem at the start of a
+// 2-predecessor join block when both predecessors end with an unaliased OpStoreMem
+// to the identical address vreg and size (e.g. VP8PutBit's bw->range_ update).
+fn forwardDiamondStoreToLoad(f:Function) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	lc = f.labelCount
+	if n < 6 or vc <= 0 or lc <= 0 { ret false }
+
+	insts = f.insts
+	labelPos = make([]int64, lc, lc)
+	for l = 0; l < lc; l += 1 { labelPos[l] = -1 }
+	for i = 0; i < n; i += 1
+	{
+		inst = insts[i]
+		if inst.op == OpIndirectBr or inst.op == OpAddrLabel or (inst.op == OpInlineAsm and len(inst.asmLabels) > 0) { ret false }
+		if inst.op == OpLabel and inst.labelId >= 0 and inst.labelId < lc { labelPos[inst.labelId] = i }
+	}
+
+	// Count predecessors for each label and record up to 2 predecessor end indices.
+	predCnt = make([]int64, lc, lc)
+	pred1 = make([]int64, lc, lc)
+	pred2 = make([]int64, lc, lc)
+	predKind1 = make([]int64, lc, lc) // 1 = OpBr, 2 = fallthrough, 3 = other
+	predKind2 = make([]int64, lc, lc)
+	for i = 0; i < n; i += 1
+	{
+		inst = insts[i]
+		op = inst.op
+		if op == OpBr
+		{
+			l = inst.labelId
+			if l >= 0 and l < lc
+			{
+				predCnt[l] += 1
+				if predCnt[l] == 1 { pred1[l] = i; predKind1[l] = 1 }
+				else if predCnt[l] == 2 { pred2[l] = i; predKind2[l] = 1 }
+			}
+		}
+		else if op == OpCondBr
+		{
+			l1 = inst.labelId
+			if l1 >= 0 and l1 < lc { predCnt[l1] += 1; predKind1[l1] = 3 }
+			l2 = inst.falseLabel
+			if l2 >= 0 and l2 < lc { predCnt[l2] += 1; predKind1[l2] = 3 }
+		}
+		else if op == OpSwitch
+		{
+			if inst.falseLabel >= 0 and inst.falseLabel < lc { predCnt[inst.falseLabel] += 1; predKind1[inst.falseLabel] = 3 }
+			for ci = 0; ci < len(inst.switchLabels); ci += 1
+			{
+				sl = inst.switchLabels[ci]
+				if sl >= 0 and sl < lc { predCnt[sl] += 1; predKind1[sl] = 3 }
+			}
+		}
+		else if op == OpLabel and i > 0
+		{
+			prevOp = insts[i - 1].op
+			if prevOp != OpBr and prevOp != OpCondBr and prevOp != OpSwitch and prevOp != OpRet and prevOp != OpIndirectBr
+			{
+				l = inst.labelId
+				if l >= 0 and l < lc
+				{
+					predCnt[l] += 1
+					if predCnt[l] == 1 { pred1[l] = i - 1; predKind1[l] = 2 }
+					else if predCnt[l] == 2 { pred2[l] = i - 1; predKind2[l] = 2 }
+				}
+			}
+		}
+	}
+
+	// Record matched sites in compact lists to avoid O(n) pointer arrays.
+	mS1 = new([]int64)
+	mS2 = new([]int64)
+	mLd = new([]int64)
+	mC1 = new([]Inst)
+	mC2 = new([]Inst)
+	mRepl = new([]Inst)
+	changed = false
+
+	for l = 0; l < lc; l += 1
+	{
+		if predCnt[l] != 2 or predKind1[l] == 3 or predKind2[l] == 3 { continue }
+		jIdx = labelPos[l]
+		if jIdx < 0 or jIdx + 1 >= n { continue }
+		ldIdx:int64 = -1
+		for k = jIdx + 1; k < n; k += 1
+		{
+			cur = insts[k]
+			if cur.op == OpLoadMem
+			{
+				if !cur.isVolatile and cur.size <= 8 and cur.dst >= 0 and cur.src1 >= 0
+				{
+					ldIdx = k
+				}
+				break
+			}
+			if !isPureNoSideEffectForSink(cur.op) or cur.dst < 0 { break }
+		}
+		if ldIdx < 0 { continue }
+		ld = insts[ldIdx]
+		ptrV = ld.src1
+		ptrDefInJoin = false
+		for k = jIdx + 1; k < ldIdx; k += 1
+		{
+			if insts[k].dst == ptrV or insts[k].dst2 == ptrV { ptrDefInJoin = true; break }
+		}
+		if ptrDefInJoin { continue }
+
+		sIdx1:int64 = -1
+		sVal1:int64 = -1
+		p1End = pred1[l]
+		if predKind1[l] == 1 { p1End -= 1 }
+		for k = p1End; k >= 0; k -= 1
+		{
+			cur = insts[k]
+			op = cur.op
+			if op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet or op == OpCall or op == OpCallIndirect or op == OpCopyMem or op == OpInlineAsm or (op >= OpAtomicFence and op <= OpAtomicCAS) { break }
+			if cur.dst == ptrV or cur.dst2 == ptrV { break }
+			if op == OpStoreMem
+			{
+				if !cur.isVolatile and cur.src1 == ptrV and cur.size == ld.size and cur.isFloat == ld.isFloat and cur.src2 >= 0
+				{
+					sIdx1 = k
+					sVal1 = cur.src2
+				}
+				break
+			}
+		}
+		if sIdx1 < 0 { continue }
+
+		sIdx2:int64 = -1
+		sVal2:int64 = -1
+		p2End = pred2[l]
+		if predKind2[l] == 1 { p2End -= 1 }
+		for k = p2End; k >= 0; k -= 1
+		{
+			cur = insts[k]
+			op = cur.op
+			if op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet or op == OpCall or op == OpCallIndirect or op == OpCopyMem or op == OpInlineAsm or (op >= OpAtomicFence and op <= OpAtomicCAS) { break }
+			if cur.dst == ptrV or cur.dst2 == ptrV { break }
+			if op == OpStoreMem
+			{
+				if !cur.isVolatile and cur.src1 == ptrV and cur.size == ld.size and cur.isFloat == ld.isFloat and cur.src2 >= 0
+				{
+					sIdx2 = k
+					sVal2 = cur.src2
+				}
+				break
+			}
+		}
+		if sIdx2 < 0 or sIdx2 == sIdx1 { continue }
+		// Avoid duplicate store-site insertions.
+		dupStore = false
+		for mi = 0; mi < len(mS1); mi += 1
+		{
+			if mS1[mi] == sIdx1 or mS2[mi] == sIdx1 or mS1[mi] == sIdx2 or mS2[mi] == sIdx2 { dupStore = true; break }
+		}
+		if dupStore { continue }
+
+		phiV = f.newVreg()
+		c1 = new Inst(OpZeroExt)
+		c1.dst = phiV
+		c1.src1 = sVal1
+		c1.isFloat = ld.isFloat
+		c1.size = 8
+		if ld.isFloat or ld.size >= 8 { c1.fromSize = 8 }
+		else if ld.isUnsigned { c1.fromSize = ld.size }
+		else { c1.op = OpSignExt; c1.fromSize = ld.size }
+
+		c2 = new Inst(c1.op)
+		c2.dst = phiV
+		c2.src1 = sVal2
+		c2.isFloat = ld.isFloat
+		c2.size = 8
+		c2.fromSize = c1.fromSize
+
+		repl = new Inst(OpZeroExt)
+		repl.dst = ld.dst
+		repl.src1 = phiV
+		repl.isFloat = ld.isFloat
+		repl.fromSize = 8
+		repl.size = 8
+
+		append(mS1, sIdx1)
+		append(mS2, sIdx2)
+		append(mLd, ldIdx)
+		append(mC1, c1)
+		append(mC2, c2)
+		append(mRepl, repl)
+		changed = true
+	}
+
+	if !changed { ret false }
+	out = new([]Inst)
+	for i = 0; i < n; i += 1
+	{
+		rep:Inst = nil
+		ins:Inst = nil
+		for mi = 0; mi < len(mLd); mi += 1
+		{
+			if mLd[mi] == i { rep = mRepl[mi] }
+			if mS1[mi] == i { ins = mC1[mi] }
+			else if mS2[mi] == i { ins = mC2[mi] }
+		}
+		if rep != nil
+		{
+			append(out, rep)
+		}
+		else
+		{
+			append(out, insts[i])
+		}
+		if ins != nil
+		{
+			append(out, ins)
+		}
+	}
+	f.insts = out
+	ret true
+}
+
+// promoteLoopCarriedPrevLoad promotes loop-carried base[i - 1] loads in a single-block
+// counted loop where base[i] is the sole store in the loop body (e.g. WebP PredictorAdd*_C).
+fn promoteLoopCarriedPrevLoad(f:Function) bool
+{
+	n = len(f.insts)
+	vc = f.vregCount
+	lc = f.labelCount
+	if n < 10 or vc <= 0 or lc <= 0 { ret false }
+
+	insts = f.insts
+	labelPos = make([]int64, lc, lc)
+	for l = 0; l < lc; l += 1 { labelPos[l] = -1 }
+	predCnt = make([]int64, lc, lc)
+	for i = 0; i < n; i += 1
+	{
+		inst = insts[i]
+		if inst.op == OpIndirectBr or inst.op == OpAddrLabel or (inst.op == OpInlineAsm and len(inst.asmLabels) > 0) { ret false }
+		if inst.op == OpLabel and inst.labelId >= 0 and inst.labelId < lc
+		{
+			labelPos[inst.labelId] = i
+			if i > 0
+			{
+				po = insts[i - 1].op
+				if po != OpBr and po != OpCondBr and po != OpSwitch and po != OpRet and po != OpIndirectBr
+				{
+					predCnt[inst.labelId] += 1
+				}
+			}
+		}
+		else if inst.op == OpBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { predCnt[inst.labelId] += 1 }
+		}
+		else if inst.op == OpCondBr
+		{
+			if inst.labelId >= 0 and inst.labelId < lc { predCnt[inst.labelId] += 1 }
+			if inst.falseLabel >= 0 and inst.falseLabel < lc { predCnt[inst.falseLabel] += 1 }
+		}
+		else if inst.op == OpSwitch
+		{
+			if inst.falseLabel >= 0 and inst.falseLabel < lc { predCnt[inst.falseLabel] += 1 }
+			for ci = 0; ci < len(inst.switchLabels); ci += 1
+			{
+				sl = inst.switchLabels[ci]
+				if sl >= 0 and sl < lc { predCnt[sl] += 1 }
+			}
+		}
+	}
+
+	defIdx = make([]int64, vc, vc)
+	defCnt = make([]int64, vc, vc)
+	for v = 0; v < vc; v += 1 { defIdx[v] = -1 }
+	for i = 0; i < n; i += 1
+	{
+		inst = insts[i]
+		if inst.dst >= 0 and inst.dst < vc { defCnt[inst.dst] += 1; defIdx[inst.dst] = i }
+		if inst.dst2 >= 0 and inst.dst2 < vc { defCnt[inst.dst2] += 1 }
+	}
+
+	for backIdx = 1; backIdx < n; backIdx += 1
+	{
+		br = insts[backIdx]
+		if br.op != OpCondBr { continue }
+		hdrLbl:int64 = -1
+		if br.labelId >= 0 and br.labelId < lc and labelPos[br.labelId] >= 0 and labelPos[br.labelId] < backIdx
+		{
+			hdrLbl = br.labelId
+		}
+		else if br.falseLabel >= 0 and br.falseLabel < lc and labelPos[br.falseLabel] >= 0 and labelPos[br.falseLabel] < backIdx
+		{
+			hdrLbl = br.falseLabel
+		}
+		if hdrLbl < 0 or predCnt[hdrLbl] != 2 { continue }
+		hdrIdx = labelPos[hdrLbl]
+		if hdrIdx < 2 { continue }
+		preEndOp = insts[hdrIdx - 1].op
+		if preEndOp == OpBr or preEndOp == OpCondBr or preEndOp == OpSwitch or preEndOp == OpRet { continue }
+		hasGuard = false
+		for pk = hdrIdx - 1; pk >= 0; pk -= 1
+		{
+			pop = insts[pk].op
+			if pop == OpCondBr { hasGuard = true; break }
+			if pop == OpBr or pop == OpSwitch or pop == OpRet or pop == OpLabel
+			{
+				if pop == OpLabel and pk > 0 and insts[pk - 1].op == OpCondBr { hasGuard = true }
+				break
+			}
+		}
+		if !hasGuard { continue }
+
+		clean = true
+		stIdx:int64 = -1
+		ivV:int64 = -1
+		for k = hdrIdx + 1; k < backIdx; k += 1
+		{
+			cur = insts[k]
+			op = cur.op
+			if op == OpLabel or op == OpBr or op == OpCondBr or op == OpSwitch or op == OpRet or op == OpCall or op == OpCallIndirect or op == OpCopyMem or op == OpInlineAsm or (op >= OpAtomicFence and op <= OpAtomicCAS) or cur.isVolatile
+			{
+				clean = false
+				break
+			}
+			if op == OpStoreMem
+			{
+				if stIdx >= 0 or cur.isFloat or (cur.size != 1 and cur.size != 2 and cur.size != 4 and cur.size != 8)
+				{
+					clean = false
+					break
+				}
+				stIdx = k
+			}
+			if op == OpAdd and !cur.isFloat and cur.dst >= 0 and cur.dst < vc and (cur.src1 == cur.dst or cur.src2 == cur.dst)
+			{
+				other = cur.src2
+				if other == cur.dst { other = cur.src1 }
+				if other >= 0 and other < vc and defCnt[other] == 1 and defIdx[other] >= 0 and insts[defIdx[other]].op == OpConst and insts[defIdx[other]].imm == uint64(1)
+				{
+					ivV = cur.dst
+				}
+			}
+		}
+		if !clean or stIdx < 0 or ivV < 0 { continue }
+
+		if defCnt[ivV] != 2 { continue }
+		ivInitZero = false
+		for pk = hdrIdx - 1; pk >= 0; pk -= 1
+		{
+			if insts[pk].dst == ivV
+			{
+				if insts[pk].op == OpConst and !insts[pk].isFloat and insts[pk].imm == uint64(0)
+				{
+					ivInitZero = true
+				}
+				break
+			}
+		}
+		if !ivInitZero { continue }
+
+		st = insts[stIdx]
+		elemSz = st.size
+		wantShift:int64 = 0
+		if elemSz == 2 { wantShift = 1 }
+		else if elemSz == 4 { wantShift = 2 }
+		else if elemSz == 8 { wantShift = 3 }
+
+		stAddrV = st.src1
+		if stAddrV < 0 or stAddrV >= vc or defCnt[stAddrV] != 1 or defIdx[stAddrV] <= hdrIdx or defIdx[stAddrV] >= stIdx { continue }
+		stAdd = insts[defIdx[stAddrV]]
+		if stAdd.op != OpAdd or stAdd.isFloat or stAdd.size != 8 { continue }
+
+		baseV:int64 = -1
+		for side = 0; side < 2; side += 1
+		{
+			candIdx = stAdd.src1
+			candBase = stAdd.src2
+			if side == 1 { candIdx = stAdd.src2; candBase = stAdd.src1 }
+			if candIdx < 0 or candIdx >= vc or candBase < 0 or candBase >= vc { continue }
+			idxOK = false
+			if wantShift == 0
+			{
+				u = candIdx
+				if u == ivV { idxOK = true }
+				else if defCnt[u] == 1 and defIdx[u] > hdrIdx and (insts[defIdx[u]].op == OpSignExt or insts[defIdx[u]].op == OpZeroExt) and insts[defIdx[u]].src1 == ivV { idxOK = true }
+			}
+			else if defCnt[candIdx] == 1 and defIdx[candIdx] > hdrIdx and defIdx[candIdx] < defIdx[stAddrV]
+			{
+				shI = insts[defIdx[candIdx]]
+				if shI.op == OpShl and !shI.isFloat and shI.size == 8 and shI.src2 >= 0 and shI.src2 < vc and defCnt[shI.src2] == 1 and defIdx[shI.src2] >= 0 and insts[defIdx[shI.src2]].op == OpConst and int64(insts[defIdx[shI.src2]].imm) == wantShift
+				{
+					u = shI.src1
+					if u == ivV { idxOK = true }
+					else if u >= 0 and u < vc and defCnt[u] == 1 and defIdx[u] > hdrIdx and (insts[defIdx[u]].op == OpSignExt or insts[defIdx[u]].op == OpZeroExt) and insts[defIdx[u]].src1 == ivV { idxOK = true }
+				}
+			}
+			if idxOK
+			{
+				baseInv = true
+				for k = hdrIdx + 1; k < backIdx; k += 1
+				{
+					if insts[k].dst == candBase or insts[k].dst2 == candBase { baseInv = false; break }
+				}
+				if baseInv { baseV = candBase; break }
+			}
+		}
+		if baseV < 0 { continue }
+
+		ldIdx:int64 = -1
+		for k = hdrIdx + 1; k < stIdx; k += 1
+		{
+			ld = insts[k]
+			if ld.op != OpLoadMem or ld.isFloat or ld.isVolatile or ld.size != elemSz or ld.dst < 0 or ld.src1 < 0 or ld.src1 >= vc { continue }
+			if defCnt[ld.src1] != 1 or defIdx[ld.src1] <= hdrIdx or defIdx[ld.src1] >= k { continue }
+			ldAdd = insts[defIdx[ld.src1]]
+			if ldAdd.op != OpAdd or ldAdd.isFloat or ldAdd.size != 8 { continue }
+			offV:int64 = -1
+			if ldAdd.src1 == baseV { offV = ldAdd.src2 }
+			else if ldAdd.src2 == baseV { offV = ldAdd.src1 }
+			if offV < 0 or offV >= vc { continue }
+			u = offV
+			if wantShift > 0
+			{
+				if defCnt[u] != 1 or defIdx[u] <= hdrIdx { continue }
+				shI = insts[defIdx[u]]
+				if shI.op != OpShl or shI.isFloat or shI.size != 8 or shI.src2 < 0 or shI.src2 >= vc or defCnt[shI.src2] != 1 or defIdx[shI.src2] < 0 or insts[defIdx[shI.src2]].op != OpConst or int64(insts[defIdx[shI.src2]].imm) != wantShift { continue }
+				u = shI.src1
+			}
+			if u >= 0 and u < vc and defCnt[u] == 1 and defIdx[u] > hdrIdx and (insts[defIdx[u]].op == OpSignExt or insts[defIdx[u]].op == OpZeroExt)
+			{
+				u = insts[defIdx[u]].src1
+			}
+			if u < 0 or u >= vc or defCnt[u] != 1 or defIdx[u] <= hdrIdx { continue }
+			subI = insts[defIdx[u]]
+			isPrev = false
+			if subI.op == OpSub and !subI.isFloat and subI.src1 == ivV and subI.src2 >= 0 and subI.src2 < vc and defCnt[subI.src2] == 1 and defIdx[subI.src2] >= 0 and insts[defIdx[subI.src2]].op == OpConst and insts[defIdx[subI.src2]].imm == uint64(1)
+			{
+				isPrev = true
+			}
+			else if subI.op == OpAdd and !subI.isFloat and (subI.src1 == ivV or subI.src2 == ivV)
+			{
+				cOther = subI.src2
+				if cOther == ivV { cOther = subI.src1 }
+				if cOther >= 0 and cOther < vc and defCnt[cOther] == 1 and defIdx[cOther] >= 0 and insts[defIdx[cOther]].op == OpConst and int64(insts[defIdx[cOther]].imm) == -1
+				{
+					isPrev = true
+				}
+			}
+			if isPrev
+			{
+				ldIdx = k
+				break
+			}
+		}
+		if ldIdx < 0 { continue }
+
+		ld = insts[ldIdx]
+		carryV = f.newVreg()
+		cNeg = new Inst(OpConst)
+		cNeg.dst = f.newVreg()
+		cNeg.imm = uint64(-elemSz)
+		cNeg.size = 8
+
+		pInit = new Inst(OpAdd)
+		pInit.dst = f.newVreg()
+		pInit.src1 = baseV
+		pInit.src2 = cNeg.dst
+		pInit.size = 8
+
+		initLd = new Inst(OpLoadMem)
+		initLd.dst = carryV
+		initLd.src1 = pInit.dst
+		initLd.size = elemSz
+		initLd.isUnsigned = ld.isUnsigned
+
+		replLd = new Inst(OpZeroExt)
+		replLd.dst = ld.dst
+		replLd.src1 = carryV
+		replLd.fromSize = 8
+		replLd.size = 8
+
+		updCarry = new Inst(OpZeroExt)
+		updCarry.dst = carryV
+		updCarry.src1 = st.src2
+		updCarry.size = 8
+		if elemSz >= 8 { updCarry.fromSize = 8 }
+		else if ld.isUnsigned { updCarry.fromSize = elemSz }
+		else { updCarry.op = OpSignExt; updCarry.fromSize = elemSz }
+
+		out = new([]Inst)
+		for i = 0; i < n; i += 1
+		{
+			if i == hdrIdx
+			{
+				append(out, cNeg)
+				append(out, pInit)
+				append(out, initLd)
+			}
+			if i == ldIdx
+			{
+				append(out, replLd)
+			}
+			else
+			{
+				append(out, insts[i])
+			}
+			if i == stIdx
+			{
+				append(out, updCarry)
+			}
+		}
+		f.insts = out
+		ret true
+	}
+	ret false
 }
