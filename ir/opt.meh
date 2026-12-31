@@ -1482,6 +1482,14 @@ fn optimizeFunctionTimedArena(f:Function, mod:Module, constGlobals:map[string]Gl
 			eliminateDeadCodeWithScratch(f, sc)
 			if !optSize { hasLoop = optHasBackEdge(f, sc) }
 		}
+		if threadBranches(f)
+		{
+			foldAndSimplify(f, mod, constGlobals, sc)
+			threadBranches(f)
+			foldAndSimplify(f, mod, constGlobals, sc)
+			eliminateUnreachableWithScratch(f, sc)
+			eliminateDeadCodeWithScratch(f, sc)
+		}
 		if cseIntraBlock(f, sc)
 		{
 			eliminateUnreachableWithScratch(f, sc)
@@ -2320,6 +2328,75 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 			}
 		}
 
+		// Fold/unwrap local (same-block) predecessor into OpCondBr even when src1 has multiple defs
+		// (e.g. after threading an empty OpCondBr join block from a ternary or &&/|| expression).
+		if op == OpCondBr and inst.src1 >= 0 and outN > 0
+		{
+			prev = outBuf[outN - 1]
+			if prev.op == OpConst and prev.dst == inst.src1
+			{
+				br = new Inst(OpBr)
+				if prev.imm != uint64(0)
+				{
+					br.labelId = inst.labelId
+				}
+				else
+				{
+					br.labelId = inst.falseLabel
+				}
+				outN = optPushInst(outBuf, outN, br)
+				changed = true
+				continue
+			}
+			if (prev.op == OpSignExt or prev.op == OpZeroExt) and prev.dst == inst.src1 and prev.src1 >= 0
+			{
+				if prev.fromSize == 8 and prev.size == 8
+				{
+					if outN >= 2 and outBuf[outN - 2].op == OpConst and outBuf[outN - 2].dst == prev.src1
+					{
+						br = new Inst(OpBr)
+						if outBuf[outN - 2].imm != uint64(0)
+						{
+							br.labelId = inst.labelId
+						}
+						else
+						{
+							br.labelId = inst.falseLabel
+						}
+						outN = optPushInst(outBuf, outN, br)
+						changed = true
+						continue
+					}
+					inst.src1 = prev.src1
+					changed = true
+				}
+				else if prev.fromSize >= 1 and prev.fromSize <= 4 and outN >= 2
+				{
+					prev2 = outBuf[outN - 2]
+					if prev2.dst == prev.src1 and prev2.op == OpConst
+					{
+						br = new Inst(OpBr)
+						if maskToSize(prev2.imm, prev.fromSize) != uint64(0)
+						{
+							br.labelId = inst.labelId
+						}
+						else
+						{
+							br.labelId = inst.falseLabel
+						}
+						outN = optPushInst(outBuf, outN, br)
+						changed = true
+						continue
+					}
+					if prev2.dst == prev.src1 and ((prev2.op >= OpCmpEq and prev2.op <= OpCmpUGe) or (prev2.op >= OpFCmpEq and prev2.op <= OpFCmpGe) or prev2.op == OpLogNot)
+					{
+						inst.src1 = prev.src1
+						changed = true
+					}
+				}
+			}
+		}
+
 		// Fold constant conditional branches into unconditional branches.
 		if op == OpCondBr and inst.src1 >= 0 and isConst[inst.src1]
 		{
@@ -2456,6 +2533,23 @@ fn foldAndSimplify(f:Function, mod:Module, constGlobals:map[string]GlobalVar, os
 			outN = optPushInst(outBuf, outN, c)
 			changed = true
 			continue
+		}
+
+		// Fold OpIntToFloat of an exact integer constant into OpFConst.
+		if op == OpIntToFloat and inst.dst >= 0 and inst.src1 >= 0 and isConst[inst.src1]
+		{
+			fbits, fok = intConstToF64Bits(constVal[inst.src1], inst.fromSize, inst.isUnsigned)
+			if fok
+			{
+				fc = new Inst(OpFConst)
+				fc.dst = inst.dst
+				fc.imm = fbits
+				fc.size = inst.size
+				fc.isFloat = true
+				outN = optPushInst(outBuf, outN, fc)
+				changed = true
+				continue
+			}
 		}
 
 		// Fold OpLogNot(OpLogNot(b)) -> b for 0/1 booleans, and OpLogNot(OpCmp*) -> inverted OpCmp*.
@@ -5831,6 +5925,53 @@ fn resolveLabel(lbl:int64, redirect:map[int64]int64) int64
 
 // threadBranches redirects branches targeting empty trampoline blocks (OpLabel
 // immediately followed by OpBr or another OpLabel) directly to their final target.
+fn intConstToF64Bits(v:uint64, fromSize:int64, isUnsigned:bool) uint64, bool
+{
+	neg = false
+	uv:uint64 = 0
+	if isUnsigned
+	{
+		uv = maskToSize(v, fromSize)
+	}
+	else
+	{
+		sv = signExtendVal(v, fromSize)
+		if sv < 0
+		{
+			neg = true
+			uv = uint64(-sv)
+		}
+		else
+		{
+			uv = uint64(sv)
+		}
+	}
+	if uv == uint64(0)
+	{
+		ret uint64(0), true
+	}
+	// Restrict to exact 53-bit significand range so both f64 and fcvt->f32 are bit-exact.
+	if uv >= (uint64(1) << uint64(53))
+	{
+		ret uint64(0), false
+	}
+	e:int64 = 0
+	t = uv
+	for t > uint64(1)
+	{
+		t = t >> uint64(1)
+		e += 1
+	}
+	mant = (uv << uint64(52 - e)) & uint64(0xfffffffffffff)
+	exp = uint64(1023 + e) << uint64(52)
+	sign:uint64 = 0
+	if neg
+	{
+		sign = uint64(1) << uint64(63)
+	}
+	ret sign | exp | mant, true
+}
+
 fn threadBranches(f:Function) bool
 {
 	n = len(f.insts)
@@ -5840,6 +5981,9 @@ fn threadBranches(f:Function) bool
 	}
 	tbMark = mem.Mark()
 	redirect = new(map[int64]int64)
+	condJoin = new(map[int64]Inst)
+	extJoinExt = new(map[int64]Inst)
+	extJoinBr = new(map[int64]Inst)
 	for i = 0; i + 1 < n; i += 1
 	{
 		inst = f.insts[i]
@@ -5850,14 +5994,28 @@ fn threadBranches(f:Function) bool
 			{
 				redirect[inst.labelId] = nxt.labelId
 			}
+			else if nxt.op == OpCondBr and nxt.src1 >= 0
+			{
+				condJoin[inst.labelId] = nxt
+			}
+			else if (nxt.op == OpSignExt or nxt.op == OpZeroExt) and nxt.dst >= 0 and nxt.src1 >= 0 and i + 2 < n
+			{
+				nxt2 = f.insts[i + 2]
+				if nxt2.op == OpCondBr and nxt2.src1 == nxt.dst
+				{
+					extJoinExt[inst.labelId] = nxt
+					extJoinBr[inst.labelId] = nxt2
+				}
+			}
 		}
 	}
-	if len(redirect) == 0
+	if len(redirect) == 0 and len(condJoin) == 0 and len(extJoinBr) == 0
 	{
 		mem.Rewind(tbMark)
 		ret false
 	}
 	changed = false
+	needExpand = false
 	for i = 0; i < n; i += 1
 	{
 		inst = f.insts[i]
@@ -5868,6 +6026,29 @@ fn threadBranches(f:Function) bool
 			{
 				inst.labelId = t
 				changed = true
+			}
+			cb = condJoin[t]
+			if cb != nil
+			{
+				t1 = resolveLabel(cb.labelId, redirect)
+				t2 = resolveLabel(cb.falseLabel, redirect)
+				if t1 == t2
+				{
+					inst.labelId = t1
+				}
+				else
+				{
+					inst.op = OpCondBr
+					inst.src1 = cb.src1
+					inst.size = cb.size
+					inst.labelId = t1
+					inst.falseLabel = t2
+				}
+				changed = true
+			}
+			else if extJoinBr[t] != nil
+			{
+				needExpand = true
 			}
 		}
 		else if inst.op == OpCondBr
@@ -5922,6 +6103,46 @@ fn threadBranches(f:Function) bool
 				}
 			}
 		}
+	}
+	if needExpand
+	{
+		out = new([]Inst)
+		for i = 0; i < n; i += 1
+		{
+			inst = f.insts[i]
+			if inst.op == OpBr
+			{
+				ex = extJoinExt[inst.labelId]
+				eb = extJoinBr[inst.labelId]
+				if ex != nil and eb != nil
+				{
+					eCopy = new Inst(ex.op)
+					eCopy.dst = ex.dst
+					eCopy.src1 = ex.src1
+					eCopy.fromSize = ex.fromSize
+					eCopy.size = ex.size
+					eCopy.isUnsigned = ex.isUnsigned
+					bCopy = new Inst(OpCondBr)
+					bCopy.src1 = eb.src1
+					bCopy.size = eb.size
+					bCopy.labelId = resolveLabel(eb.labelId, redirect)
+					bCopy.falseLabel = resolveLabel(eb.falseLabel, redirect)
+					if bCopy.labelId == bCopy.falseLabel
+					{
+						bCopy.op = OpBr
+						bCopy.src1 = -1
+						bCopy.falseLabel = -1
+					}
+					append(out, eCopy)
+					append(out, bCopy)
+					changed = true
+					continue
+				}
+			}
+			append(out, inst)
+		}
+		f.insts = out
+		ret changed
 	}
 	mem.Rewind(tbMark)
 	ret changed
