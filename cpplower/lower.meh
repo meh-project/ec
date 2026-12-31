@@ -1460,6 +1460,36 @@ fn emitZeroMem(l:lowerer, addr:int64, size:int64)
 	}
 }
 
+fn emitCopyOrMoveElideStruct(l:lowerer, st:cppparse.Type, dstAddr:int64, expr:cppparse.Expr)
+{
+	raiiTop = len(l.cleanupScopes) - 1
+	raiiBefore:int64 = 0
+	if raiiTop >= 0 { raiiBefore = len(l.cleanupScopes[raiiTop]) }
+	srcA = lowerAddr(l, expr)
+	if expr.isLValue or expr.valueCat == cppparse.ValXValue
+	{
+		if !isEmptyStructType(st)
+		{
+			emitCopyOrMoveConstruct(l, st, dstAddr, srcA, expr.valueCat == cppparse.ValXValue)
+		}
+	}
+	else
+	{
+		if !isEmptyStructType(st)
+		{
+			l.emitCopyMem(dstAddr, srcA, st.size)
+		}
+		if raiiTop >= 0 and len(l.cleanupScopes[raiiTop]) > raiiBefore
+		{
+			topEnt = l.cleanupScopes[raiiTop][len(l.cleanupScopes[raiiTop]) - 1]
+			if cppparse.TypesEqualIgnoringTopConst(topEnt.structType, st)
+			{
+				l.cleanupScopes[raiiTop] = l.cleanupScopes[raiiTop][:len(l.cleanupScopes[raiiTop]) - 1]
+			}
+		}
+	}
+}
+
 fn emitFieldDefaultInit(l:lowerer, fld:cppparse.Field, fAddr:int64)
 {
 	if fld == nil or fld.defaultInit == nil { ret }
@@ -1481,18 +1511,7 @@ fn emitFieldDefaultInit(l:lowerer, fld:cppparse.Field, fAddr:int64)
 		}
 		else
 		{
-			srcA = lowerAddr(l, fld.defaultInit)
-			if !isEmptyStructType(fld.type)
-			{
-				if fld.defaultInit.isLValue or fld.defaultInit.valueCat == cppparse.ValXValue
-				{
-					emitCopyOrMoveConstruct(l, fld.type, fAddr, srcA, fld.defaultInit.valueCat == cppparse.ValXValue)
-				}
-				else
-				{
-					l.emitCopyMem(fAddr, srcA, fld.type.size)
-				}
-			}
+			emitCopyOrMoveElideStruct(l, fld.type, fAddr, fld.defaultInit)
 		}
 	}
 	else
@@ -1738,15 +1757,7 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 			}
 			if len(mi.args) == 1
 			{
-				srcA = lowerAddr(l, mi.args[0])
-				if mi.args[0].isLValue or mi.args[0].valueCat == cppparse.ValXValue
-				{
-					emitCopyOrMoveConstruct(l, ownerCls, thisV, srcA, mi.args[0].valueCat == cppparse.ValXValue)
-				}
-				else
-				{
-					l.emitCopyMem(thisV, srcA, ownerCls.size)
-				}
+				emitCopyOrMoveElideStruct(l, ownerCls, thisV, mi.args[0])
 				ret
 			}
 		}
@@ -1776,15 +1787,7 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 		}
 		else if baseMi != nil and len(baseMi.args) == 1
 		{
-			srcA = lowerAddr(l, baseMi.args[0])
-			if baseMi.args[0].isLValue or baseMi.args[0].valueCat == cppparse.ValXValue
-			{
-				emitCopyOrMoveConstruct(l, bs.baseType, bAddr, srcA, baseMi.args[0].valueCat == cppparse.ValXValue)
-			}
-			else
-			{
-				l.emitCopyMem(bAddr, srcA, bs.baseType.size)
-			}
+			emitCopyOrMoveElideStruct(l, bs.baseType, bAddr, baseMi.args[0])
 		}
 		else
 		{
@@ -1848,18 +1851,7 @@ fn emitCtorMemberInits(l:lowerer, d:cppparse.Decl, ownerCls:cppparse.Type)
 			}
 			else if fld.type.kind == cppparse.TypeStruct and len(varMi.args) == 1
 			{
-				srcA = lowerAddr(l, varMi.args[0])
-				if !isEmptyStructType(fld.type)
-				{
-					if varMi.args[0].isLValue or varMi.args[0].valueCat == cppparse.ValXValue
-					{
-						emitCopyOrMoveConstruct(l, fld.type, fAddr, srcA, varMi.args[0].valueCat == cppparse.ValXValue)
-					}
-					else
-					{
-						l.emitCopyMem(fAddr, srcA, fld.type.size)
-					}
-				}
+				emitCopyOrMoveElideStruct(l, fld.type, fAddr, varMi.args[0])
 			}
 			else if len(varMi.args) == 1
 			{
