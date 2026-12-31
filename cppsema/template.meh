@@ -2856,12 +2856,58 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 			}
 			ret false
 		}
-		if len(pat.templateArgs) > len(aBase.templateArgs) { ret false }
-		for i = 0; i < len(pat.templateArgs); i += 1
+		if len(pat.templateArgs) <= len(aBase.templateArgs)
 		{
-			if !unifyTemplateArg(c, pat.templateArgs[i], aBase.templateArgs[i], tparams, env, sp) { ret false }
+			subEnvDirect = env.clone()
+			directOk = true
+			for i = 0; i < len(pat.templateArgs); i += 1
+			{
+				if !unifyTemplateArg(c, pat.templateArgs[i], aBase.templateArgs[i], tparams, subEnvDirect, sp)
+				{
+					directOk = false
+					break
+				}
+			}
+			if directOk
+			{
+				for k, v = subEnvDirect.typeParams { env.typeParams[k] = v }
+				for k, v = subEnvDirect.valParams { env.setValParam(k, v) }
+				for k, v = subEnvDirect.typePacks { env.setTypePack(k, v) }
+				for k, v = subEnvDirect.constPacks { env.setConstPack(k, v) }
+				ret true
+			}
 		}
-		ret true
+		// C++ [temp.deduct.call]: `aBase` may derive from another specialisation of the same
+		// class template (e.g. `hb_priority<16> : hb_priority<15> : ... : hb_priority<0>`).
+		if !aBase.isComplete { ensureLazyClassComplete(c, aBase) }
+		bStack2 = new([]cppparse.Type)
+		for bs = aBase.bases
+		{
+			if bs.baseType != nil { append(bStack2, bs.baseType) }
+		}
+		for len(bStack2) > 0
+		{
+			curB = bStack2[len(bStack2) - 1]
+			bStack2 = bStack2[:len(bStack2) - 1]
+			if !curB.isComplete { ensureLazyClassComplete(c, curB) }
+			if curB.name == pat.name
+			{
+				subEnvB = env.clone()
+				if deduceParamType(c, pat, curB, argCat, tparams, subEnvB, explicitNames, sp)
+				{
+					for k, v = subEnvB.typeParams { env.typeParams[k] = v }
+					for k, v = subEnvB.valParams { env.setValParam(k, v) }
+					for k, v = subEnvB.typePacks { env.setTypePack(k, v) }
+					for k, v = subEnvB.constPacks { env.setConstPack(k, v) }
+					ret true
+				}
+			}
+			for bs2 = curB.bases
+			{
+				if bs2.baseType != nil { append(bStack2, bs2.baseType) }
+			}
+		}
+		ret false
 	}
 	ret true
 }
