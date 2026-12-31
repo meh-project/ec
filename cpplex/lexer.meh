@@ -1187,23 +1187,25 @@ class scanner
 			if isFloat
 			{
 				isF32 = false
-				if self.peek() == 'f' or self.peek() == 'F'
+				udlSuf = ""
+				if !self.atEnd() and (isAlpha(self.peek()) or self.peek() == '_')
 				{
-					isF32 = true
-					self.advance()
-				}
-				else if self.peek() == 'l' or self.peek() == 'L'
-				{
-					self.advance()
-				}
-				if !self.atEnd() and isAlpha(self.peek())
-				{
-					for !self.atEnd() and isAlnum(self.peek()) { self.advance() }
+					sStart = self.pos
+					for !self.atEnd() and (isAlnum(self.peek()) or self.peek() == '_') { self.advance() }
+					suf = self.sliceSrc(sStart, self.pos)
+					if suf == "f" or suf == "F" { isF32 = true }
+					else if suf != "l" and suf != "L" and suf != "f16" and suf != "f32" and suf != "f64" and suf != "f128" and suf != "bf16"
+					{
+						udlSuf = suf
+					}
 				}
 				fStr = str(digitBuf)
-				tok = new Token(TokFloatLit, fStr, tf, tl, tc)
+				tokText = fStr
+				if udlSuf != "" { tokText = udlSuf }
+				tok = new Token(TokFloatLit, tokText, tf, tl, tc)
 				tok.floatVal = parseFloatSimple(fStr)
 				tok.isFloat32 = isF32
+				tok.udlSuffix = udlSuf
 				ret tok
 			}
 			if base == 8
@@ -1222,41 +1224,45 @@ class scanner
 			}
 		}
 
-		// Integer suffixes: u/U, l/L, ll/LL, z/Z, and user-defined literal suffixes (e.g. 0s, 10ms)
+		// Integer suffixes: u/U, l/L, ll/LL, z/Z, and user-defined literal suffixes (e.g. 0s, 10ms, 5us)
 		isU = false
 		lCount:int64 = 0
-		for !self.atEnd()
+		udlSuf = ""
+		if !self.atEnd() and (isAlpha(self.peek()) or self.peek() == '_')
 		{
-			ch = self.peek()
-			if ch == 'u' or ch == 'U'
+			sStart = self.pos
+			for !self.atEnd() and (isAlnum(self.peek()) or self.peek() == '_') { self.advance() }
+			suf = self.sliceSrc(sStart, self.pos)
+			stdOk = true
+			uCnt:int64 = 0
+			lCnt:int64 = 0
+			zCnt:int64 = 0
+			for si = 0; si < len(suf); si += 1
 			{
-				isU = true
-				self.advance()
+				sc = int64(suf[si])
+				if sc == 'u' or sc == 'U' { uCnt += 1 }
+				else if sc == 'l' or sc == 'L' { lCnt += 1 }
+				else if sc == 'z' or sc == 'Z' { zCnt += 1 }
+				else { stdOk = false; break }
 			}
-			else if ch == 'l' or ch == 'L'
+			if stdOk and uCnt <= 1 and lCnt <= 2 and zCnt <= 1 and !(lCnt > 0 and zCnt > 0)
 			{
-				lCount += 1
-				self.advance()
-			}
-			else if ch == 'z' or ch == 'Z'
-			{
-				lCount = 1
-				self.advance()
+				isU = uCnt == 1
+				if zCnt == 1 { lCount = 1 } else { lCount = lCnt }
 			}
 			else
 			{
-				break
+				udlSuf = suf
 			}
 		}
-		if !self.atEnd() and isAlpha(self.peek())
-		{
-			for !self.atEnd() and isAlnum(self.peek()) { self.advance() }
-		}
-		tok = new Token(TokIntLit, self.sliceSrc(start, self.pos), tf, tl, tc)
+		tokText = self.sliceSrc(start, self.pos)
+		if udlSuf != "" { tokText = udlSuf }
+		tok = new Token(TokIntLit, tokText, tf, tl, tc)
 		tok.intVal = val
 		tok.isUnsigned = isU
 		tok.isLong = lCount == 1
 		tok.isLongLong = lCount >= 2
+		tok.udlSuffix = udlSuf
 		ret tok
 	}
 
@@ -1948,6 +1954,7 @@ class Stream
 		if t.isLong { flags = flags | byte(4) }
 		if t.isLongLong { flags = flags | byte(8) }
 		if t.strEnc > 0 { flags = flags | byte((t.strEnc & 7) << 4) }
+		if t.udlSuffix != "" { flags = flags | byte(128) }
 		if li < len(self.litIntVals)
 		{
 			self.litIntVals[li] = t.intVal
@@ -2110,6 +2117,7 @@ class Stream
 			tok.isLong = (fl & byte(4)) != byte(0)
 			tok.isLongLong = (fl & byte(8)) != byte(0)
 			tok.strEnc = int64((fl >> 4) & byte(7))
+			if (fl & byte(128)) != byte(0) { tok.udlSuffix = tok.text }
 		}
 		ret tok
 	}
