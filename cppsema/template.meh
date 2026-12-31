@@ -4004,6 +4004,83 @@ fn findMatchingFuncExplicitSpec(c:checker, entries:[]TemplateEntry, concreteArgs
 	ret nil
 }
 
+fn isTypeParamName(name:string, tparams:[]cppparse.TemplateParam) bool
+{
+	for tp = tparams
+	{
+		if tp.isType and tp.name == name { ret true }
+	}
+	ret false
+}
+
+fn typePatternSpecificity(t:cppparse.Type, tparams:[]cppparse.TemplateParam) int64
+{
+	if t == nil { ret 0 }
+	if t.kind == cppparse.TypeRValueRef and t.elem != nil
+	{
+		// Forwarding reference `T&&` (unqualified template type param) is least specialised.
+		if t.elem.kind == cppparse.TypeNamed and !t.elem.isConst and len(t.elem.qualifiers) == 0 and len(t.elem.templateArgs) == 0 and isTypeParamName(t.elem.name, tparams)
+		{
+			ret 0
+		}
+		sc:int64 = 2
+		if t.elem.isConst { sc += 2 }
+		ret sc + typePatternSpecificity(t.elem, tparams)
+	}
+	if t.kind == cppparse.TypeRef and t.elem != nil
+	{
+		sc:int64 = 4
+		if t.elem.isConst { sc += 2 }
+		ret sc + typePatternSpecificity(t.elem, tparams)
+	}
+	if t.kind == cppparse.TypePtr and t.elem != nil
+	{
+		sc:int64 = 10
+		if t.elem.isConst { sc += 2 }
+		ret sc + typePatternSpecificity(t.elem, tparams)
+	}
+	if t.kind == cppparse.TypeArray and t.elem != nil
+	{
+		ret 14 + typePatternSpecificity(t.elem, tparams)
+	}
+	if t.kind == cppparse.TypeFunc
+	{
+		ret 16
+	}
+	if t.kind == cppparse.TypeNamed
+	{
+		if len(t.qualifiers) == 0 and len(t.templateArgs) == 0 and isTypeParamName(t.name, tparams)
+		{
+			if t.isConst { ret 2 }
+			ret 0
+		}
+		if len(t.templateArgs) > 0
+		{
+			sc:int64 = 20
+			for ta = t.templateArgs
+			{
+				if ta.isType { sc += typePatternSpecificity(ta.typeArg, tparams) }
+				else { sc += 4 }
+			}
+			ret sc
+		}
+		ret 30
+	}
+	ret 30
+}
+
+fn funcTemplateParamSpecificity(fnDecl:cppparse.Decl) int64
+{
+	if fnDecl == nil { ret 0 }
+	total:int64 = 0
+	for fp = fnDecl.params
+	{
+		if fp.isPack { continue }
+		total += typePatternSpecificity(fp.type, fnDecl.templateParams)
+	}
+	ret total
+}
+
 fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRaw:[]cppparse.TemplateArg, argTypes:[]cppparse.Type, argCats:[]int64, sp:diag.Span) cppparse.FuncSig, bool
 {
 	entries = lookupFuncTemplates(c, quals, name, argTypes)
@@ -4042,6 +4119,7 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 			}
 		}
 		if !fnDecl.isForwardDecl { score += 1 }
+		score += funcTemplateParamSpecificity(fnDecl) * 4
 		env, concreteArgs, ok = probeFuncTemplateSubst(c, entry, nil, fnDecl, explicitRaw, argTypes, argCats, sp)
 		if !ok { continue }
 		append(bestEntries, entry)
@@ -4214,6 +4292,7 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 		}
 		if fnDecl.isVariadic { score -= 10000 }
 		if !fnDecl.isForwardDecl { score += 1 }
+		score += funcTemplateParamSpecificity(fnDecl) * 4
 		pArgTypes = argTypes
 		pArgCats = argCats
 		if fnDecl.hasExplicitThis
