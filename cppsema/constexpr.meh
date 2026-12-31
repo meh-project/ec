@@ -689,7 +689,7 @@ fn evalConstExprInFrame(c:checker, e:cppparse.Expr, fr:cexprFrame) int64, bool
 {
 	if e == nil { ret 0, false }
 	fr.steps += 1
-	if fr.steps > 10000 { ret 0, false }
+	if fr.steps > 100000 { ret 0, false }
 
 	if e.kind == cppparse.ExprIntLit { ret int64(e.intVal), true }
 	if e.kind == cppparse.ExprBoolLit
@@ -1412,7 +1412,7 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 {
 	if s == nil { ret true }
 	fr.steps += 1
-	if fr.steps > 10000 { ret false }
+	if fr.steps > 100000 { ret false }
 
 	if s.kind == cppparse.StmtBlock
 	{
@@ -1729,7 +1729,7 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 	}
 	if s.kind == cppparse.StmtDoWhile
 	{
-		for fr.steps <= 10000
+		for fr.steps <= 100000
 		{
 			if !evalConstStmtInFrame(c, s.thenBranch, fr) { ret false }
 			if fr.hasRet { ret true }
@@ -1739,28 +1739,90 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 			if !ok { ret false }
 			if cv == 0 { break }
 		}
-		ret fr.steps <= 10000
+		ret fr.steps <= 100000
 	}
 	if s.kind == cppparse.StmtRangeFor and s.expr != nil and s.expr.kind == cppparse.ExprIdent
 	{
 		arr, okA = fr.arrays[s.expr.name]
 		if !okA { arr, okA = fr.ptrArr[s.expr.name] }
-		if !okA { ret false }
-		for rv = arr
+		if okA
 		{
-			fr.steps += 1
-			if fr.steps > 10000 { ret false }
-			if s.varName != "" { fr.locals[s.varName] = rv }
-			if !evalConstStmtInFrame(c, s.thenBranch, fr) { ret false }
-			if fr.hasRet { ret true }
-			if fr.broke { fr.broke = false; break }
-			if fr.continued { fr.continued = false }
+			for rv = arr
+			{
+				fr.steps += 1
+				if fr.steps > 50000 { ret false }
+				if s.varName != "" { fr.locals[s.varName] = rv }
+				if !evalConstStmtInFrame(c, s.thenBranch, fr) { ret false }
+				if fr.hasRet { ret true }
+				if fr.broke { fr.broke = false; break }
+				if fr.continued { fr.continued = false }
+			}
+			ret true
 		}
-		ret true
+		// Range-for over a global const/constexpr struct array (e.g. `for (auto e : rgbTbl)`).
+		gvRF, okGVRF = c.globals[qualKey(c.nsPath, s.expr.name)]
+		if !okGVRF { gvRF, okGVRF = c.globals[s.expr.name] }
+		if okGVRF and gvRF != nil and gvRF.constInitExpr != nil and gvRF.constInitExpr.kind == cppparse.ExprInitList and
+			gvRF.type != nil and gvRF.type.kind == cppparse.TypeArray and gvRF.type.elem != nil and gvRF.type.elem.kind == cppparse.TypeStruct
+		{
+			elemStRF = gvRF.type.elem
+			if !elemStRF.isComplete { ensureClassComplete(c, elemStRF) }
+			for elemE = gvRF.constInitExpr.args
+			{
+				fr.steps += 1
+				if fr.steps > 50000 { ret false }
+				if elemE == nil { ret false }
+				elArgsRF = elemE.args
+				if elemE.kind == cppparse.ExprConstruct and len(elemE.args) == 1 and elemE.args[0] != nil and elemE.args[0].kind == cppparse.ExprInitList
+				{
+					elArgsRF = elemE.args[0].args
+				}
+				else if elemE.kind != cppparse.ExprInitList and elemE.kind != cppparse.ExprConstruct
+				{
+					ret false
+				}
+				emRF = new(map[string]int64)
+				fiRF:int64 = 0
+				for fld = elemStRF.fields
+				{
+					if fld.isStatic { continue }
+					if fiRF >= len(elArgsRF) { break }
+					eaRF = elArgsRF[fiRF]
+					if eaRF != nil and eaRF.kind == cppparse.ExprStringLit
+					{
+						sArrRF = new([]int64)
+						for siRF = 0; siRF < len(eaRF.strVal); siRF += 1 { append(sArrRF, int64(eaRF.strVal[siRF])) }
+						append(sArrRF, 0)
+						if s.varName != ""
+						{
+							fr.setPtrArr(s.varName + "." + fld.name, sArrRF)
+							fr.setPtrIdx(s.varName + "." + fld.name, 0)
+						}
+					}
+					else if eaRF != nil
+					{
+						evRF, okEVRF = evalConstExprInFrame(c, eaRF, fr)
+						if okEVRF { emRF[fld.name] = evRF }
+					}
+					fiRF += 1
+				}
+				if s.varName != ""
+				{
+					fr.setStruct(s.varName, emRF)
+					fr.setVarType(s.varName, elemStRF)
+				}
+				if !evalConstStmtInFrame(c, s.thenBranch, fr) { ret false }
+				if fr.hasRet { ret true }
+				if fr.broke { fr.broke = false; break }
+				if fr.continued { fr.continued = false }
+			}
+			ret true
+		}
+		ret false
 	}
 	if s.kind == cppparse.StmtWhile
 	{
-		for fr.steps <= 10000
+		for fr.steps <= 50000
 		{
 			cv, ok = evalConstExprInFrame(c, s.cond, fr)
 			if !ok { ret false }
@@ -1770,7 +1832,7 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 			if fr.broke { fr.broke = false; break }
 			if fr.continued { fr.continued = false }
 		}
-		ret fr.steps <= 10000
+		ret fr.steps <= 50000
 	}
 	if s.kind == cppparse.StmtFor
 	{
@@ -1778,7 +1840,7 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 		{
 			if !evalConstStmtInFrame(c, s.initStmt, fr) { ret false }
 		}
-		for fr.steps <= 10000
+		for fr.steps <= 50000
 		{
 			if s.cond != nil
 			{
@@ -1796,7 +1858,7 @@ fn evalConstStmtInFrame(c:checker, s:cppparse.Stmt, fr:cexprFrame) bool
 				if !okP { ret false }
 			}
 		}
-		ret fr.steps <= 10000
+		ret fr.steps <= 50000
 	}
 	if s.kind == cppparse.StmtBreak
 	{
@@ -1876,6 +1938,12 @@ fn evalConstPtrArg(c:checker, e:cppparse.Expr, fr:cexprFrame) []int64, int64, bo
 		for si = 0; si < len(e.strVal); si += 1 { append(sArr, int64(e.strVal[si])) }
 		append(sArr, 0)
 		ret sArr, 0, true
+	}
+	if e.kind == cppparse.ExprMember and e.left != nil and e.left.kind == cppparse.ExprIdent and fr != nil
+	{
+		mKey = e.left.name + "." + e.name
+		paM, okPM = fr.ptrArr[mKey]
+		if okPM { ret paM, fr.ptrIdx[mKey], true }
 	}
 	if e.kind == cppparse.ExprIdent
 	{
@@ -2086,9 +2154,9 @@ fn evalConstexprCallWithFrameInner(c:checker, e:cppparse.Expr, callerFr:cexprFra
 		if callerFr != nil { callerFr.steps = frL.steps }
 		ret frL.retVal, true
 	}
-	// Constexpr member function call (e.g. duration(...).count()) or functor call (e.g. __duration_eq<...>()(a, b))
+	// Constexpr member function call (e.g. duration(...).count()) or functor call (e.g. __duration_eq<...>()(a, b) or local lambda `map(x)`)
 	isMemCall = e.left.kind == cppparse.ExprMember and e.left.left != nil
-	isFunctorCall = !isMemCall and e.left.kind != cppparse.ExprIdent
+	isFunctorCall = !isMemCall and (e.left.kind != cppparse.ExprIdent or (e.resolvedOp != nil and e.resolvedOp.opKind == cppparse.OpCall) or (e.left.type != nil and e.left.type.stripRef().kind == cppparse.TypeStruct))
 	if isMemCall or isFunctorCall
 	{
 		recvExpr = e.left
@@ -2104,6 +2172,18 @@ fn evalConstexprCallWithFrameInner(c:checker, e:cppparse.Expr, callerFr:cexprFra
 		{
 			vtR, okVTR = callerFr.varTypes[recvExpr.name]
 			if okVTR and vtR != nil { recvT = vtR.stripRef() }
+		}
+		if recvT == nil and recvExpr.kind == cppparse.ExprIdent and callerFr != nil and callerFr.thisType != nil and callerFr.thisType.kind == cppparse.TypeStruct
+		{
+			if !callerFr.thisType.isComplete { ensureClassComplete(c, callerFr.thisType) }
+			for fldT = callerFr.thisType.fields
+			{
+				if fldT.name == recvExpr.name and fldT.type != nil
+				{
+					recvT = fldT.type.stripRef()
+					break
+				}
+			}
 		}
 		if recvT == nil and recvExpr.kind == cppparse.ExprIdent and c.scope != nil
 		{
@@ -2133,6 +2213,11 @@ fn evalConstexprCallWithFrameInner(c:checker, e:cppparse.Expr, callerFr:cexprFra
 		evalFr = callerFr
 		if evalFr == nil { evalFr = new cexprFrame() }
 		recvMap, okRecv = evalConstStructExpr(c, recvExpr, evalFr, recvT)
+		if !okRecv and recvT != nil and recvT.kind == cppparse.TypeStruct and len(recvT.fields) == 0
+		{
+			recvMap = new(map[string]int64)
+			okRecv = true
+		}
 		if recvT == nil and okRecv and evalFr.lastStructType != nil
 		{
 			recvT = evalFr.lastStructType
@@ -2235,6 +2320,94 @@ fn evalConstexprCallWithFrameInner(c:checker, e:cppparse.Expr, callerFr:cexprFra
 		ret 0, false
 	}
 	id = e.left
+	// Fast-path constexpr `is_sorted(std::begin(arr), std::end(arr)[, std::less<>{}])` over global const/constexpr arrays
+	if id.name == "is_sorted" and (len(e.args) == 2 or len(e.args) == 3)
+	{
+		a0S = e.args[0]
+		a1S = e.args[1]
+		if a0S != nil and a1S != nil and a0S.kind == cppparse.ExprCall and a1S.kind == cppparse.ExprCall and
+			a0S.left != nil and a0S.left.kind == cppparse.ExprIdent and a0S.left.name == "begin" and len(a0S.args) == 1 and
+			a1S.left != nil and a1S.left.kind == cppparse.ExprIdent and a1S.left.name == "end" and len(a1S.args) == 1 and
+			a0S.args[0].kind == cppparse.ExprIdent and a1S.args[0].kind == cppparse.ExprIdent and a0S.args[0].name == a1S.args[0].name
+		{
+			arrNameS = a0S.args[0].name
+			gvS, okGVS = c.globals[qualKey(c.nsPath, arrNameS)]
+			if !okGVS { gvS, okGVS = c.globals[arrNameS] }
+			if okGVS and gvS != nil and gvS.constInitExpr != nil and gvS.constInitExpr.kind == cppparse.ExprInitList and
+				gvS.type != nil and gvS.type.kind == cppparse.TypeArray and gvS.type.elem != nil
+			{
+				elemTS = gvS.type.elem
+				if elemTS.kind == cppparse.TypeStruct
+				{
+					if !elemTS.isComplete { ensureClassComplete(c, elemTS) }
+					// Find constexpr `operator<(const Elem&, const Elem&)`
+					ltSig:cppparse.FuncSig = nil
+					ltDecl:cppparse.Decl = nil
+					ltCands, _ = lookupFuncSet(c, new([]string), "operator<")
+					for ltc = ltCands
+					{
+						if ltc.isConstexpr and len(ltc.paramTypes) == 2 and
+							ltc.paramTypes[0] != nil and ltc.paramTypes[0].stripRef().kind == cppparse.TypeStruct and ltc.paramTypes[0].stripRef().name == elemTS.name and
+							ltc.paramTypes[1] != nil and ltc.paramTypes[1].stripRef().kind == cppparse.TypeStruct and ltc.paramTypes[1].stripRef().name == elemTS.name
+						{
+							ltDecl = loadConstexprBodyDecl(c, ltc, e.span)
+							if ltDecl != nil { ltSig = ltc; break }
+						}
+					}
+					if ltSig != nil and ltDecl != nil and len(ltDecl.params) == 2
+					{
+						elemMapsS = new([]map[string]int64)
+						allOkS = true
+						for elE = gvS.constInitExpr.args
+						{
+							if elE == nil { allOkS = false; break }
+							elArgsS = elE.args
+							if elE.kind == cppparse.ExprConstruct and len(elE.args) == 1 and elE.args[0] != nil and elE.args[0].kind == cppparse.ExprInitList
+							{
+								elArgsS = elE.args[0].args
+							}
+							else if elE.kind != cppparse.ExprInitList and elE.kind != cppparse.ExprConstruct
+							{
+								allOkS = false; break
+							}
+							emS = new(map[string]int64)
+							fiS:int64 = 0
+							for fldS = elemTS.fields
+							{
+								if fldS.isStatic { continue }
+								if fiS >= len(elArgsS) { break }
+								fvS, okFVS = evalConstInt(c, elArgsS[fiS])
+								if !okFVS { allOkS = false; break }
+								emS[fldS.name] = fvS
+								fiS += 1
+							}
+							if !allOkS { break }
+							append(elemMapsS, emS)
+						}
+						if allOkS
+						{
+							sortedOk = true
+							for si = 1; si < len(elemMapsS); si += 1
+							{
+								frCmp = new cexprFrame()
+								frCmp.setStruct(ltDecl.params[0].name, elemMapsS[si])
+								frCmp.setVarType(ltDecl.params[0].name, elemTS)
+								frCmp.setStruct(ltDecl.params[1].name, elemMapsS[si - 1])
+								frCmp.setVarType(ltDecl.params[1].name, elemTS)
+								if !evalConstStmtInFrame(c, ltDecl.body, frCmp) or !frCmp.hasRet { allOkS = false; break }
+								if frCmp.retVal != 0 { sortedOk = false; break }
+							}
+							if allOkS
+							{
+								if sortedOk { ret 1, true }
+								ret 0, true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	// Evaluate arguments first
 	argVals = new([]int64)
 	argPtrArrs = new([][]int64)
