@@ -711,10 +711,18 @@ fn emitCleanupsDownTo(l:lowerer, targetDepth:int64)
 	emitCleanupsDownToExcept(l, targetDepth, -1)
 }
 
+fn isDataMemberPtr(t:cppparse.Type) bool
+{
+	if t == nil { ret false }
+	u = t.stripRef()
+	ret u.kind == cppparse.TypePtr and u.enclosingClass != nil and (u.elem == nil or u.elem.kind != cppparse.TypeFunc)
+}
+
 fn emitConvert(l:lowerer, v:int64, from:cppparse.Type, to:cppparse.Type) int64
 {
 	if v < 0
 	{
+		if isDataMemberPtr(to) { ret l.emitConst(-1, 8) }
 		sz:int64 = 8
 		if to != nil and to.size > 0 { sz = to.size }
 		ret l.emitConst(0, sz)
@@ -722,6 +730,13 @@ fn emitConvert(l:lowerer, v:int64, from:cppparse.Type, to:cppparse.Type) int64
 	if from == nil or to == nil { ret v }
 	f = from.stripRef()
 	t = to.stripRef()
+
+	// Itanium C++ ABI: null pointer-to-data-member is represented as -1
+	// (because offset 0 is a valid pointer to the first data member).
+	if isDataMemberPtr(t) and (f.kind == cppparse.TypeNullptr or f.isIntegral())
+	{
+		ret l.emitConst(-1, 8)
+	}
 
 	// Derived* -> Base* pointer adjustment (null-safe, including virtual base vbase_offset lookup)
 	if f.kind == cppparse.TypePtr and t.kind == cppparse.TypePtr and f.elem != nil and t.elem != nil
@@ -756,9 +771,21 @@ fn emitConvert(l:lowerer, v:int64, from:cppparse.Type, to:cppparse.Type) int64
 		}
 	}
 
-	// Convert to bool: `v != 0`
+	// Convert to bool: `v != 0` (or `v != -1` for pointer-to-data-member)
 	if t.kind == cppparse.TypeBool and f.kind != cppparse.TypeBool
 	{
+		if isDataMemberPtr(f)
+		{
+			nv = l.emitConst(-1, 8)
+			dst = l.fnCur.newVreg()
+			cmp = new ir.Inst(ir.OpCmpNe)
+			cmp.dst = dst
+			cmp.src1 = v
+			cmp.src2 = nv
+			cmp.size = 8
+			l.fnCur.emit(cmp)
+			ret dst
+		}
 		if f.isFloat()
 		{
 			zv = l.fnCur.newVreg()
@@ -1037,10 +1064,18 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 				gv.hasInit = true
 				buf = bytes(sz)
 				u = uint64(d.constIntVal)
+				if isDataMemberPtr(rt) and d.constIntVal == 0 { u = uint64(-1) }
 				for b = 0; b < sz and b < 8; b += 1
 				{
 					buf[b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
 				}
+				gv.initData = buf
+			}
+			else if !gv.hasInit and d.initExpr == nil and !d.hasDirectInit and isDataMemberPtr(rt)
+			{
+				gv.hasInit = true
+				buf = bytes(sz)
+				for b = 0; b < sz; b += 1 { buf[b] = byte(0xFF) }
 				gv.initData = buf
 			}
 			needsDtorReg = (rt.kind == cppparse.TypeStruct and rt.dtor != nil and !rt.hasTrivialDtor) or (rt.kind == cppparse.TypeArray and rt.elem != nil and rt.elem.kind == cppparse.TypeStruct and rt.elem.dtor != nil and !rt.elem.hasTrivialDtor)
@@ -2622,7 +2657,14 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 				if len(rt.bases) == 0 and nNonStatic == 1 and singleFld != nil and singleFld.type != nil
 				{
 					isScalarOrPtr = singleFld.type.kind == cppparse.TypePtr or singleFld.type.isIntegral() or singleFld.type.kind == cppparse.TypeEnum or singleFld.type.kind == cppparse.TypeBool
-					if e.kind == cppparse.ExprNullptr and isScalarOrPtr { ret true }
+					if e.kind == cppparse.ExprNullptr and isScalarOrPtr
+					{
+						if isDataMemberPtr(singleFld.type)
+						{
+							for bi = 0; bi < 8 and baseOff + singleFld.offset + bi < len(buf); bi += 1 { buf[baseOff + singleFld.offset + bi] = byte(0xFF) }
+						}
+						ret true
+					}
 					if e.kind == cppparse.ExprConstruct and e.resolvedFunc != nil and e.resolvedFunc.isConstexpr
 					{
 						if len(e.args) == 1 and (isScalarOrPtr or isSimpleConstexprPassThroughCtor(e.resolvedFunc))
@@ -2731,7 +2773,14 @@ fn tryEmitStaticGlobalInit(l:lowerer, rt:cppparse.Type, e:cppparse.Expr, buf:[]b
 	{
 		curP = e
 		for curP != nil and curP.kind == cppparse.ExprCast { curP = curP.left }
-		if curP != nil and (curP.kind == cppparse.ExprNullptr or (curP.kind == cppparse.ExprIntLit and curP.intVal == 0)) { ret true }
+		if curP != nil and (curP.kind == cppparse.ExprNullptr or (curP.kind == cppparse.ExprIntLit and curP.intVal == 0))
+		{
+			if isDataMemberPtr(rt)
+			{
+				for bi = 0; bi < 8 and baseOff + bi < len(buf); bi += 1 { buf[baseOff + bi] = byte(0xFF) }
+			}
+			ret true
+		}
 		if curP != nil and curP.kind == cppparse.ExprStringLit
 		{
 			sv = curP.strVal

@@ -2097,9 +2097,13 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 	{
 		if e.targetType == nil or e.targetType.kind != cppparse.TypeStruct
 		{
-			sz:int64 = 8
-			if e.targetType != nil and e.targetType.size > 0 { sz = e.targetType.size }
-			if len(e.args) == 0 { ret l.emitConst(0, sz) }
+			if len(e.args) == 0
+			{
+				if isDataMemberPtr(e.targetType) { ret l.emitConst(-1, 8) }
+				sz:int64 = 8
+				if e.targetType != nil and e.targetType.size > 0 { sz = e.targetType.size }
+				ret l.emitConst(0, sz)
+			}
 			av = lowerExpr(l, e.args[0])
 			if e.targetType != nil { av = emitConvert(l, av, e.args[0].type, e.targetType) }
 			ret av
@@ -3140,6 +3144,14 @@ fn lowerCallExprMode(l:lowerer, e:cppparse.Expr, wantAddr:bool) int64
 
 fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
 {
+	if e.op == cppparse.BinDotStar or e.op == cppparse.BinArrowStar
+	{
+		addr = lowerAddr(l, e)
+		if e.type == nil or e.type.kind == cppparse.TypeStruct or e.type.kind == cppparse.TypeArray { ret addr }
+		t = e.type.stripRef()
+		ret l.emitLoadMem(addr, t.size, t.isUnsigned, t.isFloat())
+	}
+
 	if e.op == cppparse.BinComma
 	{
 		_ = lowerExpr(l, e.left)
@@ -3173,7 +3185,11 @@ fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
 		l.emitLabel(rhsLbl)
 		l.pushScope()
 		rv = lowerCond(l, e.right)
-		rvBool = emitConvert(l, rv, e.right.type, cppparse.MakeBoolType())
+		rvBool = rv
+		if e.right != nil and e.right.type != nil and !e.right.type.isFloat() and !isDataMemberPtr(e.right.type)
+		{
+			rvBool = emitConvert(l, rv, e.right.type, cppparse.MakeBoolType())
+		}
 		l.emitStoreLocal(resSlot, rvBool, 1, false)
 		l.popScopeWithCleanup()
 		l.emitBr(endLbl)
@@ -3266,6 +3282,14 @@ fn lowerBinaryExpr(l:lowerer, e:cppparse.Expr) int64
 			{
 				if lt.size == 8 or rt.size == 8 { commonT = cppparse.MakeFloatType(8) }
 				else { commonT = cppparse.MakeFloatType(4) }
+			}
+			else if isDataMemberPtr(lt)
+			{
+				commonT = lt.stripRef()
+			}
+			else if isDataMemberPtr(rt)
+			{
+				commonT = rt.stripRef()
 			}
 			else if lt.isPtr() or rt.isPtr() or lt.isNullptr() or rt.isNullptr()
 			{
