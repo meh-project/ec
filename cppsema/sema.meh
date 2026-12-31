@@ -1248,54 +1248,79 @@ fn pass2ResolveTypes(c:checker, decls:[]cppparse.Decl, isExp:bool)
 				append(c.exportedTypes, d.resolvedType)
 			}
 		}
-		else if d.kind == cppparse.DeclVar and len(d.qualifiers) == 0 and d.initExpr != nil and (d.isConstexpr or (d.type != nil and d.type.isConst))
+		else if d.kind == cppparse.DeclVar and len(d.qualifiers) == 0 and d.type != nil and d.type.kind != cppparse.TypeAuto
 		{
 			nsV = c.cloneNsPath()
 			prevDV = c.diags
 			c.diags = new diag.List()
 			rtV = resolveType(c, d.type, d.span)
-			if rtV != nil and rtV.kind == cppparse.TypeArray and rtV.elem != nil
+			if d.initExpr != nil and (d.isConstexpr or d.type.isConst)
 			{
-				if d.initExpr.kind == cppparse.ExprStringLit and rtV.arrayLen < 0
+				if rtV != nil and rtV.kind == cppparse.TypeArray and rtV.elem != nil
 				{
-					rtV = rtV.clone()
-					unitSz = rtV.elem.size
-					if unitSz <= 0 { unitSz = 1 }
-					rtV.arrayLen = len(d.initExpr.strVal) / unitSz + 1
-					rtV.size = rtV.arrayLen * unitSz
+					if d.initExpr.kind == cppparse.ExprStringLit and rtV.arrayLen < 0
+					{
+						rtV = rtV.clone()
+						unitSz = rtV.elem.size
+						if unitSz <= 0 { unitSz = 1 }
+						rtV.arrayLen = len(d.initExpr.strVal) / unitSz + 1
+						rtV.size = rtV.arrayLen * unitSz
+					}
+					else if d.initExpr.kind == cppparse.ExprInitList and rtV.arrayLen < 0
+					{
+						rtV = rtV.clone()
+						rtV.arrayLen = len(d.initExpr.args)
+						rtV.size = rtV.arrayLen * rtV.elem.size
+					}
+					if rtV.arrayLen >= 0
+					{
+						symA = new VarSym(d.name, rtV.withConst(true))
+						symA.isGlobal = true
+						symA.isConst = true
+						symA.isConstExpr = d.isConstexpr
+						symA.nsPath = nsV
+						symA.ownerModule = c.moduleName
+						c.globals[qualKey(nsV, d.name)] = symA
+					}
 				}
-				else if d.initExpr.kind == cppparse.ExprInitList and rtV.arrayLen < 0
+				else if rtV != nil and rtV.kind == cppparse.TypeStruct
 				{
-					rtV = rtV.clone()
-					rtV.arrayLen = len(d.initExpr.args)
-					rtV.size = rtV.arrayLen * rtV.elem.size
+					symS = new VarSym(d.name, rtV)
+					symS.isGlobal = true
+					symS.isConst = d.isConstexpr or rtV.isConst
+					symS.isConstExpr = d.isConstexpr
+					symS.nsPath = nsV
+					symS.ownerModule = c.moduleName
+					c.globals[qualKey(nsV, d.name)] = symS
 				}
-				if rtV.arrayLen >= 0
+				else
 				{
-					symA = new VarSym(d.name, rtV.withConst(true))
-					symA.isGlobal = true
-					symA.isConst = true
-					symA.isConstExpr = d.isConstexpr
-					symA.nsPath = nsV
-					symA.ownerModule = c.moduleName
-					c.globals[qualKey(nsV, d.name)] = symA
+					cvV, okV = evalConstInt(c, d.initExpr)
+					if okV and rtV != nil and (rtV.isIntegral() or rtV.kind == cppparse.TypeEnum)
+					{
+						symV = new VarSym(d.name, rtV.withConst(true))
+						symV.isGlobal = true
+						symV.isConst = true
+						symV.isConstExpr = true
+						symV.hasConstVal = true
+						symV.constIntVal = cvV
+						symV.nsPath = nsV
+						symV.ownerModule = c.moduleName
+						c.globals[qualKey(nsV, d.name)] = symV
+					}
 				}
 			}
-			else
+			else if rtV != nil and rtV.kind == cppparse.TypeStruct
 			{
-				cvV, okV = evalConstInt(c, d.initExpr)
-				if okV and rtV != nil and (rtV.isIntegral() or rtV.kind == cppparse.TypeEnum)
-				{
-					symV = new VarSym(d.name, rtV.withConst(true))
-					symV.isGlobal = true
-					symV.isConst = true
-					symV.isConstExpr = true
-					symV.hasConstVal = true
-					symV.constIntVal = cvV
-					symV.nsPath = nsV
-					symV.ownerModule = c.moduleName
-					c.globals[qualKey(nsV, d.name)] = symV
-				}
+				// Pre-register global struct/functor objects (e.g. HarfBuzz HB_FUNCOBJ) so
+				// trailing return types (`-> decltype(...)`) on subsequent classes can reference them.
+				symS = new VarSym(d.name, rtV)
+				symS.isGlobal = true
+				symS.isConst = d.isConstexpr or rtV.isConst
+				symS.isConstExpr = d.isConstexpr
+				symS.nsPath = nsV
+				symS.ownerModule = c.moduleName
+				c.globals[qualKey(nsV, d.name)] = symS
 			}
 			c.diags = prevDV
 		}
