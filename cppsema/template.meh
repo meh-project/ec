@@ -3967,7 +3967,7 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 	bestEntries = new([]TemplateEntry)
 	bestEnvs = new([]substEnv)
 	bestArgs = new([][]cppparse.TemplateArg)
-	bestScore:int64 = -1
+	bestScores = new([]int64)
 	for entry = entries
 	{
 		if entry.isSpec { continue }
@@ -3997,22 +3997,12 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 			}
 		}
 		if !fnDecl.isForwardDecl { score += 1 }
-		if score < bestScore { continue }
 		env, concreteArgs, ok = probeFuncTemplateSubst(c, entry, nil, fnDecl, explicitRaw, argTypes, argCats, sp)
 		if !ok { continue }
-		if score > bestScore
-		{
-			bestScore = score
-			bestEntries = new([]TemplateEntry)
-			bestEnvs = new([]substEnv)
-			bestArgs = new([][]cppparse.TemplateArg)
-		}
-		if score == bestScore
-		{
-			append(bestEntries, entry)
-			append(bestEnvs, env)
-			append(bestArgs, concreteArgs)
-		}
+		append(bestEntries, entry)
+		append(bestEnvs, env)
+		append(bestArgs, concreteArgs)
+		append(bestScores, score)
 	}
 	if len(bestEntries) == 0 { ret nil, false }
 	if len(bestEntries) == 1
@@ -4048,8 +4038,8 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 	winBi = candIdxs[0]
 	if len(cands) > 1
 	{
-		best, _ = tryResolveOverloadCat(c, cands, argTypes, argCats, sp)
-		if best != nil
+		best, amb = tryResolveOverloadCat(c, cands, argTypes, argCats, sp)
+		if best != nil and !amb
 		{
 			for ci = 0; ci < len(cands); ci += 1
 			{
@@ -4058,21 +4048,15 @@ fn tryInstantiateFuncTemplate(c:checker, quals:[]string, name:string, explicitRa
 		}
 		else
 		{
-			// Tie-break ambiguous instantiated function templates by partial ordering heuristic:
-			// prefer fewer non-defaulted template parameters (e.g. `equal(I1, I1, I2, I2)` over `equal(I1, I1, I2, Pred)`).
-			bestNonDefTP:int64 = 1000000
+			// Tie-break ambiguous instantiated function templates by partial ordering score
+			// (non-pack > pack, fewer non-defaulted template parameters, definition > forward decl).
+			topScore:int64 = -10000000
 			for ci = 0; ci < len(cands); ci += 1
 			{
-				ed = bestEntries[candIdxs[ci]].getDecl()
-				if ed == nil { continue }
-				cntTP:int64 = 0
-				for tp = ed.templateParams
+				sc = bestScores[candIdxs[ci]]
+				if sc > topScore
 				{
-					if tp.defaultType == nil and tp.defaultExpr == nil { cntTP += 1 }
-				}
-				if cntTP < bestNonDefTP
-				{
-					bestNonDefTP = cntTP
+					topScore = sc
 					winBi = candIdxs[ci]
 				}
 			}
@@ -4153,7 +4137,7 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 	bestTargets = new([]cppparse.Type)
 	bestEnvs = new([]substEnv)
 	bestArgs = new([][]cppparse.TemplateArg)
-	bestScore:int64 = -1000000
+	bestScores = new([]int64)
 	for ei = 0; ei < len(entries); ei += 1
 	{
 		entry = entries[ei]
@@ -4185,7 +4169,6 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 		}
 		if fnDecl.isVariadic { score -= 10000 }
 		if !fnDecl.isForwardDecl { score += 1 }
-		if score < bestScore { continue }
 		pArgTypes = argTypes
 		pArgCats = argCats
 		if fnDecl.hasExplicitThis
@@ -4199,21 +4182,11 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 		}
 		env, concreteArgs, okD = probeFuncTemplateSubst(c, entry, targetCls, fnDecl, explicitRaw, pArgTypes, pArgCats, sp)
 		if !okD { continue }
-		if score > bestScore
-		{
-			bestScore = score
-			bestEntries = new([]TemplateEntry)
-			bestTargets = new([]cppparse.Type)
-			bestEnvs = new([]substEnv)
-			bestArgs = new([][]cppparse.TemplateArg)
-		}
-		if score == bestScore
-		{
-			append(bestEntries, entry)
-			append(bestTargets, targetCls)
-			append(bestEnvs, env)
-			append(bestArgs, concreteArgs)
-		}
+		append(bestEntries, entry)
+		append(bestTargets, targetCls)
+		append(bestEnvs, env)
+		append(bestArgs, concreteArgs)
+		append(bestScores, score)
 	}
 	if len(bestEntries) == 0
 	{
@@ -4281,8 +4254,8 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 	winBi = candIdxs[0]
 	if len(cands) > 1
 	{
-		best, _ = tryResolveOverloadCat(c, cands, argTypes, argCats, sp)
-		if best != nil
+		best, amb = tryResolveOverloadCat(c, cands, argTypes, argCats, sp)
+		if best != nil and !amb
 		{
 			for ci = 0; ci < len(cands); ci += 1
 			{
@@ -4291,21 +4264,15 @@ fn tryInstantiateMemberFuncTemplateWithRecv(c:checker, ownerCls:cppparse.Type, r
 		}
 		else
 		{
-			// Tie-break ambiguous instantiated function templates by partial ordering heuristic:
-			// prefer fewer non-defaulted template parameters (e.g. `equal(I1, I1, I2, I2)` over `equal(I1, I1, I2, Pred)`).
-			bestNonDefTP:int64 = 1000000
+			// Tie-break ambiguous instantiated function templates by partial ordering score
+			// (non-pack > pack, fewer non-defaulted template parameters, definition > forward decl).
+			topScore:int64 = -10000000
 			for ci = 0; ci < len(cands); ci += 1
 			{
-				ed = bestEntries[candIdxs[ci]].getDecl()
-				if ed == nil { continue }
-				cntTP:int64 = 0
-				for tp = ed.templateParams
+				sc = bestScores[candIdxs[ci]]
+				if sc > topScore
 				{
-					if tp.defaultType == nil and tp.defaultExpr == nil { cntTP += 1 }
-				}
-				if cntTP < bestNonDefTP
-				{
-					bestNonDefTP = cntTP
+					topScore = sc
 					winBi = candIdxs[ci]
 				}
 			}
