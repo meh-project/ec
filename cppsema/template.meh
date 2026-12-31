@@ -2389,7 +2389,18 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 			eff = cppparse.MakePtrType(eff.elem)
 		}
 		if eff.kind == cppparse.TypeNullptr { ret true }
-		if eff.kind != cppparse.TypePtr { ret false }
+		if eff.kind != cppparse.TypePtr
+		{
+			if eff.kind == cppparse.TypeStruct
+			{
+				rPatP = resolveType(c, pat, sp)
+				if rPatP != nil and rPatP.kind == cppparse.TypePtr and findConvOp(eff, rPatP, false) != nil
+				{
+					ret true
+				}
+			}
+			ret false
+		}
 		ret deduceParamType(c, pat.elem, eff.elem, cppparse.ValPRValue, tparams, env, explicitNames, sp)
 	}
 
@@ -2425,7 +2436,20 @@ fn deduceParamType(c:checker, pat:cppparse.Type, argT:cppparse.Type, argCat:int6
 		{
 			ret false
 		}
-		ret deduceParamType(c, pat.elem, aBase.elem, cppparse.ValPRValue, tparams, env, explicitNames, sp)
+		arrElem = aBase.elem
+		if aBase.isConst and !arrElem.isConst { arrElem = arrElem.withConst(true) }
+		if pat.elem.kind == cppparse.TypeNamed and len(pat.elem.qualifiers) == 0 and len(pat.elem.templateArgs) == 0 and isTemplateTypeParam(tparams, pat.elem.name)
+		{
+			_, isExpE = explicitNames[pat.elem.name]
+			if isExpE { ret true }
+			candE = arrElem
+			if pat.elem.isConst { candE = arrElem.withConst(false) }
+			existingE, boundE = env.typeParams[pat.elem.name]
+			if boundE { ret cppparse.TypesEqualIgnoringTopConst(existingE, candE) }
+			env.typeParams[pat.elem.name] = candE
+			ret true
+		}
+		ret deduceParamType(c, pat.elem, arrElem, cppparse.ValPRValue, tparams, env, explicitNames, sp)
 	}
 
 	if pat.kind == cppparse.TypeFunc
@@ -2675,6 +2699,33 @@ fn deduceFuncArgs(c:checker, fnDecl:cppparse.Decl, explicitRaw:[]cppparse.Templa
 					}
 					if symE != nil
 					{
+						if symE.kind == cppparse.ExprIdent and len(symE.qualifiers) == 0
+						{
+							if c.curClass != nil
+							{
+								_, hasClsM = c.globals[classKey(c.curClass) + "::" + symE.name]
+								if hasClsM
+								{
+									qSym = new cppparse.Expr(cppparse.ExprIdent, symE.span)
+									qSym.name = symE.name
+									qSym.qualifiers = new([]string)
+									for qs = c.curClass.nsPath { append(qSym.qualifiers, qs) }
+									append(qSym.qualifiers, c.curClass.name)
+									symE = qSym
+								}
+							}
+							if len(symE.qualifiers) == 0 and len(c.nsPath) > 0
+							{
+								_, hasNsM = c.globals[qualKey(c.nsPath, symE.name)]
+								if hasNsM
+								{
+									qSym2 = new cppparse.Expr(cppparse.ExprIdent, symE.span)
+									qSym2.name = symE.name
+									qSym2.qualifiers = c.nsPath
+									symE = qSym2
+								}
+							}
+						}
 						env.setExprParam(tp.name, symE)
 						continue
 					}

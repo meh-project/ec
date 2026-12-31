@@ -1316,7 +1316,10 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			{
 				if item.valueExpr != nil
 				{
+					prevEnumD = c.diags
+					c.diags = new diag.List()
 					cv, ok = evalConstInt(c, item.valueExpr)
+					c.diags = prevEnumD
 					if ok { nextVal = cv }
 				}
 				if et.enumerators == nil { et.enumerators = new([]cppparse.Enumerator) }
@@ -1413,13 +1416,24 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		symPre.ownerModule = st.ownerModule
 		if fd.initExpr != nil
 		{
-			cvP, okP = evalConstInt(c, fd.initExpr)
-			if okP
+			if fd.initExpr.kind == cppparse.ExprStringLit
 			{
-				symPre.hasConstVal = true
-				symPre.constIntVal = cvP
-				fd.hasConstVal = true
-				fd.constIntVal = cvP
+				sArrP = new([]int64)
+				for siP = 0; siP < len(fd.initExpr.strVal); siP += 1 { append(sArrP, int64(fd.initExpr.strVal[siP])) }
+				append(sArrP, 0)
+				symPre.hasConstArray = true
+				symPre.constArrayVals = sArrP
+			}
+			else
+			{
+				cvP, okP = evalConstInt(c, fd.initExpr)
+				if okP
+				{
+					symPre.hasConstVal = true
+					symPre.constIntVal = cvP
+					fd.hasConstVal = true
+					fd.constIntVal = cvP
+				}
 			}
 		}
 		else if fd.hasDirectInit and len(fd.initArgs) > 0
@@ -1539,7 +1553,10 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 					ei = sd.enumItems[eiIdx]
 					if ei.valueExpr != nil
 					{
+						prevEnumD2 = c.diags
+						c.diags = new diag.List()
 						ev, okE = evalConstInt(c, ei.valueExpr)
+						c.diags = prevEnumD2
 						if okE { nextVal = ev }
 					}
 					if eiIdx < len(et.enumerators) { et.enumerators[eiIdx].value = nextVal }
@@ -1632,6 +1649,16 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 		fd.resolvedType = ft
 		if fd.isStatic
 		{
+			if ft.kind == cppparse.TypeAuto and fd.initExpr != nil
+			{
+				itAuto = checkExpr(c, fd.initExpr)
+				if itAuto != nil and itAuto.kind != cppparse.TypeVoid and itAuto.kind != cppparse.TypeAuto
+				{
+					ft = itAuto.stripRef()
+					if fd.isConstexpr or fd.type.isConst { ft = ft.withConst(true) }
+					fd.resolvedType = ft
+				}
+			}
 			if ft.kind == cppparse.TypeArray and ft.arrayLen < 0 and ft.elem != nil
 			{
 				if fd.initExpr != nil and fd.initExpr.kind == cppparse.ExprStringLit
@@ -1677,16 +1704,27 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			sym.ownerModule = st.ownerModule
 			if fd.initExpr != nil
 			{
-				cv, ok = evalConstInt(c, fd.initExpr)
-				if ok
+				if fd.initExpr.kind == cppparse.ExprStringLit and (fd.isConstexpr or sym.isConst or (ft.kind == cppparse.TypeArray and ft.elem != nil and ft.elem.isConst))
 				{
-					if fd.isConstexpr or sym.isConst
+					sArrM = new([]int64)
+					for siM = 0; siM < len(fd.initExpr.strVal); siM += 1 { append(sArrM, int64(fd.initExpr.strVal[siM])) }
+					append(sArrM, 0)
+					sym.hasConstArray = true
+					sym.constArrayVals = sArrM
+				}
+				else
+				{
+					cv, ok = evalConstInt(c, fd.initExpr)
+					if ok
 					{
-						sym.hasConstVal = true
-						sym.constIntVal = cv
+						if fd.isConstexpr or sym.isConst
+						{
+							sym.hasConstVal = true
+							sym.constIntVal = cv
+						}
+						fd.hasConstVal = true
+						fd.constIntVal = cv
 					}
-					fd.hasConstVal = true
-					fd.constIntVal = cv
 				}
 			}
 			else if fd.hasDirectInit and len(fd.initArgs) > 0
@@ -2106,6 +2144,33 @@ fn layoutStruct(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 			}
 		}
 	}
+	// Re-evaluate member enum items now that st.methods (e.g. `static const T &declval();`) are registered.
+	for sd = decl.decls
+	{
+		if sd.kind == cppparse.DeclEnum and sd.resolvedType != nil
+		{
+			etM = sd.resolvedType
+			nextValM:int64 = 0
+			for eiIdx = 0; eiIdx < len(sd.enumItems); eiIdx += 1
+			{
+				ei = sd.enumItems[eiIdx]
+				if ei.valueExpr != nil
+				{
+					ev, okE = evalConstInt(c, ei.valueExpr)
+					if okE { nextValM = ev }
+				}
+				if eiIdx < len(etM.enumerators) { etM.enumerators[eiIdx].value = nextValM }
+				esym = c.globals[clsBaseKey + "::" + ei.name]
+				if esym != nil { esym.constIntVal = nextValM }
+				if sd.name != ""
+				{
+					esym2 = c.globals[clsBaseKey + "::" + sd.name + "::" + ei.name]
+					if esym2 != nil { esym2.constIntVal = nextValM }
+				}
+				nextValM += 1
+			}
+		}
+	}
 	if !st.isUnion and len(st.ctors) == 0
 	{
 		needsImpCtor = st.hasVtable
@@ -2499,7 +2564,7 @@ fn conversionRankCat(from:cppparse.Type, to:cppparse.Type, fromValCat:int64) int
 	{
 		ret 1
 	}
-	if f.kind == cppparse.TypeFloat and f.size == 4 and to.kind == cppparse.TypeFloat and to.size == 8
+	if f.kind == cppparse.TypeFloat and f.size == 4 and to.kind == cppparse.TypeFloat and to.size == 8 and !to.isLongDouble
 	{
 		ret 1
 	}
