@@ -1414,6 +1414,35 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 		ret
 	}
 
+	if s.kind == cppparse.StmtCase
+	{
+		if len(l.switchStack) > 0
+		{
+			ctx = l.switchStack[len(l.switchStack) - 1]
+			if ctx.caseIdx < len(ctx.caseLbls)
+			{
+				l.emitLabel(ctx.caseLbls[ctx.caseIdx])
+				ctx.caseIdx += 1
+			}
+		}
+		if s.thenBranch != nil { lowerStmt(l, s.thenBranch) }
+		ret
+	}
+
+	if s.kind == cppparse.StmtDefault
+	{
+		if len(l.switchStack) > 0
+		{
+			ctx = l.switchStack[len(l.switchStack) - 1]
+			if ctx.hasDefault
+			{
+				l.emitLabel(ctx.defaultLbl)
+			}
+		}
+		if s.thenBranch != nil { lowerStmt(l, s.thenBranch) }
+		ret
+	}
+
 	if s.kind == cppparse.StmtBreak
 	{
 		if len(l.ctrlStack) > 0
@@ -1441,8 +1470,62 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 	}
 }
 
+fn collectSwitchCases(l:lowerer, s:cppparse.Stmt, ctx:cppSwitchCtx)
+{
+	if s == nil or s.kind == cppparse.StmtSwitch { ret }
+	if s.kind == cppparse.StmtCase
+	{
+		cl = l.fnCur.newLabel()
+		append(ctx.caseVals, s.caseVal)
+		append(ctx.caseLbls, cl)
+		if s.thenBranch != nil { collectSwitchCases(l, s.thenBranch, ctx) }
+		ret
+	}
+	if s.kind == cppparse.StmtDefault
+	{
+		ctx.defaultLbl = l.fnCur.newLabel()
+		ctx.hasDefault = true
+		if s.thenBranch != nil { collectSwitchCases(l, s.thenBranch, ctx) }
+		ret
+	}
+	if s.kind == cppparse.StmtBlock or s.kind == cppparse.StmtTemplateFor
+	{
+		for child = s.stmts
+		{
+			collectSwitchCases(l, child, ctx)
+		}
+		ret
+	}
+	if s.kind == cppparse.StmtIf
+	{
+		collectSwitchCases(l, s.thenBranch, ctx)
+		collectSwitchCases(l, s.elseBranch, ctx)
+		ret
+	}
+	if s.kind == cppparse.StmtWhile or s.kind == cppparse.StmtDoWhile or s.kind == cppparse.StmtFor or s.kind == cppparse.StmtRangeFor or s.kind == cppparse.StmtLabel
+	{
+		collectSwitchCases(l, s.thenBranch, ctx)
+		ret
+	}
+	if s.kind == cppparse.StmtTry
+	{
+		collectSwitchCases(l, s.thenBranch, ctx)
+		for cc = s.catchClauses
+		{
+			if cc != nil { collectSwitchCases(l, cc.body, ctx) }
+		}
+		ret
+	}
+}
+
 fn lowerSwitch(l:lowerer, s:cppparse.Stmt)
 {
+	hasInit = s.initStmt != nil
+	if hasInit
+	{
+		l.pushScope()
+		lowerStmt(l, s.initStmt)
+	}
 	condV = lowerExpr(l, s.cond)
 	condSz:int64 = 4
 	if s.cond != nil and s.cond.type != nil and s.cond.type.size > 0
@@ -1450,42 +1533,15 @@ fn lowerSwitch(l:lowerer, s:cppparse.Stmt)
 		condSz = s.cond.type.size
 	}
 	endLbl = l.fnCur.newLabel()
-	defaultLbl = endLbl
+	ctx = new cppSwitchCtx(endLbl)
 
-	// Collect case labels from switch body block
-	caseVals = new([]int64)
-	caseLbls = new([]int64)
-	bodyStmts = new([]cppparse.Stmt)
-	if s.thenBranch != nil and s.thenBranch.kind == cppparse.StmtBlock
-	{
-		bodyStmts = s.thenBranch.stmts
-	}
-	stmtCaseLbls = new([]int64)
-	for st = bodyStmts
-	{
-		if st.kind == cppparse.StmtCase
-		{
-			cl = l.fnCur.newLabel()
-			append(caseVals, st.caseVal)
-			append(caseLbls, cl)
-			append(stmtCaseLbls, cl)
-		}
-		else if st.kind == cppparse.StmtDefault
-		{
-			dl = l.fnCur.newLabel()
-			defaultLbl = dl
-			append(stmtCaseLbls, dl)
-		}
-		else
-		{
-			append(stmtCaseLbls, -1)
-		}
-	}
+	// Recursively collect case/default labels (supporting Duff's device, nested blocks/loops)
+	collectSwitchCases(l, s.thenBranch, ctx)
 
 	// Emit dispatch comparisons
-	for i = 0; i < len(caseVals); i += 1
+	for i = 0; i < len(ctx.caseVals); i += 1
 	{
-		cv = l.emitConst(caseVals[i], condSz)
+		cv = l.emitConst(ctx.caseVals[i], condSz)
 		cmpV = l.fnCur.newVreg()
 		ci = new ir.Inst(ir.OpCmpEq)
 		ci.dst = cmpV
@@ -1494,43 +1550,28 @@ fn lowerSwitch(l:lowerer, s:cppparse.Stmt)
 		ci.size = condSz
 		l.fnCur.emit(ci)
 		nextLbl = l.fnCur.newLabel()
-		l.emitCondBr(cmpV, caseLbls[i], nextLbl)
+		l.emitCondBr(cmpV, ctx.caseLbls[i], nextLbl)
 		l.emitLabel(nextLbl)
 	}
-	l.emitBr(defaultLbl)
+	l.emitBr(ctx.defaultLbl)
 
-	// Emit body with break target
-	if s.thenBranch != nil and s.thenBranch.kind == cppparse.StmtBlock and s.thenBranch.scopeId > 0
-	{
-		l.pushScopeWithId(s.thenBranch.scopeId)
-	}
-	else
-	{
-		l.pushScope()
-	}
+	// Emit body with break target and active switch context
 	depth = len(l.cleanupScopes) - 1
 	append(l.ctrlStack, new ctrlTarget(endLbl, -1, depth, false))
+	append(l.switchStack, ctx)
 
-	for i = 0; i < len(bodyStmts); i += 1
+	if s.thenBranch != nil
 	{
-		st = bodyStmts[i]
-		if stmtCaseLbls[i] >= 0
-		{
-			l.emitLabel(stmtCaseLbls[i])
-		}
-		if st.kind == cppparse.StmtCase or st.kind == cppparse.StmtDefault
-		{
-			if st.thenBranch != nil { lowerStmt(l, st.thenBranch) }
-		}
-		else
-		{
-			lowerStmt(l, st)
-		}
+		lowerStmt(l, s.thenBranch)
 	}
 
+	l.switchStack = l.switchStack[:len(l.switchStack) - 1]
 	l.ctrlStack = l.ctrlStack[:len(l.ctrlStack) - 1]
-	l.popScopeWithCleanup()
 	l.emitLabel(endLbl)
+	if hasInit
+	{
+		l.popScopeWithCleanup()
+	}
 }
 
 fn lowerCond(l:lowerer, e:cppparse.Expr) int64
