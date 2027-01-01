@@ -981,10 +981,19 @@ fn emitIRInst(em:emitter, fnIdx:int64, inst:ir.Inst)
 			}
 			else
 			{
-				em.emitLoadVreg(0, inst.src1)
-				if inst.src2 >= 0
+				if inst.src2 >= 0 and em.vregReg(inst.src2) == 0
 				{
-					em.emitLoadVreg(1, inst.src2)
+					em.emitMovReg64(9, 0)
+					em.emitLoadVreg(0, inst.src1)
+					em.emitMovReg64(1, 9)
+				}
+				else
+				{
+					em.emitLoadVreg(0, inst.src1)
+					if inst.src2 >= 0
+					{
+						em.emitLoadVreg(1, inst.src2)
+					}
 				}
 			}
 		}
@@ -1160,7 +1169,7 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 				slotSz = em.stackArgSlotSize(elemSz, true)
 				stackByteOff = ((stackByteOff + slotSz - 1) / slotSz) * slotSz
 				rv = em.loadFloatVregReg(inst.args[i], 0, elemSz * 8)
-				em.emitStoreFloatSlot(rv, stackByteOff, elemSz * 8)
+				em.emitStoreFloatStackArg(rv, stackByteOff, elemSz * 8)
 				stackByteOff += slotSz
 			}
 			fpCount += 1
@@ -1189,7 +1198,7 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 		if inst.argIsFloat[i]
 		{
 			rv = em.loadFloatVregReg(inst.args[i], 0, inst.argSizes[i] * 8)
-			em.emitStoreFloatSlot(rv, stackByteOff, inst.argSizes[i] * 8)
+			em.emitStoreFloatStackArg(rv, stackByteOff, inst.argSizes[i] * 8)
 		}
 		else
 		{
@@ -1250,7 +1259,14 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 
 	if inst.op == ir.OpCallIndirect
 	{
-		append(intDsts, 16)
+		// Tail calls restore the epilogue (which uses x16/x17 for large-frame SP
+		// adjustments) before BR, so keep the indirect target in x9 for tail calls.
+		targetReg:int64 = 16
+		if isTail
+		{
+			targetReg = 9
+		}
+		append(intDsts, targetReg)
 		append(intSrcs, inst.src1)
 	}
 
@@ -1263,7 +1279,7 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 		{
 			br = new arm64.Instruction
 			br.opcode = arm64.BR
-			br.rn = arm64.GPR(16, 64)
+			br.rn = arm64.GPR(9, 64)
 			em.emitInst(br)
 		}
 		else
@@ -1309,6 +1325,13 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 		}
 		else
 		{
+			// Save x1 into x9 if storing inst.dst will overwrite x1.
+			dst2Reg:int64 = 1
+			if inst.dst2 >= 0 and em.vregReg(inst.dst) == 1
+			{
+				em.emitMovReg64(9, 1)
+				dst2Reg = 9
+			}
 			if inst.size > 0 and inst.size < 8
 			{
 				rd = em.dstVregReg(inst.dst, 0)
@@ -1321,7 +1344,7 @@ fn emitCall(em:emitter, inst:ir.Inst, dstDead:bool, isTail:bool)
 			}
 			if inst.dst2 >= 0
 			{
-				em.emitStoreVreg(1, inst.dst2)
+				em.emitStoreVreg(dst2Reg, inst.dst2)
 			}
 		}
 	}
