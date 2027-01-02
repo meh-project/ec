@@ -1057,7 +1057,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 				if elemBaseT.kind == cppparse.TypeStruct
 				{
 					srcAddr = lowerAddr(l, ea)
-					l.emitCopyMem(dstPtr, srcAddr, elemSz)
+					emitCopyOrMoveConstruct(l, elemBaseT, dstPtr, srcAddr, (ea.valueCat == cppparse.ValXValue or !ea.isLValue) and !exprIsConst(ea))
 				}
 				else
 				{
@@ -1067,6 +1067,7 @@ fn lowerStmt(l:lowerer, s:cppparse.Stmt)
 					l.emitStoreMem(dstPtr, v, elemSz, elemBaseT.isFloat())
 				}
 			}
+			l.registerRAII(arrSlot, arrT)
 			totalBytes = len(s.expr.args) * elemSz
 			endPtr = l.emitPtrAddConst(basePtr, totalBytes)
 			l.emitStoreLocal(itSlot, basePtr, 8, false)
@@ -1786,6 +1787,66 @@ fn emitCopyOrMoveConstruct(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:i
 	l.emitCopyMem(dstAddr, srcAddr, st.size)
 }
 
+fn emitArrayCopyOrMoveConstruct(l:lowerer, arrT:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
+{
+	if arrT == nil or arrT.elem == nil or arrT.arrayLen <= 0 or arrT.elem.size <= 0
+	{
+		ret
+	}
+	elemT = arrT.elem
+	if elemT.kind == cppparse.TypeStruct and isNonTrivialForCalls(elemT, 0)
+	{
+		for ai = 0; ai < arrT.arrayLen; ai += 1
+		{
+			dE = l.emitPtrAddConst(dstAddr, ai * elemT.size)
+			sE = l.emitPtrAddConst(srcAddr, ai * elemT.size)
+			emitCopyOrMoveConstruct(l, elemT, dE, sE, isMove)
+		}
+		ret
+	}
+	if elemT.kind == cppparse.TypeArray
+	{
+		for ai = 0; ai < arrT.arrayLen; ai += 1
+		{
+			dE = l.emitPtrAddConst(dstAddr, ai * elemT.size)
+			sE = l.emitPtrAddConst(srcAddr, ai * elemT.size)
+			emitArrayCopyOrMoveConstruct(l, elemT, dE, sE, isMove)
+		}
+		ret
+	}
+	l.emitCopyMem(dstAddr, srcAddr, arrT.size)
+}
+
+fn emitArrayCopyOrMoveAssign(l:lowerer, arrT:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
+{
+	if arrT == nil or arrT.elem == nil or arrT.arrayLen <= 0 or arrT.elem.size <= 0
+	{
+		ret
+	}
+	elemT = arrT.elem
+	if elemT.kind == cppparse.TypeStruct and isNonTrivialForCalls(elemT, 0)
+	{
+		for ai = 0; ai < arrT.arrayLen; ai += 1
+		{
+			dE = l.emitPtrAddConst(dstAddr, ai * elemT.size)
+			sE = l.emitPtrAddConst(srcAddr, ai * elemT.size)
+			emitCopyOrMoveAssign(l, elemT, dE, sE, isMove)
+		}
+		ret
+	}
+	if elemT.kind == cppparse.TypeArray
+	{
+		for ai = 0; ai < arrT.arrayLen; ai += 1
+		{
+			dE = l.emitPtrAddConst(dstAddr, ai * elemT.size)
+			sE = l.emitPtrAddConst(srcAddr, ai * elemT.size)
+			emitArrayCopyOrMoveAssign(l, elemT, dE, sE, isMove)
+		}
+		ret
+	}
+	l.emitCopyMem(dstAddr, srcAddr, arrT.size)
+}
+
 fn emitMemberwiseConstruct(l:lowerer, cls:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
 {
 	if cls == nil or cls.size <= 0 { ret }
@@ -1814,6 +1875,10 @@ fn emitMemberwiseConstruct(l:lowerer, cls:cppparse.Type, dstAddr:int64, srcAddr:
 		if fld.type.kind == cppparse.TypeStruct and !fld.inUnion
 		{
 			emitCopyOrMoveConstruct(l, fld.type, dF, sF, isMove)
+		}
+		else if fld.type.kind == cppparse.TypeArray and !fld.inUnion
+		{
+			emitArrayCopyOrMoveConstruct(l, fld.type, dF, sF, isMove)
 		}
 		else
 		{
@@ -1888,6 +1953,10 @@ fn emitMemberwiseAssign(l:lowerer, cls:cppparse.Type, dstAddr:int64, srcAddr:int
 		if fld.type.kind == cppparse.TypeStruct and !fld.inUnion
 		{
 			emitCopyOrMoveAssign(l, fld.type, dF, sF, isMove)
+		}
+		else if fld.type.kind == cppparse.TypeArray and !fld.inUnion
+		{
+			emitArrayCopyOrMoveAssign(l, fld.type, dF, sF, isMove)
 		}
 		else
 		{

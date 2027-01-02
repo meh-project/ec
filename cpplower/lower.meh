@@ -1194,6 +1194,25 @@ fn lowerDecls(l:lowerer, decls:[]cppparse.Decl)
 									}
 									gv.initData = buf
 								}
+								else if fld.type.isFloat() and initE != nil
+								{
+									fval, fok = tryEvalStaticFloat(initE)
+									if fok
+									{
+										gv.hasInit = true
+										buf = bytes(fsz)
+										u = f64ToBits(fval)
+										if fsz == 4
+										{
+											u = f32ToBits(fval)
+										}
+										for b = 0; b < fsz and b < 8; b += 1
+										{
+											buf[b] = byte((u >> uint64(b * 8)) & uint64(0xFF))
+										}
+										gv.initData = buf
+									}
+								}
 								else if initE == nil and varDecl != nil and varDecl.hasDirectInit and (varDecl.resolvedCtor == nil or varDecl.resolvedCtor.isConstexpr) and (fld.type.kind == cppparse.TypeStruct or fld.type.kind == cppparse.TypeArray)
 								{
 									tmpIL = new cppparse.Expr(cppparse.ExprInitList, d.span)
@@ -3100,7 +3119,13 @@ fn isNonTrivialForCalls(t:cppparse.Type, depth:int64) bool
 	}
 	for f = t.fields
 	{
-		if !f.isStatic and f.type != nil and isNonTrivialForCalls(f.type, depth + 1) { ret true }
+		if f.isStatic or f.type == nil { continue }
+		ft = f.type
+		for ft != nil and ft.kind == cppparse.TypeArray
+		{
+			ft = ft.elem
+		}
+		if ft != nil and isNonTrivialForCalls(ft, depth + 1) { ret true }
 	}
 	ret false
 }
@@ -3640,6 +3665,19 @@ fn emitVtableAndThunks(l:lowerer, st:cppparse.Type)
 				if st.dtor != nil { delSym = cppmangle.MangleThunk(st.dtor, secOff) + "__D0" }
 				emitDeletingDtor(l, delSym, dtorSym, secOff)
 				targetSym = delSym
+			}
+			else if bsl.sig != nil and bsl.sig.isDtor
+			{
+				if st.dtor != nil
+				{
+					thunkSym = cppmangle.MangleThunk(st.dtor, secOff)
+					emitThisAdjThunk(l, thunkSym, st.dtor, secOff)
+					targetSym = thunkSym
+				}
+				else if bsl.implSig != nil and !bsl.implSig.isPureVirtual
+				{
+					targetSym = bsl.implSig.mangledName
+				}
 			}
 			else
 			{

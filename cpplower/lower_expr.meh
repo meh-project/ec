@@ -2,6 +2,81 @@
 @inc cppparse
 @inc ir
 
+fn f32ToBits(v:float64) uint64
+{
+	if v == 0.0
+	{
+		ret uint64(0)
+	}
+	sign:uint64 = 0
+	x = v
+	if x < 0.0
+	{
+		sign = uint64(1) << uint64(31)
+		x = -x
+	}
+	exp:int64 = 127
+	for x >= 2.0
+	{
+		x = x * 0.5
+		exp += 1
+		if exp >= 255
+		{
+			ret sign | (uint64(0xFF) << uint64(23))
+		}
+	}
+	for x < 1.0
+	{
+		x = x * 2.0
+		exp -= 1
+		if exp <= 0
+		{
+			ret sign
+		}
+	}
+	frac = (x - 1.0) * 8388608.0
+	mant = uint64(int64(frac + 0.5))
+	if mant >= uint64(8388608)
+	{
+		mant = uint64(0)
+		exp += 1
+		if exp >= 255
+		{
+			ret sign | (uint64(0xFF) << uint64(23))
+		}
+	}
+	ret sign | (uint64(exp) << uint64(23)) | (mant & uint64(0x7FFFFF))
+}
+
+fn tryEvalStaticFloat(e:cppparse.Expr) float64, bool
+{
+	if e == nil { ret 0.0, false }
+	if e.kind == cppparse.ExprCast
+	{
+		ret tryEvalStaticFloat(e.left)
+	}
+	if e.kind == cppparse.ExprFloatLit
+	{
+		ret e.floatVal, true
+	}
+	if e.kind == cppparse.ExprIntLit
+	{
+		ret float64(e.intVal), true
+	}
+	if e.hasConstVal
+	{
+		ret float64(e.constIntVal), true
+	}
+	if e.kind == cppparse.ExprUnary and (e.op == cppparse.UnaryNeg or e.op == cppparse.UnaryPlus)
+	{
+		v, ok = tryEvalStaticFloat(e.left)
+		if !ok { ret 0.0, false }
+		if e.op == cppparse.UnaryNeg { ret -v, true }
+		ret v, true
+	}
+	ret 0.0, false
+}
+
 fn f64ToBits(v:float64) uint64
 {
 	if v == 0.0
@@ -1288,7 +1363,23 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 			{
 				objAddr = lowerAddr(l, e.left)
 			}
-			l.emitCallDtor(e.resolvedFunc.mangledName, objAddr)
+			if e.resolvedFunc.isVirtual and e.resolvedFunc.vtableSlot >= 0 and len(e.qualifiers) == 0
+			{
+				vptr = l.emitLoadMem(objAddr, 8, true, false)
+				slotAddr = l.emitPtrAddConst(vptr, e.resolvedFunc.vtableSlot * 8)
+				fnPtr = l.emitLoadMem(slotAddr, 8, true, false)
+				dc = new ir.Inst(ir.OpCallIndirect)
+				dc.src1 = fnPtr
+				dc.size = 0
+				append(dc.args, objAddr)
+				append(dc.argIsFloat, false)
+				append(dc.argSizes, 8)
+				l.emitCall(dc)
+			}
+			else
+			{
+				l.emitCallDtor(e.resolvedFunc.mangledName, objAddr)
+			}
 		}
 		ret l.emitConst(0, 8)
 	}
