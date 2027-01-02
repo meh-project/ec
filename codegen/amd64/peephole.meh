@@ -2,6 +2,23 @@
 @inc asm/amd64
 @inc asm/amd64obj
 
+fn amd64DropOverlappingSlots(slotReg:map[int64]int64, disp:int64, toDel:[]int64) []int64
+{
+	toDel = toDel[:0]
+	for k, _ = slotReg
+	{
+		if k > disp - 8 and k < disp + 8
+		{
+			append(toDel, k)
+		}
+	}
+	for _, k = toDel
+	{
+		delete(slotReg, k)
+	}
+	ret toDel
+}
+
 fn amd64InstWritesReg(ins:amd64.Instruction, reg:int64) bool
 {
 	op = ins.opcode
@@ -352,13 +369,10 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 				{
 					toDel = amd64DropSlotReg(slotReg, rB, toDel)
 					disp = ins.memory.displacement
+					toDel = amd64DropOverlappingSlots(slotReg, disp, toDel)
 					if !volatileSlots[disp] and ins.destination.width == 64
 					{
 						slotReg[disp] = rA
-					}
-					else
-					{
-						delete(slotReg, disp)
 					}
 				}
 				else
@@ -527,13 +541,10 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 			if ins.memory != nil and ins.memory.mode == amd64.BaseIndex and ins.memory.base != nil and ins.memory.base.number == regRBP and ins.memory.index == nil
 			{
 				disp = ins.memory.displacement
+				toDel = amd64DropOverlappingSlots(slotReg, disp, toDel)
 				if !volatileSlots[disp] and ins.destination != nil and ins.destination.kind == amd64.RegisterGPR and ins.destination.width == 64
 				{
 					slotReg[disp] = ins.destination.number
-				}
-				else
-				{
-					delete(slotReg, disp)
 				}
 			}
 			else
@@ -579,15 +590,32 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 	// Second quick pass: delete dead stores to non-volatile, non-pinned [rbp + disp]
 	// slots (disp < 0) that are never loaded or LEA'd anywhere in the function
 	// (e.g. prologue parameter home-slot saves whose only load was forwarded above).
+	// Any overlapping byte offset within +/-7 bytes of a load/read, or any slot at or above
+	// an LEA [rbp + d] (which may reference a multi-byte struct/array), is considered used.
 	rbpUsed = new(map[int64]bool)
+	hasRbpLea = false
+	minLeaDisp:int64 = 0
 	for i = 0; i < len(out); i += 1
 	{
 		it = out[i]
 		if it.kind == amd64obj.ItemInstruction and it.instruction != nil and it.instruction.memory != nil and it.instruction.memory.mode == amd64.BaseIndex and it.instruction.memory.base != nil and it.instruction.memory.base.number == regRBP
 		{
+			if it.instruction.opcode == amd64.LEA
+			{
+				ld = it.instruction.memory.displacement
+				if !hasRbpLea or ld < minLeaDisp
+				{
+					hasRbpLea = true
+					minLeaDisp = ld
+				}
+			}
 			if it.instruction.opcode != amd64.MOVStore
 			{
-				rbpUsed[it.instruction.memory.displacement] = true
+				ud = it.instruction.memory.displacement
+				for k:int64 = ud - 7; k <= ud + 7; k += 1
+				{
+					rbpUsed[k] = true
+				}
 			}
 		}
 	}
@@ -598,7 +626,7 @@ fn peepholeAMD64(items:[]amd64obj.Item, startIdx:int64, volatileSlots:map[int64]
 		if it.kind == amd64obj.ItemInstruction and it.instruction != nil and it.instruction.opcode == amd64.MOVStore and it.instruction.memory != nil and it.instruction.memory.mode == amd64.BaseIndex and it.instruction.memory.base != nil and it.instruction.memory.base.number == regRBP and it.instruction.memory.index == nil
 		{
 			disp = it.instruction.memory.displacement
-			if disp < 0 and !volatileSlots[disp] and !pinnedSlots[disp] and !rbpUsed[disp]
+			if disp < 0 and !volatileSlots[disp] and !pinnedSlots[disp] and !rbpUsed[disp] and (!hasRbpLea or disp < minLeaDisp)
 			{
 				continue
 			}
