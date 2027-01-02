@@ -311,13 +311,32 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 
 	hasVtable = ownHasVirtual or anyBaseHasVtable
 
-	// If this class has a vtable and the first base does NOT provide a primary vptr at offset 0,
-	// reserve 8 bytes at offset 0 for this class's own vptr.
-	primaryBaseHasVptr = len(resolvedBases) > 0 and resolvedBases[0].hasVtable and !resolvedVirts[0]
+	// Itanium C++ ABI §2.4: primary base is the first non-virtual polymorphic direct base.
+	primaryIdx:int64 = -1
+	for i = 0; i < len(resolvedBases); i += 1
+	{
+		if !resolvedVirts[i] and resolvedBases[i].hasVtable
+		{
+			primaryIdx = i
+			break
+		}
+	}
+	primaryBaseHasVptr = primaryIdx >= 0
 	if hasVtable and !primaryBaseHasVptr
 	{
 		off = 8
 		maxAlign = 8
+	}
+	else if primaryBaseHasVptr
+	{
+		pbt = resolvedBases[primaryIdx]
+		pba = pbt.align
+		if pba <= 0 { pba = 8 }
+		if pba > maxAlign { maxAlign = pba }
+		pbsz = pbt.nvSize
+		if pbsz <= 0 { pbsz = pbt.size }
+		if pbsz <= 0 { pbsz = 8 }
+		off = pbsz
 	}
 
 	// Place each direct base subobject (with Empty Base Optimization for empty bases).
@@ -329,6 +348,14 @@ fn layoutClassBases(c:checker, st:cppparse.Type, decl:cppparse.Decl) int64, int6
 		ba = bt.align
 		if ba <= 0 { ba = 1 }
 		if ba > maxAlign { maxAlign = ba }
+		if i == primaryIdx
+		{
+			bsP = new cppparse.BaseSpec(bt, resolvedAccs[i], 0)
+			bsP.isVirtual = false
+			if st.bases == nil { st.bases = new([]cppparse.BaseSpec) }
+			append(st.bases, bsP)
+			continue
+		}
 		if resolvedVirts[i]
 		{
 			bsV = new cppparse.BaseSpec(bt, resolvedAccs[i], -1)
@@ -394,12 +421,11 @@ fn collectSecondaryBaseSlotsRec(st:cppparse.Type, includeSelf:bool, out:[]cpppar
 	{
 		for sl = st.vtableSlots { append(out, sl) }
 	}
-	hasPB = len(st.bases) > 0 and !st.bases[0].isVirtual and st.bases[0].baseType.hasVtable
 	for bi = 0; bi < len(st.bases); bi += 1
 	{
 		bs = st.bases[bi]
 		if bs.baseType == nil { continue }
-		if bi == 0 and hasPB
+		if !bs.isVirtual and bs.offset == 0 and bs.baseType.hasVtable
 		{
 			collectSecondaryBaseSlotsRec(bs.baseType, false, out)
 		}
@@ -419,15 +445,20 @@ fn buildClassVtable(c:checker, st:cppparse.Type, decl:cppparse.Decl)
 
 	// 1. Copy primary base's vtable slots only (Itanium ABI §2.5.2: secondary bases get their own
 	// secondary vtables in cpplower and are NOT appended into the primary vtable).
-	if len(st.bases) > 0 and !st.bases[0].isVirtual and st.bases[0].baseType.hasVtable
+	for bi = 0; bi < len(st.bases); bi += 1
 	{
-		pb = st.bases[0].baseType
-		for ps = pb.vtableSlots
+		bs = st.bases[bi]
+		if bs.baseType != nil and !bs.isVirtual and bs.offset == 0 and bs.baseType.hasVtable
 		{
-			ns = new cppparse.VtableSlot(ps.sig, ps.implSig, len(st.vtableSlots))
-			ns.thisAdjust = ps.thisAdjust
-			ns.isDtorSlot = ps.isDtorSlot
-			append(st.vtableSlots, ns)
+			pb = bs.baseType
+			for ps = pb.vtableSlots
+			{
+				ns = new cppparse.VtableSlot(ps.sig, ps.implSig, len(st.vtableSlots))
+				ns.thisAdjust = ps.thisAdjust
+				ns.isDtorSlot = ps.isDtorSlot
+				append(st.vtableSlots, ns)
+			}
+			break
 		}
 	}
 

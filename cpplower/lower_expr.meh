@@ -868,6 +868,10 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		}
 		if e.resolvedIsGlobal
 		{
+			if e.resolvedGlobalMangled != ""
+			{
+				ret l.emitGlobalAddr(e.resolvedGlobalMangled)
+			}
 			if e.hasConstVal
 			{
 				sz:int64 = 4
@@ -876,11 +880,7 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 				l.emitStoreLocal(tmpSlot, l.emitConst(e.constIntVal, sz), sz, false)
 				ret l.emitAddrLocal(tmpSlot)
 			}
-			if e.resolvedGlobalMangled == ""
-			{
-				ret l.emitConst(0, 8)
-			}
-			ret l.emitGlobalAddr(e.resolvedGlobalMangled)
+			ret l.emitConst(0, 8)
 		}
 		lv, ok = l.lookupLocal(e.name)
 		if ok
@@ -1077,6 +1077,10 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 		}
 		if e.resolvedIsGlobal
 		{
+			if e.resolvedGlobalMangled != ""
+			{
+				ret l.emitGlobalAddr(e.resolvedGlobalMangled)
+			}
 			if e.hasConstVal
 			{
 				sz:int64 = 4
@@ -1085,11 +1089,7 @@ fn lowerAddr(l:lowerer, e:cppparse.Expr) int64
 				l.emitStoreLocal(tmpSlot, l.emitConst(e.constIntVal, sz), sz, false)
 				ret l.emitAddrLocal(tmpSlot)
 			}
-			if e.resolvedGlobalMangled == ""
-			{
-				ret l.emitConst(0, 8)
-			}
-			ret l.emitGlobalAddr(e.resolvedGlobalMangled)
+			ret l.emitConst(0, 8)
 		}
 		if e.hasConstVal
 		{
@@ -1289,7 +1289,39 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 				continue
 			}
 			lv, ok = l.lookupLocal(fld.name)
-			if !ok { continue }
+			if !ok
+			{
+				if l.curClass != nil and l.thisSlot >= 0
+				{
+					outerFld, hasOuterFld = l.curClass.findField(fld.name)
+					if hasOuterFld and outerFld != nil
+					{
+						tv = l.emitLoadLocal(l.thisSlot, 8, true, false)
+						outerAddr = l.emitPtrAddConst(tv, outerFld.offset)
+						if outerFld.type.isAnyRef()
+						{
+							outerAddr = l.emitLoadMem(outerAddr, 8, true, false)
+						}
+						if fld.type.isAnyRef()
+						{
+							l.emitStoreMem(fAddr, outerAddr, 8, false)
+						}
+						else if fld.type.kind == cppparse.TypeStruct
+						{
+							if !isEmptyStructType(fld.type)
+							{
+								emitCopyOrMoveConstruct(l, fld.type, fAddr, outerAddr, false)
+							}
+						}
+						else
+						{
+							valV = l.emitLoadMem(outerAddr, fld.type.size, fld.type.isUnsigned, fld.type.isFloat())
+							l.emitStoreMem(fAddr, valV, fld.type.size, fld.type.isFloat())
+						}
+					}
+				}
+				continue
+			}
 			if fld.type.isAnyRef()
 			{
 				refAddr:int64 = -1
@@ -2196,6 +2228,17 @@ fn lowerExpr(l:lowerer, e:cppparse.Expr) int64
 				if isDataMemberPtr(e.targetType) { ret l.emitConst(-1, 8) }
 				sz:int64 = 8
 				if e.targetType != nil and e.targetType.size > 0 { sz = e.targetType.size }
+				if e.targetType != nil and e.targetType.isFloat()
+				{
+					fv = l.fnCur.newVreg()
+					fi = new ir.Inst(ir.OpFConst)
+					fi.dst = fv
+					fi.imm = 0
+					fi.size = sz
+					fi.isFloat = true
+					l.fnCur.emit(fi)
+					ret fv
+				}
 				ret l.emitConst(0, sz)
 			}
 			av = lowerExpr(l, e.args[0])

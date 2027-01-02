@@ -1753,7 +1753,7 @@ fn exprIsMovableXValue(e:cppparse.Expr) bool
 
 fn emitCopyOrMoveConstruct(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
 {
-	if st == nil or st.size <= 0 or isEmptyStructType(st) { ret }
+	if st == nil or st.size <= 0 { ret }
 	ct:cppparse.FuncSig = nil
 	if isMove
 	{
@@ -1779,6 +1779,7 @@ fn emitCopyOrMoveConstruct(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:i
 		l.emitCall(cc)
 		ret
 	}
+	if isEmptyStructType(st) { ret }
 	if isNonTrivialForCalls(st, 0)
 	{
 		emitMemberwiseConstruct(l, st, dstAddr, srcAddr, isMove)
@@ -1891,6 +1892,7 @@ fn findAssignOp(st:cppparse.Type, isMove:bool) cppparse.FuncSig
 {
 	if st == nil or len(st.methods) == 0 { ret nil }
 	copyOp:cppparse.FuncSig = nil
+	valOp:cppparse.FuncSig = nil
 	for m = st.methods
 	{
 		if m.opKind != cppparse.OpAssign or m.isDeleted or len(m.paramTypes) != 1 { continue }
@@ -1898,13 +1900,15 @@ fn findAssignOp(st:cppparse.Type, isMove:bool) cppparse.FuncSig
 		if p0 == nil or !cppparse.TypesEqualIgnoringTopConst(p0.stripRef(), st) { continue }
 		if isMove and p0.kind == cppparse.TypeRValueRef { ret m }
 		if p0.kind == cppparse.TypeRef { copyOp = m }
+		else if p0.kind == cppparse.TypeStruct { valOp = m }
 	}
-	ret copyOp
+	if copyOp != nil { ret copyOp }
+	ret valOp
 }
 
 fn emitCopyOrMoveAssign(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:int64, isMove:bool)
 {
-	if st == nil or st.size <= 0 or isEmptyStructType(st) { ret }
+	if st == nil or st.size <= 0 { ret }
 	op = findAssignOp(st, isMove)
 	if op != nil
 	{
@@ -1915,12 +1919,21 @@ fn emitCopyOrMoveAssign(l:lowerer, st:cppparse.Type, dstAddr:int64, srcAddr:int6
 		append(ac.args, dstAddr)
 		append(ac.argIsFloat, false)
 		append(ac.argSizes, 8)
-		append(ac.args, srcAddr)
-		append(ac.argIsFloat, false)
-		append(ac.argSizes, 8)
+		p0 = op.paramTypes[0]
+		if p0 != nil and !p0.isAnyRef() and p0.kind == cppparse.TypeStruct
+		{
+			appendStructCallArg(l, ac, p0, srcAddr, !isMove, isMove)
+		}
+		else
+		{
+			append(ac.args, srcAddr)
+			append(ac.argIsFloat, false)
+			append(ac.argSizes, 8)
+		}
 		l.emitCall(ac)
 		ret
 	}
+	if isEmptyStructType(st) { ret }
 	if isNonTrivialForCalls(st, 0)
 	{
 		emitMemberwiseAssign(l, st, dstAddr, srcAddr, isMove)

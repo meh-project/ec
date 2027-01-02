@@ -478,10 +478,10 @@ class mangler
 			ret "v"
 		}
 		// Check substitution before recursing into sub-types (Itanium ABI §5.1.8)
-		isSubstitutable = (t.isConst and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef) or
+		isSubstitutable = ((t.isConst or t.isVolatile) and t.kind != cppparse.TypeRef and t.kind != cppparse.TypeRValueRef) or
 			t.kind == cppparse.TypePtr or t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef or
 			t.kind == cppparse.TypeArray or t.kind == cppparse.TypeStruct or
-			t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
+			t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed or t.kind == cppparse.TypeFunc
 		ck = ""
 		if isSubstitutable
 		{
@@ -517,7 +517,7 @@ class mangler
 	{
 		isSubstitutable = t.kind == cppparse.TypePtr or t.kind == cppparse.TypeRef or t.kind == cppparse.TypeRValueRef or
 			t.kind == cppparse.TypeArray or t.kind == cppparse.TypeStruct or
-			t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed
+			t.kind == cppparse.TypeEnum or t.kind == cppparse.TypeNamed or t.kind == cppparse.TypeFunc
 		ck = ""
 		if isSubstitutable
 		{
@@ -792,7 +792,7 @@ class mangler
 		ret "v"
 	}
 
-	fn encodeEntityName(nsPath:[]string, ownerClass:string, clsTArgs:[]cppparse.TemplateArg, ownerClsType:cppparse.Type, ownerModule:string, leafName:string, fnTArgs:[]cppparse.TemplateArg, isConstMethod:bool, refQual:int64, specialTag:string) string
+	fn encodeEntityName(nsPath:[]string, ownerClass:string, clsTArgs:[]cppparse.TemplateArg, ownerClsType:cppparse.Type, ownerModule:string, leafName:string, fnTArgs:[]cppparse.TemplateArg, isConstMethod:bool, refQual:int64, specialTag:string, convRetType:cppparse.Type) string
 	{
 		modPfx = self.encodeModulePrefix(ownerModule)
 		isNested = len(nsPath) > 0 or ownerClass != ""
@@ -800,7 +800,9 @@ class mangler
 		{
 			if specialTag != ""
 			{
-				ret modPfx + specialTag + self.encodeTemplateArgs(fnTArgs)
+				st = specialTag
+				if st == "cv" and convRetType != nil { st = "cv" + self.encodeType(convRetType) }
+				ret modPfx + st + self.encodeTemplateArgs(fnTArgs)
 			}
 			ret modPfx + self.encodeSourceName(leafName) + self.encodeTemplateArgs(fnTArgs)
 		}
@@ -809,7 +811,9 @@ class mangler
 		{
 			if specialTag != ""
 			{
-				ret "St" + specialTag + self.encodeTemplateArgs(fnTArgs)
+				st = specialTag
+				if st == "cv" and convRetType != nil { st = "cv" + self.encodeType(convRetType) }
+				ret "St" + st + self.encodeTemplateArgs(fnTArgs)
 			}
 			ret "St" + self.encodeSourceName(leafName) + self.encodeTemplateArgs(fnTArgs)
 		}
@@ -916,6 +920,7 @@ class mangler
 				self.addSub(clsKey)
 			}
 			memberTag = specialTag
+			if memberTag == "cv" and convRetType != nil { memberTag = "cv" + self.encodeType(convRetType) }
 			if memberTag == "" { memberTag = self.encodeSourceName(leafName) }
 			out = out + memberTag
 			if len(fnTArgs) > 0
@@ -927,6 +932,7 @@ class mangler
 		else
 		{
 			leafSeg = specialTag
+			if leafSeg == "cv" and convRetType != nil { leafSeg = "cv" + self.encodeType(convRetType) }
 			if leafSeg == "" { leafSeg = self.encodeSourceName(leafName) }
 			out = out + modPfx + leafSeg
 			if len(fnTArgs) > 0
@@ -997,9 +1003,11 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 
 	tag = specialTag
 	m = new mangler()
+	convRetType:cppparse.Type = nil
 	if tag == "" and sig.opKind == cppparse.OpConv
 	{
-		tag = "cv" + m.encodeType(sig.retType)
+		tag = "cv"
+		convRetType = sig.retType
 	}
 	else if tag == "" and sig.opKind != cppparse.OpNone
 	{
@@ -1017,9 +1025,9 @@ fn MangleFuncWithTag(sig:cppparse.FuncSig, specialTag:string) string
 		else if sig.name == "operator delete[]" { tag = "da" }
 	}
 
-	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerClassTArgs, sig.ownerClassType, sig.ownerModule, sig.name, sig.templateArgs, sig.isConstMethod, sig.refQual, tag)
+	out = "_Z" + m.encodeEntityName(sig.nsPath, sig.ownerClass, sig.ownerClassTArgs, sig.ownerClassType, sig.ownerModule, sig.name, sig.templateArgs, sig.isConstMethod, sig.refQual, tag, convRetType)
 
-	if len(sig.templateArgs) > 0 and !sig.isCtor and !sig.isDtor
+	if len(sig.templateArgs) > 0 and !sig.isCtor and !sig.isDtor and sig.opKind != cppparse.OpConv
 	{
 		out = out + m.encodeType(sig.retType)
 	}
@@ -1091,7 +1099,7 @@ fn MangleDtor(sig:cppparse.FuncSig, tag:string) string
 fn MangleStaticMember(cls:cppparse.Type, fieldName:string) string
 {
 	m = new mangler()
-	ret "_Z" + m.encodeEntityName(cls.nsPath, cls.name, cls.templateArgs, cls, cls.ownerModule, fieldName, nil, false, 0, "")
+	ret "_Z" + m.encodeEntityName(cls.nsPath, cls.name, cls.templateArgs, cls, cls.ownerModule, fieldName, nil, false, 0, "", nil)
 }
 
 // MangleVtable returns the Itanium ABI vtable symbol `_ZTV<type>` for a polymorphic class.
@@ -1143,5 +1151,5 @@ fn MangleVar(name:string, nsPath:[]string, ownerModule:string, isExternC:bool) s
 		ret name
 	}
 	m = new mangler()
-	ret "_Z" + m.encodeEntityName(nsPath, "", nil, nil, ownerModule, name, nil, false, 0, "")
+	ret "_Z" + m.encodeEntityName(nsPath, "", nil, nil, ownerModule, name, nil, false, 0, "", nil)
 }
