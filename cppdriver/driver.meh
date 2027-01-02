@@ -18,7 +18,9 @@ fn isObjectOrLib(path:string) bool
 {
 	ret strings.HasSuffix(path, ".o") or strings.HasSuffix(path, ".obj") or
 		strings.HasSuffix(path, ".a") or strings.HasSuffix(path, ".lib") or
-		strings.HasSuffix(path, ".so") or strings.HasSuffix(path, ".dylib")
+		strings.HasSuffix(path, ".so") or strings.Contains(path, ".so.") or
+		strings.HasSuffix(path, ".dylib") or strings.HasSuffix(path, ".tbd") or
+		strings.HasSuffix(path, ".pooka") or strings.HasSuffix(path, ".def")
 }
 
 fn bmiFileName(modName:string) string
@@ -106,7 +108,15 @@ fn resolveStdCacheDir(opts:driver.Options, tgt:target.Target) string
 			}
 			else
 			{
-				base = os.PathJoin(os.Tempdir(), "ecp-cache")
+				user, okUser = os.Getenv("USER")
+				if okUser and user != ""
+				{
+					base = os.PathJoin(os.Tempdir(), "ecp-cache-" + user)
+				}
+				else
+				{
+					base = os.PathJoin(os.Tempdir(), "ecp-cache-" + os.Pid().str())
+				}
 			}
 		}
 	}
@@ -117,7 +127,11 @@ fn atomicWriteBytes(path:string, data:[]byte, perm:int64) error
 {
 	tmpPath = path + ".tmp." + os.Pid().str()
 	werr = backend.WriteBytes(tmpPath, data, perm)
-	if werr != nil { ret werr }
+	if werr != nil
+	{
+		_ = os.Remove(tmpPath)
+		ret werr
+	}
 	rerr = os.Rename(tmpPath, path)
 	if rerr != nil
 	{
@@ -506,6 +520,12 @@ fn findSystemLibcxxIncludeDir(opts:driver.Options, tgt:target.Target) string
 	}
 	if tgt.os == target.OSDarwin
 	{
+		sdk, _ = backend.ResolveMacOSSDK(opts.sysroot)
+		if len(sdk) > 0
+		{
+			sdkInc = os.PathJoin(sdk, "usr/include/c++/v1")
+			if os.Isdir(sdkInc) { ret sdkInc }
+		}
 		sdkCand = "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/c++/v1"
 		if os.Isdir(sdkCand) { ret sdkCand }
 		brewCand = "/opt/homebrew/opt/llvm/include/c++/v1"
@@ -569,7 +589,11 @@ fn preprocessCppFile(inPath:string, opts:driver.Options, tgt:target.Target, diag
 		if inPath == "-"
 		{
 			s, rerr = os.Readfile("/dev/fd/0")
-			if rerr == nil { src = s }
+			if rerr != nil
+			{
+				ret "", error("ecp: cannot read stdin: " + rerr.str())
+			}
+			src = s
 		}
 		else
 		{
@@ -594,9 +618,11 @@ fn preprocessCppFile(inPath:string, opts:driver.Options, tgt:target.Target, diag
 						resolvedInc = absInc
 					}
 				}
-				prefix = prefix + "#include \"" + resolvedInc + "\"\n"
+				escInc = driver.EscapeIncludePath(resolvedInc)
+				prefix = prefix + "#include \"" + escInc + "\"\n"
 			}
-			src = prefix + "# 1 \"" + inPath + "\"\n" + src
+			escPath = driver.EscapeIncludePath(inPath)
+			src = prefix + "# 1 \"" + escPath + "\"\n" + src
 		}
 		outText = preproc.Run(inPath, src, po, diags)
 	}
@@ -691,6 +717,22 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 	usedBundledStd = false
 	bundledStdObjs = new([]string)
 
+	if opts.outputPath != "" and len(opts.inputs) > 1
+	{
+		if opts.mode == driver.ModePreprocessOnly
+		{
+			ret error("ecp: cannot specify -o with -E and multiple input files")
+		}
+		if opts.mode == driver.ModeAssemblyOnly
+		{
+			ret error("ecp: cannot specify -o with -S and multiple input files")
+		}
+		if opts.mode == driver.ModeCompileOnly
+		{
+			ret error("ecp: cannot specify -o with -c and multiple input files")
+		}
+	}
+
 	for i = 0; i < len(opts.inputs); i += 1
 	{
 		inPath = opts.inputs[i]
@@ -748,6 +790,21 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			else
 			{
 				print(srcText)
+			}
+			if opts.depGen or len(opts.depFile) > 0
+			{
+				targetName = opts.outputPath
+				if len(targetName) == 0 or targetName == "-"
+				{
+					targetName = inPath
+				}
+				depErr = driver.WriteDepFile(opts, targetName, inPath)
+				if depErr != nil
+				{
+					mem.SwitchArena(origArena)
+					ppArena.Destroy()
+					ret depErr
+				}
 			}
 			mem.SwitchArena(origArena)
 			ppArena.Destroy()
@@ -929,6 +986,11 @@ fn runWithWorkspace(opts:driver.Options, ws:driver.ScratchWorkspace) error
 			if werr != nil
 			{
 				ret error("ecp: failed to write '" + outPath + "': " + werr.str())
+			}
+			depErr = driver.WriteDepFile(opts, outPath, inPath)
+			if depErr != nil
+			{
+				ret depErr
 			}
 			if canRewindTU { mem.Rewind(tuMark) }
 			continue

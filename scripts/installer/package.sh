@@ -2,7 +2,12 @@
 # Build or independently verify a native macOS Installer (.pkg) from an existing ec tarball.
 set -eu
 root=$(CDPATH= cd -- "$(dirname -- "$0")/../.." && pwd)
+if [ $# -ne 5 ]; then
+	echo "usage: $0 <build|check> <tag> <arm64|x86_64> <archive> <output.pkg>" >&2
+	exit 2
+fi
 mode=$1 tag=$2 arch=$3 archive=$4 output=$5
+case $tag in *'|'*|*'&'*|*'\'*) echo "error: invalid tag '$tag'" >&2; exit 2 ;; esac
 
 team_id=${EC_TEAM_ID:-${MEH_TEAM_ID:-}}
 signing_identity=${EC_SIGNING_IDENTITY:-${MEH_SIGNING_IDENTITY:-}}
@@ -30,16 +35,16 @@ tar -xzf "$archive" -C "$work/archive"
 prefix=$work/root/usr/local/ec
 mv "$work/archive/ec" "$prefix"
 install -m 755 "$root/scripts/uninstall-ec.sh" "$prefix/bin/ec-uninstall"
-sed "s/@TAG@/$tag/g" "$root/scripts/installer/preinstall" > "$work/scripts/preinstall"
+sed "s|@TAG@|$tag|g" "$root/scripts/installer/preinstall" > "$work/scripts/preinstall"
 chmod 755 "$work/scripts/preinstall"
 cp "$root/scripts/installer/postinstall" "$work/scripts/postinstall"
 chmod 755 "$work/scripts/postinstall"
 printf '/usr/local/ec/bin\n' > "$work/root/private/etc/paths.d/ec"
 plutil -create xml1 "$prefix/InstallInfo.plist"
 plutil -insert Version -string "$tag" "$prefix/InstallInfo.plist"
-sed -e "s/@TAG@/$tag/g" -e "s/@VERSION@/${tag#v}/g" -e "s/@ARCH@/$arch/g" "$root/scripts/installer/distribution.xml" > "$work/Distribution"
+sed -e "s|@TAG@|$tag|g" -e "s|@VERSION@|${tag#v}|g" -e "s|@ARCH@|$arch|g" "$root/scripts/installer/distribution.xml" > "$work/Distribution"
 
-if [ "$mode" = build ] && [ ! -e "$output" ]; then
+if [ "$mode" = build ]; then
 	if [ "$signed" = yes ]; then
 		: "${signing_identity:?expected EC_SIGNING_IDENTITY or MEH_SIGNING_IDENTITY}"
 		: "${installer_identity:?expected EC_INSTALLER_IDENTITY or MEH_INSTALLER_IDENTITY}"

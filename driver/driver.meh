@@ -283,7 +283,11 @@ fn preprocessFileToArena(path:string, opts:Options, tgt:target.Target, diags:dia
 		if path == "-"
 		{
 			s, e = os.Readfile("/dev/fd/0")
-			if e == nil { src = s }
+			if e != nil
+			{
+				ret "", error("ec: read stdin: " + e.str())
+			}
+			src = s
 		}
 		else
 		{
@@ -308,9 +312,11 @@ fn preprocessFileToArena(path:string, opts:Options, tgt:target.Target, diags:dia
 						resolvedInc = absInc
 					}
 				}
-				prefix = prefix + "#include \"" + resolvedInc + "\"\n"
+				escInc = EscapeIncludePath(resolvedInc)
+				prefix = prefix + "#include \"" + escInc + "\"\n"
 			}
-			src = prefix + "# 1 \"" + path + "\"\n" + src
+			escPath = EscapeIncludePath(path)
+			src = prefix + "# 1 \"" + escPath + "\"\n" + src
 		}
 		out = preproc.Run(path, src, po, diags)
 	}
@@ -976,6 +982,41 @@ fn compileToObjectBytes(path:string, tgt:target.Target, opts:Options) []byte, er
 	ret objBytes, objErr
 }
 
+// EscapeIncludePath escapes backslashes and double quotes for synthetic #include/#line directives.
+fn EscapeIncludePath(p:string) string
+{
+	buf = new([]byte)
+	for i = 0; i < len(p); i += 1
+	{
+		b = p[i]
+		if b == byte('\\') or b == byte('"')
+		{
+			append(buf, byte('\\'))
+		}
+		append(buf, b)
+	}
+	ret str(buf)
+}
+
+fn escapeMakeDep(p:string) string
+{
+	buf = new([]byte)
+	for i = 0; i < len(p); i += 1
+	{
+		b = p[i]
+		if b == byte('$')
+		{
+			append(buf, byte('$'))
+		}
+		else if b == byte(' ')
+		{
+			append(buf, byte('\\'))
+		}
+		append(buf, b)
+	}
+	ret str(buf)
+}
+
 fn WriteDepFile(opts:Options, defaultTarget:string, input:string) error
 {
 	depFile = opts.depFile
@@ -992,10 +1033,10 @@ fn WriteDepFile(opts:Options, defaultTarget:string, input:string) error
 	{
 		targetName = opts.depTarget
 	}
-	line = targetName + ": " + input
+	line = escapeMakeDep(targetName) + ": " + escapeMakeDep(input)
 	for dep = opts.lastDeps
 	{
-		line = line + " " + dep
+		line = line + " " + escapeMakeDep(dep)
 	}
 	err = os.Writefile(depFile, line + "\n")
 	if err != nil
@@ -1096,7 +1137,7 @@ fn runWithWorkspace(opts:Options, ws:ScratchWorkspace) error
 				}
 				ret err
 			}
-			if len(opts.outputPath) > 0
+			if len(opts.outputPath) > 0 and opts.outputPath != "-"
 			{
 				err = os.Writefile(opts.outputPath, text)
 				if err != nil
@@ -1111,7 +1152,7 @@ fn runWithWorkspace(opts:Options, ws:ScratchWorkspace) error
 			if opts.depGen or len(opts.depFile) > 0
 			{
 				targetName = opts.outputPath
-				if len(targetName) == 0
+				if len(targetName) == 0 or targetName == "-"
 				{
 					targetName = input
 				}
